@@ -1,11 +1,11 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
-import { reviewMarker } from "../src/review/pull-request.js";
+import { countsMarker, reviewMarker } from "../src/review/pull-request.js";
 import { fakeGithub, flowPath } from "./helpers/fake-github.js";
 import { runsTestsOrBuild } from "./helpers/repo-access-scan.js";
 
@@ -43,11 +43,56 @@ describe("the flow", () => {
       expect((s as { allowed_tools?: string[] }).allowed_tools, id).toEqual(["Read", "Glob", "Grep"]);
       expect(s.repo_access, id).toBeUndefined();
     }
-    expect(f.steps.filter((s) => s.repo_access).map((s) => s.id)).toEqual(["read_pr", "clone", "post_review"]);
+    expect(f.steps.filter((s) => s.repo_access).map((s) => s.id)).toEqual(["read_pr", "clone", "post_review", "status_error"]);
     for (const s of f.steps) if (s.type === "shell") expect(runsTestsOrBuild(s.run), s.id).toBe(false);
     // the only templates in the prompts: the two variables, the review answer, and the problems of the check
     const prompts = f.steps.filter((s) => s.type === "claude").map((s) => (s as { prompt: string }).prompt).join("\n");
+    // both agents are told about rules.md, and the clone step makes it
+    for (const id of ["review", "verify"]) expect((f.steps.find((x) => x.id === id) as { prompt: string }).prompt, id).toContain("rules.md");
+    expect((f.steps.find((x) => x.id === "clone") as { run: string }).run).toContain('pr-review" rules');
     expect(prompts).not.toMatch(/\{\{(?!vars\.(?:pr|github_repo)\}\}|steps\.(?:review|check_verify)\.output\}\})/);
+  });
+});
+
+describe("the merge check in the flow", () => {
+  it("ends in status_error, which every failing step leads to, and gives up a wrong verify answer there", () => {
+    const f = flow();
+    const last = f.steps.at(-1)!;
+    expect(last).toMatchObject({ id: "status_error", type: "shell", jump_only: true, on_success: "fail", on_failure: "fail", repo_access: true });
+    for (const s of f.steps) {
+      if (s.id === "status_error" || s.id === "check_verify") continue;
+      expect(s.on_failure, s.id).toBe("status_error");
+    }
+    const cv = f.steps.find((s) => s.id === "check_verify")!;
+    expect(cv.on_failure).toBe("fix_verify");
+    expect(cv.routes).toEqual([{ if: "^VERIFY_GAVE_UP: yes$", goto: "status_error" }]);
+  });
+  it("has the variable review_status, off by default, as a choice", () => {
+    const f = flow();
+    expect(f.vars.review_status).toBe("off");
+    expect(f.var_info?.review_status).toMatchObject({ kind: "choice", choices: ["off", "critical", "high", "medium", "low"] });
+  });
+});
+
+describe("check_verify gives up", () => {
+  const bad = (dir: string, ran: { verify: string; fix: string }) => {
+    put("review.json", { findings: [finding("F1")] }, dir);
+    return step("check_verify", { dir, outputs: [["verify", "{oops"]], env: { FACTORY_RAN_VERIFY: ran.verify, FACTORY_RAN_FIX_VERIFY: ran.fix } });
+  };
+  it("fails twice, then exits 0 with VERIFY_GAVE_UP on the third bad answer; the same answer is counted once", async () => {
+    expect((await bad(home, { verify: "1", fix: "0" })).exitCode).toBe(1);
+    // the same answer checked again (a restart): not counted again
+    expect((await bad(home, { verify: "1", fix: "0" })).exitCode).toBe(1);
+    expect(JSON.parse(readFileSync(join(home, "verify-checks.json"), "utf8")).bad).toBe(1);
+    expect((await bad(home, { verify: "1", fix: "1" })).exitCode).toBe(1);
+    const last = await bad(home, { verify: "1", fix: "2" });
+    expect(last.exitCode).toBe(0);
+    expect(last.output).toContain("VERIFY_GAVE_UP: yes");
+  });
+  it("does not give up for a good answer", async () => {
+    put("review.json", { findings: [finding("F1")] });
+    const r = await step("check_verify", { outputs: [["verify", JSON.stringify({ confirmed: [{ finding: "F1", reason: "r" }], dropped: [] })]] });
+    expect(r.output).not.toContain("VERIFY_GAVE_UP");
   });
 });
 
@@ -95,32 +140,164 @@ describe("check_verify", () => {
   });
 });
 
+// A small real repository: base on main, the pull request's head on top of it. Its folder is removed after each case.
+const dirs: string[] = [];
+afterAll(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
+type Write = (n: string, t: string) => void;
+function repoWith(change: (git: (...a: string[]) => void, write: Write, repo: string) => void, onBase?: (write: Write, repo: string) => void) {
+  const ws = mkdtempSync(join(tmpdir(), "pr-review-diff-"));
+  dirs.push(ws);
+  const repo = join(ws, "repo");
+  mkdirSync(repo);
+  const git = (...a: string[]) => void execFileSync("git", a, { cwd: repo, stdio: "pipe" });
+  const write: Write = (n, t) => {
+    mkdirSync(dirname(join(repo, n)), { recursive: true });
+    writeFileSync(join(repo, n), t);
+  };
+  git("init", "-q", "-b", "main");
+  write("keep.txt", "1\n2\n3\n");
+  write("old name.txt", "a\nb\nc\nd\ne\nf\ng\n");
+  onBase?.(write, repo);
+  git("add", ".");
+  git("commit", "-qm", "base");
+  git("update-ref", "refs/pr-review/base", "HEAD");
+  change(git, write, repo);
+  git("add", "-A");
+  git("commit", "-q", "--allow-empty", "-m", "head");
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+  git("update-ref", "refs/pr-review/head", head);
+  put("pr.json", { number: 7, head, base: "main" }, ws);
+  return ws;
+}
+const toolEnv = (ws: string, cmd: string, env: Record<string, string> = {}) =>
+  execFileSync("node", [resolve("tools/pr-review"), cmd, ws], { cwd: ws, env: { ...process.env, FACTORY_RUN_ID: "r-1", ...env }, encoding: "utf8", stdio: "pipe" });
+
+// The `rules` step on one real repository, built once for the block: the base has CLAUDE.md and a link named AGENTS.md; the head
+// changes CLAUDE.md and adds instruction files and .claude folders at several depths. The tool runs four times on it, in this order:
+// refused (a rule could not be read), no pr.json, normal, and with the team and repository rules. Each case asserts on what those runs
+// left behind. The formatting and the choice of files are unit tests in pr-review.test.ts.
+describe("rules", () => {
+  type Run = { status: number | null; stdout: string; stderr: string; wroteRules: boolean; text?: string; present?: Record<string, boolean>; kept?: string; tmpLeft?: boolean };
+  const PATHS = ["CLAUDE.md", "CLAUDE.local.md", "sub/AGENTS.md", "src/.claude", "src/.claude/rules/review.md", ".claude", "docs/CLAUDE.md", "vendor/AGENTS.md", "keep.txt"];
+  const SUBMODULE_COMMIT = "1234567890abcdef1234567890abcdef12345678";
+  const seen: Record<string, Run> = {};
+  let ws = "";
+  const presence = (): Record<string, boolean> => Object.fromEntries(PATHS.map((p) => [p, existsSync(join(ws, "repo", p))]));
+  const runTool = (name: string, env: Record<string, string> = {}): Run => {
+    const r = spawnSync("node", [resolve("tools/pr-review"), "rules", ws], { cwd: ws, env: { ...process.env, FACTORY_RUN_ID: "r-1", ...env }, encoding: "utf8" });
+    const out: Run = { status: r.status, stdout: r.stdout, stderr: r.stderr, wroteRules: existsSync(join(ws, "rules.md")) };
+    seen[name] = out;
+    return out;
+  };
+  const readRules = (run: Run) => {
+    run.text = readFileSync(join(ws, "rules.md"), "utf8");
+    run.present = presence();
+    // the readable copy of what was taken out: the index and every file's text
+    const kept = join(ws, "head-instructions");
+    run.kept = existsSync(kept) ? readdirSync(kept).sort().map((f) => `${f}: ${readFileSync(join(kept, f), "utf8")}`).join("\n") : undefined;
+  };
+
+  beforeAll(() => {
+    ws = repoWith((git, write, repo) => {
+      // a link and a submodule with instruction-file names: what they point to must stay readable
+      write("docs/readme.txt", "x\n");
+      symlinkSync("../keep.txt", join(repo, "docs", "CLAUDE.md"));
+      mkdirSync(join(repo, "vendor", "AGENTS.md"), { recursive: true });
+      git("update-index", "--add", "--cacheinfo", `160000,${SUBMODULE_COMMIT},vendor/AGENTS.md`);
+      write("CLAUDE.md", "HEAD RULE\n");
+      write("CLAUDE.local.md", "HEAD LOCAL\n");
+      write("sub/AGENTS.md", "HEAD SUB RULE\n");
+      write("src/.claude/rules/review.md", "HEAD NESTED RULE\n");
+      write(".claude/settings.json", "{}\n");
+    }, (write, repo) => {
+      write("CLAUDE.md", "BASE RULE\n");
+      write("target.txt", "LINK TARGET TEXT");
+      symlinkSync("target.txt", join(repo, "AGENTS.md"));
+    });
+    runTool("refused", { FACTORY_REVIEW_RULES_ERROR: "1" }).present = presence();
+    const pr = join(ws, "pr.json");
+    renameSync(pr, `${pr}.away`);
+    runTool("noPr");
+    renameSync(`${pr}.away`, pr);
+    readRules(runTool("normal"));
+    // a run that stopped after the removal: the files are gone from repo/, the copy is lost and a half-made one is left behind
+    rmSync(join(ws, "head-instructions"), { recursive: true });
+    mkdirSync(join(ws, "head-instructions.tmp"));
+    readRules(runTool("rebuilt"));
+    seen.rebuilt!.tmpLeft = existsSync(join(ws, "head-instructions.tmp"));
+    readRules(runTool("ordered", { FACTORY_REVIEW_RULES_TEAM: "TEAM TEXT", FACTORY_REVIEW_RULES_REPO: "REPO TEXT", FACTORY_WORKSPACE: "team-a" }));
+  }, 60_000);
+
+  it("stops before anything is written or removed when a rule could not be read, or without pr.json", () => {
+    expect(seen.refused!.status).toBe(1);
+    expect(seen.refused!.stderr).toContain("could not be read");
+    expect(seen.refused!.present).toEqual(Object.fromEntries(PATHS.map((p) => [p, true])));
+    expect(seen.refused!.wroteRules).toBe(false);
+    expect(seen.noPr!.status).toBe(1);
+    expect(seen.noPr!.wroteRules).toBe(false);
+  });
+  it("reads CLAUDE.md of the base branch, not the head's", () => {
+    expect(seen.normal!.status).toBe(0);
+    expect(seen.normal!.text).toContain("BASE RULE");
+    expect(seen.normal!.text).not.toContain("HEAD RULE");
+  });
+  it("takes the head's instruction files and .claude folders out of repo/ at every depth, and keeps the rest", () => {
+    expect(seen.normal!.present).toEqual(Object.fromEntries(PATHS.map((p) => [p, p === "keep.txt"])));
+  });
+  it("keeps a readable copy of every file it removes, under names nothing loads, and lists them in INDEX.txt", () => {
+    const kept = seen.normal!.kept!;
+    for (const text of ["HEAD RULE", "HEAD LOCAL", "HEAD SUB RULE", "HEAD NESTED RULE"]) expect(kept).toContain(text);
+    for (const path of ["CLAUDE.md", "CLAUDE.local.md", "sub/AGENTS.md", "src/.claude/rules/review.md", ".claude/settings.json"]) expect(kept).toContain(JSON.stringify(path));
+    expect(kept).toContain("INDEX.txt");
+    // a link keeps the path it points to and a submodule its commit id, as plain text: neither can vanish from what the agents read
+    expect(kept).toContain("../keep.txt");
+    expect(kept).toContain(`submodule commit ${SUBMODULE_COMMIT}`);
+    for (const path of ["docs/CLAUDE.md", "vendor/AGENTS.md"]) expect(kept).toContain(JSON.stringify(path));
+    expect(kept).toContain("a link");
+    expect(kept).toContain("a submodule");
+    expect(seen.normal!.stdout).toContain("instruction files of the pull request kept");
+    // the copy is outside repo/ and the folder holds no CLAUDE.md, AGENTS.md or .claude that a tool would load
+    expect(kept).not.toMatch(/^(?:CLAUDE|AGENTS)\.md:/m);
+  });
+  it("makes the same copy again when a run is repeated after an interruption, from the head commit and not from what is left in repo/", () => {
+    expect(seen.rebuilt!.status).toBe(0);
+    expect(seen.rebuilt!.kept).toBe(seen.normal!.kept);
+    expect(seen.rebuilt!.tmpLeft).toBe(false);
+    expect(seen.ordered!.kept).toBe(seen.normal!.kept);
+  });
+  it("leaves out a base AGENTS.md that is a link, and never reads its target", () => {
+    expect(seen.normal!.text).toContain("not a regular file");
+    expect(seen.normal!.text).not.toContain("LINK TARGET TEXT");
+    expect(seen.normal!.stdout).toContain("AGENTS.md (not-a-file)");
+  });
+  it("puts the team's rules first and the repository's last, with the base files in between", () => {
+    const t = seen.ordered!.text!;
+    const at = ["TEAM TEXT", "BASE RULE", "REPO TEXT"].map((x) => t.indexOf(x));
+    expect(at.every((i) => i >= 0)).toBe(true);
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+    expect(t).toContain("workspace team-a");
+  });
+});
+
+// A change the copy cannot hold in full fails the step before anything is removed: it never drops out of every source the agents read.
+describe("rules, when an instruction file is too large to keep", () => {
+  let ws = "";
+  let run: ReturnType<typeof spawnSync>;
+  beforeAll(() => {
+    ws = repoWith((_g, write) => write(".claude/big.md", "x".repeat(1_000_001)));
+    run = spawnSync("node", [resolve("tools/pr-review"), "rules", ws], { cwd: ws, env: { ...process.env, FACTORY_RUN_ID: "r-1" }, encoding: "utf8" });
+  }, 60_000);
+  it("fails, and removes and writes nothing", () => {
+    expect(run.status).toBe(1);
+    expect(String(run.stderr)).toContain("too many or too large");
+    expect(existsSync(join(ws, "repo", ".claude", "big.md"))).toBe(true);
+    expect(existsSync(join(ws, "rules.md"))).toBe(false);
+    expect(existsSync(join(ws, "head-instructions"))).toBe(false);
+  });
+});
+
 describe("diff", () => {
-  // A small real repository: base on main, the pull request's head on top of it. Its folder is removed after each case.
-  const dirs: string[] = [];
-  afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
-  function repoWith(change: (git: (...a: string[]) => void, write: (n: string, t: string) => void) => void) {
-    const ws = mkdtempSync(join(tmpdir(), "pr-review-diff-"));
-    dirs.push(ws);
-    const repo = join(ws, "repo");
-    mkdirSync(repo);
-    const git = (...a: string[]) => void execFileSync("git", a, { cwd: repo, stdio: "pipe" });
-    const write = (n: string, t: string) => writeFileSync(join(repo, n), t);
-    git("init", "-q", "-b", "main");
-    write("keep.txt", "1\n2\n3\n");
-    write("old name.txt", "a\nb\nc\nd\ne\nf\ng\n");
-    git("add", ".");
-    git("commit", "-qm", "base");
-    git("update-ref", "refs/pr-review/base", "HEAD");
-    change(git, write);
-    git("add", "-A");
-    git("commit", "-qm", "head");
-    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
-    git("update-ref", "refs/pr-review/head", head);
-    put("pr.json", { number: 7, head, base: "main" }, ws);
-    return ws;
-  }
-  const tool = (ws: string) => execFileSync("node", [resolve("tools/pr-review"), "diff", ws], { cwd: ws, env: { ...process.env, FACTORY_RUN_ID: "r-1" }, encoding: "utf8" });
+  const tool = (ws: string) => toolEnv(ws, "diff");
 
   it("finds the added lines of files with spaces, colons and wildcards, and selects no other file", () => {
     const ws = repoWith((_g, write) => {
@@ -225,6 +402,183 @@ describe("with the fake gh", () => {
     });
     it("routes an already reviewed head to the end", () => {
       expect(flow().steps.find((x) => x.id === "read_pr")!.routes).toEqual([{ if: "^ALREADY_REVIEWED: yes$", goto: "end" }]);
+    });
+  });
+
+  describe("the merge check (review_status)", () => {
+    const ON = { review_status: "high" };
+    let sbase = 0;
+    beforeEach(() => {
+      sbase = gh.commitStatuses().length;
+    });
+    const statuses = () => gh.commitStatuses().slice(sbase);
+    const counted = (high: number, low: number, login = "foundry-owner") => ({
+      body: `x\n\n${countsMarker({ critical: 0, high, medium: 0, low })}\n${reviewMarker("r-0", HEAD)}`, commitId: HEAD, login,
+    });
+    const receipt = (dir = home) => JSON.parse(readFileSync(join(dir, "status.json"), "utf8"));
+
+    it("sets nothing and writes no receipt when the option is off", async () => {
+      view();
+      expect((await step("read_pr")).ok).toBe(true);
+      expect((await step("read_pr", { vars: { review_status: "off" } })).ok).toBe(true);
+      plant();
+      expect((await step("post_review")).ok).toBe(true);
+      expect((await step("status_error")).output).toContain("review_status is off");
+      expect(statuses()).toEqual([]);
+      expect(existsSync(join(home, "status.json"))).toBe(false);
+    });
+    it("read_pr sets pending on the head, and refuses a value that is not valid", async () => {
+      view();
+      const r = await step("read_pr", { vars: ON });
+      expect(r.ok, r.stderr).toBe(true);
+      expect(statuses()).toEqual([{ sha: HEAD, state: "pending", context: "foundry/pr-review", description: "The Foundry review is running" }]);
+      expect(receipt()).toMatchObject({ head: HEAD, state: "pending" });
+      const bad = await step("read_pr", { vars: { review_status: "urgent" } });
+      expect(bad.exitCode).toBe(1);
+      expect(statuses()).toHaveLength(1);
+    });
+    it("read_pr goes on when pending cannot be set", async () => {
+      view();
+      process.env.FAKE_GH_FAIL_API = "status";
+      const r = await step("read_pr", { vars: ON });
+      expect(r.ok).toBe(true);
+      expect(r.output).toContain("the review goes on");
+      expect(statuses()).toEqual([]);
+    });
+    it("read_pr sets the final status of an already reviewed head from the counts of that review, without pending", async () => {
+      view();
+      gh.setPrReviews([counted(1, 0)]);
+      const r = await step("read_pr", { vars: ON });
+      expect(r.output).toContain("ALREADY_REVIEWED: yes");
+      expect(statuses().map((s) => s.state)).toEqual(["failure"]);
+      expect(receipt().counts).toEqual({ critical: 0, high: 1, medium: 0, low: 0 });
+    });
+    it("read_pr sets no status for an older review without counts, and says so", async () => {
+      view();
+      gh.setPrReviews([{ body: reviewMarker("r-0", HEAD), commitId: HEAD, login: "foundry-owner" }]);
+      const r = await step("read_pr", { vars: ON });
+      expect(r.output).toContain("ALREADY_REVIEWED: yes");
+      expect(r.output).toContain("no finding counts");
+      expect(statuses()).toEqual([]);
+    });
+    it("read_pr fails when the final status of an already reviewed head cannot be set", async () => {
+      view();
+      gh.setPrReviews([counted(0, 1)]);
+      process.env.FAKE_GH_FAIL_API = "status";
+      expect((await step("read_pr", { vars: ON })).exitCode).toBe(1);
+    });
+
+    it("post_review posts, then sets failure with the link of the review", async () => {
+      plant();
+      const r = await step("post_review", { vars: ON });
+      expect(r.ok, r.stderr).toBe(true);
+      const [s] = statuses();
+      expect(statuses()).toHaveLength(1);
+      expect(s).toMatchObject({ sha: HEAD, state: "failure", description: "1 open finding of severity high or worse" });
+      expect(s!.target_url).toMatch(/^https:\/\/github\.com\/owner\/repo\/pull\/7#pullrequestreview-/);
+      const log = gh.ghLog();
+      expect(log.lastIndexOf("--- pr review:")).toBeLessThan(log.lastIndexOf("--- commit status"));
+      expect(JSON.parse(readFileSync(join(home, "posted.json"), "utf8")).counts).toEqual({ critical: 0, high: 1, medium: 0, low: 0 });
+    });
+    it("post_review sets success when only a lower finding is confirmed", async () => {
+      put("pr.json", { number: 7, head: HEAD, base: "main" });
+      put("review.json", { findings: [finding("F1", { severity: "low" })] });
+      put("verified.json", { confirmed: [{ finding: "F1", reason: "r" }], dropped: [] });
+      put("changed-lines.json", { "src/a.ts": [3] });
+      expect((await step("post_review", { vars: ON })).ok).toBe(true);
+      expect(statuses()).toMatchObject([{ state: "success", description: "No open findings of severity high or worse; 1 lower" }]);
+    });
+    it("post_review fails when the status cannot be set; the rerun sets it from the stored counts and posts no second review", async () => {
+      plant();
+      process.env.FAKE_GH_FAIL_API = "status";
+      const r = await step("post_review", { vars: ON });
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain("the review is posted, but the commit status could not be set");
+      expect(posts()).toBe(1);
+      delete process.env.FAKE_GH_FAIL_API;
+      // the unpublished findings are not looked at: the receipt has the counts of the review that was posted
+      put("verified.json", { confirmed: [], dropped: [{ finding: "F1", reason: "r" }, { finding: "F2", reason: "r" }] });
+      expect((await step("post_review", { vars: ON })).ok).toBe(true);
+      expect(posts()).toBe(1);
+      expect(statuses().map((s) => s.state)).toEqual(["failure"]);
+    });
+    it("post_review ignores stored counts that are not sound and reads the review on GitHub", async () => {
+      plant();
+      put("posted.json", { head: HEAD, url: "", counts: { critical: 0, high: "0", medium: 0, low: -1 } });
+      gh.setPrReviews([counted(2, 0)]);
+      expect((await step("post_review", { vars: ON })).ok).toBe(true);
+      expect(statuses().map((s) => s.description)).toEqual(["2 open findings of severity high or worse"]);
+      expect(posts()).toBe(0);
+    });
+    it("post_review sets no success for a receipt whose counts are not sound and cannot be found", async () => {
+      plant();
+      put("posted.json", { head: HEAD, url: "", counts: { high: 0 } });
+      const r = await step("post_review", { vars: ON });
+      expect(r.output).toContain("no finding counts");
+      expect(statuses()).toEqual([]);
+    });
+    it("post_review uses the counts of the review already on GitHub, not its own findings", async () => {
+      plant();
+      gh.setPrReviews([counted(0, 3)]);
+      expect((await step("post_review", { vars: ON })).ok).toBe(true);
+      expect(posts()).toBe(0);
+      expect(statuses().map((s) => s.description)).toEqual(["No open findings of severity high or worse; 3 lower"]);
+    });
+
+    describe("status_error", () => {
+      it("sets error when the receipt says pending or intent, and records it", async () => {
+        put("pr.json", { number: 7, head: HEAD, base: "main" });
+        for (const state of ["pending", "intent"]) {
+          put("status.json", { head: HEAD, state, target: "pending" });
+          const r = await step("status_error", { vars: ON });
+          expect(r.ok, r.output).toBe(true);
+          expect(receipt().state).toBe("error");
+        }
+        expect(statuses().map((s) => s.state)).toEqual(["error", "error"]);
+      });
+      it("changes nothing without a receipt, for a final one, or for another head", async () => {
+        put("pr.json", { number: 7, head: HEAD, base: "main" });
+        expect((await step("status_error", { vars: ON })).output).toContain("nothing changed");
+        put("status.json", { head: HEAD, state: "success" });
+        expect((await step("status_error", { vars: ON })).ok).toBe(true);
+        put("status.json", { head: OTHER, state: "pending" });
+        expect((await step("status_error", { vars: ON })).ok).toBe(true);
+        expect(statuses()).toEqual([]);
+      });
+      it("sets the final status again, not error, when a completed review exists", async () => {
+        put("pr.json", { number: 7, head: HEAD, base: "main" });
+        put("status.json", { head: HEAD, state: "intent", target: "failure" });
+        gh.setPrReviews([counted(1, 0)]);
+        const r = await step("status_error", { vars: ON });
+        expect(r.ok).toBe(true);
+        expect(statuses().map((s) => s.state)).toEqual(["failure"]);
+        expect(posts()).toBe(0);
+      });
+      it("fails when the error status cannot be set", async () => {
+        put("pr.json", { number: 7, head: HEAD, base: "main" });
+        put("status.json", { head: HEAD, state: "pending" });
+        process.env.FAKE_GH_FAIL_API = "status";
+        expect((await step("status_error", { vars: ON })).exitCode).toBe(1);
+      });
+      it("keeps the intent when the receipt write after a status that landed fails, and recovery then sets error", async () => {
+        view();
+        // The status call succeeds; the next receipt write (status.json.tmp) hits a folder and fails. The intent must survive.
+        process.env.FAKE_GH_BREAK_TMP = join(home, "status.json.tmp");
+        try {
+          const r = await step("read_pr", { vars: ON });
+          expect(r.output).toContain("could not set the commit status to pending");
+          expect(statuses().map((s) => s.state)).toEqual(["pending"]);
+          expect(receipt()).toEqual({ head: HEAD, state: "intent", target: "pending" });
+        } finally {
+          delete process.env.FAKE_GH_BREAK_TMP;
+        }
+        // the folder is removed, then recovery reads the intent and sets error
+        rmSync(join(home, "status.json.tmp"), { recursive: true, force: true });
+        const rec = await step("status_error", { vars: ON });
+        expect(rec.ok, rec.output).toBe(true);
+        expect(statuses().map((s) => s.state)).toEqual(["pending", "error"]);
+        expect(receipt().state).toBe("error");
+      });
     });
   });
 

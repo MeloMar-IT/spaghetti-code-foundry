@@ -61,6 +61,13 @@ describe("safeWords", () => {
     expect(safeWords("cannot push to zeta/hidden-app")).toBe("cannot push to …");
     expect(safeWords("branch factory/feature-x not found")).toBe("branch … not found");
   });
+  it("keeps the reason of a long-wait line", () => {
+    const hours = (n: number) => `for ${n} hours`;
+    expect(safeWords(`#12: queued, ${hours(8)}`)).toBe(`… queued, ${hours(8)}`);
+    expect(safeWords(`#12: starting soon, ${hours(7)}`)).toBe(`… starting soon, ${hours(7)}`);
+    expect(safeWords(`#3: held, reason unknown, ${hours(6)}`)).toContain("held, reason unknown");
+    expect(safeWords("queued", new Set(["queued"]))).toBeUndefined();
+  });
 
   it("gives nothing for a line of unknown words", () => {
     expect(safeWords("zeta qwerty plugh")).toBeUndefined();

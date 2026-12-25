@@ -29,7 +29,8 @@ const TEST_CMD = [
   "printf '<testsuite tests=\"2\"><testcase classname=\"a.B\" name=\"c\"><failure message=\"x\">boom</failure></testcase><testcase classname=\"a.B\" name=\"d\"/></testsuite>' > target/TEST-a.xml",
   "exit 1",
 ].join("\n");
-const VARS = { test_cmd: TEST_CMD, docs_required: "docs/CHANGELOG.md", union_merge_files: "docs/CHANGELOG.md" };
+// base_check: no — this test is about the red base itself; the base check (#1759) has its own tests
+const VARS = { test_cmd: TEST_CMD, docs_required: "docs/CHANGELOG.md", union_merge_files: "docs/CHANGELOG.md", base_check: "no" };
 const ENV = ["FACTORY_HOME", "FACTORY_NO_NOTIFY", "FACTORY_CODEX_BIN", "AREA_LOCK_POLL_MS"] as const;
 const byText = (a: unknown, b: unknown) => String(a).localeCompare(String(b));
 

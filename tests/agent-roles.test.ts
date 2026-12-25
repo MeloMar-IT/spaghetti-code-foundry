@@ -66,7 +66,7 @@ describe("roles", () => {
   it("moves reviews to Claude and the code steps to Codex", () => {
     const flow = builtin("issue-gitflow");
     for (const id of ["plan_review", "review_1", "review_2", "reliability_review"]) expect(target(flow, id, swapped)).toBe("claude:anthropic:sonnet");
-    for (const id of ["implement", "address_review_1"]) expect(target(flow, id, swapped)).toBe("codex:openai");
+    for (const id of ["implement", "fix_findings"]) expect(target(flow, id, swapped)).toBe("codex:openai");
     expect(target(flow, "plan", swapped)).toBe(OPUS);
   });
 

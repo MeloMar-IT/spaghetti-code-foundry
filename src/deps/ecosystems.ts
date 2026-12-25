@@ -11,6 +11,19 @@ export interface EcosystemResult { ok: boolean; note?: string; found: RawUpdate[
 
 export const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 export const VERSION = /^[A-Za-z0-9][A-Za-z0-9._+~-]{0,63}$/;
+/** A version that names one release, per tool. VERSION alone also accepts `latest` and `1.x`, so it cannot tell a pin from a range. */
+export const EXACT_VERSION: Record<string, RegExp> = {
+  npm: /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]{1,60})?(?:\+[0-9A-Za-z.-]{1,60})?$/,
+  maven: /^\d[0-9A-Za-z._-]{0,63}$/,
+  gradle: /^\d[0-9A-Za-z._-]{0,63}$/,
+  pip: /^\d+(?:\.\d+){0,5}(?:[.-]?(?:a|b|rc|post|dev)\d{0,5}){0,4}$/,
+  go: /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]{1,80})?(?:\+incompatible)?$/,
+};
+/** True when `version` names one release (no range, tag or wildcard). */
+export function isExactVersion(tool: string, version: string): boolean {
+  const re = EXACT_VERSION[tool];
+  return re !== undefined && version.length <= 100 && re.test(version) && !/(?:^|[.-])(?:x|\*|latest|release|snapshot)$/i.test(version);
+}
 export const SECRET_ENV = /token|auth|password|secret|^npm_config_/i;
 /** One safe line of text: no tokens, no markup. */
 export const oneLine = (t: unknown, max = 200) => safeSentence(redactTokens(String(t ?? "")), max);
@@ -33,8 +46,8 @@ export const GO_ARGS = ["list", "-m", "-u", "-json", "all"];
 export const PIP_NOT_SET_NOTE = "FACTORY_PIP_BIN is not set, so the packages of the project's Python environment were not checked; point it at that environment's pip";
 
 const GRADLE_NAME = /^[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?$/;
-const PIP_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?$/;
-const GO_PATH = /^[A-Za-z0-9][A-Za-z0-9._~/-]{0,199}$/;
+export const PIP_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?$/;
+export const GO_PATH = /^[A-Za-z0-9][A-Za-z0-9._~/-]{0,199}$/;
 
 /** The failure of a tool that did not run or did not finish; undefined when it ran. */
 export function toolFailure(name: string, r: ToolRun, limitMs: number): string | undefined {

@@ -28,6 +28,7 @@
 // "REQUEST <json>" appends the line to $FACTORY_REPO_REQUESTS (a repository request for the broker; nothing when the variable is unset).
 // The fix round of the reliability review (a prompt with "A reliability review of your change found the problems below"): adds a line to reliability-fix.txt; FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets its prompt.
 // The fix of a failing test step ("The tests fail. Fix the code") writes feature.txt; FAKE_FIX_NOOP=1 does nothing, FAKE_FIX_NEEDS=<text> writes only when the prompt holds that text.
+// The one fix step of issue-gitflow (a prompt with "Everything they found is in ONE list"): adds a line to findings-fix.txt; FAKE_FIX_FINDINGS_CAPTURE (a file path) gets its prompt.
 // Probes for the OS sandbox tests: "READ <path>", "CHILD READ <path>", "CHILD WRITE <path> <text>" (see the lines above).
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -115,6 +116,7 @@ let result = `ok args=${args.join(" ")}`;
 const denials = [];
 const shown = [];
 let writes = 0;
+let mcpCalls = 0;
 // "TIMED": like the real CLI, the session starts with an init line, so its time can be measured.
 if (/^TIMED$/m.test(prompt)) emit({ type: "system", subtype: "init" });
 for (const line of prompt.split("\n")) {
@@ -173,12 +175,17 @@ for (const line of prompt.split("\n")) {
   if (mcpCall) {
     const file = args[args.indexOf("--mcp-config") + 1];
     const url = JSON.parse(readFileSync(file, "utf8")).mcpServers[mcpCall[1]].url;
+    // like the real CLI: the tool_use (named mcp__<server>__<tool>) and, after the call, its tool_result in a user line
+    const mcpId = `mcp-${mcpCalls++}`;
+    emit({ type: "assistant", message: { id: `msg_${mcpId}`, content: [{ type: "tool_use", id: mcpId, name: `mcp__${mcpCall[1]}__${mcpCall[2]}`, input: {} }] } });
     const answer = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: mcpCall[2], arguments: {} } }),
     });
-    shown.push(`mcp=${answer.status} ${await answer.text()}`);
+    const mcpText = await answer.text();
+    emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: mcpId, content: mcpText, ...(answer.ok ? {} : { is_error: true }) }] } });
+    shown.push(`mcp=${answer.status} ${mcpText}`);
   }
   const mcpDump = line.match(/^MCP_DUMP (.+)$/);
   if (mcpDump) writeFileSync(mcpDump[1], JSON.stringify({ env: process.env, args }));
@@ -526,7 +533,17 @@ else if (prompt.includes("Write the whole plan again")) { // plan_rewrite: FAKE_
   if (process.env.FAKE_FORCED_SPLIT_CAPTURE) appendFileSync(process.env.FAKE_FORCED_SPLIT_CAPTURE, `${JSON.stringify({ args, prompt })}\n`);
   canned = process.env.FAKE_FORCED_SPLIT ?? "## Split\n### ISSUE 1: Small part one\nDEPENDS_ON: none\nDo one.\n### ISSUE 2: Small part two\nDEPENDS_ON: 1\nDo two.\nSPLIT_RISK: 20\nPLAN_STATUS: TOO_BIG";
 } else if (prompt.includes("PLAN_STATUS: NEEDS_INFO")) canned = process.env.FAKE_PLAN ?? "1. change feature.txt\nPLAN_STATUS: READY";
-else if (prompt.includes("A reliability review of your change found the problems below")) {
+else if (prompt.includes("Everything they found is in ONE list")) {
+  // the one fix step of issue-gitflow (fix_findings): one line per call in findings-fix.txt;
+  // FAKE_FIX_FINDINGS_CAPTURE (a file path) gets one JSON line {"prompt": …} per call
+  if (process.env.FAKE_FIX_FINDINGS_CAPTURE) appendFileSync(process.env.FAKE_FIX_FINDINGS_CAPTURE, `${JSON.stringify({ prompt })}\n`);
+  appendFileSync("findings-fix.txt", "fixed\n");
+  // a list that has a blocking point (a line "- BLOCKS …") is fixed like the failing tests were: feature.txt is written right
+  // (FAKE_FIX_NOOP=1 does nothing; FAKE_FIX_NEEDS=<text> writes only when the prompt holds that text, e.g. a scanner finding)
+  const needs = process.env.FAKE_FIX_NEEDS;
+  if (!process.env.FAKE_FIX_NOOP && /^- BLOCKS /m.test(prompt) && (!needs || prompt.includes(needs))) writeFileSync("feature.txt", "fixed\n");
+  canned = "- fixed the findings of the list";
+} else if (prompt.includes("A reliability review of your change found the problems below")) {
   // the fix round of the reliability review (address_reliability): one line per call in reliability-fix.txt;
   // FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets one JSON line {"prompt": …} per call
   if (process.env.FAKE_RELIABILITY_FIX_CAPTURE) appendFileSync(process.env.FAKE_RELIABILITY_FIX_CAPTURE, `${JSON.stringify({ prompt })}\n`);

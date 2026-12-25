@@ -80,6 +80,7 @@ describe("user router", () => {
     "/epics.js": never,
     "/epic-page.js": never,
     "/product-fault.js": never,
+    "/campaigns.js": never,
     "/repos.js": never,
     "/repo-view.js": never,
     "/user/runs.js": never,
@@ -443,6 +444,24 @@ describe("user router", () => {
     expect(renderEpics).not.toHaveBeenCalled();
   });
 
+  it("draws #/campaigns with renderCampaigns", async () => {
+    setup("#/campaigns");
+    const renderCampaigns = vi.fn(async () => () => {});
+    await loadRouter("user/app.js", deps({ "/campaigns.js": { renderCampaigns, renderCampaign: vi.fn() } }));
+    await vi.waitFor(() => expect(renderCampaigns).toHaveBeenCalled());
+    expect((renderCampaigns.mock.calls[0] as any)[1]).toMatchObject({ admin: false });
+  });
+
+  it("draws #/campaigns/<id> with renderCampaign, not renderCampaigns", async () => {
+    setup("#/campaigns/abc-1");
+    const renderCampaign = vi.fn(async () => () => {});
+    const renderCampaigns = vi.fn(async () => () => {});
+    await loadRouter("user/app.js", deps({ "/campaigns.js": { renderCampaign, renderCampaigns } }));
+    await vi.waitFor(() => expect(renderCampaign).toHaveBeenCalled());
+    expect((renderCampaign.mock.calls[0] as any)[1]).toMatchObject({ id: "abc-1", admin: false });
+    expect(renderCampaigns).not.toHaveBeenCalled();
+  });
+
   it("sends filter changes of the three pages through context.keep, writing the address only", async () => {
     const ctx = contextStub({ keep: (h: string) => (h.includes("repo=") ? h : h.replace("#/runs", "#/runs?repo=all").replace(/\?repo=all\?/, "?repo=all&")) });
     const renderMyRuns = vi.fn();
@@ -492,7 +511,7 @@ describe("admin router", () => {
   const stub = (over: Record<string, any> = {}) => {
     const names = [
       "./editor.js", "./graph.js", "./library.js", "./admin.js", "./watchers.js", "./maintenance.js", "./models.js", "./dashboard.js", "./problems.js", "./trends.js", "./flow-problems.js", "./runs.js",
-      "./admin-repos.js", "./admin-credentials.js", "./admin-ai-accounts.js", "./operations.js", "./epic-page.js", "./product-fault.js", "./epics.js", "./refinement.js", "./repos.js", "./repo-view.js", "./repo-admin-sections.js", "./users.js", "./service-accounts.js", "./user-detail.js", "./user/start.js", "./setup-check.js", "./onboarding-agents.js", "./audit.js", "./autonomy.js", "./board.js", "./simple.js", "./simple-change.js",
+      "./admin-repos.js", "./admin-credentials.js", "./admin-ai-accounts.js", "./operations.js", "./epic-page.js", "./product-fault.js", "./epics.js", "./campaigns.js", "./refinement.js", "./repos.js", "./repo-view.js", "./repo-admin-sections.js", "./users.js", "./service-accounts.js", "./user-detail.js", "./user/start.js", "./setup-check.js", "./onboarding-agents.js", "./audit.js", "./access-report.js", "./autonomy.js", "./board.js", "./simple.js", "./simple-change.js",
     ];
     return {
       "/vendor/yaml/index.js": { default: { parse: () => ({}) } },
@@ -726,7 +745,7 @@ describe("support levels", () => {
     "./since.js": { startSince: vi.fn() },
     "./turn.js": { renderYourTurn: vi.fn(), startBadge: async () => 0, startHash: () => null },
     ...Object.fromEntries(["./library.js", "./admin.js", "./watchers.js", "./maintenance.js", "./dashboard.js", "./problems.js", "./trends.js", "./runs.js", "./admin-repos.js",
-      "./admin-credentials.js", "./admin-ai-accounts.js", "./operations.js", "./epic-page.js", "./product-fault.js", "./epics.js", "./refinement.js", "./repos.js", "./repo-view.js", "./repo-admin-sections.js", "./users.js", "./service-accounts.js", "./user-detail.js", "./user/start.js", "./setup-check.js", "./onboarding-agents.js", "./audit.js", "./autonomy.js", "./board.js", "./simple.js", "./simple-change.js"].map((n) => [n, never])),
+      "./admin-credentials.js", "./admin-ai-accounts.js", "./operations.js", "./epic-page.js", "./product-fault.js", "./epics.js", "./campaigns.js", "./refinement.js", "./repos.js", "./repo-view.js", "./repo-admin-sections.js", "./users.js", "./service-accounts.js", "./user-detail.js", "./user/start.js", "./setup-check.js", "./onboarding-agents.js", "./audit.js", "./access-report.js", "./autonomy.js", "./board.js", "./simple.js", "./simple-change.js"].map((n) => [n, never])),
     "./models.js": { refreshModelLists: vi.fn(), renderModels: vi.fn(), renderModelDetail: vi.fn() },
     "./flow-page.js": { createFlowPage: () => ({ refreshFlows: async () => {}, renderSidebar: vi.fn(), renderFlowView: vi.fn(), openFlow: vi.fn(), openNew: vi.fn(), newBlank: vi.fn(), save: vi.fn(), generateDialog: vi.fn(), confirmDiscard: async () => true, dialogOpen: () => dialogs > 0 }) },
     ...over,
@@ -772,6 +791,14 @@ describe("support levels", () => {
     expect((renderEpic.mock.calls[0] as any)[1]).toMatchObject({ id: "12", admin: true, query: { repo: "a/b" } });
     expect(renderEpics).not.toHaveBeenCalled();
     expect(main().textContent).toContain("epic page");
+  });
+
+  it("draws #/campaigns/<id> with renderCampaign as admin", async () => {
+    const renderCampaign = vi.fn(async (box: FakeElement) => { real.dom.mount(box, el("campaign page")); return () => {}; });
+    await load("#/campaigns/abc-1", undefined, { "./campaigns.js": { renderCampaign, renderCampaigns: vi.fn() } });
+    await vi.waitFor(() => expect(renderCampaign).toHaveBeenCalledTimes(1));
+    expect((renderCampaign.mock.calls[0] as any)[1]).toMatchObject({ id: "abc-1", admin: true });
+    expect(main().textContent).toContain("campaign page");
   });
 
   it("is full with no innerWidth and shows no notice", async () => {

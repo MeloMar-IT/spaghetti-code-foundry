@@ -843,7 +843,7 @@ describe("the Environments section (#1813)", () => {
     await settle();
     const ta = area()!;
     expect(ta.value).toBe(JSON.stringify(list, null, 2));
-    const label = walk(section("environments")).find((e) => e.tag === "label");
+    const label = walk(section("environments")).find((e) => e.tag === "label" && e.attrs.for === ta.attrs.id);
     expect([label?.attrs.for, label?.textContent]).toEqual([ta.attrs.id, "Environments (YAML or JSON)"]);
     ta.value = "- name: x\n  github_environment: x";
     const before = envGets;

@@ -57,6 +57,7 @@ sandbox:                      # optional
 skills:                       # optional: how the run gets its skills; see "Skills" below
   mode: planned               # planned (default) | explicit | off  (recorded is reserved)
   ids: [rest-openapi]         # only with mode: explicit
+plugins: [jira-plugin.js]     # optional: loaded plugins this flow needs, by the name `scf plugins` shows; a run container's proxy lets through their declared hosts (`needs.hosts`)
 vars:                         # optional: variables with defaults; the user can override them per run
   test_cmd: npm test
 var_info: {...}               # optional: describes the variables for forms (label, help, kind, range); a watcher save is checked against it, a run is not
@@ -246,6 +247,11 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
   `title`, `body` and `draft` (pull-request). Unknown fields are refused. A request never names a
   repository, URL or remote: the target is always the run's repository. The file is removed before
   every try, so only the last try's requests count.
+- **Shell steps on a plugin code platform.** A shell step with `repo_access: true` on a repository whose code
+  platform a plugin supplies gets `$FACTORY_CODE_PLATFORM` (the platform's name) and `$FACTORY_PLATFORM_REQUESTS`,
+  a folder that only this step can use. Only `story pr-open` and `story pr-merge` work there; every other
+  `pr-` and `ci-` command exits with an error. They fail in a step that runs in a Docker image or a run
+  container, because the folder is not shared with it.
 - **When requests run.** After the final try, only when the step has succeeded (its checks included).
   The engine reads the file once, at most 64 KiB and 20 requests, and only a plain file. It carries
   out the requests in order and stops at the first one that does not succeed: the step fails and the

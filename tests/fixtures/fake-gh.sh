@@ -22,6 +22,8 @@ if [ -n "$FAKE_GH_AUTH_LOG" ]; then
   if [ -z "${GH_CONFIG_DIR+x}" ]; then cfg=host; else cfg=$(ls -A "$GH_CONFIG_DIR" 2>/dev/null | wc -l | tr -d ' '); fi
   printf '%s\t%s\t%s\t%s\t%s\n' "${GH_TOKEN:--}" "${GITHUB_TOKEN:--}" "${GH_ENTERPRISE_TOKEN:--}" "$cfg" "$*" >> "$FAKE_GH_AUTH_LOG"
 fi
+# $FAKE_GH_HOST_LOG=<file>: every call appends one line, tab separated: GH_HOST, SSL_CERT_FILE (each "-" when unset) and the arguments.
+if [ -n "$FAKE_GH_HOST_LOG" ]; then printf '%s\t%s\t%s\n' "${GH_HOST:--}" "${SSL_CERT_FILE:--}" "$*" >> "$FAKE_GH_HOST_LOG"; fi
 echo "gh $*" >> "$FAKE_GH_LOG"
 # $FAKE_GH_LOG.raw: the same lines written with printf, so the backslashes of an argument (a jq program) stay as they are.
 printf 'gh %s\n' "$*" >> "$FAKE_GH_LOG.raw"
@@ -94,6 +96,7 @@ fi
 # $FAKE_GH_COMMENTS_FROM_LOG=1: the same answer is built from the comments logged in $FAKE_GH_LOG when none of the above is set; its labels are those of the issue in $FAKE_GH_LOG.issues.json.
 # $FAKE_GH_COMMENTS_PLUS_LOG=1: the answer is the comments of $FAKE_GH_COMMENTS followed by the comments logged in $FAKE_GH_LOG (comments_from_log), merged.
 # $FAKE_GH_PERMISSION=fail: the permission lookup ("api repos/…/collaborators/<login>/permission") prints "gh: Bad Gateway (HTTP 502)" to stderr and fails.
+# $FAKE_GH_NOACCESS (logins separated by spaces): the permission lookup answers "none" for these logins; $FAKE_GH_READONLY answers "read".
 # A comment edit is logged as "--- comment edit <id>:", the body, then "--- end comment edit"; comments_from_log shows the latest edit of each comment.
 # With $FAKE_GH_STORIES, the "api graphql" issue state of a number not in the lists comes from the issues of $FAKE_GH_LOG.issues.json.
 # comments_from_log <number> <1 with labels | 0 without>: that answer.
@@ -110,17 +113,49 @@ all="$*"
 # $FAKE_GH_LOG.pr-view.json (404 when it is missing); "api --paginate repos/R/pulls/<n>/reviews?per_page=100 --jq …" prints one {body,commitId,login}
 # per line from the list in $FAKE_GH_LOG.pr-reviews.json; "api -X POST repos/R/pulls/<n>/reviews --input -" logs "--- pr review:", the JSON from stdin and
 # "--- end pr review", and keeps it in that list (login $FAKE_GH_LOGIN, default foundry-owner). $FAKE_GH_FAIL_API=review: rejected, nothing kept;
-# $FAKE_GH_FAIL_API=review-lost: kept, then the call fails (the answer got lost). "api user" with $FAKE_GH_NO_USER=1 models a token without a login.
+# $FAKE_GH_FAIL_API=review-lost: kept, then the call fails (the answer got lost). "api -X POST repos/R/statuses/<sha> --input -" logs
+# "--- commit status <sha>:", the JSON from stdin and "--- end commit status"; $FAKE_GH_FAIL_API=status: rejected, nothing logged. $FAKE_GH_BREAK_TMP=<path>: after a status that was set, makes <path> a folder, so the next receipt write fails. "api user" with $FAKE_GH_NO_USER=1 models a token without a login.
 PRV_JS='const fs=require("fs"),e=process.env;const f=e.FAKE_GH_LOG+".pr-reviews.json";const read=(p,d)=>fs.existsSync(p)?JSON.parse(fs.readFileSync(p,"utf8")):d;const what=process.argv[1];
 if(what==="view"){const p=e.FAKE_GH_LOG+".pr-view.json";if(!fs.existsSync(p)){console.error("GraphQL: Could not resolve to a PullRequest");process.exit(1)}console.log(JSON.stringify(read(p,{})))}
 if(what==="list"){for(const r of read(f,[]))console.log(JSON.stringify(r))}
+if(what==="status"){const s=fs.readFileSync(0,"utf8");if(e.FAKE_GH_FAIL_API==="status"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
+ fs.appendFileSync(e.FAKE_GH_LOG,"--- commit status "+process.argv[2]+":\n"+s+"\n--- end commit status\n");
+ if(e.FAKE_GH_BREAK_TMP){fs.mkdirSync(e.FAKE_GH_BREAK_TMP)}console.log("{\"id\":1}")}
 if(what==="post"){const j=JSON.parse(fs.readFileSync(0,"utf8"));const mode=e.FAKE_GH_FAIL_API;if(mode==="review"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
  fs.appendFileSync(e.FAKE_GH_LOG,"--- pr review:\n"+JSON.stringify(j)+"\n--- end pr review\n");const l=read(f,[]);l.push({body:j.body,commitId:j.commit_id,login:e.FAKE_GH_LOGIN||"foundry-owner"});fs.writeFileSync(f,JSON.stringify(l));
  if(mode==="review-lost"){console.error("connection lost");process.exit(1)}console.log(JSON.stringify({id:l.length,html_url:"https://github.com/owner/repo/pull/7#pullrequestreview-"+l.length}))}'
+# The /fix command of the pr-review watcher and the pr-fix flow (#1735):
+# $FAKE_GH_REVIEW_COMMENTS (JSON list, or @file): the REST review comments of the repository; the replies posted with
+# "api -X POST repos/R/pulls/<n>/comments/<id>/replies --input -" are kept in $FAKE_GH_LOG.review-replies.json (login $FAKE_GH_LOGIN, default
+# foundry-owner; the review id of their root) and logged as "--- review reply <id>:", the JSON, "--- end review reply". $FAKE_GH_FAIL_API=reply rejects the post.
+# "api repos/R/pulls/comments?…&per_page=N&page=P": one page of the list and the replies. "api repos/R/pulls/comments/<id>": one comment, or 404.
+# $FAKE_GH_REVIEWS_BY_ID (JSON {"<id>": {body, user: {login}}}): "api repos/R/pulls/<n>/reviews/<id>".
+# $FAKE_GH_PR_FIX_VIEW (JSON object): "pr view <n> --json number,state,headRefName,headRefOid,baseRefName,isCrossRepository,title"; 404 without it.
+PRF_JS='const fs=require("fs"),e=process.env;const rd=(n)=>{const v=e[n]||"[]";return JSON.parse(v[0]==="@"?fs.readFileSync(v.slice(1),"utf8"):v)};const f=e.FAKE_GH_LOG+".review-replies.json";const reps=()=>fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];
+const die=(m)=>{console.error(m);process.exit(1)};const a=process.argv.slice(1);const what=a[0];const all=()=>rd("FAKE_GH_REVIEW_COMMENTS").concat(reps());
+if(what==="list"){const u=new URL("https://x/"+a[1]);const per=Number(u.searchParams.get("per_page")||30),page=Number(u.searchParams.get("page")||1);console.log(JSON.stringify(all().slice((page-1)*per,page*per)))}
+if(what==="one"){const id=Number(a[1].split("/").pop());const c=all().find(x=>x.id===id);if(!c)die("gh: Not Found (HTTP 404)");console.log(JSON.stringify(c))}
+if(what==="review"){const id=a[1].split("/").pop();const r=JSON.parse(e.FAKE_GH_REVIEWS_BY_ID||"{}")[id];if(!r)die("gh: Not Found (HTTP 404)");console.log(JSON.stringify(r))}
+// "api repos/R/pulls/<n>/comments?…": one page of the review comments of that pull request (its pull_request_url ends with /pulls/<n>).
+if(what==="prlist"){const m=/^repos\/[^/]+\/[^/]+\/pulls\/(\d+)\/comments\?(.*)$/.exec(a[1]);const q=new URLSearchParams(m[2]);const per=Number(q.get("per_page")||30),page=Number(q.get("page")||1);const l=all().filter(c=>String(c.pull_request_url).endsWith("/pulls/"+m[1]));console.log(JSON.stringify(l.slice((page-1)*per,page*per)))}
+if(what==="view"){if(!e.FAKE_GH_PR_FIX_VIEW)die("GraphQL: Could not resolve to a PullRequest");console.log(e.FAKE_GH_PR_FIX_VIEW)}
+if(what==="reply"){const m=/^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/comments\/(\d+)\/replies$/.exec(a[1]);if(e.FAKE_GH_FAIL_API==="reply")die(e.FAKE_GH_FAIL_TEXT||"boom");const j=JSON.parse(fs.readFileSync(0,"utf8"));const root=all().find(x=>x.id===Number(m[3]));if(!root)die("gh: Not Found (HTTP 404)");
+ const l=reps();const id=9000+l.length+1;fs.appendFileSync(e.FAKE_GH_LOG,"--- review reply "+id+":\n"+JSON.stringify(j)+"\n--- end review reply\n");
+ l.push({id,body:j.body,in_reply_to_id:root.id,pull_request_review_id:root.pull_request_review_id,pull_request_url:"https://api.github.com/repos/"+m[1]+"/pulls/"+m[2],user:{login:e.FAKE_GH_LOGIN||"foundry-owner",type:"User"},created_at:new Date().toISOString(),path:root.path,line:root.line});fs.writeFileSync(f,JSON.stringify(l));
+ console.log(JSON.stringify({id,html_url:"https://github.com/"+m[1]+"/pull/"+m[2]+"#discussion_r"+id}))}'
+case "$all" in
+  "api repos/"*"/pulls/comments?"*) node -e "$PRF_JS" list "$2"; exit $? ;;
+  "api repos/"*"/pulls/comments/"[0-9]*) node -e "$PRF_JS" one "$2"; exit $? ;;
+  "api repos/"*"/pulls/"[0-9]*"/comments?"*) node -e "$PRF_JS" prlist "$2"; exit $? ;;
+  "api repos/"*"/pulls/"[0-9]*"/reviews/"[0-9]*) node -e "$PRF_JS" review "$2"; exit $? ;;
+  "api -X POST repos/"*"/pulls/"*"/comments/"*"/replies --input -") node -e "$PRF_JS" reply "$4"; exit $? ;;
+  "pr view "*"--json number,state,headRefName,headRefOid,baseRefName,isCrossRepository,title") node -e "$PRF_JS" view; exit $? ;;
+esac
 case "$all" in
   "pr view "*"--json number,state,title,body,baseRefName,headRefOid") node -e "$PRV_JS" view; exit $? ;;
   "api --paginate repos/"*"/pulls/"*"/reviews?per_page=100 --jq "*) node -e "$PRV_JS" list; exit $? ;;
   "api -X POST repos/"*"/pulls/"*"/reviews --input -") node -e "$PRV_JS" post; exit $? ;;
+  "api -X POST repos/"*"/statuses/"*" --input -") sha=${all##*/statuses/}; sha=${sha%% *}; node -e "$PRV_JS" status "$sha"; exit $? ;;
 esac
 case "$all" in "api repos/"*"/issues/comments/"*)
   id=${all##*/issues/comments/}; id=${id%% *}
@@ -392,7 +427,16 @@ esac
 # ".../actions/runs/<id>/jobs" answers $FAKE_GH_ACTION_JOBS (default {"jobs":[]}); ".../actions/jobs/<id>/logs" prints $FAKE_GH_JOB_LOG, else 404.
 # "api repos/R/actions/workflows/<file>/runs?…&per_page=N&page=P" (src/monitor/incident-check.ts) answers page P from $FAKE_GH_WORKFLOW_RUNS
 # (JSON {"<file>": [runs, newest first]}), else no runs.
+# Deploys (src/environments/deploy.ts): "api repos/R/actions/workflows/<file>/dispatches -X POST … --input -" appends the JSON of stdin as one line to
+# $FAKE_GH_LOG.dispatches and answers {workflow_run_id, run_url, html_url} with the id $FAKE_GH_DISPATCH_RUN_ID (default 4242), or with nothing
+# when $FAKE_GH_DISPATCH_NO_RUN is set. It fails through $FAKE_GH_FAIL_ON=dispatches and $FAKE_GH_FAIL_TEXT like any call.
+# "api repos/R/actions/runs/<id> --method GET" answers the run with that id from the lists of $FAKE_GH_WORKFLOW_RUNS (else the answer below).
 case "$1 $2" in
+  "api repos/"*"/actions/workflows/"*"/dispatches")
+    cat >> "$FAKE_GH_LOG.dispatches"; echo >> "$FAKE_GH_LOG.dispatches"
+    if [ -n "${FAKE_GH_DISPATCH_NO_RUN:-}" ]; then exit 0; fi
+    did=${FAKE_GH_DISPATCH_RUN_ID:-4242}; drepo=${2#repos/}; drepo=${drepo%%/actions/*}
+    printf '{"workflow_run_id":%s,"run_url":"https://api.github.com/repos/%s/actions/runs/%s","html_url":"https://github.com/%s/actions/runs/%s"}\n' "$did" "$drepo" "$did" "$drepo" "$did"; exit 0 ;;
   "api repos/"*"/actions/workflows/"*"/runs?"*)
     if [ -z "${FAKE_GH_WORKFLOW_RUNS:-}" ]; then echo '{"total_count":0,"workflow_runs":[]}'; exit 0; fi
     node -e 'const [p,s]=process.argv[1].split("?");const q=new URLSearchParams(s);const f=p.split("workflows/")[1].split("/")[0];const l=JSON.parse(process.env.FAKE_GH_WORKFLOW_RUNS)[f]||[];const n=+q.get("per_page")||30;const i=((+q.get("page")||1)-1)*n;console.log(JSON.stringify({total_count:l.length,workflow_runs:l.slice(i,i+n)}))' "$2"; exit $? ;;
@@ -409,6 +453,10 @@ case "$1 $2" in
     if [ -z "${FAKE_GH_RUN_LOG:-}" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     printf '%s\n' "$FAKE_GH_RUN_LOG"; exit 0 ;;
   "api repos/"*"/actions/runs/"[0-9]*)
+    if [ -n "${FAKE_GH_WORKFLOW_RUNS:-}" ]; then
+      node -e 'const id=+process.argv[1].split("/actions/runs/")[1];const r=Object.values(JSON.parse(process.env.FAKE_GH_WORKFLOW_RUNS)).flat().find(x=>x&&x.id===id);if(!r)process.exit(3);console.log(JSON.stringify(r))' "$2" && exit 0
+      echo "gh: Not Found (HTTP 404)" >&2; exit 1
+    fi
     id=${2##*/actions/runs/}; printf '{"id":%s,"conclusion":"failure"}\n' "$id"; exit 0 ;;
 esac
 # Releases. State: $FAKE_GH_LOG.releases.json, a list of { id, tag_name, draft, prerelease, created_at, body, html_url, upload_url, name, target_commitish,
@@ -679,7 +727,7 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
       *url*)
          # a skill branch is answered by its own name, in any state (those of $FAKE_GH_LOG.prs.json), with the words of the real gh when none
          case "$3" in
-           sonar-skill/*) node -e 'const f=process.argv[1],h=process.argv[2],fs=require("fs");const p=(fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[]).find(x=>x.headRefName===h);if(!p){console.error("no pull requests found for branch \""+h+"\"");process.exit(1)}console.log(p.url)' "$FAKE_GH_LOG.prs.json" "$3" || exit 1 ;;
+           sonar-skill/*|security-rules/*|review-rules/*) node -e 'const f=process.argv[1],h=process.argv[2],fs=require("fs");const p=(fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[]).find(x=>x.headRefName===h);if(!p){console.error("no pull requests found for branch \""+h+"\"");process.exit(1)}console.log(p.url)' "$FAKE_GH_LOG.prs.json" "$3" || exit 1 ;;
            *) [ -f "$FAKE_GH_LOG.pr" ] && cat "$FAKE_GH_LOG.pr" || exit 1 ;;
          esac ;;
       *) exit 1 ;;
@@ -710,6 +758,7 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
   "api "*)       if [ "$FAKE_GH_PERMISSION" = fail ]; then case "$2" in *permission*) echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1 ;; esac; fi
                  case "$2" in user) echo "${FAKE_GH_LOGIN:-foundry-owner}" ;; *permission*) l=${2#*collaborators/}; l=${l%/permission}
                        # $FAKE_GH_READONLY: logins that only have read access
-                       case " $FAKE_GH_READONLY " in *" $l "*) echo read ;; *) echo "${FAKE_GH_PERMISSION:-write}" ;; esac ;; *) printf '%s' "${FAKE_GH_API:-[]}" ;; esac ;;
+                       # $FAKE_GH_NOACCESS: logins that have no access at all (the answer is "none")
+                       case " $FAKE_GH_NOACCESS " in *" $l "*) echo none ;; *) case " $FAKE_GH_READONLY " in *" $l "*) echo read ;; *) echo "${FAKE_GH_PERMISSION:-write}" ;; esac ;; esac ;; *) printf '%s' "${FAKE_GH_API:-[]}" ;; esac ;;
   *) echo "fake gh: unsupported: $*" >&2; exit 1 ;;
 esac

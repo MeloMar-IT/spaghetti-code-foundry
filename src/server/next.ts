@@ -18,7 +18,7 @@ import { DELETED_OWNER, ownerNames } from "../auth/run-owner.js";
 import { statusName, watcherState, type WatcherState } from "../words.js";
 import { send } from "./http.js";
 import { answerBlock, userRecord, userTask } from "./user-view.js";
-import { inWorkspaces, userWorkspaces } from "./workspace-scope.js";
+import { inWorkspaces, jobInScope, userWorkspaces } from "./workspace-scope.js";
 import type { ApiContext, Route } from "./server.js";
 
 /** Why the server waits to restart, and since when. */
@@ -386,8 +386,18 @@ export function ownQueue(ctx: ApiContext, userId: string): { pending: OwnJob[]; 
   const mine = (id: string) => ctx.scheduler.ownerOf(id) === userId && inWorkspaces(ws, ctx.scheduler.workspaceOf(id));
   const pending: OwnJob[] = [];
   let ahead = 0;
+  // platform access (#1711): a job of a repository the GitHub login may not read is not shown (a queued job may have no run file yet)
+  const who = { id: userId, role: "user" as const };
+  const readable = (repo: string | undefined) => jobInScope(who, repo);
+  const repoOfRun = (runId: string): string | undefined => {
+    try {
+      return ctx.scheduler.repoOf(runId);
+    } catch {
+      return "unknown/unknown"; // fails closed
+    }
+  };
   for (const p of q.pending) {
-    if (!mine(p.runId)) {
+    if (!mine(p.runId) || !readable(p.githubRepo)) {
       ahead++;
       continue;
     }
@@ -402,7 +412,7 @@ export function ownQueue(ctx: ApiContext, userId: string): { pending: OwnJob[]; 
       next: userRecord(ownRecord(p.next, mine)), ahead,
     });
   }
-  return { pending, active: q.active.filter((a) => mine(a.runId)).map((a) => ({ runId: a.runId })) };
+  return { pending, active: q.active.filter((a) => mine(a.runId) && readable(repoOfRun(a.runId))).map((a) => ({ runId: a.runId })) };
 }
 
 /** GET /api/watchers: each watcher carries its own `state` (words for active, error, disabled); one with a problem also has its record as `status.next`. Holds are copies that may say how long the run they wait for still needs. */

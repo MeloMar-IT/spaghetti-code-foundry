@@ -341,6 +341,28 @@ export function readyDialog(repo) {
   return shown.then(() => state.pending).then(() => state.result);
 }
 
+/** Edits the review rules of one repository (#1733). Resolves with the saved text (or null) after a save, else undefined. */
+export function reviewRulesDialog(repo) {
+  const state = { busy: false, closed: false, pending: null, result: undefined };
+  const shown = modal("Review rules", (close) => {
+    const rules = h("textarea", { name: "reviewRules", rows: 12, maxlength: 8000, spellcheck: "false" });
+    rules.value = repo.reviewRules ?? "";
+    const err = h("p", { class: "status bad flush", role: "alert" });
+    const mark = (m) => showError(err, m, { fields: [rules], field: m ? rules : undefined });
+    const save = h("button", { class: "primary", onClick: () => {
+      if (state.busy) return;
+      const text = rules.value.trim();
+      sendFrom({ button: save, err, mark, close, state, done: "Review rules saved", send: async () => (await api.setRepoReviewRules(repo.id, text === "" ? null : text)).reviewRules });
+    } }, "Save");
+    return h("div", { class: "stack" },
+      h("p", { class: "mono" }, repo.url),
+      field("Rules for reviews of pull requests", rules, "Up to 8000 characters. The pr-review agents read them after the team's rules and the CLAUDE.md and AGENTS.md of the base branch. Do not put secrets here. Empty clears them."),
+      err, h("div", { class: "row" }, h("span", { class: "spacer" }), save));
+  });
+  shown.then(() => { state.closed = true; });
+  return shown.then(() => state.pending).then(() => state.result);
+}
+
 /** Asks for the e-mail of the new owner. Resolves with the server's row once the dialog is closed after a transfer (else undefined). */
 export function transferDialog(repo) {
   const state = { busy: false, closed: false, pending: null, result: undefined };

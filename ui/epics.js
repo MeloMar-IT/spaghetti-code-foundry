@@ -99,6 +99,7 @@ export async function renderEpics(box, { admin = false, me, readOnly = false, qu
       actions: [
         fresh ? h("p", { class: "muted epics-fresh" }, fresh) : null,
         list ? staleNote(at) : null,
+        h("a", { href: "#/campaigns", "data-focus": "campaigns" }, "Campaigns"),
         views && !readOnly && choice ? h("button", { type: "button", class: "small", "data-focus": "save-view", onClick: () => vp.onSave?.() }, "Save view") : null,
         h("button", { type: "button", class: "small", "data-focus": "refresh", onClick: () => void load() }, "↻ Refresh"),
       ],

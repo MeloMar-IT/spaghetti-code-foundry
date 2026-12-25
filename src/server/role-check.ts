@@ -5,6 +5,7 @@ import {
 } from "../auth/roles.js";
 import { StoreError } from "../auth/store.js";
 import type { User } from "../auth/users.js";
+import { readProductFault } from "../product-faults/story-files.js";
 import { getSession } from "../refinement/store.js";
 import { DEFAULT_WORKSPACE } from "../workspaces/index.js";
 import { validWorkspaceId } from "../workspaces/list.js";
@@ -27,6 +28,7 @@ const KEYS: Readonly<Record<string, Permission>> = {
   "GET admin/repos/:id/budget": "see-costs",
   "PUT runs/:id/issue-limit": "manage-repos",
   "POST repos/:id/publish-remote": "release",
+  "POST repos/:id/environments/:env/deploy": "release",
   "POST repos/:id/preview": "start-work",
   "DELETE repos/:id/preview": "start-work",
   "POST repos/:id/safe-points/restore": "start-work",
@@ -40,6 +42,7 @@ const KEYS: Readonly<Record<string, Permission>> = {
   "GET plugins/ui": "see-work",
   "GET help/usage": "manage-install",
   "POST product-signals/:owner/:name": "start-work",
+  "POST product-faults/:id/hotfix": "approve",
 };
 
 /**
@@ -53,6 +56,7 @@ const FAMILIES: Readonly<Record<string, Permission | readonly [Permission, Permi
   "product-faults": "see-work",
   connectors: "manage-install",
   "admin/copilot": "manage-install",
+  "admin/deploy": "manage-install",
   refinement: ["see-work", "start-work"],
   repos: ["see-work", "manage-repos"],
   "your-turn": ["see-work", "approve"],
@@ -62,7 +66,7 @@ const FAMILIES: Readonly<Record<string, Permission | readonly [Permission, Permi
   watchers: "manage-watchers", "admin/repos/:id/watchers": "manage-watchers", "admin/setting-backups": "manage-watchers",
   "admin/repos": "manage-repos",
   password: "own-account", me: "own-account", account: "own-account", credentials: "own-account", "onboarding/progress": "own-account", "forgot-password": "own-account", live: "own-account",
-  users: "manage-accounts", "service-accounts": "manage-accounts", roles: "manage-accounts", audit: "manage-accounts",
+  users: "manage-accounts", "service-accounts": "manage-accounts", roles: "manage-accounts", audit: "manage-accounts", "access-report": "manage-accounts",
   "admin/view-as": "manage-accounts", "admin/credentials": "manage-accounts", "admin/ai-accounts": "manage-accounts",
   config: "manage-install", settings: "manage-install", restart: "manage-install", governor: "manage-install", busy: "manage-install", monitor: "manage-install",
   clean: "manage-install", providers: "manage-install", "agent-roles": "manage-install", onboarding: "manage-install", starters: "manage-install",
@@ -135,6 +139,12 @@ function targetFor(ctx: ApiContext, user: User, rule: Rule, seg: string[]): Gran
     }
     case "repo-name": {
       const rec = findOwnedRepo(user.id, `${seg[1]}/${seg[2]}`);
+      return rec ? targetOfRepo(rec) : WORKSPACE_LEVEL;
+    }
+    case "fault": {
+      // The repository of the fault, checked at that repository only; a missing fault is the workspace level (the handler answers 404).
+      const found = /^[0-9a-f]{64}$/.test(seg[1] ?? "") ? readProductFault(seg[1] ?? "") : undefined;
+      const rec = found ? findOwnedRepo(user.id, found.fault.repo) : undefined;
       return rec ? targetOfRepo(rec) : WORKSPACE_LEVEL;
     }
     case "session": {

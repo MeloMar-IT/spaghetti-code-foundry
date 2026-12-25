@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { h, mount, table, tableBox } from "./dom.js";
+import { h, mount, table, tableBox, toast } from "./dom.js";
 import { emptyState, errorState, explainError, loadingState, permissionState } from "./states.js";
 
 // The pages of the faults a product reported (#1804): the list of one repository (#/product-faults?repo=owner/name) and one fault
@@ -23,6 +23,13 @@ function storyNode(f) {
   }
   if (f.forPerson) return "None: a person has to fix it";
   return f.problem ?? "None";
+}
+
+/** The state of a fault after its fix: "Open", "Checking until <time>" (the window after the release) or "Gone". Text only. */
+export function stateText(f) {
+  if (f?.state === "verifying") return f.check?.until ? `Checking until ${new Date(f.check.until).toLocaleString()}` : "Checking";
+  if (f?.state === "gone") return "Gone";
+  return "Open";
 }
 
 const when = (t) => (t ? new Date(t).toLocaleString() : "");
@@ -61,11 +68,12 @@ export async function renderProductFaultList(box, { repo, a = api } = {}) {
   const rows = faults.map((f) => h("tr", {},
     h("td", {}, h("a", { href: `#/product-faults/${encodeURIComponent(f.id)}` }, f.title)),
     h("td", {}, verdictText(f)),
+    h("td", {}, stateText(f)),
     h("td", {}, storyNode(f)),
     h("td", {}, String(f.count)),
     h("td", {}, when(f.lastSeen))));
   mount(box, head, h("p", { class: "muted" }, repo), note,
-    faults.length ? table(["Fault", "Verdict", "Change", "Seen", "Last seen"], rows, { label: "Product faults" }) : emptyState("This product has reported no faults."));
+    faults.length ? table(["Fault", "Verdict", "State", "Change", "Seen", "Last seen"], rows, { label: "Product faults" }) : emptyState("This product has reported no faults."));
   return () => { closed = true; };
 }
 
@@ -95,6 +103,7 @@ export async function renderProductFault(box, { id, onName, a = api } = {}) {
   const facts = tableBox(h("table", { class: "table", "aria-label": "The fault" }, h("tbody", {},
     field("Repository", f.repo),
     field("Verdict", verdictText(f)),
+    field("State", stateText(f)),
     field("Change", storyNode(f)),
     field("Seen", `${f.count} ${f.count === 1 ? "time" : "times"}, first ${when(f.firstSeen)}, last ${when(f.lastSeen)}`),
     f.frame ? field("First frame", f.frame) : null)));
@@ -104,7 +113,50 @@ export async function renderProductFault(box, { id, onName, a = api } = {}) {
     inv.evidence?.length ? list(inv.evidence.map((e) => `${e.kind}: ${e.text}`)) : null,
     inv.files?.length ? [h("h3", {}, "Files"), list(inv.files)] : null,
     inv.todo ? [h("h3", {}, f.forPerson ? "For a person" : "To do"), h("p", {}, inv.todo)] : null) : null;
-  mount(box, facts, found,
+  const redraw = () => { if (!closed) void renderProductFault(box, { id, onName, a }); };
+  mount(box, facts, hotfixBlock(f, a, id, redraw), found,
     h("h2", {}, "Fault text"), h("pre", { class: "fault-text" }, f.text));
   return () => { closed = true; };
+}
+
+const HOTFIX_WORDS = {
+  waiting: "Urgent: the change waits for a decision",
+  approved: "Urgent: hotfix approved",
+  declined: "Urgent: built as a normal bug",
+  normal: "Urgent: built as a normal bug",
+};
+
+/** The urgent part of the page (#1805): where the hotfix stands, and the buttons that fit. Each press calls the server once and draws the page again. */
+function hotfixBlock(f, a, id, redraw) {
+  const stage = f.hotfix;
+  const canAct = stage === "waiting" && f.verdict === "bug";
+  const buttons = [];
+  const press = (action, label, { primary = false, disabled = false } = {}) => {
+    const b = h("button", {
+      type: "button",
+      class: primary ? "primary" : "",
+      onClick: async () => {
+        b.disabled = true;
+        try {
+          await a.productFaultHotfix(id, action);
+          redraw();
+        } catch (e) {
+          b.disabled = disabled;
+          toast(explainError(e, { what: "Could not save this." }), "error");
+        }
+      },
+    }, label);
+    b.disabled = disabled;
+    buttons.push(b);
+  };
+  if (!f.urgent && !f.story) press("urgent", "Mark urgent");
+  if (canAct && !f.hotfixOff) press("approve", "Approve hotfix", { primary: true, disabled: !!f.approveRefused });
+  if (canAct) press("decline", "Build as a normal bug");
+  if (!stage && !buttons.length) return null;
+  return h("div", { class: "fault-hotfix" },
+    stage ? h("p", {}, HOTFIX_WORDS[stage] ?? "Urgent") : null,
+    f.hotfixNote ? h("p", { class: "muted" }, f.hotfixNote) : null,
+    canAct && f.hotfixOff ? h("p", { class: "muted" }, f.hotfixOff) : null,
+    canAct && f.approveRefused ? h("p", { class: "muted" }, f.approveRefused) : null,
+    buttons.length ? h("div", { class: "row" }, buttons) : null);
 }

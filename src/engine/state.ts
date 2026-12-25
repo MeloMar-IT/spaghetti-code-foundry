@@ -1479,6 +1479,37 @@ export function listAllRunIds(runsDir: string): { id: string; runsDir: string }[
   return [...seen.entries()].sort((a, b) => (a[0] < b[0] ? 1 : a[0] > b[0] ? -1 : 0)).map(([id, dir]) => ({ id, runsDir: dir }));
 }
 
+/**
+ * As listAllRunIds, but it says when the listing may be incomplete: `incomplete` counts the runs folders (or workspace listing) that could
+ * not be listed and the run folders whose run.json could not be looked at (a permission error is not "no run"). Never throws.
+ */
+export function listAllRunIdsStrict(runsDir: string): { runs: { id: string; runsDir: string }[]; incomplete: number } {
+  const seen = new Map<string, string>();
+  let incomplete = 0;
+  const listing = listRunsDirs(runsDir);
+  if (!listing.complete) incomplete += 1;
+  for (const dir of listing.dirs) {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch (e) {
+      if (!notThere(e)) incomplete += 1;
+      continue;
+    }
+    for (const id of names) {
+      if (seen.has(id)) continue;
+      try {
+        statSync(runFile(join(dir, id)));
+        seen.set(id, dir);
+      } catch (e) {
+        if (!notThere(e)) incomplete += 1; // EACCES and the like: the run may be there
+      }
+    }
+  }
+  const runs = [...seen.entries()].sort((a, b) => (a[0] < b[0] ? 1 : a[0] > b[0] ? -1 : 0)).map(([id, dir]) => ({ id, runsDir: dir }));
+  return { runs, incomplete };
+}
+
 /** The folder of a run: the first runs folder with `<id>/run.json`. Undefined for an invalid or unknown id. */
 export function runDirOf(runsDir: string, runId: string): string | undefined {
   if (typeof runId !== "string" || !RUN_ID_RE.test(runId)) return undefined;
