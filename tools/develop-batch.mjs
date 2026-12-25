@@ -13,6 +13,9 @@
 //   develop-batch.mjs result <run-dir> pass|fail|unfinished
 //   develop-batch.mjs drop <run-dir>      back to the own merge alone; this run does not lead or join a batch again
 //   develop-batch.mjs ready <run-dir> <commit>   before the push: exit 3 when a story of the batch no longer waits
+//   develop-batch.mjs rebuild <run-dir>   sign_rebuild: a signed batch loses its story and is merged again, signed (only while signing is on)
+//   develop-batch.mjs signed-due <run-dir>   before the push: exit 3 while a signed rebuild is due (marker sign-rebuild or `rebuild` in batch.json)
+// `next` exits 4 (a signed rebuild is recorded, marker written) or 5 (recorded, marker not written) instead of merging in a signed batch.
 // Only offer and plan reach the remote (merge_develop has repo_access); test_develop calls next, result and drop without it.
 // Env: FACTORY_RUN_ID, FACTORY_TOOLS, FACTORY_VAR_*, FACTORY_LOCK_DIR (shared between runs: the offers live there).
 import { execFileSync, spawnSync } from "node:child_process";
@@ -86,6 +89,7 @@ const size = () => {
  */
 function whyNot(strict = false) {
   if (size() < 2) return "merge_batch_size is below 2";
+  if (env.FACTORY_REQUIRE_SIGNED === "yes") return "signed commits are required, so each story is checked and merged on its own";
   if ((env.FACTORY_VAR_GITHUB_REPO || "").startsWith("local:")) return "a local project is merged one story at a time";
   if (env.FACTORY_VAR_REUSE_TEST_RESULTS === "no") return "reuse_test_results is off";
   if (existsSync(own("hotfix"))) return "a hotfix is never batched";
@@ -264,7 +268,7 @@ function plan() {
     git("checkout", "-q", "-f", "-B", dev, first);
     return;
   }
-  write(own("batch.json"), { id: runId, items, lo: 0, results: {}, started: Date.now() });
+  write(own("batch.json"), { id: runId, items, lo: 0, results: {}, started: Date.now(), ...(env.FACTORY_SIGNING === "on" ? { signed: true } : {}) });
   console.log(`batch ${runId}: ${items.map(label).join(", ")} are tested together (one full test run)`);
 }
 
@@ -274,6 +278,7 @@ const tree = (commit) => git("rev-parse", `${commit}^{tree}`);
 
 /** Ends the batch: develop back on the own merge. */
 function drop(why) {
+  remove(own("sign-rebuild")); // first: a marker never outlives the batch it belongs to
   const s = state();
   if (!s) return;
   const first = s.items[0].commit;
@@ -294,6 +299,11 @@ function eject(s, at) {
   const [culprit] = s.items.splice(at, 1);
   markBad(s, culprit);
   console.log(`batch ${s.id}: the tests fail with ${label(culprit)} — it is left out and handled on its own turn`);
+  restack(s, at, culprit);
+}
+
+/** Merges the stories from number `at` on again, one after the other; one that now conflicts is left out. */
+function restack(s, at, culprit) {
   let head = s.items[at - 1].commit;
   for (let i = at; i < s.items.length; ) {
     const commit = mergeOn(head, s.items[i]);
@@ -308,12 +318,102 @@ function eject(s, at) {
   }
 }
 
+/**
+ * The story that breaks the batch leaves it: the others are stacked again and the search goes on from there.
+ * Returns false when no other story is left (the batch is dropped).
+ */
+function leave(s) {
+  eject(s, s.hi - 1);
+  delete s.rebuild;
+  if (s.items.length < 2) {
+    save(s);
+    drop("no other story is left in the batch");
+    return false;
+  }
+  s.lo = s.hi - 1;
+  delete s.hi;
+  save(s);
+  return true;
+}
+
+/**
+ * A signed batch is never merged again by `next` (test_develop must not hold the key): the work is recorded in batch.json
+ * (`rebuild`, the source of truth), then a marker is written. Exit 4: sign_rebuild is next. Exit 5: recorded, marker not written.
+ */
+function markRebuild(s) {
+  const marker = own("sign-rebuild");
+  try {
+    write(marker, s.id);
+  } catch (e) {
+    try {
+      remove(`${marker}.${process.pid}.tmp`);
+    } catch {
+      // the temporary file is left; it does no harm
+    }
+    console.log(`batch: the signed rebuild is recorded, but its marker could not be written (${String(e?.message ?? e).split("\n")[0]})`);
+    return 5;
+  }
+  console.log(`batch ${s.id}: a story leaves the batch; the batch is made again, signed, before it is tested`);
+  return 4;
+}
+
+/** Makes the merges of a signed batch again (sign_rebuild). Exit 1: signing is not on, nothing was changed. Exit 2: it could not be made. */
+function rebuild() {
+  const marker = own("sign-rebuild");
+  const s = state();
+  if (!s) {
+    if (existsSync(own("batch.json"))) {
+      console.log("batch: the batch record cannot be read, so it is not made again — nothing was changed");
+      return 1;
+    }
+    remove(marker);
+    return 0;
+  }
+  if ((s.signed || s.rebuild !== undefined) && env.FACTORY_SIGNING !== "on") {
+    console.log(`batch ${s.id}: this signed batch is made again only while signing is on — turn signing on for this repository and resume; nothing was changed`);
+    return 1;
+  }
+  if (s.rebuild === undefined) {
+    remove(marker);
+    return 0;
+  }
+  try {
+    remove(marker);
+    leave(s);
+  } catch (e) {
+    console.log(`batch ${s.id}: ${String(e?.message ?? e).split("\n")[0]}`);
+    return 2;
+  }
+  return 0;
+}
+
+/** Exit 3 while a signed rebuild is due: the marker exists, or batch.json says so, or batch.json cannot be read. */
+function signedDue() {
+  if (existsSync(own("sign-rebuild"))) {
+    console.log("batch: a signed rebuild is due (marker)");
+    return 3;
+  }
+  if (existsSync(own("batch.json"))) {
+    const s = state();
+    if (!s) {
+      console.log("batch: the batch record cannot be read, so a signed rebuild may be due");
+      return 3;
+    }
+    if (s.rebuild !== undefined) {
+      console.log("batch: a signed rebuild is due");
+      return 3;
+    }
+  }
+  return 0;
+}
+
 /** Takes the next step of the search that needs no test run, until one does (0) or none is left (1). */
 function next() {
   const limit = Number(env.FACTORY_BATCH_DEADLINE_SEC || 14400) * 1000;
   for (;;) {
     const s = state();
     if (!s || s.done) return 1;
+    if (s.rebuild !== undefined) return markRebuild(s);
     // `hi`: the shortest stack of stories known to fail; `lo`: the longest known to pass (0 is develop itself).
     if (s.hi !== undefined && s.hi - s.lo <= 1) {
       if (s.hi <= 1) {
@@ -322,15 +422,12 @@ function next() {
         drop("the tests fail with this story alone on develop");
         return 1;
       }
-      eject(s, s.hi - 1);
-      if (s.items.length < 2) {
+      if (s.signed) {
+        s.rebuild = s.hi - 1;
         save(s);
-        drop("no other story is left in the batch");
-        return 1;
+        return markRebuild(s);
       }
-      s.lo = s.hi - 1;
-      delete s.hi;
-      save(s);
+      if (!leave(s)) return 1;
       continue;
     }
     if (Date.now() - s.started > limit) {
@@ -421,6 +518,8 @@ else if (cmd === "result") result(arg);
 else if (cmd === "drop") drop(arg);
 else if (cmd === "ready") code = ready(arg);
 else if (cmd === "landed") code = landed();
+else if (cmd === "rebuild") code = rebuild();
+else if (cmd === "signed-due") code = signedDue();
 else {
   console.error(`develop-batch: unknown command ${cmd}`);
   code = 2;

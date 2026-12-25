@@ -680,7 +680,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       clearEnvStop(envStop);
       env.FACTORY_ENV_STOP_FILE = envStop;
       // Only a step that signs (#1819) sees the switch: an inherited value is removed from every other shell step.
-      Object.assign(env, { FACTORY_SIGNING: undefined, SCF_SIGNING: undefined });
+      Object.assign(env, { FACTORY_SIGNING: undefined, SCF_SIGNING: undefined, FACTORY_REQUIRE_SIGNED: undefined, SCF_REQUIRE_SIGNED: undefined });
       // The stored token of the repository, looked up now, only for a step with repo_access (or the old grant by name).
       // The release sign-in (#1688) takes its place for release_pr of the built-in release-daily: the owner's token, or a refusal.
       const release = releaseSignInAccess(step, scope.depth, scope.flow, engine.summary, ctx.vars);

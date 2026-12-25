@@ -1,3 +1,4 @@
+// test-budget: each case builds real git repositories and runs the scanner's repair on them (about 1 s a case on a quiet machine).
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -77,6 +78,20 @@ describe("secret-scan --fix-tests", () => {
     expect(written).not.toContain(HOOK);
     expect(JSON.parse(written)).toMatchObject({ values: 1, files: 2, commits: 3 });
     expect(git("for-each-ref", "refs/factory-fix/")).toBe("");
+  });
+
+  it("refuses to rewrite a commit that has a signature header (#1820)", () => {
+    // A value the scanner flags (a hard-coded password) that is only an example.invalid placeholder, not a real secret.
+    commit({ "tests/a.test.ts": `const pw = { password: "fake-test-value" };\n` }, "add test");
+    // The same commit with a (fake) signature header: git cat-file commit, header inserted, written back.
+    const object = git("cat-file", "commit", "HEAD");
+    const end = object.indexOf("\n\n");
+    const signed = `${object.slice(0, end)}\ngpgsig -----BEGIN SSH SIGNATURE-----\n fake\n -----END SSH SIGNATURE-----${object.slice(end)}\n`;
+    const made = spawnSync("git", ["hash-object", "-t", "commit", "-w", "--stdin"], { cwd: work, input: signed, encoding: "utf8", env: env() });
+    expect(made.status, made.stderr).toBe(0);
+    git("reset", "-q", "--hard", made.stdout.trim());
+    expect(git("cat-file", "commit", "HEAD")).toContain("gpgsig -----BEGIN SSH SIGNATURE-----");
+    refused(/a signed commit is never rewritten/);
   });
 
   it("replaces several values on one line, a connection string and a generic value; allowed lines stay", () => {

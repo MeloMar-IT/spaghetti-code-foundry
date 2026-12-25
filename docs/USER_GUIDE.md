@@ -7794,8 +7794,25 @@ step (see `docs/FLOW_AUTHORING.md`). The run stops before the step's script runs
 the key credential is missing or cannot be read, when the key has a passphrase, or when the owner has no
 settings record for the repository while another record has signing on. A step marked `sign` cannot run in a
 Docker container or sandbox. A signing run leaves no key file behind, and the key text is hidden from the
-step's output. Signed commits and tags are checked by `git verify-commit` and `git verify-tag`. Requiring
-signed commits (the switch above) is not enforced by runs yet.
+step's output. Signed commits and tags are checked by `git verify-commit` and `git verify-tag`.
+
+With **Require signed commits** on (#1820), a story or hotfix merges only when every commit it brings in is good
+from the repository's signing key or from an allowed signer. The merge step of `develop` checks the commits of
+the story branch, and the merge step of `main` checks the commits of the hotfix branch, before anything is
+merged. A commit that is not good stops the step with `UNSIGNED:` and the commits listed, and "Nothing was
+merged": the base branch does not change. The run is then stopped; sign the commits and run the story again.
+A signed batch is never pushed untested: when a story leaves a batch, the batch is merged again, signed, and
+tested before it is pushed. If that cannot be recorded, the run stops and waits for you; resume it at
+`sign_rebuild`. With signed commits required, a story does not join a batch at all, so each story is tested and
+merged on its own. `secret-scan --fix-tests` refuses to rewrite a signed commit ("a signed commit is never
+rewritten") and leaves HEAD where it is.
+
+**What is not signed yet.** The Foundry signs only the commits and tags of a shell step marked `sign: true`.
+A commit made by any other step, or by hand, is not signed by the Foundry, so with signed commits required its
+story is stopped at the merge gate until the commit is signed. Signing needs a signing key on the repository:
+"Require signed commits" without a key stops a sign step before its script runs, and it does not turn the
+check off. Existing runs and batches made before this change are checked when they reach the gate or the push;
+they are not signed retroactively.
 
 **Which flows a user may start.** A user starts a *published* flow by name (`POST /api/runs
 {"flow": "<name>", "task": "…", "vars": {…}}`), never by `yaml` (403 "only an admin can run a

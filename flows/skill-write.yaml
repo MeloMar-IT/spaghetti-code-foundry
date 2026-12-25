@@ -376,6 +376,7 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     jump_only: true
     description: Commit exactly the measured skill to main and push it (safe to run again)
     run: |-

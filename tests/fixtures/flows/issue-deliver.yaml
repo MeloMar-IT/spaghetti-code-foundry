@@ -2486,6 +2486,7 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     run: |-
       git add -A
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" tree); code=$?; printf '%s\n' "$out"

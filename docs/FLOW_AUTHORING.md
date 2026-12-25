@@ -316,6 +316,17 @@ The output is stdout + stderr (long output is trimmed to the end).
 ```
 
 - `sign: true` is only for shell steps. It cannot be combined with `sandbox: true` and the step cannot be listed in a `parallel` step. The step gets `FACTORY_SIGNING=on` only when it signs; other steps never see the key.
+- A sign step that makes a commit with `git commit-tree` passes `${FACTORY_SIGNING:+-S}`, so the commit is signed when signing is on and unsigned when it is not. A step that merges or runs `git tag -a` is also marked `sign: true`.
+- When the repository requires signed commits, a sign step gets `FACTORY_REQUIRE_SIGNED=yes` (and `SCF_REQUIRE_SIGNED=yes`). The built-in merge steps use it to refuse a merge whose commits are not signed by an allowed signer, printing `UNSIGNED:`. Other steps never see it.
+
+```yaml
+- id: commit_signed
+  type: shell
+  sign: true                        # the commit is signed when the repository has a signing key
+  run: 'git commit-tree ${FACTORY_SIGNING:+-S} "HEAD^{tree}" -p HEAD -m "Merge"'
+```
+
+- A sign step never runs the project's tests (`test-slot`). Put the tests in a later step: that step never sees the key.
 
 ```yaml
 - id: tests
