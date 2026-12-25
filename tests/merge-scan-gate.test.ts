@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
+import { gateResultFromLog, parseAcceptanceRecord } from "../src/release/security-report.js";
 import { giveAcceptedFindings, takeGateFiles } from "../src/containers/accepted-files.js";
 import { RunRecorder } from "../src/evidence/record.js";
 import { EvidenceStream } from "../src/evidence/stream.js";
@@ -488,6 +489,10 @@ describe("the step run alone", () => {
     expect(existsSync(join(runDir, "merge-gate", "blocking.json"))).toBe(false);
     const records = readdirSync(join(runDir, "merge-gate")).filter((n) => ACCEPTANCE_RECORD_RE.test(n));
     expect(records).toHaveLength(1);
+    // the security report of a release reads the scanned commit and the pass from this output and record (#1725)
+    const read = gateResultFromLog(passed.out);
+    expect(read).toMatchObject({ result: "passed", head: headSha(), accepted: 1 });
+    expect(parseAcceptanceRecord(readFileSync(join(runDir, "merge-gate", records[0]!), "utf8"))?.pass).toEqual({ head: read.head, base: read.base, level: "error", count: 1 });
     // a broken file: no acceptance counts, the gate blocks again, and the record stays as it was
     writeFileSync(join(runDir, "logs", "security-accepted.json"), "{");
     const broken = await gate({ merge_gate_cmds: fakeScanner });

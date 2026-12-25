@@ -184,6 +184,20 @@ describe("uploadRelease", () => {
     expect(g.releases[0]!.body).toContain(MARKER);
   });
 
+  it("uploads the security report, and removes a stale one from a reused draft when this build has none (#1725)", async () => {
+    writeFileSync(join(out, "security-report.json"), "{}");
+    const g = fakeGh([rel(7, TAG, { assets: [{ id: 90, name: "security-report.json", size: 1 }, { id: 91, name: "other.bin", size: 5 }] })]);
+    await run(g);
+    expect(g.calls).toContain("api -X DELETE repos/acme/app/releases/assets/90");
+    expect(g.calls).not.toContain("api -X DELETE repos/acme/app/releases/assets/91");
+    expect(g.releases[0]!.assets.map((a) => a.name)).toContain("security-report.json");
+    rmSync(join(out, "security-report.json"));
+    const stale = fakeGh([rel(7, TAG, { assets: [{ id: 92, name: "security-report.json", size: 1 }] })]);
+    await run(stale);
+    expect(stale.calls).toContain("api -X DELETE repos/acme/app/releases/assets/92");
+    expect(stale.releases[0]!.assets.map((a) => a.name)).not.toContain("security-report.json");
+  });
+
   it("adds the signature of a signed build to a reused draft and makes its note say so", async () => {
     writeFileSync(join(out, "provenance.intoto.json"), "{}");
     writeFileSync(join(out, "provenance.intoto.json.sig"), "sig");

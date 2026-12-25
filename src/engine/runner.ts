@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, delimiter, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
 import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryLine, stepRetryAction } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
@@ -1411,7 +1411,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       const prov = await releaseProvenanceAfterStep({
         flow: summary.flow, flowDef: summary.flowDef, stepId: step.id, ok: res.ok, runDir: summary.runDir, runId: summary.runId, startedAt: summary.startedAt,
         vars: scope.ctx.vars, ...(engine.container ? { container: containerReleaseTransport(engine.container) } : {}), delivery: engine.deliverySettings?.() ?? config.delivery,
-        dataDir: process.env.FACTORY_HOME ?? factoryHome(), signal: engine.signal, lost: engine.lost,
+        dataDir: process.env.FACTORY_HOME ?? factoryHome(), runsDir: engine.runsDir ?? dirname(summary.runDir), signal: engine.signal, lost: engine.lost,
       });
       if (prov.line) engine.log(prov.line);
       if (prov.failure) res = { ...res, ok: false, error: prov.failure, output: `${res.output}\n${prov.failure}` };

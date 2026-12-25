@@ -3,7 +3,9 @@ import { dirname, join } from "node:path";
 import { auditAction } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
 import { RunStateBusyError, withRunStateLock } from "../engine/run-driver.js";
+import { RUN_PROVENANCE_DIR } from "../engine/os-sandbox.js";
 import { RUN_IN_ARCHIVE, runDirOf } from "../engine/state.js";
+import { MAX_SECURITY_REPORT_BYTES, SECURITY_REPORT_FILE, SecurityReportSchema, type SecurityReport } from "../release/security-report.js";
 import { readPlainBytes } from "../evidence/stream.js";
 import {
   ACCEPT_RECORD_DIR, ACCEPTED_MAX, ACCEPTED_PATH, acceptanceEntryRecord, acceptanceReason, acceptedFileContent, BLOCKING_FILE, fitsGateFile, GATE_DIR,
@@ -148,8 +150,44 @@ function checkBody(body: Record<string, unknown>): AcceptBody {
   return { fingerprint, commit, reason };
 }
 
-/** GET runs/:id/security-gate and POST runs/:id/security-gate/accept. */
+export interface SecurityReportView {
+  runId: string;
+  state: "none" | "ready" | "unreadable";
+  report?: SecurityReport;
+}
+
+/** The report the server kept for a release-build run (#1725). A person who is not an admin sees `byYou`, never the account id. */
+export function securityReportView(runId: string, dir: string | undefined, user: Who): SecurityReportView {
+  if (dir === undefined) return { runId, state: "none" };
+  let bytes: Buffer | undefined;
+  try {
+    bytes = readPlainBytes(join(dir, RUN_PROVENANCE_DIR, SECURITY_REPORT_FILE), MAX_SECURITY_REPORT_BYTES);
+  } catch {
+    return { runId, state: "unreadable" };
+  }
+  if (bytes === undefined) return { runId, state: "none" };
+  let doc: unknown;
+  try {
+    doc = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return { runId, state: "unreadable" };
+  }
+  const parsed = SecurityReportSchema.safeParse(doc);
+  if (!parsed.success) return { runId, state: "unreadable" };
+  const report = parsed.data;
+  for (const s of report.stories) {
+    s.acceptances = s.acceptances.map(({ by, ...a }) => ({ ...a, byYou: by === user.id, ...(user.role === "admin" && by !== undefined ? { by } : {}) }));
+  }
+  return { runId, state: "ready", report };
+}
+
+/** GET runs/:id/security-gate and POST runs/:id/security-gate/accept; GET runs/:id/security-report. */
 export const securityGateRoutes: Route = async (ctx, req, res, seg, method, user) => {
+  if (seg[0] === "runs" && seg[2] === "security-report" && seg.length === 3 && method === "GET") {
+    const id = seg[1] ?? "";
+    if (!ctx.scheduler.get(id)) throw new HttpError(404, "run not found");
+    return send(res, 200, securityReportView(id, runDirOf(ctx.opts.runsDir, id), user)), true;
+  }
   if (seg[0] !== "runs" || seg[2] !== "security-gate") return false;
   const id = seg[1] ?? "";
   if (seg.length === 3 && method === "GET") {

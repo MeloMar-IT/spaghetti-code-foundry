@@ -63,25 +63,27 @@ describe("a release build in a run container", () => {
     put("SHA256SUMS", `${"0".repeat(64)}  app.tgz\n${"0".repeat(64)}  provenance.intoto.json\n`);
     expect((await releaseProvenanceAfterStep(input("resolve"))).line).toMatch(/commit bbbbbbb recorded/);
     const r = await releaseProvenanceAfterStep(input("build"));
-    expect(r).toEqual({ line: "  provenance: provenance.intoto.json for 4 files, signed" });
+    expect(r).toEqual({ line: "  provenance: provenance.intoto.json for 5 files, signed\n  security report: security-report.json, incomplete: 1 piece of evidence missing" });
     const text = readFileSync(join(out(), "provenance.intoto.json"), "utf8");
     expect(verifyProvenance(text, readFileSync(join(out(), "provenance.intoto.json.sig"), "utf8"), publicKeyLine(KEY))).toEqual({ ok: true });
     const subjects = (JSON.parse(text) as { subject: { name: string; digest: { sha256: string } }[] }).subject;
-    expect(subjects.map((s) => s.name)).toEqual(expect.arrayContaining(["app.tgz", "cli-b.tgz", "sbom.cdx.json", "SHA256SUMS"]));
+    expect(subjects.map((s) => s.name)).toEqual(expect.arrayContaining(["app.tgz", "cli-b.tgz", "sbom.cdx.json", "SHA256SUMS", "security-report.json"]));
+    // the report in the container is the one the statement covers
+    expect(subjects.find((s) => s.name === "security-report.json")?.digest.sha256).toBe(sha256(readFileSync(join(out(), "security-report.json"))));
     const staged = stageFiles(out(), join(base, "stage"));
     for (const f of staged) {
       if (f.name.startsWith("provenance.intoto.json")) continue;
       expect(subjects.find((s) => s.name === f.name)?.digest.sha256, f.name).toBe(sha256(readFileSync(f.path)));
     }
     // the staging copy is gone and the record of the source stays
-    expect(readdirSync(join(base, "provenance")).sort((a, b) => (a < b ? -1 : 1))).toEqual(["publishing", "source.json"]);
+    expect(readdirSync(join(base, "provenance")).sort((a, b) => (a < b ? -1 : 1))).toEqual(["publishing", "security-report.json", "source.json", "stories.json"]);
   });
 
   it("a restart before the step was recorded publishes once: the marker lets the next run remove the old files", async () => {
     expect(existsSync(join(out(), "provenance.intoto.json"))).toBe(true);
     const r = await releaseProvenanceAfterStep(input("build"));
     expect(r.failure).toBeUndefined();
-    expect(r.line).toMatch(/for 4 files, signed/);
+    expect(r.line).toMatch(/for 5 files, signed/);
     expect(readdirSync(out()).filter((n) => n.startsWith("provenance.intoto.json")).sort((a, b) => (a < b ? -1 : 1))).toEqual(["provenance.intoto.json", "provenance.intoto.json.sig"]);
   });
 
@@ -97,7 +99,7 @@ describe("a release build in a run container", () => {
     expect(existsSync(join(base, "provenance", "publishing"))).toBe(true);
     rmSync(join(out(), "provenance.intoto.json"), { recursive: true });
     const done = await releaseProvenanceAfterStep(input("build"));
-    expect(done).toEqual({ line: "  provenance: provenance.intoto.json for 4 files, signed" });
+    expect(done).toEqual({ line: "  provenance: provenance.intoto.json for 5 files, signed\n  security report: security-report.json, incomplete: 1 piece of evidence missing" });
     expect(existsSync(join(base, "provenance", "publishing"))).toBe(true);
     clearPublishingMarker(base);
   });
@@ -106,6 +108,20 @@ describe("a release build in a run container", () => {
     clearPublishingMarker(base);
     const r = await releaseProvenanceAfterStep(input("build"));
     expect(r.failure).toMatch(/nothing was published/);
-    expect(readdirSync(join(base, "provenance"))).toEqual(["source.json"]);
+    // the run page does not keep the report of the earlier attempt
+    expect(readdirSync(join(base, "provenance")).sort((a, b) => (a < b ? -1 : 1))).toEqual(["source.json", "stories.json"]);
+  });
+
+  it("a report of 3 MiB goes through the container transfer; more than the stdin limit is refused and leaves nothing", async () => {
+    const transport = containerReleaseTransport(box.container, { node: process.execPath });
+    const big = JSON.stringify({ filler: "x".repeat(3 * 1024 * 1024) });
+    const back = await transport.put({ "security-report.json": big });
+    expect(back).toEqual({ "security-report.json": sha256(big) });
+    expect(readFileSync(join(out(), "security-report.json"), "utf8")).toBe(big);
+    expect(await transport.remove(["security-report.json"])).toBe(true);
+    expect(existsSync(join(out(), "security-report.json"))).toBe(false);
+    // 5 MiB is 10 MiB as hex: over the 9 MiB the tool reads
+    await expect(transport.put({ "security-report.json": "y".repeat(5 * 1024 * 1024) })).rejects.toThrow();
+    expect(existsSync(join(out(), "security-report.json"))).toBe(false);
   });
 });
