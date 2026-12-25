@@ -182,6 +182,20 @@ export function sessionUser(ctx: ApiContext, req: IncomingMessage): User {
   return cur.user;
 }
 
+/**
+ * The account of an open stream's request, as sessionUser gives it, but a provider session is asked again first (#1711), as
+ * requireSession does on every call. Throws when the provider no longer knows the session, so the stream ends.
+ */
+export async function sessionUserFresh(ctx: ApiContext, req: IncomingMessage): Promise<User> {
+  if (serviceBearer(req) !== undefined) return sessionUser(ctx, req);
+  const cur = currentSession(ctx, req);
+  if (!cur) throw new HttpError(401, "sign in first");
+  if (!hasIdentityProvider() || cur.user.source !== "provider") return cur.user;
+  const check = await recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx));
+  if (check.kind !== "ok") throw new HttpError(401, "sign in first");
+  return check.user;
+}
+
 /** True while the request still has a live session; false when it ended or the store cannot be read. */
 export function sessionAlive(ctx: ApiContext, req: IncomingMessage): boolean {
   try {

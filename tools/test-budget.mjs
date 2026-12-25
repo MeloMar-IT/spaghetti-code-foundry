@@ -7,7 +7,9 @@
 //       file, or one line that says why nothing was checked. It also writes <run-dir>/testing-note.md (a TESTING.md
 //       template for the story report) when the repository has no docs/TESTING.md, and removes it otherwise.
 //   Env: FACTORY_VAR_TEST_FILE_BUDGET_SEC (default 20, 0 = off), FACTORY_VAR_PROPOSE_TESTING_DOC (no = off),
-//        FACTORY_VAR_GITHUB_REPO and FACTORY_VAR_DEVELOP_BRANCH (local projects), FACTORY_TOOLS.
+//        FACTORY_VAR_GITHUB_REPO and FACTORY_VAR_DEVELOP_BRANCH (local projects), FACTORY_TOOLS,
+//        FACTORY_GIT (the git program for its own calls; it is removed from the environment of the test runs),
+//        FACTORY_TEST_SLOT_MAX_WAIT_SEC (caps the wait for a slot of each file run; `factory-check budget` sets it).
 //   Exit 0 always (the check never stops a story); exit 2 on bad usage.
 //   Each file run is recorded as `alone` in the step's test-runs record, so the monitor can compare the time per file.
 //
@@ -195,7 +197,9 @@ function note(runDir) {
   writeFileSync(path, testingNote(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "templates", "TESTING.md"), "utf8")));
 }
 
-const git = (...args) => execFileSync("git", args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean);
+// FACTORY_GIT (set by `factory-check budget`) is the real git past the read-only wrapper of an agent step. Only these own
+// git calls use it; the test subprocess of a file run never gets it (see measure).
+const git = (...args) => execFileSync(process.env.FACTORY_GIT || "git", args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean);
 
 function isFile(path) {
   try {
@@ -274,11 +278,12 @@ function measure({ runDir, slotsDir, cmd, focused, target, kind, index, limit, w
   writeFileSync(marker, "");
   const log = openSync(logFile, "w");
   let run;
+  const { FACTORY_GIT: _realGit, ...inherited } = process.env; // the real git handle stays with this helper
   try {
     run = spawnSync(join(process.env.FACTORY_TOOLS || dirname(fileURLToPath(import.meta.url)), "test-slot"), [slotsDir, "sh", "-c", focused], {
       stdio: ["ignore", log, log],
       env: {
-        ...process.env,
+        ...inherited,
         FACTORY_TEST_SLOT_LIMIT_SEC: String(limit),
         FACTORY_TEST_SLOT_WAIT_SEC: String(wait),
         FACTORY_TEST_SLOT_STARTED_FILE: started,
@@ -331,6 +336,8 @@ function check(runDir, slotsDir, cmd, say) {
   if (budget.note) say(budget.note);
   say(`time budget: ${budget.seconds} s per test file, each run alone`);
   const end = Date.now() + TOTAL_SEC * 1000;
+  const waitEnv = process.env.FACTORY_TEST_SLOT_MAX_WAIT_SEC ?? "";
+  const maxWait = /^\d{1,6}$/.test(waitEnv) ? Math.min(600, Number(waitEnv)) : 600;
   let over = 0;
   files.forEach((file, index) => {
     const t = testTarget(file);
@@ -341,7 +348,7 @@ function check(runDir, slotsDir, cmd, say) {
     else if (left < 30) result = { unmeasured: `the time of this step for measuring (${TOTAL_SEC} s) is used up` };
     else {
       const cap = capOf(budget.seconds, left);
-      result = measure({ runDir, slotsDir, cmd, focused, target: t.target, kind, index, limit: cap.limit, wait: Math.min(600, Math.floor(left / 2)) });
+      result = measure({ runDir, slotsDir, cmd, focused, target: t.target, kind, index, limit: cap.limit, wait: Math.min(maxWait, Math.floor(left / 2)) });
       // Stopped by the step's measuring time, before the budget's own limit: it says nothing about the budget.
       if (result.stopped !== undefined && cap.byDeadline) result = { unmeasured: `the measuring time of this step (${TOTAL_SEC} s) ran out first` };
     }

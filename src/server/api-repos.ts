@@ -5,10 +5,12 @@ import { changeDetail, watcherChanges } from "../auth/audit-changes.js";
 import { spentTodayByProject, type ProjectRef } from "../engine/state.js";
 import { REPO_METHODS, type RepoRecord, RepoError, addRepo, allowRemotePush, checkNewRepo, checkRepoAuth, checkRepoBudget, getRepo, projectDailyBudget, setRepoBudget, setRepoWorkspace, listAllRepos, listRepos, ownsRepo, readRepoSecret, removeGithubRepo, removeRepo, setRepoAuth, setRepoReady, setRepoConnection, setRepoSettings, transferRepo, watchersRemovedDetail } from "../auth/repos.js";
 import { checkRepoSettings } from "../auth/repo-settings.js";
+import { checkReviewRulesBody, readReviewRules, setRepoReviewRules } from "../auth/review-rules.js";
+import { checkStandingInput, readStandingDecisions, standingAuditDetail, standingKeyOf, standingView, writeStandingDecisions } from "../repos/standing-decisions.js";
 import { localHasRemote, localRepoName } from "../auth/local-repo.js";
 import { RecipeError, parseRecipe } from "../release/recipe.js";
 import { readyView } from "../refinement/ready-list.js";
-import { githubKey, githubNameOf, tryParseRepoUrl } from "../auth/repo-url.js";
+import { enterpriseHostOf, githubKey, githubNameOf, tryParseRepoUrl } from "../auth/repo-url.js";
 import { type InstallProblem, type RepoApp, installUrl, repoApp, repoInstallation } from "../github-app.js";
 import { type Code, ConnectError, TEST_TIMEOUT_MS, blockedResult, testConnection } from "../repos/connect.js";
 import { StoreError } from "../auth/store.js";
@@ -306,6 +308,12 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
       } catch {
         dockerAllowed = undefined; // unreadable: the field is left out, the page says so
       }
+      let rules: Record<string, string> | undefined;
+      try {
+        rules = readReviewRules();
+      } catch {
+        rules = undefined; // unreadable: the field is left out, the page says so
+      }
       const dockerOn = (r: RepoRecord): { runDocker: { on: boolean } } | Record<string, never> => {
         if (!dockerAllowed) return {};
         try {
@@ -314,7 +322,7 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
           return {};
         }
       };
-      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id), sonar: sonarProjectView(r, config, sonar), ...(off ? { controller: { on: !off.has(r.id), foundryOn: config.controller.enabled } } : {}), ...dockerOn(r) }));
+      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id), sonar: sonarProjectView(r, config, sonar), ...(off ? { controller: { on: !off.has(r.id), foundryOn: config.controller.enabled } } : {}), ...dockerOn(r), ...(rules ? { reviewRules: rules[r.id] ?? null } : {}) }));
     });
     return send(res, 200, rows, publicKeys(rows)), true;
   }
@@ -350,6 +358,15 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
     if (r.changed) auditAction(ctx.diagLog, by, "repo-change", id, on ? "run containers: Docker for tests on for this repository" : "run containers: Docker for tests off for this repository");
     return send(res, 200, { on: r.on }), true;
   }
+  if (seg.length === 4 && seg[3] === "review-rules" && method === "PUT") {
+    const body = await readJson(req);
+    const text = guardedRepos(ctx, () => checkReviewRulesBody(body));
+    const id = seg[2]!;
+    const r = guardedRepos(ctx, () => setRepoReviewRules(id, text));
+    // the audit line names the change, never the text
+    if (r.changed) auditAction(ctx.diagLog, by, "repo-change", id, text ? `review rules: set (${text.length} characters)` : "review rules: cleared");
+    return send(res, 200, { reviewRules: r.reviewRules }), true;
+  }
   if (seg.length === 4 && seg[3] === "ready" && method === "PUT") {
     const body = await readJson(req);
     const r = guardedRepos(ctx, () => setRepoReady(seg[2]!, body));
@@ -375,6 +392,22 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
       }
     }
     return send(res, 200, budgetView(ctx, rec)), true;
+  }
+  if (seg.length === 4 && seg[3] === "standing-decisions" && (method === "GET" || method === "PUT")) {
+    const rec = guardedRepos(ctx, () => getRepo(seg[2]!));
+    if (!rec) throw new HttpError(404, "no such repository");
+    const key = standingKeyOf(rec);
+    if (!key) throw new HttpError(409, "this repository has no name its runs use");
+    const now = new Date();
+    if (method === "GET") return send(res, 200, standingView(key, guardedRepos(ctx, () => readStandingDecisions(key)), now)), true;
+    const body = await readJson(req);
+    const list = guardedRepos(ctx, () => {
+      const next = checkStandingInput(body, readStandingDecisions(key), now);
+      writeStandingDecisions(key, next);
+      return next;
+    });
+    auditAction(ctx.diagLog, by, "repo-change", rec.id, standingAuditDetail(list));
+    return send(res, 200, standingView(key, list, now)), true;
   }
   if (seg.length === 4 && seg[3] === "workspace" && method === "PUT") {
     const body = await readJson(req);
@@ -598,7 +631,10 @@ export async function testRepo(ctx: ApiContext, user: User, id: string): Promise
     let result;
     try {
       // one limit for the whole test: what the lookup used is not given to the checks again
-      result = blocked ?? (await testConnection({ url: rec.url, method: rec.method, username: rec.username, secret }, { timeoutMs: Math.max(1, started + TEST_TIMEOUT_MS - Date.now()) }));
+      // the CA file of an Enterprise host stays on the server: it goes to the test, never into an answer
+      const listed = enterpriseHostOf(rec.url, ctx.config().github_enterprise ?? []);
+      const enterprise = listed ? { host: listed.host, ...(listed.ca_file ? { caFile: listed.ca_file } : {}) } : undefined;
+      result = blocked ?? (await testConnection({ url: rec.url, method: rec.method, username: rec.username, secret }, { timeoutMs: Math.max(1, started + TEST_TIMEOUT_MS - Date.now()), ...(enterprise ? { enterprise } : {}) }));
     } catch (e) {
       if (!(e instanceof ConnectError)) throw e;
       ctx.diagLog?.(`repos: test ${e.code}`);
@@ -726,6 +762,7 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
     checkRepoMethod(user, body.method);
     const start = startLevelOf(user, body);
     const input = { url: given(body, "url") ?? given(body, "name"), method: given(body, "method"), username: given(body, "username"), token: given(body, "token") };
+    const enterpriseHosts = (ctx.config().github_enterprise ?? []).map((e) => e.host);
     let installationId: string | undefined;
     let authorize: (() => void) | undefined;
     if (input.method === "github-app") {
@@ -734,10 +771,10 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
       const app = needApp(ctx);
       authorize = () => needOnAppList(ctx, user, github);
       // every error of the request itself is answered before GitHub is asked
-      guardedRepos(ctx, () => checkNewRepo(user.id, input));
+      guardedRepos(ctx, () => checkNewRepo(user.id, input, { enterpriseHosts }));
       installationId = await lookupInstallation(ctx, app, github);
     }
-    const repo = guardedRepos(ctx, () => addRepo(user.id, input, { installationId, authorize, beforeSave: start ? startLevel(start, user.id) : connectLevel }));
+    const repo = guardedRepos(ctx, () => addRepo(user.id, input, { installationId, authorize, enterpriseHosts, beforeSave: start ? startLevel(start, user.id) : connectLevel }));
     if (ctx.opts.watchers !== false) ctx.watchers.sync(); // it may be where the built-in monitor writes its bug stories
     auditAction(ctx.diagLog, user.id, "repo-add", repo.id, repo.url);
     startSonarProject(ctx.config, repo.id, ctx.diagLog);
@@ -748,10 +785,11 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
     const body = await readJson(req);
     checkRepoMethod(user, body.method);
     const change = { method: given(body, "method"), username: given(body, "username"), token: given(body, "token"), url: given(body, "url"), newKey: given(body, "newKey") };
+    const enterpriseHosts = (ctx.config().github_enterprise ?? []).map((e) => e.host);
     let installationId: string | undefined;
     let authorize: (() => void) | undefined;
     if (change.method === "github-app") {
-      guardedRepos(ctx, () => checkRepoAuth(user.id, seg[1]!, change));
+      guardedRepos(ctx, () => checkRepoAuth(user.id, seg[1]!, change, { enterpriseHosts }));
       const rec = guardedRepos(ctx, () => getRepo(seg[1]!));
       const github = rec ? tryParseRepoUrl(rec.url)?.github : undefined;
       needOnAppList(ctx, user, github);
@@ -759,7 +797,7 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
       authorize = () => needOnAppList(ctx, user, github);
       installationId = await lookupInstallation(ctx, app, github);
     }
-    const r = guardedRepos(ctx, () => setRepoAuth(user.id, seg[1]!, change, { installationId, authorize }));
+    const r = guardedRepos(ctx, () => setRepoAuth(user.id, seg[1]!, change, { installationId, authorize, enterpriseHosts }));
     if (r.changed) {
       auditAction(ctx.diagLog, user.id, "repo-change", r.repo.id, r.repo.url);
       ctx.watchers.sync(); // the method decides whether a watcher of this repository may run

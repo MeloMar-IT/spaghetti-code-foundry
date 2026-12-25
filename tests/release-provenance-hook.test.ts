@@ -52,14 +52,24 @@ describe("resolve", () => {
     expect(r).toEqual({ line: `  provenance: commit ${SHA.slice(0, 7)} recorded` });
     const rec = JSON.parse(readFileSync(join(runDir, "provenance", RUN_PROVENANCE_SOURCE), "utf8")) as Record<string, unknown>;
     expect(rec).toMatchObject({ repository: "acme/app", ref: "main", sha: SHA, tag: "v1", version: "1", recipeSource: "file" });
-    expect(readdirSync(join(runDir, "provenance"))).toEqual([RUN_PROVENANCE_SOURCE]);
+    expect(readdirSync(join(runDir, "provenance")).sort((a, b) => (a < b ? -1 : 1))).toEqual([RUN_PROVENANCE_SOURCE, "stories.json"]);
+  });
+
+  it("records the stories of the plan in stories.json, and `known: false` for a plan without them", async () => {
+    const story = { issue: 5, commit: "a".repeat(40), title: "Five", runId: "20260101-101010-abcd" };
+    writeFileSync(join(runDir, "release", "plan.json"), JSON.stringify({ sha: SHA, tag: "v1", version: "1", recipeSource: "file", stories: [story], previousTag: "v0", storiesCut: false }));
+    await resolve();
+    expect(JSON.parse(readFileSync(join(runDir, "provenance", "stories.json"), "utf8"))).toEqual({ known: true, previousTag: "v0", cut: false, stories: [story] });
+    writeFileSync(join(runDir, "release", "plan.json"), JSON.stringify({ sha: SHA, tag: "v1", version: "1", recipeSource: "file", stories: [{ issue: 0 }] }));
+    await resolve();
+    expect(JSON.parse(readFileSync(join(runDir, "provenance", "stories.json"), "utf8"))).toEqual({ known: false });
   });
 
   it("replaces a folder or a link a step planted, without touching the target of the link", async () => {
     mkdirSync(join(runDir, "provenance"));
     writeFileSync(join(runDir, "provenance", "planted"), "x");
     expect((await resolve()).failure).toBeUndefined();
-    expect(readdirSync(join(runDir, "provenance"))).toEqual([RUN_PROVENANCE_SOURCE]);
+    expect(readdirSync(join(runDir, "provenance")).sort((a, b) => (a < b ? -1 : 1))).toEqual([RUN_PROVENANCE_SOURCE, "stories.json"]);
     const target = join(tmp, "target");
     mkdirSync(target);
     rmSync(join(runDir, "provenance"), { recursive: true });
@@ -89,14 +99,17 @@ describe("build", () => {
 
   it("writes the statement and its signature, and the signature verifies", async () => {
     const r = await build();
-    expect(r).toEqual({ line: "  provenance: provenance.intoto.json for 2 files, signed" });
-    expect(files()).toEqual(["a.tgz", "cli", "provenance.intoto.json", "provenance.intoto.json.sig"]);
+    expect(r).toEqual({ line: "  provenance: provenance.intoto.json for 3 files, signed\n  security report: security-report.json, incomplete: 2 pieces of evidence missing" });
+    expect(files()).toEqual(["a.tgz", "cli", "provenance.intoto.json", "provenance.intoto.json.sig", "security-report.json"]);
+    // the server keeps its own copy for the run page, and it is the file that is uploaded
+    expect(readFileSync(join(runDir, "provenance", "security-report.json"), "utf8")).toBe(readFileSync(join(out(), "security-report.json"), "utf8"));
     const text = readFileSync(join(out(), "provenance.intoto.json"), "utf8");
     expect(verifyProvenance(text, readFileSync(join(out(), "provenance.intoto.json.sig"), "utf8"), publicKeyLine(KEY))).toEqual({ ok: true });
     const st = JSON.parse(text) as { subject: unknown; predicate: { buildDefinition: { resolvedDependencies: unknown }; runDetails: { metadata: { invocationId: string }; builder: { version: unknown } } } };
     expect(st.subject).toEqual([
       { name: "a.tgz", digest: { sha256: sha256("one") } },
       { name: "cli-b.tgz", digest: { sha256: sha256("two") } },
+      { name: "security-report.json", digest: { sha256: sha256(readFileSync(join(out(), "security-report.json"), "utf8")) } },
     ]);
     expect(st.predicate.buildDefinition.resolvedDependencies).toEqual([{ name: "acme/app", digest: { gitCommit: SHA } }]);
     expect(st.predicate.runDetails.metadata.invocationId).toBe("run-1");
@@ -125,8 +138,9 @@ describe("build", () => {
       // a fresh output folder, as runRelease makes it: the previous statement is not in it
       rmSync(join(out(), "provenance.intoto.json"), { force: true });
       rmSync(join(out(), "provenance.intoto.json.sig"), { force: true });
+      rmSync(join(out(), "security-report.json"), { force: true });
       writeFileSync(join(runDir, "release", "plan.json"), JSON.stringify({ sha: SHA, skip }));
-      expect((await build()).line).toMatch(/provenance\.intoto\.json for 2 files, signed/);
+      expect((await build()).line).toMatch(/provenance\.intoto\.json for 3 files, signed/);
     }
     expect(files()).toContain("provenance.intoto.json.sig");
   });
@@ -161,6 +175,30 @@ describe("build", () => {
     symlinkSync(outside, join(out(), "provenance.intoto.json.sig"));
     expect((await build()).failure).toBeDefined();
     expect(readFileSync(outside, "utf8")).toBe("keep");
+  });
+
+  it("a security report already in the output fails the step with a fixed message, and publishes nothing", async () => {
+    put("security-report.json", "planted");
+    const r = await build();
+    expect(r.failure).toBe("security report: the build output already has a security-report.json; nothing was published");
+    expect(readFileSync(join(out(), "security-report.json"), "utf8")).toBe("planted");
+    expect(files()).toEqual(["a.tgz", "cli", "security-report.json"]);
+    expect(existsSync(join(runDir, "provenance", "security-report.json"))).toBe(false);
+  });
+
+  it("says in the log when the copy for the run page cannot be saved, and still publishes", async () => {
+    // a folder where the copy goes: the rename fails
+    mkdirSync(join(runDir, "provenance", "security-report.json"));
+    const r = await build();
+    expect(r.failure).toBeUndefined();
+    expect(r.line).toMatch(/the copy for the run page could not be saved/);
+    expect(files()).toContain("security-report.json");
+  });
+
+  it("removes the report again when the provenance cannot be published", async () => {
+    const r = await build({ rename: () => { throw new Error("disk full"); } });
+    expect(r.failure).toMatch(/nothing was published/);
+    expect(files()).toEqual(["a.tgz", "cli"]);
   });
 
   it("fails and removes nothing outside when release/out is a link", async () => {
@@ -264,6 +302,7 @@ describe("in a run container", () => {
         fake.cleanupSignals.push(signal);
         fake.out.delete("provenance.intoto.json");
         fake.out.delete("provenance.intoto.json.sig");
+        fake.out.delete("security-report.json");
         return true;
       },
     };
@@ -289,7 +328,7 @@ describe("in a run container", () => {
   it("build hashes the copy, writes both files into the container, and keeps only source.json and the marker", async () => {
     await cResolve();
     const r = await cBuild();
-    expect(r).toEqual({ line: "  provenance: provenance.intoto.json for 2 files, signed" });
+    expect(r).toEqual({ line: "  provenance: provenance.intoto.json for 3 files, signed\n  security report: security-report.json, incomplete: 1 piece of evidence missing" });
     expect(r.line).not.toMatch(/skipped/);
     expect(fake.calls).toEqual(["copyOut", "put"]);
     const text = fake.out.get("provenance.intoto.json") ?? "";
@@ -298,8 +337,9 @@ describe("in a run container", () => {
     expect(subject).toEqual([
       { name: "a.tgz", digest: { sha256: sha256("one") } },
       { name: "sbom.cdx.json", digest: { sha256: sha256("{}") } },
+      { name: "security-report.json", digest: { sha256: sha256(fake.out.get("security-report.json") ?? "") } },
     ]);
-    expect(readdirSync(join(runDir, "provenance")).sort((a, b) => (a < b ? -1 : 1))).toEqual(["publishing", RUN_PROVENANCE_SOURCE]);
+    expect(readdirSync(join(runDir, "provenance")).sort((a, b) => (a < b ? -1 : 1))).toEqual(["publishing", "security-report.json", RUN_PROVENANCE_SOURCE, "stories.json"]);
     // the host folder is not touched
     expect(readdirSync(out())).toEqual([]);
   });
@@ -334,6 +374,21 @@ describe("in a run container", () => {
     fake.out.set("provenance.intoto.json", "planted");
     expect((await cBuild()).failure).toMatch(/nothing was published/);
     expect(fake.calls).not.toContain("put");
+  });
+
+  it("a security report in the copy fails the build with a fixed message, and nothing is put", async () => {
+    await cResolve();
+    fake.out.set("security-report.json", "planted");
+    expect((await cBuild()).failure).toBe("security report: the build output already has a security-report.json; nothing was published");
+    expect(fake.calls).toEqual(["copyOut"]);
+  });
+
+  it("the report is put into the container with the statement, and the server keeps a copy", async () => {
+    await cResolve();
+    expect((await cBuild()).failure).toBeUndefined();
+    const report = JSON.parse(fake.out.get("security-report.json") ?? "{}") as { kind: string; release: { commit: string }; storiesKnown: boolean; complete: boolean };
+    expect(report).toMatchObject({ kind: "scf-security-report", release: { commit: SHA }, storiesKnown: false, complete: false });
+    expect(readFileSync(join(runDir, "provenance", "security-report.json"), "utf8")).toBe(fake.out.get("security-report.json"));
   });
 
   it("a plan whose commit changed after resolve fails", async () => {
@@ -377,7 +432,7 @@ describe("in a run container", () => {
     expect((await cBuild()).line).toMatch(/signed/);
     expect(existsSync(marker())).toBe(true);
     // a restart before the step was recorded: the next hook run finds the files and the marker
-    expect((await cBuild()).line).toMatch(/for 2 files, signed/);
+    expect((await cBuild()).line).toMatch(/for 3 files, signed/);
     expect(fake.calls.filter((c) => c === "remove")).toHaveLength(1);
     expect(fake.calls.indexOf("remove")).toBeLessThan(fake.calls.lastIndexOf("copyOut"));
   });

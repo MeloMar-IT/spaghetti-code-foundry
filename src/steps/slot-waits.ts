@@ -198,7 +198,8 @@ function saysIncomplete(dir: string, name: string): boolean {
   const st = lstatSync(file);
   return !st.isFile() || st.size !== TEST_RUNS_LEGACY_CONTENT.length || readFileSync(file, "utf8") !== TEST_RUNS_LEGACY_CONTENT;
 }
-const TEST_RUN_KINDS = ["full", "below", "reused", "alone"] as const;
+/** Also `stopped` (tools/test-silence): an attempt the watchdog stopped for silence. It is no test run; the monitor reads it as a stop sign. */
+const TEST_RUN_KINDS = ["full", "below", "reused", "alone", "stopped"] as const;
 export type TestRuns = Partial<Record<(typeof TEST_RUN_KINDS)[number], number>>;
 
 /**

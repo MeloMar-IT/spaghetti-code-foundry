@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { nextStep, queuedNext, runNextStep } from "../src/next-step.js";
-import { bugFirstKind, bugStoryLive, honestHold, runIsLive, stampHolds, waitStarts } from "../src/queue/wait-reason.js";
+import { bugFirstKind, bugStoryLive, honestHold, judgedWait, runIsLive, stampHolds, waitStarts } from "../src/queue/wait-reason.js";
 import { toHold } from "../src/queue/watcher.js";
 import { buildTurn } from "../src/your-turn.js";
 
@@ -95,7 +95,7 @@ describe("honestHold", () => {
 describe("stampHolds and waitStarts", () => {
   const NOW = "2026-10-01T12:00:00Z";
   const OLD = "2026-10-01T06:00:00Z";
-  const h = (kind: "dependency" | "starting" | "questions", over: object = {}) => ({ ...toHold(nextStep(kind, base, { blockers: [{ issue: 1 }], questions: 1 })), ...over });
+  const h = (kind: "dependency" | "starting" | "questions" | "daily_budget" | "release" | "epic", over: object = {}, blockers: { issue: number; repo?: string }[] = [{ issue: 1 }]) => ({ ...toHold(nextStep(kind, base, { blockers, questions: 1 })), ...over });
   const stamp = (before: ReturnType<typeof h>[], hold = h("starting"), starts?: Map<number, string>) => {
     stampHolds(before, [hold], NOW, starts);
     return hold;
@@ -106,11 +106,28 @@ describe("stampHolds and waitStarts", () => {
     expect(stamp([h("starting", { seen: OLD, waiting: OLD })])).toMatchObject({ seen: OLD, waiting: OLD });
   });
   it("keeps the wait start when the kind changes, the earliest of several", () => {
-    expect(stamp([h("dependency", { seen: OLD })])).toMatchObject({ seen: NOW, waiting: OLD });
+    expect(stamp([h("dependency", { seen: OLD }, [{ issue: 1, repo: "acme/lib" }])])).toMatchObject({ seen: NOW, waiting: OLD });
     expect(stamp([h("dependency", { seen: NOW }), h("starting", { seen: NOW, waiting: OLD })]).waiting).toBe(OLD);
   });
   it("does not count a wait for a person", () => {
     expect(stamp([h("questions", { seen: OLD, waiting: OLD })]).waiting).toBe(NOW);
+  });
+  it("does not carry a wait long-wait does not judge", () => {
+    expect(stamp([h("dependency", { seen: OLD, waiting: OLD })]).waiting).toBe(NOW);
+    for (const kind of ["daily_budget", "release", "epic"] as const) {
+      expect(stamp([h(kind, { seen: OLD, waiting: OLD })]).waiting).toBe(NOW);
+    }
+  });
+  it("starts the clock again when an ignored wait becomes judged under the same key", () => {
+    const before = [h("dependency", { seen: OLD, waiting: OLD }, [{ issue: 1 }])];
+    expect(stamp(before, h("dependency", {}, [{ issue: 1, repo: "acme/lib" }]))).toMatchObject({ seen: OLD, waiting: NOW });
+    const judged = [h("dependency", { seen: OLD, waiting: OLD }, [{ issue: 1, repo: "acme/lib" }])];
+    expect(stamp(judged, h("dependency", {}, [{ issue: 1, repo: "acme/lib" }])).waiting).toBe(OLD);
+  });
+  it("carries a tracked clock unless it came from an ignored wait", () => {
+    expect(waitStarts([], [{ issue: 3, title: "T", waiting: OLD, waitingJudged: false }]).has(3)).toBe(false);
+    expect(waitStarts([], [{ issue: 3, title: "T", waiting: OLD, waitingJudged: true }]).get(3)).toBe(OLD);
+    expect(waitStarts([], [{ issue: 3, title: "T", waiting: OLD }]).get(3)).toBe(OLD);
   });
   it("carries the start over a queued job", () => {
     const starts = waitStarts([], [{ issue: 3, title: "T", waiting: OLD }]);
@@ -118,6 +135,21 @@ describe("stampHolds and waitStarts", () => {
   });
   it("gives a hold without an issue no wait start", () => {
     expect(stamp([], h("starting", { issue: undefined })).waiting).toBeUndefined();
+  });
+});
+
+describe("judgedWait", () => {
+  const nx = (kind: Parameters<typeof nextStep>[0], facts: object = {}) => nextStep(kind, base, facts);
+  it("is false for a person, an unknown kind and a chain within the repository", () => {
+    expect(judgedWait(nx("questions", { questions: 1 }))).toBe(false);
+    expect(judgedWait(nx("daily_budget"))).toBe(false);
+    expect(judgedWait(nx("release"))).toBe(false);
+    expect(judgedWait(nx("epic"))).toBe(false);
+    expect(judgedWait(nx("dependency", { blockers: [{ issue: 1 }] }))).toBe(false);
+  });
+  it("is true for slot, limit-free holds and a dependency on another repository", () => {
+    for (const kind of ["queued", "starting", "one_at_a_time", "held_unknown"] as const) expect(judgedWait(nx(kind))).toBe(true);
+    expect(judgedWait(nx("dependency", { blockers: [{ issue: 1, repo: "acme/lib" }] }))).toBe(true);
   });
 });
 

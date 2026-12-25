@@ -168,6 +168,8 @@ export function changeSection(item, detail, close) {
   const ask = () => {
     if (change.refused) return mount(box, ...head, h("div", { class: "muted" }, `The Foundry cannot run this: ${change.refused}. Do it yourself, then answer.`));
     if (!change.mine) return mount(box, ...head, h("div", { class: "muted" }, "Only the owner of this repository's watcher can run it here."));
+    // Four-eyes (#1703): running the change is an approval; the server says why this account may not give it.
+    if (detail.approveRefused) return mount(box, ...head, h("div", { class: "muted", "data-part": "approve-refused" }, `${detail.approveRefused} Run the commands yourself, then answer.`));
     const press = h("button", { onClick: async () => { const res = await call(press); if (res?.view) review(res.view); } }, "Run it…");
     mount(box, ...head, press);
   };
@@ -207,7 +209,9 @@ export function proposalPanel(item, detail, { onAct, close }) {
     },
   }, "Reject");
   const cancel = h("button", { onClick: () => close() }, "Cancel");
-  buttons.push(approve, reject, cancel);
+  // Four-eyes (#1703): no Approve for a change this account started; the reason is shown, Reject stays.
+  const refused = detail.approveRefused;
+  buttons.push(...(refused ? [] : [approve]), reject, cancel);
   const risk = p.risk === undefined ? null
     : h("div", { class: "turn-risk" }, p.split ? `Split risk: ${p.risk}/100` : `Risk: ${p.risk}/100${p.reason ? ` — ${p.reason}` : ""}`);
   return h("div", { class: "turn-panel" },
@@ -215,7 +219,8 @@ export function proposalPanel(item, detail, { onAct, close }) {
     p.gate ? h("div", { class: "muted" }, `You decide: ${p.gate}`) : null,
     h("pre", { class: "turn-text" }, p.text ?? ""),
     notes,
-    h("div", { class: "row" }, approve, reject, cancel));
+    refused ? h("div", { class: "muted", "data-part": "approve-refused" }, refused) : null,
+    h("div", { class: "row" }, refused ? null : approve, reject, cancel));
 }
 
 export function hintPanel(item, { onAct, close }) {

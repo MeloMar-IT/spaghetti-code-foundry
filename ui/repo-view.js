@@ -13,6 +13,7 @@ import {
   newKey, readyView, remove, repoDialog, repoWebUrl, test,
 } from "./repos.js";
 import { outcomesSection } from "./outcomes.js";
+import { productFaultsPart } from "./product-fault.js";
 import { SAFE, safePointsPart } from "./safe-points.js";
 import { errorState, explainError, loadingState, staleNote } from "./states.js";
 
@@ -158,6 +159,12 @@ function outcomes(ctx) {
   const name = githubOf(ctx.repo.url);
   if (!name) return h("p", { class: "muted" }, "Outcomes are measured for GitHub repositories only.");
   return ctx.part(`outcomes:${name}`, () => outcomesSection({ load: api.outcomes, note: outcomesNote, repo: name, admin: ctx.viewerAdmin, embedded: true })).el;
+}
+
+function productFaults(ctx) {
+  const name = githubOf(ctx.repo.url);
+  if (!name) return h("p", { class: "muted" }, "Product faults are reported for GitHub repositories only.");
+  return ctx.part(`faults:${name}`, () => productFaultsPart(name, { note: outcomesNote })).el;
 }
 
 /** The only address linked in the Preview section: the preview of this computer. */
@@ -306,10 +313,11 @@ export const SECTIONS = [
   { id: "connection", title: "Connection", show: () => true, draw: connection },
   { id: "outcomes", title: "Outcomes", show: () => true, draw: outcomes },
   { id: "preview", title: "Preview", show: () => true, draw: (ctx) => ctx.part(`preview:${ctx.repo.id}`, () => previewPart(ctx.repo.id)).el },
-  { id: "environments", title: "Environments", show: () => true, draw: (ctx) => ctx.part(`environments:${ctx.repo.id}`, () => environmentsPart(ctx.repo.id, { admin: ctx.viewerAdmin === true && !ctx.readOnly })).el },
+  { id: "environments", title: "Environments", show: () => true, draw: (ctx) => ctx.part(`environments:${ctx.repo.id}`, () => environmentsPart(ctx.repo.id, { admin: ctx.viewerAdmin === true && !ctx.readOnly, readOnly: ctx.readOnly === true })).el },
   { id: "safe-points", title: SAFE.title, show: () => true, draw: (ctx) => ctx.part(`safe:${ctx.repo.id}`, () => safePointsPart(ctx.repo.id)).el },
   { id: "github-ci", title: "GitHub CI", show: () => true, draw: (ctx) => ctx.part(`ci:${ctx.repo.id}`, () => ciPart(ctx.repo.id)).el },
   { id: "run-image", title: "Run image", show: () => true, draw: (ctx) => ctx.part(`run-image:${ctx.repo.id}`, () => runImagePart(ctx.repo.id, { readOnly: ctx.readOnly })).el },
+  { id: "product-faults", title: "Product faults", show: () => true, draw: productFaults },
   { id: "danger", title: "Dangerous actions", tone: "fail", show: () => true, draw: danger },
 ];
 

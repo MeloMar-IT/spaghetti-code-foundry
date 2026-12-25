@@ -8,7 +8,7 @@ import { firstTagNotes, makeTagRelease, storyNotes } from "../release/tag-releas
 import { validCommit } from "../release/build-claims.js";
 import { storeFor } from "../stories/store.js";
 import {
-  isTagHandled, markTagCommit, readTagRelease, waitingReleases, writeTagRelease, readTagObject, readTagState, writeTagObject, writeTagState, type ReleaseTagState, type TagWork,
+  closedIssues, faultCheckIssues, isTagHandled, markTagCommit, readTagRelease, waitingReleases, writeTagRelease, readTagObject, readTagState, writeTagObject, writeTagState, type ReleaseTagState, type TagWork,
 } from "../release/tag-claims.js";
 import { dayIn, DEFAULT_RELEASE_TAG, nextTagName, releaseTagMatcher, releaseTagPrefix, releaseTagProblem } from "../release/tag-name.js";
 import { firstLine, GH_TIMEOUT_MS, inOrder, readMain } from "./release-trigger.js";
@@ -229,7 +229,7 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
       if (res.kind === "failed") left(); // a call that failed because the time ran out or the check was given up is not a failure of GitHub
       if (res.kind === "failed" && res.retry) return; // a passing error: the next check tries again
       const done = res.kind === "created" ? "made" : res.kind === "left" ? "left" : "failed";
-      writeTagRelease(repo, sha, { state: done, name: rec.name, at: rec.at, ...(rec.pr ? { pr: rec.pr } : {}) });
+      writeTagRelease(repo, sha, { state: done, name: rec.name, at: rec.at, ...(rec.pr ? { pr: rec.pr } : {}), ...(rec.closes ? { closes: rec.closes } : {}), ...(rec.checks ? { checks: rec.checks } : {}), ...(rec.madeAt ? { madeAt: rec.madeAt } : {}) });
       const work = { sha, name: rec.name, ...(rec.pr ? { pr: rec.pr } : {}) };
       if (res.kind === "created") report({ kind: "released", ...work, url: res.url, latest: res.latest });
       else if (res.kind === "left") report({ kind: "release_left", ...work, draft: res.draft });
@@ -263,6 +263,11 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
         }
       });
       if (there === pending.sha) {
+        // A stop between the tag and its release record: the record is rebuilt from what was written before the tag calls.
+        if (pending.rec && !readTagRelease(repo, pending.sha)) {
+          const r = pending.rec;
+          writeTagRelease(repo, pending.sha, { state: "wait", name: pending.name, at: r.at, madeAt: r.madeAt, ...(pending.pr ? { pr: pending.pr } : {}), ...(r.body ? { body: r.body } : {}), ...(r.first ? { first: true } : {}), ...(r.closes?.length ? { closes: r.closes } : {}), ...(r.checks?.length ? { checks: r.checks } : {}) });
+        }
         settle(pending.sha, `tagged ${pending.name}`);
         report({ kind: "found", sha: pending.sha, name: pending.name, ...(pending.pr ? { pr: pending.pr } : {}) });
       }
@@ -275,7 +280,10 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
     }
     // still to do, also when the list does not show it
     const open = state.pending;
-    if (open && !work.has(open.sha) && !isTagHandled(repo, open.sha)) work.set(open.sha, { sha: open.sha, day: open.day, at: now(), ...(open.pr ? { pr: open.pr } : {}) });
+    // The pull request may be gone from the list: what was saved before the tag calls (its body, so its issues, and its time) is kept (#1806).
+    if (open && !work.has(open.sha) && !isTagHandled(repo, open.sha)) {
+      work.set(open.sha, { sha: open.sha, day: open.day, at: open.rec ? new Date(open.rec.at) : now(), ...(open.pr ? { pr: open.pr } : {}), ...(open.rec?.body ? { body: open.rec.body } : {}) });
+    }
     const initial = state.initial;
     if (initial && isTagHandled(repo, initial)) save((s) => { delete s.initial; });
     else if (initial && !work.has(initial)) work.set(initial, { sha: initial, day: dayIn(o.timeZone, now()), at: now() });
@@ -298,7 +306,11 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
       for (let attempt = 1; ; attempt++) {
         const name = nextTagName({ pattern, day: item.day, existing: taken });
         left(); // do not write down a tag there is no time left to make
-        save((s) => { s.pending = { sha: item.sha, name, day: item.day, ...pr }; });
+        const madeAt = now().toISOString();
+        const closes = first || !item.body ? [] : closedIssues(item.body);
+        const checks = first || !item.body ? [] : faultCheckIssues(item.body);
+        const rec = { at: item.at.toISOString(), madeAt, ...(closes.length ? { closes } : {}), ...(checks.length ? { checks } : {}), ...(item.body ? { body: item.body } : {}), ...(first ? { first: true } : {}) };
+        save((s) => { s.pending = { sha: item.sha, name, day: item.day, ...pr, rec }; });
         try {
           const message = first
             ? `Release ${name}\n\nThe first release tag of this repository: the newest commit of ${branch} when the Foundry started tagging.`
@@ -307,10 +319,11 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
           if (!validCommit(made.sha)) throw new Error("GitHub gave no tag id");
           await tags.createTagRef(name, made.sha);
           writeTagObject(repo, made.sha, item.sha);
+          // The record (with the issues it closes) is written before the commit is settled: a stop after the settle must not lose it.
+          writeTagRelease(repo, item.sha, { state: "wait", name, at: item.at.toISOString(), madeAt, ...(item.pr ? { pr: item.pr } : {}), ...(item.body ? { body: item.body } : {}), ...(first ? { first } : {}), ...(closes.length ? { closes } : {}), ...(checks.length ? { checks } : {}) });
           settle(item.sha, `tagged ${name}`);
           taken.add(name);
           report({ kind: first ? "first" : "tagged", sha: item.sha, name, ...pr });
-          writeTagRelease(repo, item.sha, { state: "wait", name, at: item.at.toISOString(), ...(item.pr ? { pr: item.pr } : {}), ...(item.body ? { body: item.body } : {}), ...(first ? { first } : {}) });
           await release(item.sha);
         } catch (e) {
           if (e instanceof OutOfTime) throw e;

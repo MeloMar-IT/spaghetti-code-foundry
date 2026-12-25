@@ -204,6 +204,9 @@ for (const line of prompt.split("\n")) {
   if (sh) shown.push(`hash of ${sh[1]}: ${process.env[sh[1]] === undefined ? "(unset)" : createHash("sha256").update(process.env[sh[1]]).digest("hex")}`);
   if (line === "SHOWALLENV") shown.push(`env: ${Object.keys(process.env).sort().join(" ")}`);
   if (line === "SHOWCODEXHOME") codexHomeLine = showCodexHome();
+  // "ENV_DUMP <path>": writes the whole environment to <path> (JSON), to prove what the agent was given.
+  const envDump = line.match(/^ENV_DUMP (.+)$/);
+  if (envDump) writeFileSync(envDump[1], JSON.stringify(process.env));
   const rf = line.match(/^CODEX_REFRESH (.*)$/);
   if (rf) writeFileSync(`${process.env.CODEX_HOME}/auth.json`, rf[1]);
   if (line === "SHOWGHDIR") {
@@ -263,7 +266,8 @@ if (prompt.includes("SonarQube skill check:") && process.env.FAKE_CODEX_SKILL) {
 }
 // Separate answers for checking a plan and for reviewing code, when a test needs them to differ.
 if (prompt.includes("Review this implementation plan") && process.env.FAKE_CODEX_PLAN_VERDICT) answer = process.env.FAKE_CODEX_PLAN_VERDICT;
-if (prompt.includes("Code review, round") && process.env.FAKE_CODEX_CODE_VERDICT) answer = process.env.FAKE_CODEX_CODE_VERDICT;
+// (the code reviews of issue-gitflow start "Code review, first pass" and "Code review, confirm pass"; the other flows "Code review, round")
+if (/Code review, (?:round|first pass|confirm pass)/.test(prompt) && process.env.FAKE_CODEX_CODE_VERDICT) answer = process.env.FAKE_CODEX_CODE_VERDICT;
 if (prompt.includes("VERDICT: APPROVE") && prompt.includes("RISK_SCORE:") && process.env.FAKE_CODEX_RISK) {
   answer = answer.replace(/(\n?VERDICT:)/, `\nRISK_SCORE: ${process.env.FAKE_CODEX_RISK}$1`);
 }

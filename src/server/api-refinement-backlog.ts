@@ -31,7 +31,7 @@ export const refinementBacklogRoutes: Route = async (ctx, req, res, seg, method,
     if (given !== null && isLocalRepoName(given)) throw new RefinementError("bad-repo", LOCAL_ISSUE_REFUSAL);
     if (given === null || !validGithubName(given)) throw new RefinementError("bad-repo", "give a GitHub repository as owner/name");
     // The workspace check is made for the effective user (the viewed one under view-as), before any GitHub access (#817).
-    let rec = findScopedRepo(viewer, given);
+    let rec = findScopedRepo(viewer, given, "read");
     if (rec && viewer.id !== user.id) rec = findOwnedRepo(user.id, given);
     const name = rec ? githubNameOf(rec.url) : undefined;
     if (name === undefined) throw new RefinementError("not-yours", "that is not one of your GitHub repositories");

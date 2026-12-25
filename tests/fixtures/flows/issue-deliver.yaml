@@ -14,7 +14,7 @@
 #                                        └─ otherwise → code straight away
 #   → Sonnet codes → guard → tests ⟲ fix → 2 × (review → fix → tests)
 #   → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)
-#   → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most; a finding the coder disputes is asked on the issue → stop, continues when you reply)
+#   → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds, then the owner is asked on the issue: one more round, go on with follow-up issues, or stop; a finding the coder disputes is asked too → stop, continues when you reply)
 #   → docs → guard
 #   → commit "Resolve #N" → push → open/update the factory PR → report on the issue
 # ────────────────────────────────────────────────────────────────────────
@@ -190,6 +190,7 @@ steps:
 
       Investigate before you write (this is the most important part):
       - Read CLAUDE.md, the design docs it points to, and the parts of the code this issue touches.
+      - If CLAUDE.md or AGENTS.md has a section "Review rules (kept by the Foundry)", read it (in whichever of the two files has it) and make the plan follow its rules.
       - Find the existing classes, interfaces and patterns to reuse or extend, and how similar features
         were built. Check how the code is tested today (test style, helpers, fixtures).
       - Verify every class, file, function and module you mention actually exists as you describe it.
@@ -856,11 +857,13 @@ steps:
 
       Follow the repository's CLAUDE.md conventions.
       - If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
+      - If CLAUDE.md or AGENTS.md has a section "Review rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
       - Add or update tests for everything you change.
       - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       - Do not add new dependencies. Do not change: {{vars.forbidden_paths}}
       - Do not write documentation yet; that is a separate step.
       - Do not commit.
+      - Temporary files go in `$TMPDIR`, never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       Rules for tests (for every test runner):
@@ -891,22 +894,7 @@ steps:
     type: shell
     description: No forbidden paths, no disabled or deleted tests, something changed
     run: |-
-      git add -A -N >/dev/null 2>&1 || true
-      changed=$(git diff HEAD --name-only)
-      [ -n "$changed" ] || { echo "no changes were made"; exit 1; }
-      bad=0
-      for p in $FACTORY_VAR_FORBIDDEN_PATHS; do
-        hits=$(printf '%s\n' "$changed" | grep "^$p" || true)
-        [ -n "$hits" ] && { echo "changes in forbidden path $p:"; printf '%s\n' "$hits"; bad=1; }
-      done
-      added=$(git diff HEAD -U0 | grep '^+' | grep -v '^+++' || true)
-      removed=$(git diff HEAD -U0 | grep '^-' | grep -v '^---' || true)
-      skips=$(printf '%s\n' "$added" | grep -E '@Disabled|@Ignore\b|\.skip\(|\bxit\(|\bxdescribe\(|@pytest\.mark\.skip|t\.Skip\(' || true)
-      [ -n "$skips" ] && { echo "tests were disabled or skipped:"; printf '%s\n' "$skips"; bad=1; }
-      pat='@Test\b|@ParameterizedTest|\bit\(|\btest\(|def test_'
-      rt=$(printf '%s\n' "$removed" | grep -Ec "$pat" || true); at=$(printf '%s\n' "$added" | grep -Ec "$pat" || true)
-      [ "$rt" -gt "$at" ] && { echo "tests were removed ($rt removed, $at added)"; bad=1; }
-      [ "$bad" = 0 ] && echo "guard ok: $(printf '%s\n' "$changed" | wc -l | tr -d " ") files changed"
+      sh "$FACTORY_TOOLS/change-guard.sh"; bad=$?
       exit "$bad"
     on_failure: fix_guard
   - id: fix_guard
@@ -1911,14 +1899,14 @@ steps:
     type: shell
     jump_only: true
     max_visits: 2
-    description: At most two fix rounds for the chain tests and the reliability review together; a third fails the run
+    description: A fix round for the chain tests or the reliability review (counted in the run; two at the start, and the owner is asked when they are used up); a chain round past the limit fails the run
     run: |-
       if [ "${FACTORY_RAN_RELIABILITY_REVIEW:-0}" -gt "${FACTORY_RAN_RISKY_CHECK:-0}" ]; then
         echo "fix round: the reliability review found problems"; echo "NEXT: address_reliability"
       else
         echo "fix round: a chain test has no proof"; echo "NEXT: fix_chain"
       fi
-      node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || echo "reliability findings: not recorded"
+      node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || { echo "reliability findings: the fix round could not be recorded — the run stops here"; exit 1; }
       exit 0
     routes:
       - if: "^NEXT: fix_chain\\s*$"
@@ -2008,15 +1996,16 @@ steps:
     repo_access: true
     jump_only: true
     max_visits: 6
-    description: "A blocking finding the coder disputed and the review repeated: ask the owner on the issue and stop (a reply or /defaults resumes at the reread); otherwise go on to the fix round"
+    description: "A blocking finding the coder disputed and the review repeated, or the fix rounds used up with the review still blocking: ask the owner on the issue and stop (a reply or /defaults resumes at the reread); otherwise go on to the fix round"
     resume_from: reliability_reread
     run: |-
-      out=$(node "$FACTORY_TOOLS/risky-findings.mjs" gate "{{run.dir}}"); code=$?
+      out=$(RF_OWNER_ASK=1 node "$FACTORY_TOOLS/risky-findings.mjs" gate "{{run.dir}}"); code=$?
       if [ "$code" -ne 0 ]; then printf '%s\n' "$out"; echo "reliability question: the question could not be recorded — the run stops here"; exit 1; fi
       if ! printf '%s\n' "$out" | grep -q '^QUESTION: ask '; then printf '%s\n' "$out"; echo "NEXT: risky_round"; exit 0; fi
+      first="$FACTORY_FIRST_QUESTIONS"; if printf '%s\n' "$out" | grep -q '^QUESTION_FOR: person$'; then first="$FACTORY_FIRST_QUESTIONS_PERSON"; fi
       view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }
       printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" posted "{{run.dir}}"; pc=$?
-      body=$( { echo "$FACTORY_FIRST_QUESTIONS"; echo
+      body=$( { echo "$first"; echo
         node "$FACTORY_TOOLS/risky-findings.mjs" comment "{{run.dir}}"; } ) || { echo "reliability question: the comment could not be made"; exit 1; }
       case "$pc" in
         0) ;; # already on the issue: not posted again
@@ -2033,11 +2022,27 @@ steps:
     type: shell
     repo_access: true
     jump_only: true
-    description: Read the owner's answer to the reliability question on the issue and keep it for the review and the coder
+    description: Read the owner's answer to the reliability question on the issue and keep it; a rounds question goes on to one more fix round, to the follow-up issues, or stops the story
     run: |-
       view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — the question stays open"; exit 1; }
-      printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" reread "{{run.dir}}" || { echo "reliability question: the answer could not be recorded — the question stays open, the run stops here"; exit 1; }
+      out=$(printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" reread "{{run.dir}}") || { printf '%s\n' "$out"; echo "reliability question: the answer could not be recorded — the question stays open, the run stops here"; exit 1; }
+      printf '%s\n' "$out"
+      if printf '%s\n' "$out" | grep -q '^NEXT: stop_story$'; then echo "the owner stopped the story at the reliability review; the work stays on the branch"; exit 1; fi
+    routes:
+      - if: "^NEXT: risky_round\\s*$"
+        goto: risky_round
+      - if: "^NEXT: reliability_pass_over\\s*$"
+        goto: reliability_pass_over
     on_success: reliability_review
+  - id: reliability_pass_over
+    type: shell
+    repo_access: true
+    jump_only: true
+    max_visits: 6
+    on_failure: fail
+    description: "The owner chose to go on without the fix: file one follow-up issue per open finding of the reliability review (each once) and name them on the issue"
+    run: 'node "$FACTORY_TOOLS/risky-findings.mjs" pass-over "{{run.dir}}" || { echo "reliability follow-ups: not every follow-up issue could be filed — the run stops here; a retry files only the missing ones"; exit 1; }'
+    on_success: risky_approve
   - id: fix_chain
     type: claude
     resume: implement
@@ -2082,9 +2087,9 @@ steps:
       A reliability review of your change found the problems below. Work only on the findings of the newest round (the last
       `Round N:` block) marked `<- blocks`. If the list is empty or has no such block, use the [high]
       points of the review. A point the newest round does not repeat is settled: do not work on it again. Leave [medium], [low]
-      and [untouched] points alone. Make the smallest change that fixes each blocking point. If you do not fix one, write
+      and [untouched] points alone. Fix each blocking point with the smallest change. If you do not fix one, write
       `DISAGREE F<n>: <your reason>` (id from the list), or it is reported again.
-      For a blocking point you fix that has no real-chain test, add one (extend a chain test if one fits).
+      For a fixed blocking point with no real-chain test, add one (or extend one).
       Add no tests for other points. Keep tests passing; no docs yet.
       Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
 
@@ -2108,14 +2113,14 @@ steps:
         the file that starts with `test-budget:` and gives the reason.
       - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
-      The findings with their ids:
+      Findings with their ids:
       {{steps.risky_round.output}}
 
       The review:
       {{steps.reliability_review.output}}
 
-      The owner's answers on findings you disputed (empty if none). `A — fix it` or `/defaults`: fix the finding, and do not write a
-      DISAGREE line for it again. `B — keep it`: the code stays; leave it alone.
+      The owner's answers on disputed findings (may be empty). `A — fix it` or `/defaults`: fix it, write no DISAGREE line for it again.
+      `B — keep it`: leave that code.
       {{steps.reliability_reread.output}}
     on_success: run_tests_3
   - id: run_tests_3
@@ -2331,25 +2336,7 @@ steps:
     max_visits: 8
     description: "Same checks as guard, plus: required docs were updated"
     run: |-
-      git add -A -N >/dev/null 2>&1 || true
-      changed=$(git diff HEAD --name-only)
-      [ -n "$changed" ] || { echo "no changes were made"; exit 1; }
-      bad=0
-      for p in $FACTORY_VAR_FORBIDDEN_PATHS; do
-        hits=$(printf '%s\n' "$changed" | grep "^$p" || true)
-        [ -n "$hits" ] && { echo "changes in forbidden path $p:"; printf '%s\n' "$hits"; bad=1; }
-      done
-      added=$(git diff HEAD -U0 | grep '^+' | grep -v '^+++' || true)
-      removed=$(git diff HEAD -U0 | grep '^-' | grep -v '^---' || true)
-      skips=$(printf '%s\n' "$added" | grep -E '@Disabled|@Ignore\b|\.skip\(|\bxit\(|\bxdescribe\(|@pytest\.mark\.skip|t\.Skip\(' || true)
-      [ -n "$skips" ] && { echo "tests were disabled or skipped:"; printf '%s\n' "$skips"; bad=1; }
-      pat='@Test\b|@ParameterizedTest|\bit\(|\btest\(|def test_'
-      rt=$(printf '%s\n' "$removed" | grep -Ec "$pat" || true); at=$(printf '%s\n' "$added" | grep -Ec "$pat" || true)
-      [ "$rt" -gt "$at" ] && { echo "tests were removed ($rt removed, $at added)"; bad=1; }
-      for f in $FACTORY_VAR_DOCS_REQUIRED; do
-        printf '%s\n' "$changed" | grep -qx "$f" || { echo "documentation not updated: $f"; bad=1; }
-      done
-      [ "$bad" = 0 ] && echo "guard ok: $(printf '%s\n' "$changed" | wc -l | tr -d " ") files changed"
+      sh "$FACTORY_TOOLS/change-guard.sh" docs; bad=$?
       [ "$bad" = 0 ] && [ -f "{{run.dir}}/baseline-red.json" ] && echo "BASELINE: red — next: check the tests this issue fixes"
       exit "$bad"
     on_failure: docs
@@ -2531,8 +2518,9 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     run: |-
-      git add -A
+      node "$FACTORY_TOOLS/commit-guard.mjs" || exit 1
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" tree); code=$?; printf '%s\n' "$out"
       case "$code" in
         0) ;;
@@ -2568,6 +2556,7 @@ steps:
       branch=$(git branch --show-current); sha=$(git rev-parse HEAD)
       verdict() { printf '%s\n' "$1" | sed -n 's/^VERDICT: *//p' | tail -1; }
       rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"
+      FACTORY_STANDING_QUEUE="{{run.dir}}/../../standing-followups" node "$FACTORY_TOOLS/standing-decisions.mjs" followups "{{run.dir}}" || { echo "standing decisions: the accepted findings could not be saved in the queue of follow-up stories (see the line above) — this step fails; resume the run to try again"; exit 1; }
       { echo "$FACTORY_FIRST_SHIPS"; echo
         echo "🤖 **Spaghetti Code Foundry** implemented this on branch \`$branch\` (commit https://github.com/$FACTORY_VAR_GITHUB_REPO/commit/$sha)."
         echo; echo "### What was done"; printf '%s\n' "$FACTORY_OUT_IMPLEMENT"
@@ -2575,6 +2564,7 @@ steps:
         echo "- round 1: $(verdict "$FACTORY_OUT_REVIEW_1")"
         [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"
         [ -s "{{run.dir}}/security-review.md" ] && { echo; cat "{{run.dir}}/security-review.md"; }
+        [ -s "{{run.dir}}/standing-accepted.md" ] && { echo; cat "{{run.dir}}/standing-accepted.md"; }
         echo; echo "### Tests"; echo '```'; cat "{{run.dir}}/last-tests.txt"; echo '```'
         [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }
         [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }

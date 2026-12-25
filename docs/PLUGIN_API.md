@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.7`):
+The public names are (plugin API `0.11`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.7"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.11"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -46,6 +46,15 @@ The public names are (plugin API `0.7`):
 | `ContractCase` | type | One case of the contract: `name` and `run()` |
 | `WorkSourceContractSubject` | type | What `make()` returns for the contract tests |
 | `ContractFailure` | class | The error a contract case fails with; its message says which rule is broken |
+| `NoticeChannel`, `ChannelNotice` | types | A notice channel a plugin supplies, and the notice its `send` gets (see [Notice channels](#notice-channels)) |
+| `noticeChannelContract(make, options?)` | function | The contract tests of a notice channel, as cases for your test runner (see [Notice channels](#notice-channels)) |
+| `NoticeChannelContractSubject` | type | What `make()` returns for the notice channel contract tests |
+| `identityProviderContract(make, options?)` | function | The contract tests of an identity provider (the access-system contract), as cases for your test runner (see [Identity provider](#identity-provider)) |
+| `IdentityProvider`, `IdentityRequest`, `IdentityAnswer` | types | The `resolve` a plugin supplies, the request it gets and the answer it returns |
+| `IdentityProviderContractSubject` | type | What `make()` returns for the identity contract tests |
+| `CodePlatform`, `NewChange`, `OpenedChange`, `ChangeEdit`, `MergeOptions`, `MergeOutcome`, `ChangeCheck`, `PlatformReview` | types | The code platform a plugin supplies, and the values its functions take and return (see [Code platforms](#code-platforms)) |
+| `codePlatformContract(make, options?)` | function | The contract tests of a code platform, as cases for your test runner (see [Contract tests](#code-platform-contract-tests)) |
+| `CodePlatformContractSubject` | type | What `make()` returns for the code platform contract tests |
 | `OutsideGate`, `OutsideGateRequest`, `OutsideGateAnswer`, `OutsideCheckResult` | types | An outside gate a plugin supplies, and the request, answer and check results it works with (see [Outside gates](#outside-gates)) |
 | `outsideGateContract(make, options?)` | function | The contract tests of an outside gate, as cases for your test runner (see [Outside gates](#outside-gates)) |
 | `OutsideGateContractSubject` | type | What `make()` returns for the outside gate contract tests |
@@ -55,8 +64,14 @@ with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events))
 `api.workspaces(store)` (see [Workspaces](#workspaces)) and `api.check(point, fn)` (see
 [Checks before a run or a step](#checks-before-a-run-or-a-step)). Version `0.4` added
 `api.identityProvider({ resolve })` (see [Identity provider](#identity-provider)). Version `0.5` added
-`api.workSource(source)` (see [Work sources](#work-sources)). Version `0.6` added the contract tests
-for work sources (see [Contract tests](#contract-tests)). Version `0.7` added `api.outsideGate(gate)`, the
+`api.workSource(source)` (see [Work sources](#work-sources)). Version `0.6` added `api.secret(name)`
+(see [Secrets](#secrets)) and the contract tests for work sources (see
+[Contract tests](#contract-tests)). Version `0.7` added `api.noticeChannel(channel)`
+(see [Notice channels](#notice-channels)) and the contract tests for the identity provider (see
+[Identity provider](#identity-provider)). Version `0.8` added the `needs` export (see
+[Declared needs](#declared-needs)). Version `0.9` added `api.codePlatform(platform)` (see
+[Code platforms](#code-platforms)). Version `0.10` added the contract tests for code platforms (see
+[Contract tests](#code-platform-contract-tests)). Version `0.11` added `api.outsideGate(gate)`, the
 gate an `approval` step with `outside:` waits for (see [Outside gates](#outside-gates)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
@@ -81,12 +96,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.7") throw new Error("needs plugin API 0.7");
+  if (api.version !== "0.11") throw new Error("needs plugin API 0.11");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.7"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.11"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -97,6 +112,16 @@ export function register(api) {
 - `api.identityProvider({ resolve })` supplies the identity provider: who signs in, with their role and workspace. See [Identity provider](#identity-provider).
 - `api.workSource(source)` supplies a named source of work items. See [Work sources](#work-sources).
 - `api.outsideGate(gate)` supplies a named gate that answers an `approval` step with `outside:`. See [Outside gates](#outside-gates).
+- `api.noticeChannel(channel)` supplies a channel that gets the notices, next to desktop and Slack. See [Notice channels](#notice-channels).
+- `api.codePlatform(platform)` supplies a code platform (pull requests, checks, reviews, comments). See [Code platforms](#code-platforms).
+- `export const needs = { settings, secrets, hosts }` (optional) declares what the plugin gets and what it may reach. The Foundry gives it only that. See [Declared needs](#declared-needs).
+- `export const apiVersion = "0.5"` (named, or on the default export) declares the plugin API version
+  the plugin needs, written `x.y`. Before `register` runs, the Foundry refuses a plugin whose major part
+  differs from its own, whose minor part is newer than its own, or whose minor part is older than
+  `PLUGIN_API_OLDEST` (`0.1`). The message names the plugin, the version it needs and the version the
+  Foundry has. A plugin without `apiVersion` loads as before.
+- `export const kind = "…"` (optional) labels the plugin: 1 to 40 lower-case letters, digits or dashes.
+  It is shown in the plugin list; a value that does not fit is refused.
 - A plugin fails the start when it cannot be found or imported, has no `register`, throws, or does
   not finish `register` within 30 seconds. The server then does not start at all.
 - Refused: a relative path, a URL, a built-in Node module, and a module inside a runs folder or a
@@ -104,8 +129,13 @@ export function register(api) {
 - Plugins are set in `config.yaml` only; the web API cannot change them. A change applies after a
   restart.
 
-`scf plugins` and `GET /api/plugins` (admins) list the loaded plugins with their version and what
-each registered. Options are never shown.
+`scf plugins` and `GET /api/plugins` (admins) list the loaded plugins with their version, kind, declared
+plugin API version, what each registered, and what each declared in `needs` (setting keys, secret names
+and hosts). Option values and secret values are never shown.
+
+`scf plugins install <module> [--yes]` adds a plugin to `config.yaml`, after a warning that a plugin
+runs with full rights. `scf plugins check [--json]` loads the plugins without a server and reports
+problems; it exits 1 when there is one.
 
 ## The ui point
 
@@ -156,7 +186,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.7"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.11"` in this release.
 
 ## Usage events
 
@@ -288,6 +318,10 @@ workspaces (#833). It may be called once, and only while `register(api)` runs. W
 nothing changes: the Foundry's own accounts sign people in. Detect it with
 `typeof api.identityProvider === "function"`.
 
+This provider is the access-system contract (#1775): sign-in, roles and groups come from your
+company's systems through this one documented shape. `workspace` and `groups` are its optional
+parts, so a provider that gives only `id`, `name` and `roles` is complete and keeps working unchanged.
+
 ```js
 export function register(api) {
   api.identityProvider({
@@ -307,7 +341,10 @@ export function register(api) {
   `name` (1 to 100 characters), `roles` (`"admin"` and/or `"user"`; any other role is refused), and
   optional `workspace` (a workspace id; an unknown one becomes `default`), and optional `groups` (a list of
   up to 200 group names, each 1 to 256 characters, trimmed, without control characters; any other shape is
-  refused as `REASON_BAD`). No other key is allowed.
+  refused as `REASON_BAD`), and optional `platformLogin` (the GitHub login of the person, 1 to 39 characters
+  matching `GITHUB_LOGIN_RE` in `src/auth/identity.ts`: letters, digits and single hyphens, not at the start or
+  end; an invalid value refuses the whole answer). It is kept in memory only and is used by `platform_access`
+  (#1711) to check repository permissions. No other key is allowed.
   When the admin has set **Identity provider groups** (setting `identity.group_roles`), the groups decide the
   roles, workspaces and repositories of the person; a person with no matching group gets no access. If the
   groups give more than 20 grants, the answer is refused as `REASON_GROUPS`. Without such rows, or without
@@ -335,6 +372,54 @@ and password and profile changes of provider accounts answer 409. Blocking and d
 provider user sees only its one workspace (or `default`) and cannot read `GET /api/info`; an admin can.
 Each sign-in is audited as `sign-in` with `target: "identity-provider"`, and later actions carry the
 account's id as `by`.
+
+### Identity contract tests
+
+`identityProviderContract(make, options?)` turns the rules above into test cases. It is exported from
+`@melomar-it/scf-core` and imports no test framework. Each case is `{ name, run() }`; `run()` returns
+a promise that rejects with `ContractFailure` when the provider breaks a rule. The cases call your
+`resolve` directly; they never take the sign-in slot.
+
+```ts
+// accounts.contract.test.ts (vitest)
+import { describe, it } from "vitest";
+import { identityProviderContract } from "@melomar-it/scf-core";
+import { accountsProvider, signedInRequest, anonymousRequest } from "./accounts.js";
+
+describe("accounts identity provider", () => {
+  for (const c of identityProviderContract(() => ({
+    provider: accountsProvider(),                   // { resolve } as passed to api.identityProvider
+    signedIn: signedInRequest(),                    // a request of a signed-in person
+    signedOut: anonymousRequest(),                  // a request with nobody signed in
+    person: { id: "6f1c2e0a-3b4d-4e5f-8a9b-0c1d2e3f4a5b", name: "Ada", role: "admin" },
+  }))) {
+    it(c.name, () => c.run());
+  }
+});
+```
+
+- **`make()`** builds the subject. It runs again for every case, so each case starts fresh. It may
+  return a value or a promise. `person.id` is required; `name`, `role`, `workspace` and `groups` are
+  checked only when you give them. `role` is `"admin"` or `"user"`.
+- **Options.** `timeoutMs` is the deadline of making the subject: a whole number from 1 to 30000,
+  default 5000. A bad option throws a `TypeError` at once. Each call to `resolve` still has the 5 s
+  limit of the Foundry, so a slow but valid lookup is not allowed to pass longer than production does.
+- **Cases.** The cases run in this order:
+
+  1. has a `resolve()` function
+  2. answers a valid person for a signed-in request
+  3. answers the expected person
+  4. answers the expected groups (optional)
+  5. answers the same person on the next request
+  6. answers `null` when nobody is signed in
+
+- **Failures.** A broken rule rejects with `ContractFailure`, and its message starts with
+  `identity provider:` and names the rule. Nothing of the provider reaches a message: no error text,
+  no answer value, no key name and no request content (requests often hold a token). A call that does
+  not answer in time fails and its signal is aborted.
+
+The Foundry's own tests run these cases against an in-file fake provider, so a provider that passes
+them meets the same rules as the runtime check.
 
 ## Work sources
 
@@ -463,6 +548,250 @@ The Foundry's own tests run the same twelve cases against the built-in GitHub wo
 test fake, so a source that passes them meets the same rules as the built-in one. Later contract parts add suites for other
 plugin kinds in the same style.
 
+## Code platforms
+
+`api.codePlatform(platform)` supplies a code platform, such as GitLab, for the change requests (pull
+requests), checks, reviews and comments the Foundry works with (#1873, part 1 of 4 of #1776). It may be
+called once per plugin, and only while `register(api)` runs. Detect it with
+`typeof api.codePlatform === "function"`. The server opens pull requests through a plugin platform for a
+repository that names it in `code_platform.repositories` (#1875); the built-in GitHub platform keeps its own
+path, and an install without plugins behaves as before. A shell step on such a repository that runs
+`story pr-open` or `story pr-merge` goes through `openChange` or `mergeChange` (#1876). `mergeChange` is called
+only for a pull request that the same run opened. Checks, reviews and comments do not use a plugin platform yet.
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.codePlatform({
+    name: "gitlab",                                    // 1 to 40 lower-case letters, digits or dashes, starting with a letter
+    async openChange(change, signal) { return { id: 7, url: "https://gitlab.example/a/b/-/merge_requests/7" }; },
+    async updateChange(repo, id, edit, signal) {},     // answers nothing
+    async mergeChange(repo, id, options, signal) { return { merged: true, sha: "abc1234" }; },
+    async checks(repo, ref, signal) { return []; },
+    async reviews(repo, id, signal) { return []; },
+    async comment(repo, id, body, signal) { return { id: "n1" }; },
+  });
+}
+```
+
+The platform has six functions. Each takes an `AbortSignal` last and may return a value or a promise.
+
+| Function | Arguments | Answer |
+|---|---|---|
+| `openChange` | `change`: `repo`, `head`, `base`, `title`, `body`, optional `draft`; `signal` | `{ id, url }`: `id` a positive whole number, unique in the repository |
+| `updateChange` | `repo`, `id`, `edit` (at least one of `title`, `body`, `base`, `state` as `"open"` or `"closed"`); `signal` | nothing: the answer must be `undefined`, any other answer is refused |
+| `mergeChange` | `repo`, `id`, `options` (`method` `merge`, `squash` or `rebase`, optional `expectedHead`); `signal` | `{ merged, sha? }`; `merged: false` when the change was not merged (for example not open, or the head moved) |
+| `checks` | `repo`, `ref`, `signal` | an array of `{ name, state, url? }` (at most 500); `state` is `pending`, `success`, `failure`, `neutral`, `skipped` or `cancelled` |
+| `reviews` | `repo`, `id`, `signal` | an array of `{ id, author, state, body, submittedAt? }` (at most 1000); `state` is `approved`, `changes_requested`, `commented`, `dismissed` or `pending` |
+| `comment` | `repo`, `id`, `body`, `signal` | `{ id }`: the id of the new comment, a string |
+
+- **Repositories and refs.** `repo` is `owner/name` (or `group/sub/name`), each part up to 100 characters
+  of letters, digits, `_`, `.` and `-`. A `ref` is a branch or commit name up to 255 characters; an
+  `expectedHead` is a commit id of 7 to 64 lower-case hex digits.
+- **Limits.** Each call has 30 seconds. The `signal` is aborted at the deadline; stop your work when it
+  fires. At most 8 calls may be waiting at once; a call beyond that is refused without asking. A call
+  that runs past its deadline keeps running in your code, but its answer is ignored.
+- **Failure.** A throw, a rejection, a timeout, a refused call or an answer that is not valid makes the
+  call fail with a message in fixed words, such as `code platform "gitlab": comment() failed`. The text of
+  your error is not passed on. Each problem is listed once in the problem list (`scf plugins`, `GET /api/plugins`).
+  A bad argument (for example a `repo` that is not valid) is refused the same way, and your function is not called.
+- **Wrong use stops the start.** A second `codePlatform` call in the same plugin, a call after
+  `register(api)` has ended, or a platform without all six functions or without a valid `name` throws. The
+  throw stops the start, and the message names the plugin.
+- **Names.** The name `github` is reserved for the built-in platform, and a plugin that uses it stops the start.
+  A second plugin with a name that is already supplied is reported in the problem list and is not used; the
+  first one stays.
+- **Removal.** When the plugin is disposed, or the start fails after this plugin, its platform is removed,
+  and any handle kept from before refuses every call.
+
+### Code platform contract tests
+
+`codePlatformContract(make, options?)` turns the rules above into test cases. It is exported from
+`@melomar-it/scf-core` and imports no test framework. It returns ten cases `{ name, run() }`; give each
+one to your runner. The cases open, edit, comment on, close and merge changes, so run them only against
+a disposable repository, never a real one.
+
+```js
+// gitlab.contract.test.ts (vitest)
+import { describe, it } from "vitest";
+import { codePlatformContract } from "@melomar-it/scf-core";
+
+describe("gitlab code platform", () => {
+  for (const c of codePlatformContract(async () => {
+    const project = await createProject({ fixture: "contract" }); // a disposable test project, never a real one
+    return {
+      platform: gitlabPlatform(project.token),  // your platform object, from the same module as register()
+      repo: project.repo,                       // owner/name of the disposable repository
+      head: project.head,                       // a branch with a commit that base does not have
+      base: project.base,                       // the branch the changes go into; not head
+      missing: 999999,                          // an id with no change in repo
+    };
+  })) {
+    it(c.name, () => c.run());
+  }
+});
+```
+
+- **Subject.** `make()` runs once for each case and must answer a fresh object with `platform`, `repo`,
+  `head`, `base` and `missing`. Each case opens at most one change from `head`.
+- **Cases.** The platform has a valid name and six functions; a change opens and its id and address
+  are checked; it is updated; the checks of `head` and the reviews of the change are read in their shape;
+  two comments get two ids; a change merges once, and the second merge answers `merged: false`; a merge
+  is refused when `expectedHead` does not match; a closed change does not merge; and a missing change is
+  refused by `updateChange`, `reviews`, `comment` and `mergeChange` (the last answers `merged: false`).
+- **Options.** `timeoutMs` is the deadline of a whole case, the making of the subject included: a whole
+  number from 1 to 30000, default 4000. A bad option throws a `TypeError` at once.
+- **Failures.** A broken rule rejects with `ContractFailure`. Its message starts with the platform's name
+  and names the call and the rule, for example `code platform "gitlab": comment("owner/name", 7) answered
+  something that is not { id } with an id of 1 to 100 characters`. Text from your platform is cut to
+  300 characters, and control characters are shown as spaces. A call that does not answer within the
+  case deadline fails with `did not answer within 4 s`, and its signal is aborted.
+- **Passing answers.** The checks are the rules of this section: the answer shapes, the states, `merged`
+  as true or false, and the `sha` of a merge when one is given.
+
+The Foundry's own tests run the same ten cases against a test fake. The built-in `github` code platform
+is not built on this contract yet.
+
+## Secrets
+
+`api.secret(name)` (plugin API `0.6`) reads one stored token by its name, so a plugin can call a
+service without the token in `config.yaml` or in the environment (child processes get the environment,
+so a token there would reach them). Detect it with `typeof api.secret === "function"`.
+
+```js
+export function register(api) {
+  const token = api.secret("tracker-token");   // a string, or undefined when none is stored
+}
+```
+
+- **Storing.** An admin stores the token through the credentials API, as a `token` credential:
+  `POST /api/credentials` with `{"type": "token", "name": "tracker-token", "secret": "<token>"}`. The
+  Credentials page lists it with its fingerprint, never the secret; it does not add one.
+- **Which one.** The stored token of that name belonging to the oldest active admin that has one.
+  `undefined` when none has it.
+- **Each call reads the store again**, so a token that was removed is not used after that. Read it at
+  the moment of each use rather than keeping the value.
+- **Names.** 1 to 100 characters, no control characters and no spaces at either end. A name that
+  starts with `repo:` (the repository tokens and keys) is refused. A bad name throws a `TypeError`.
+- **When.** During and after `register(api)`, until the plugins are disposed; a call after that throws.
+- **Failure.** If the store cannot be read, the call throws `secret(name): the stored credentials cannot
+  be read`, with no cause, so no value can reach a log.
+- **Keep it out of output.** The value and anything made from it (a header, a URL) must not reach logs,
+  problem messages or responses. The plugin's own errors should use fixed words.
+
+## Declared needs
+
+`export const needs` (plugin API `0.8`) lists what a plugin gets and what it may reach. The Foundry
+checks the list before `register` runs and then hands out only what is listed.
+
+```js
+export const needs = {
+  settings: ["site", "email"],                 // the option keys api.options holds
+  secrets: ["tracker-token"],                  // the stored tokens api.secret may read
+  hosts: [{ option: "site" }, "status.example.com:8443"], // the hosts a run container may reach
+};
+```
+
+- **Settings.** `api.options` holds only the listed keys. Any other key in the plugin's `options` in
+  `config.yaml` is left out and listed once as a plugin problem, with the key name only. Without
+  `settings`, the plugin gets all its options.
+- **Secrets.** `api.secret(name)` works only for a name listed in `secrets`. Any other name throws and is
+  listed once as a plugin problem. A plugin with no `needs` gets no secret at all.
+- **Hosts.** The hosts are added to the egress allow list of a run container only when a flow names the
+  plugin in its `plugins:` key (see [FLOW_AUTHORING.md](FLOW_AUTHORING.md)); a host the plugin did not
+  declare stays blocked there. Each host is `host` or `host:port`, at most 10 per plugin. A wildcard
+  (`*.example.com`), `localhost`, a private or IPv6 address, or an invalid host is refused.
+- **`{ option: "<key>" }` entries** take the value from the plugin's options. For a secret, the value is
+  the name of a stored token; for a host, it is an https address, and its host is used. The key must be in
+  `settings` when that list is given.
+- **Limits.** At most 50 setting keys, 10 secrets and 10 hosts.
+- **Invalid `needs`.** A `needs` that does not fit stops the start with a message that names the plugin,
+  before `register` runs. Problems are fixed words and never hold an option value.
+- **Shared labels.** When two loaded plugins have the same label, neither one's hosts are added; a flow
+  that names that label gets only a `network:` line in its log.
+- **Cleanup.** The hosts of a plugin are removed when the plugins are disposed, and when a start fails.
+
+**This is not a sandbox.** `needs` limits what the Foundry hands out (options, secrets and run-container
+hosts). The plugin's code still runs inside the server process with the server's full rights: it can read
+the environment, the data folder and any file the server can read, and it can make any network call from
+the server. Only add a plugin you trust, as the section "Plugin modules" above says.
+
+## Notice channels
+
+`api.noticeChannel(channel)` supplies a channel that gets the notices (#1773, part 7 of #1644). The
+built-in channels are desktop and Slack, and they stay as they are: a plugin channel is one more
+place a notice goes, so a notice reaches the channels a user has set up and the plugin's channel.
+It may be called once, and only while `register(api)` runs. Detect it with
+`typeof api.noticeChannel === "function"`.
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.noticeChannel({
+    name: "chat",
+    // send() gets a frozen copy of the notice and the signal of its deadline.
+    send(notice, signal) {
+      return postToChat(notice.title, notice.message, notice.url, signal); // true when delivered
+    },
+  });
+}
+```
+
+- **The notice.** `send(notice, signal)` gets `title`, `message` and, when the notice has one, `url`:
+  an http or https link, opened by a click. The copy is frozen; the channel cannot change the notice
+  for the other channels.
+- **The answer.** `send` answers `true` (delivered) or `false`, directly or as a promise. Anything else
+  counts as not delivered.
+- **Deadline.** Each send has 10 seconds. The `signal` is aborted at the deadline and when the plugin
+  is disposed, so pass it to your HTTP call. A send that throws, does not answer in time, or answers
+  something else gives `false`, and the notice still goes to the other channels.
+- **Waiting sends.** At most 8 sends wait at once for one channel. A notice that comes while 8 are
+  waiting is not sent to that channel, and the problem list says so.
+- **Problems.** A problem is listed once, in fixed words, such as `notice channel "chat": send() has 8
+  sends waiting`. The text of your error is not passed on. The list is in `scf plugins` and
+  `GET /api/plugins`.
+- **Wrong use stops the start.** A second `noticeChannel` call (in this plugin), a call after
+  `register(api)` has ended, a channel without a name or a `send` function, or a name that is not one to
+  forty lower-case letters, digits or dashes gives a `PluginLoadError` that names the plugin.
+- **Names.** The names `desktop`, `slack`, `mail` and `command` are reserved for the built-in channels.
+  A second plugin with a name that is already supplied is not used; the problem list says which plugin
+  holds the name, and the first one stays.
+- **Removal.** When the plugin is disposed, or the start fails after this plugin, its channel is
+  removed, its pending sends are aborted, and any handle kept from before answers `false`.
+- **Not in this part.** Slack has not moved out of the core; it sits behind the same contract.
+
+### Notice channel contract tests
+
+`noticeChannelContract(make, options?)` runs the rules above as test cases. It is exported from
+`@melomar-it/scf-core` and imports no test framework. `make()` returns the channel under test, a
+second channel of the same kind that is set up so delivery fails (it must answer `false`), and,
+optionally, `received()`, which counts the notices the far end got. When `received` is given, each
+delivered notice must raise the count by one.
+
+```ts
+import { describe, it } from "vitest";
+import { noticeChannelContract } from "@melomar-it/scf-core";
+import { createChat, createBrokenChat } from "./chat.js";
+
+describe("chat notice channel", () => {
+  for (const c of noticeChannelContract(async () => {
+    const chat = await createChat({ fixture: "contract" }); // a disposable test room, never a real one
+    return {
+      channel: chat.channel,
+      failing: createBrokenChat().channel,
+      received: () => chat.count(),
+    };
+  })) {
+    it(c.name, () => c.run());
+  }
+});
+```
+
+The cases check the name and the `send` function, a notice with a link, one without, text with
+markup characters, a message of 600 characters, and a failing delivery that answers `false` without
+throwing. `timeoutMs` (default 4000, up to 30000) is the deadline of one whole case. A broken rule
+rejects with `ContractFailure`. Foundry's own tests run the same cases against a fake channel.
+
 ## Outside gates
 
 `api.outsideGate(gate)` supplies a named gate: a system outside the Foundry (a scanner, a change board)
@@ -510,7 +839,7 @@ export function register(api) {
 - **Removal.** When the plugin is disposed, or the start fails after this plugin, its gate is removed, and any
   handle kept from before refuses every call.
 
-### Contract tests
+### Outside gate contract tests
 
 `outsideGateContract(make, options?)` gives the contract of a gate as test cases, in the same style as
 [`workSourceContract`](#contract-tests). It imports no test framework. Each case is `{ name, run() }`, and

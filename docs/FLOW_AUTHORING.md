@@ -57,6 +57,7 @@ sandbox:                      # optional
 skills:                       # optional: how the run gets its skills; see "Skills" below
   mode: planned               # planned (default) | explicit | off  (recorded is reserved)
   ids: [rest-openapi]         # only with mode: explicit
+plugins: [jira-plugin.js]     # optional: loaded plugins this flow needs, by the name `scf plugins` shows; a run container's proxy lets through their declared hosts (`needs.hosts`)
 vars:                         # optional: variables with defaults; the user can override them per run
   test_cmd: npm test
 var_info: {...}               # optional: describes the variables for forms (label, help, kind, range); a watcher save is checked against it, a run is not
@@ -246,6 +247,11 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
   `title`, `body` and `draft` (pull-request). Unknown fields are refused. A request never names a
   repository, URL or remote: the target is always the run's repository. The file is removed before
   every try, so only the last try's requests count.
+- **Shell steps on a plugin code platform.** A shell step with `repo_access: true` on a repository whose code
+  platform a plugin supplies gets `$FACTORY_CODE_PLATFORM` (the platform's name) and `$FACTORY_PLATFORM_REQUESTS`,
+  a folder that only this step can use. Only `story pr-open` and `story pr-merge` work there; every other
+  `pr-` and `ci-` command exits with an error. They fail in a step that runs in a Docker image or a run
+  container, because the folder is not shared with it.
 - **When requests run.** After the final try, only when the step has succeeded (its checks included).
   The engine reads the file once, at most 64 KiB and 20 requests, and only a plain file. It carries
   out the requests in order and stops at the first one that does not succeed: the step fails and the
@@ -327,6 +333,17 @@ The output is stdout + stderr (long output is trimmed to the end).
 ```
 
 - `sign: true` is only for shell steps. It cannot be combined with `sandbox: true` and the step cannot be listed in a `parallel` step. The step gets `FACTORY_SIGNING=on` only when it signs; other steps never see the key.
+- A sign step that makes a commit with `git commit-tree` passes `${FACTORY_SIGNING:+-S}`, so the commit is signed when signing is on and unsigned when it is not. A step that merges or runs `git tag -a` is also marked `sign: true`.
+- When the repository requires signed commits, a sign step gets `FACTORY_REQUIRE_SIGNED=yes` (and `SCF_REQUIRE_SIGNED=yes`). The built-in merge steps use it to refuse a merge whose commits are not signed by an allowed signer, printing `UNSIGNED:`. Other steps never see it.
+
+```yaml
+- id: commit_signed
+  type: shell
+  sign: true                        # the commit is signed when the repository has a signing key
+  run: 'git commit-tree ${FACTORY_SIGNING:+-S} "HEAD^{tree}" -p HEAD -m "Merge"'
+```
+
+- A sign step never runs the project's tests (`test-slot`). Put the tests in a later step: that step never sees the key.
 
 ```yaml
 - id: tests
@@ -626,9 +643,23 @@ Every `FACTORY_…` variable is also set as `SCF_…` (e.g. `$SCF_TASK`); the bu
 | `node "$FACTORY_TOOLS/story" pr-ready <pr> [--undo]` | Marks a pull request ready for review, or back to a draft with `--undo` |
 | `node "$FACTORY_TOOLS/story" pr-text <pr>` / `pr-review-comments <pr>` / `pr-reviews <pr>` | Prints what the pull request holds: its text, its review comments, its reviews and comments |
 | `node "$FACTORY_TOOLS/story" pr-merge <branch>` / `pr-checks <branch>` / `pr-checkout <pr>` | Squash-merges the branch, waits for its checks, or checks the pull request out. Live gh: the exit status is gh's |
+| `node "$FACTORY_TOOLS/story" ci-failed-run --branch <branch>` | Prints the id of the newest failed CI run of the branch, or nothing when there is none. GitHub only |
+| `node "$FACTORY_TOOLS/story" ci-run <run>` | Prints the workflow, commit, branch and address of one CI run. GitHub only |
+| `node "$FACTORY_TOOLS/story" ci-failed-log <run>` | Prints the log of the failed jobs of one CI run. GitHub only |
+| `node "$FACTORY_TOOLS/story" permission <login>` | Prints the login's permission on the repository (`admin`, `maintain`, `write`, `triage`, `read`). A local project always answers `admin` |
+
+Flows use `$FACTORY_TOOLS/story` for platform data (stories, pull requests, CI runs, permissions), not `gh`
+directly, so that the built-in flows do not depend on GitHub's CLI. The `ci-*` commands are refused for a
+local project (exit 1). A store that has no CI calls answers `story: CI is not available for this store`
+(exit 1).
 
 Story and pull request subcommands refuse bad input before gh runs (exit 1, `story: …` on stderr): a
-pull request number must be digits, and a branch must not start with `-` or contain spaces.
+pull request number must be digits, a CI run number must be digits, a login must be a GitHub login, and a
+branch must not start with `-` or contain spaces.
+
+Two helpers stay GitHub-only and are not in the story tool. `tools/github-ci.mjs` pushes a temporary
+`ci/` branch to run the repository's GitHub Actions workflows, which exists only on GitHub. `tools/gh-read-gate.mjs`
+is the wrapper that limits `gh` for agent steps with `allow_commands: [read_only]`; it checks `gh` syntax itself.
 
 The Foundry always blocks pushes to protected branches (`main`, `master`, …) and pushes that
 contain secrets — a flow cannot turn that off. Push to a new branch and open a pull request.

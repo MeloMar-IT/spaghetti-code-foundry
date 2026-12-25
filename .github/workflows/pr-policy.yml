@@ -60,3 +60,23 @@ jobs:
 
           echo "This policy only permits pull requests to develop or main."
           exit 1
+
+      # A release pull request carries a higher version than main (#1845). These steps run only after the check above passed
+      # (owner, develop of this repository), so the code that runs here is the owner's. The token is not kept in the checkout.
+      - name: Check out the pull request
+        if: github.event.pull_request.base.ref == 'main'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The version is higher than on main
+        if: github.event.pull_request.base.ref == 'main'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          # A main without a package.json gives an empty file: the tool then says so and the check fails.
+          git show "origin/$BASE_REF:package.json" > "$RUNNER_TEMP/base-package.json" || : > "$RUNNER_TEMP/base-package.json"
+          node tools/next-version.mjs check "$RUNNER_TEMP/base-package.json" package.json --base-name "$BASE_REF"

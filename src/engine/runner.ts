@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, delimiter, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
 import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryLine, stepRetryAction } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
@@ -9,6 +9,7 @@ import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } f
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
 import { listAllRepos } from "../auth/repos.js";
 import { decideTechnicalFor, skillLibraryFor, type RepoSettings } from "../auth/repo-settings.js";
+import { standingDecisionsEnv } from "../repos/standing-decisions.js";
 import { defaultOwner, isRefinementRun } from "../auth/run-owner.js";
 import { nextStepEnv } from "../next-step.js";
 import { loadConfig, loadRepoVars, type Config } from "../config.js";
@@ -17,12 +18,14 @@ import { claimRunStart, workspaceHome } from "../home.js";
 import { providerKeyVars, roleSpecs, runRoles } from "../agents/targets.js";
 import { accountAgentsOf, aiAccountBusy, readRunAccounts } from "../agents/ai-account-env.js";
 import type { AiAgent } from "../auth/ai-accounts.js";
+import { closeRunBroker } from "../connectors/broker.js";
 import { containerRepoVisibility, flowAgentTargets, releaseRunCredentials, runCredentials, runTools, type ContainerVisibilityDeps } from "../containers/credentials.js";
 import { runEgressHosts } from "../containers/hosts.js";
 import { containerRepoToken } from "./repo-broker.js";
 import { CANNOT_READ, hideKeyVars, redactText, requireRedaction } from "../credentials/redact.js";
 import { aiAccountIdsOf, hideAiAccounts } from "../auth/ai-accounts.js";
 import { hideAiToken } from "../auth/ai-token.js";
+import { hideDeployToken, hideStoredDeployToken } from "../auth/deploy-token.js";
 import { stepRepoOps, type Flow, type Step } from "../flow/schema.js";
 import { notifyRun } from "../notify.js";
 import {
@@ -52,6 +55,7 @@ import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPub
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { containerTarget, containersSocket, type ContainerTarget } from "../containers/requests.js";
 import { runDockerAllowed } from "../containers/run-docker.js";
+import { reviewRulesEnv } from "../auth/review-rules.js";
 import { recordRepoImageBase, repoRunImageFor } from "../containers/repo-run-image.js";
 import { KeptStepUnknownError } from "../containers/kept-steps.js";
 import { releaseVersion } from "../containers/run-image.js";
@@ -69,8 +73,9 @@ function waitForDockerBeforeRetry(box: StepContainer, engine: { log: (line: stri
   return holdShellRetry({ client: box.client, runId: box.runId, resultsDir: box.resultsDir, log: engine.log, step: prefix + stepId, retry: { attempt: engine.summary.shellRetry?.tries ?? 1, of: shellFailureRetries() }, signal: engine.signal, waitMs, everyMs: box.pollMs?.every });
 }
 import { sweepHeldRun } from "./held-run.js";
+import { codePlatformLine, codePlatformRefused } from "../code-platforms/project.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
-import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
+import { githubHostRefused, githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { keptStepUncollected, keptStepWaitsLine, runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
 import { failureOf, healerOfResume, healingAtEnd, healingOf, noteFailure, noteStart, storyKeyOf, type HealedBy, type RunHealing } from "../monitor/healing.js";
 import { healingBeforeResume, healingForNewRun } from "../monitor/healing-history.js";
@@ -289,7 +294,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
   // a workspace that is not in the list is read-only: nothing is written for a new run
   if (!knownWorkspace(workspace)) throw new Error(WORKSPACE_REMOVED);
   // a team's run (also one whose workspace came from the repository) never works in the server's folder or a branch of it
-  const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace);
+  const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace) ?? githubHostRefused(vars, owner, undefined, opts.source);
   const runDir = join(workspaceRunsDir(opts.runsDir, workspace), runId);
   const referenceRepos = checkedReferences(opts.references);
   const watcherConnectors = checkedConnectorIds(opts.connectors);
@@ -368,6 +373,8 @@ async function startClaimed(flow: Flow, opts: RunOptions, config: Config, summar
   const queued = AutonomyLevelSchema.safeParse(opts.queuedAutonomy);
   recordRunAutonomy(autonomy, log, evidence, queued.success ? { queued: queued.data } : {});
   if (opts.localTest) log(LOCAL_TEST_LINE);
+  const platformLine = codePlatformLine(config, summary.vars.github_repo);
+  if (platformLine) log(platformLine);
   // the packs are read once: the run and the promotion check below use the same list
   const packs = loadRunPacks(summary, config);
   const policy = runPolicy(summary, config, log, evidence, undefined, packs);
@@ -634,7 +641,7 @@ async function drive(
   // Linux: what a step made of the server's files in a run that was cut off is removed before the run goes on (held-run.ts)
   sweepHeldRun(summary.runDir, process.env.FACTORY_HOME ?? factoryHome());
   // a user's run in the server's own folder or a branch of it never runs a step (start, resume, approve, reject, answer and the queue all pass here)
-  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner);
+  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner) ?? githubHostRefused(summary.vars, summary.owner, undefined, summary.source) ?? codePlatformRefused(config, summary.vars.github_repo);
   if (refused) return finish(summary, opts, config, { outcome: "failed", reason: refused, next: summary.state.next, lastOutput: "" });
   // a user's run that cannot be held in an OS sandbox never runs a step (also on resume), unless an admin allowed it; a team's run always needs it
   // With containers.runs on, the run's container holds every step: the OS sandbox and its refusals do not apply. A run that cannot
@@ -663,6 +670,9 @@ async function drive(
   hideKeyVars(providerKeyVars(config));
   hideAiToken();
   hideAiAccounts();
+  // the deploy token is never given to a step, but a stored one is hidden in every output, also in a fresh process (the command line)
+  hideDeployToken();
+  await hideStoredDeployToken(log);
   // A credential read that fails before a kept step is picked up interrupts the run again: the next resume finds the step (#1618).
   const startRefused = (e: unknown): Promise<RunSummary> => {
     let reason = (e as Error).message;
@@ -704,8 +714,12 @@ async function drive(
       ...(validWorkspaceId(summary.workspace) && summary.workspace !== DEFAULT_WORKSPACE ? { FACTORY_LOCK_DIR: lockRoot(summary.workspace), SCF_LOCK_DIR: lockRoot(summary.workspace) } : {}),
       FACTORY_BASE_SHA: summary.baseSha ?? "",
       FACTORY_DECIDE_TECHNICAL: decideTechnicalEnv(summary.vars.github_repo),
+      // The style rules the owner accepts for a while (#1758), read at every start and resume; "" when none or unreadable.
+      FACTORY_STANDING_DECISIONS: standingDecisionsEnv(summary.vars.github_repo),
       ...localRepoEnv(summary.vars.github_repo),
       ...githubReleaseTagEnv(summary.vars.github_repo, summary.owner),
+      // the team's and the repository's review rules for pr-review (#1733); FACTORY_REVIEW_RULES_ERROR when one cannot be read
+      ...reviewRulesEnv({ githubRepo: summary.vars.github_repo, owner: summary.owner, workspace: summary.workspace }),
       // the GitHub names of the owner's repositories, which a wait may name as owner/name#N (names only, no credential)
       ...ownerReposEnv(summary.owner),
       // the run's watcher answers questions itself (auto_defaults): question comments say that nothing is needed
@@ -976,6 +990,8 @@ async function drive(
       }
     }
     releaseRunCredentials(summary.runId);
+    // the run's connector broker (#1741): its port refuses connections from here on
+    await closeRunBroker(summary.runId);
     forgetRunHeartbeat(summary.runId);
     unmarkRunning(summary.runId, marker, summary.workspace);
   }
@@ -1432,7 +1448,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       const prov = await releaseProvenanceAfterStep({
         flow: summary.flow, flowDef: summary.flowDef, stepId: step.id, ok: res.ok, runDir: summary.runDir, runId: summary.runId, startedAt: summary.startedAt,
         vars: scope.ctx.vars, ...(engine.container ? { container: containerReleaseTransport(engine.container) } : {}), delivery: engine.deliverySettings?.() ?? config.delivery,
-        dataDir: process.env.FACTORY_HOME ?? factoryHome(), signal: engine.signal, lost: engine.lost,
+        dataDir: process.env.FACTORY_HOME ?? factoryHome(), runsDir: engine.runsDir ?? dirname(summary.runDir), signal: engine.signal, lost: engine.lost,
       });
       if (prov.line) engine.log(prov.line);
       if (prov.failure) res = { ...res, ok: false, error: prov.failure, output: `${res.output}\n${prov.failure}` };

@@ -1,23 +1,28 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { isBuiltin, createRequire } from "node:module";
-import { basename, dirname, isAbsolute, join, normalize, resolve as resolvePath, sep } from "node:path";
+import { createRequire } from "node:module";
+import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { factoryHome } from "../flow/load.js";
 import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/identity.js";
+import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform, type CodePlatform } from "../code-platforms/contract.js";
 import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource } from "../work-sources/contract.js";
+import { disposeNoticeChannels, readNoticeChannel, supplyNoticeChannel, type NoticeChannel } from "../notice-channels/contract.js";
 import { disposeUsage, subscribeUsage } from "../usage/hub.js";
 import type { UsageHandler } from "../usage/schema.js";
 import { disposeWorkspaces, supplyWorkspaces, suppliedWorkspaces, type WorkspaceStore } from "../workspaces/list.js";
+import { checkSecretName, pluginSecret } from "./secrets.js";
+import { apiVersionProblem, pluginKindProblem } from "./api-version.js";
+import { disposePluginHosts, pluginHostLookup, readPluginNeeds, supplyPluginHosts, type PluginNeeds } from "./needs.js";
 import { disposeOutsideGates, readOutsideGate, supplyOutsideGate, type OutsideGate } from "./outside-gates.js";
 import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type CheckPoint, type PluginCheck } from "./checks.js";
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.7";
+export const PLUGIN_API_VERSION = "0.11";
 export const REGISTER_TIMEOUT_MS = 30_000;
-export const MAX_PLUGINS = 20;
+export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
 let ownerSeq = 0;
 
@@ -28,6 +33,7 @@ export interface PluginEntry {
 /** What register(api) gets. Later parts of #779 add one method per extension point. */
 export interface PluginApi {
   readonly version: string;
+  /** The options of config.yaml; with `needs.settings` declared, only those keys (the others are listed as problems). */
   readonly options: Readonly<Record<string, unknown>>;
   /** Adds pages, menu items and a settings section to the web interface. Once, and only while register(api) runs. */
   readonly ui: (spec: unknown) => PluginUiHandle;
@@ -50,6 +56,7 @@ export interface PluginApi {
    * Supplies the identity provider (#833): `provider.resolve(request, signal)` says who is signing in (sign-in, role and workspace
    * come from your own account system). One provider for the whole install, once, and only while register(api) runs; a second
    * call, a call after register ended, or a provider without resolve() stops the start. Detect it with `typeof api.identityProvider === "function"`.
+   * This is the access-system contract; test a provider with `identityProviderContract()`.
    */
   readonly identityProvider: (provider: IdentityProvider) => void;
   /**
@@ -59,6 +66,27 @@ export interface PluginApi {
    * `typeof api.workSource === "function"`.
    */
   readonly workSource: (source: WorkSource) => void;
+  /**
+   * Supplies a code platform (#1873): a named platform with six functions (openChange, updateChange, mergeChange, checks, reviews,
+   * comment). Once per plugin, and only while register(api) runs; an invalid platform stops the start, and so does the name
+   * `github` (the built-in platform). A second plugin with the same name is reported in the problem list. The repository broker opens
+   * pull requests through it for a repository whose `code_platform.repositories` entry names it (#1875). Detect it with `typeof api.codePlatform === "function"`.
+   */
+  readonly codePlatform: (platform: CodePlatform) => void;
+  /**
+   * Reads one stored `token` credential by name (saved on the Credentials page): the one of the oldest active admin that has it.
+   * Only a name declared in `needs.secrets` works; any other name throws and is listed once as a plugin problem. Undefined when there is none. Read it again for each use, so a deleted token is not used. Keep the value and anything made
+   * from it (a header) out of logs and errors. Works during and after register(api), not after the plugins are disposed.
+   * Detect it with `typeof api.secret === "function"`.
+   */
+  readonly secret: (name: string) => string | undefined;
+  /**
+   * Supplies a notice channel (#1773): `channel.send(notice, signal)` gets the same notices as Slack (a frozen copy with a title,
+   * a message and an optional http(s) link) and answers true or false. Once per plugin, and only while register(api) runs; an
+   * invalid channel stops the start. A name another plugin holds is reported in the problem list. Detect it with
+   * `typeof api.noticeChannel === "function"`.
+   */
+  readonly noticeChannel: (channel: NoticeChannel) => void;
   /**
    * Supplies an outside gate (#1772): a named system (a scanner, a change board) that answers check results or an approval for an
    * `approval` step with `outside:`. `gate.ask(request, signal)` answers pending, passed or refused. Once per plugin, and only while
@@ -75,6 +103,12 @@ export interface LoadedPlugin {
   label: string;
   module: string;
   version: string;
+  /** The kind the plugin declared (`export const kind`); missing when it declared none. */
+  kind?: string;
+  /** The plugin API version the plugin declared (`export const apiVersion`); missing when it declared none. */
+  needsApi?: string;
+  /** What the plugin declared (`export const needs`); missing when it declared none. Names and hosts only. */
+  needs?: PluginNeeds;
   registered: Registration[];
 }
 export interface PluginProblem {
@@ -99,18 +133,8 @@ export class PluginLoadError extends Error {
   }
 }
 
-const URL_START = /^[a-z][a-z0-9+.-]*:/i;
-const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
-
-/** Why `spec` cannot name a plugin (static checks only); undefined when it can. */
-export function pluginModuleProblem(spec: string): string | undefined {
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(spec)) return "has a control character";
-  if (URL_START.test(spec) && !/^[a-z]:[\\/]/i.test(spec)) return "must not be a URL: use a package name or an absolute path";
-  if (isAbsolute(spec)) return normalize(spec) === spec ? undefined : "must be an absolute path without . or .. parts";
-  if (PACKAGE_NAME.test(spec) && spec.length <= 214) return isBuiltin(spec) ? "names a built-in Node module, not a plugin" : undefined;
-  return "must be a package name or an absolute path, not a relative path";
-}
+import { pluginModuleProblem } from "./rules.js";
+export { pluginModuleProblem };
 
 /** The short name shown for a plugin: the package name, or the file name of an absolute path. */
 export function pluginLabel(spec: string): string {
@@ -135,11 +159,24 @@ export interface LoadDeps {
   log?: (m: string) => void;
   /** The `plugin_settings` of config.yaml as it is now (for `handle.settings()`). */
   pluginSettings?: () => Record<string, unknown> | undefined;
+  /** The lookup behind `api.secret` (a test can replace it). */
+  secret?: (name: string) => string | undefined;
 }
 
 const firstLine = (e: unknown, max = 300) => String((e as Error)?.message ?? e).split("\n")[0]!.slice(0, max);
 
-function defaultResolve(spec: string): string {
+/** A declaration of a plugin module: the named export first, then the default export's. */
+function declared(mod: Record<string, unknown>, def: Record<string, unknown> | undefined, key: string): unknown {
+  return mod[key] !== undefined ? mod[key] : def?.[key];
+}
+
+/** Folders a plugin may not read: the runs folders and the workspace folders, of the runs folder and of the data folder (#824). */
+export function pluginBlockedDirs(runsDir: string, home: string, repo: string): string[] {
+  return [runsDir, join(home, "runs"), join(dirname(runsDir), "workspaces"), join(home, "workspaces"), repo];
+}
+
+/** The file a plugin module name stands for, found the way the Foundry itself finds modules. Throws when there is none. */
+export function resolvePluginModule(spec: string): string {
   if (isAbsolute(spec)) return spec;
   try {
     return fileURLToPath(import.meta.resolve(spec));
@@ -198,8 +235,9 @@ function versionOf(mod: Record<string, unknown>, def: Record<string, unknown> | 
 export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDeps): Promise<PluginRegistry> {
   if (!entries.length) return emptyRegistry();
   const owner = `plugins-${++ownerSeq}`;
+  const life = { disposed: false };
   try {
-    return await loadAll(entries, deps, owner, []);
+    return await loadAll(entries, deps, owner, [], life);
   } catch (e) {
     // what the plugins before the failing one subscribed to must not outlive the failed start
     disposeUsage(owner);
@@ -207,13 +245,17 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeChecks(owner);
     disposeIdentity(owner);
     disposeWorkSources(owner);
+    disposeCodePlatforms(owner);
+    disposeNoticeChannels(owner);
+    disposePluginHosts(owner);
     disposeOutsideGates(owner);
+    life.disposed = true;
     throw e;
   }
 }
 
-async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: string, problems: PluginProblem[]): Promise<PluginRegistry> {
-  const resolveSpec = deps.resolve ?? defaultResolve;
+async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: string, problems: PluginProblem[], life: { disposed: boolean }): Promise<PluginRegistry> {
+  const resolveSpec = deps.resolve ?? resolvePluginModule;
   const importModule = deps.importModule ?? ((u: string) => import(u) as Promise<Record<string, unknown>>);
   const timeoutMs = deps.timeoutMs ?? REGISTER_TIMEOUT_MS;
   const blocked = deps.blockedDirs.map(real);
@@ -249,7 +291,24 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     const def = mod?.default as Record<string, unknown> | undefined;
     const register = typeof mod?.register === "function" ? mod.register : typeof def?.register === "function" ? def.register : undefined;
     if (!register) throw new PluginLoadError(spec, "does not export a function register(api)");
+    const needsApi = declared(mod, def, "apiVersion");
+    const kind = declared(mod, def, "kind");
+    const wrong = apiVersionProblem(needsApi, PLUGIN_API_VERSION) ?? pluginKindProblem(kind);
+    if (wrong) throw new PluginLoadError(spec, wrong);
     const label = pluginLabel(spec);
+    const read = readPluginNeeds(declared(mod, def, "needs"), entry.options);
+    if ("problem" in read) throw new PluginLoadError(spec, `has needs that are not valid: ${read.problem}`);
+    const needs = read.needs;
+    // with `needs.settings` the plugin gets only those options; each other key is one problem (the key only, never a value)
+    const given: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(structuredClone(entry.options))) {
+      if (!needs?.settings || needs.settings.includes(k)) given[k] = v;
+      else {
+        const shown = /^[A-Za-z_]{1,40}$/.test(k) ? `"${k}"` : "(invalid name)";
+        problems.push({ plugin: label, reason: `option ${shown} is not declared in needs.settings; it is not given to the plugin` });
+      }
+    }
+    const refused = new Set<string>(); // the refusals of api.secret already listed for this plugin
     let ui: PluginUiEntry | undefined;
     let open = true;
     const usage: Registration[] = [];
@@ -257,11 +316,13 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let checkCount = 0;
     let suppliesIdentity = false;
     let suppliesWorkSource = false;
+    let suppliesCodePlatform = false;
+    let suppliesNoticeChannel = false;
     let suppliesGate = false;
     let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
     const api: PluginApi = Object.freeze({
       version: PLUGIN_API_VERSION,
-      options: Object.freeze(structuredClone(entry.options)),
+      options: Object.freeze(given),
       ui: (given: unknown): PluginUiHandle => {
         if (!open) throw new Error("ui(spec) can only be called while register(api) runs");
         if (ui) throw new Error("ui(spec) can only be called once");
@@ -377,6 +438,74 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         usage.push({ point: "work-source", name });
       },
+      codePlatform: (platform: CodePlatform): void => {
+        if (!open) throw new Error("codePlatform(platform) can only be called while register(api) runs");
+        if (suppliesCodePlatform) throw new Error("codePlatform(platform) can only be called once");
+        const read = readCodePlatform(platform);
+        if ("problem" in read) throw new TypeError(`codePlatform(platform): ${read.problem}`);
+        suppliesCodePlatform = true;
+        const copy = read.platform;
+        const name = copy.name;
+        const r = supplyCodePlatform({
+          owner,
+          plugin: label,
+          platform: copy,
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `codePlatform(platform): plugin "${r.taken}" supplies the code platform "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "code-platform", name });
+      },
+      secret: (name: string): string | undefined => {
+        if (life.disposed) throw new Error("secret(name): the plugin is no longer loaded");
+        // one problem per plugin and kind of refusal, in fixed words: neither the name nor a value is written down, even when
+        // the plugin catches the error it gets
+        const refuse = (reason: string): void => {
+          if (refused.has(reason)) return;
+          refused.add(reason);
+          problems.push({ plugin: label, reason });
+          deps.log?.(`plugin ${label}: ${reason}`);
+        };
+        let checked: string;
+        try {
+          checked = checkSecretName(name);
+        } catch (e) {
+          refuse("secret(name): asked for a name that is not a valid secret name");
+          throw e;
+        }
+        if (!needs?.secrets.includes(checked)) {
+          refuse("secret(name): asked for a secret it did not declare in needs.secrets");
+          throw new Error("secret(name): this secret is not declared in needs.secrets");
+        }
+        return (deps.secret ?? pluginSecret)(checked);
+      },
+      noticeChannel: (channel: NoticeChannel): void => {
+        if (!open) throw new Error("noticeChannel(channel) can only be called while register(api) runs");
+        if (suppliesNoticeChannel) throw new Error("noticeChannel(channel) can only be called once");
+        const read = readNoticeChannel(channel);
+        if ("problem" in read) throw new TypeError(`noticeChannel(channel): ${read.problem}`);
+        suppliesNoticeChannel = true;
+        const name = read.channel.name;
+        const r = supplyNoticeChannel({
+          owner,
+          plugin: label,
+          channel: read.channel,
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `noticeChannel(channel): plugin "${r.taken}" supplies the notice channel "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "notice-channel", name });
+      },
       outsideGate: (gate: OutsideGate): void => {
         if (!open) throw new Error("outsideGate(gate) can only be called while register(api) runs");
         if (suppliesGate) throw new Error("outsideGate(gate) can only be called once");
@@ -406,13 +535,28 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     }
     if (fatal) throw new PluginLoadError(fatal.spec, fatal.reason);
     if (failed) throw failed;
-    const loaded: LoadedPlugin = { label, module: spec, version: versionOf(mod, def, path), registered: [...(ui ? registrationsOf(ui) : []), ...usage] };
+    const loaded: LoadedPlugin = {
+      label,
+      module: spec,
+      version: versionOf(mod, def, path),
+      ...(typeof kind === "string" ? { kind } : {}),
+      ...(typeof needsApi === "string" ? { needsApi } : {}),
+      ...(needs ? { needs } : {}),
+      registered: [...(ui ? registrationsOf(ui) : []), ...usage],
+    };
     if (ui) uiEntries.push(ui);
     plugins.push(loaded);
+    supplyPluginHosts(owner, label, needs?.hosts ?? []);
     if (suppliesWorkspaces) suppliedWorkspaces(); // a bad list shows in the problem list at start
     deps.log?.(`plugin ${loaded.label} ${loaded.version} loaded`);
   }
   if (fatal) throw new PluginLoadError(fatal.spec, fatal.reason);
+  // a label is not a unique identity (two folders can hold one file name): flows cannot name a shared label
+  for (const p of plugins) {
+    if (pluginHostLookup(p.label).kind === "shared") {
+      problems.push({ plugin: p.label, reason: `plugin file name "${p.label}" is shared with another plugin; flows cannot name either` });
+    }
+  }
   finished = true;
   return {
     entries: structuredClone(entries),
@@ -420,11 +564,15 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     problems,
     ui: uiEntries,
     dispose: () => {
+      life.disposed = true;
       disposeUsage(owner);
       disposeWorkspaces(owner);
       disposeChecks(owner);
       disposeIdentity(owner);
       disposeWorkSources(owner);
+      disposeCodePlatforms(owner);
+      disposeNoticeChannels(owner);
+      disposePluginHosts(owner);
       disposeOutsideGates(owner);
     },
   };
@@ -461,5 +609,10 @@ export function pluginProblems(reg: PluginRegistry, inFile: readonly PluginEntry
 
 /** What GET /api/plugins answers. No options. */
 export function pluginsView(reg: PluginRegistry, inFile: readonly PluginEntry[] | undefined): { apiVersion: string; plugins: LoadedPlugin[]; problems: PluginProblem[] } {
-  return { apiVersion: PLUGIN_API_VERSION, plugins: reg.plugins.map((p) => ({ ...p, registered: [...p.registered] })), problems: pluginProblems(reg, inFile) };
+  const copy = (p: LoadedPlugin): LoadedPlugin => ({
+    ...p,
+    registered: [...p.registered],
+    ...(p.needs ? { needs: { ...(p.needs.settings ? { settings: [...p.needs.settings] } : {}), secrets: [...p.needs.secrets], hosts: [...p.needs.hosts] } } : {}),
+  });
+  return { apiVersion: PLUGIN_API_VERSION, plugins: reg.plugins.map(copy), problems: pluginProblems(reg, inFile) };
 }

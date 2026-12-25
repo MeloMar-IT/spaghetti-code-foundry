@@ -223,6 +223,9 @@ function parts(body: EvidenceEventBody): { kind: TelemetryKind; name: string; fi
       return { kind: "run", name: type, fields: { outcome: body.outcome === "written" ? "ok" : "failed" } };
     case "governance.decided":
       return { kind: "run", name: type, fields: { outcome: body.outcome === "allowed" ? "ok" : "denied" } };
+    // No telemetry: Claude's `onTool` already sends a live `tool.called` for every tool, and an answer's size or hash is not a telemetry field.
+    case "connector.called":
+      return { kind: "run", name: "", fields: {} };
     default: {
       const never: never = body;
       void never;

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// What the reliability review of a story found, over all its rounds. Run in a flow step; nothing here reads the network.
+// What the reliability review of a story found, over all its rounds. Run in a flow step; only `reread` (permission) and `pass-over` call the story tool.
 //
 //   risky-findings.mjs record <run-dir>
 //       Adds the findings of the newest review (FACTORY_OUT_RELIABILITY_REVIEW) to reliability-findings.json, once per review
@@ -32,11 +32,23 @@
 //       question's own that are not the Foundry's other comments, whole, and the watcher's own /defaults; none: the question stays
 //       open; over 60000 characters it is refused), closes the question, removes
 //       reliability-asked and prints every answer so far. A failure leaves the question open. Safe to run twice.
-// Exit 2 for bad usage. For record, settle and made, a problem with the file is printed and never stops the run (exit 0). The commands
-// gate, posted, comment, asked and reread exit 1 when the file cannot be read or written (an unreadable or malformed record is never
-// read as an empty one), because they decide what is asked and posted.
+//   risky-findings.mjs pass-over <run-dir>  the owner chose B: files one follow-up issue per open finding of the question's snapshot (each
+//       once: found again by its marker, among open and closed issues, authored by the story tool's login; an incomplete list refuses) and
+//       posts one note naming them. Prints `FOLLOW_UP_ISSUE: F<n> <url>`. Any failure is exit 1; a retry does only what is missing.
+// The fix rounds (tools/reliability-rounds.mjs) are counted in `fixRounds` by `record` (not with RF_NO_ROUND=1). With RF_OWNER_ASK=1 (set by the reliability_question
+// step of a flow saved after #1896) `gate` asks the owner a rounds question (kind "rounds": A one more round, B follow-up issues, C stop)
+// when the rounds are used up and the review still blocks; `reread` prints `NEXT: risky_round | reliability_pass_over | stop_story`.
+// Exit 2 for bad usage. For settle and made, a problem with the file is printed and never stops the run (exit 0). The commands
+// record, gate, posted, comment, asked, reread and pass-over exit 1 when the file cannot be read or written (an unreadable or malformed
+// record is never read as an empty one), because they decide what is asked, posted and filed.
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  AUTO_DEFAULTS_MARK, applyChoice, askAgain, cleanFixRounds, isRoundsId, countRound, fixRoundsOf, grantAfterDispute, mayWrite, openFindings, passOver, readChoice,
+  roundsComment, roundsQuestion, roundsUsedUp,
+} from "./reliability-rounds.mjs";
 
 const FILE = "reliability-findings.json";
 const FOLLOWUP = "reliability-followup.md";
@@ -106,7 +118,7 @@ function assignIds(rounds) {
 // the closing bracket is optional in the pattern, so that one left open is read only once; such text stays as it is
 const key = (f) => f.text.toLowerCase().replace(/\[[^\]]*(\]?)/g, (found, closed) => (closed ? " " : found)).replace(/[^a-z0-9]+/g, " ").trim();
 
-const QID = /^r[1-9]\d{0,8}(?:-F[1-9]\d{0,3})+$/;
+const QID = /^r[1-9]\d{0,8}(?:-rounds(?:-[2-9]\d{0,2})?|(?:-F[1-9]\d{0,3})+)$/;
 const MARKER_FILE = "reliability-asked";
 // The owner's answer is kept whole: an answer longer than this is refused (the question stays open), never cut.
 const MAX_ANSWER_TOTAL = 60000;
@@ -118,6 +130,17 @@ const isText = (x) => typeof x === "string";
 /** The pending question as stored, or undefined when it is malformed. */
 function cleanQuestion(q) {
   if (!q || typeof q !== "object" || !QID.test(q.id ?? "") || !Number.isInteger(q.review) || typeof q.posted !== "boolean") return undefined;
+  if (q.kind === "rounds") {
+    // The rounds question (#1896): its findings are a snapshot of the open ones; an empty snapshot is allowed (the review left no finding line).
+    if (!isRoundsId(q.id, q.review) || typeof q.person !== "boolean" || !Array.isArray(q.findings)) return undefined;
+    const open = [];
+    for (const f of q.findings) {
+      if (!f || !isId(f.id) || !isText(f.text) || !["high", "medium", "low"].includes(f.severity) || typeof f.blocking !== "boolean") return undefined;
+      open.push({ id: f.id, severity: f.severity, text: f.text, blocking: f.blocking });
+    }
+    return { id: q.id, kind: "rounds", review: q.review, findings: open, posted: q.posted, person: q.person };
+  }
+  if (q.kind !== undefined || /-rounds/.test(q.id)) return undefined;
   if (!Array.isArray(q.findings) || !q.findings.length) return undefined;
   const findings = [];
   for (const f of q.findings) {
@@ -168,6 +191,8 @@ function load(runDir, strict = false) {
   }
   assignIds(j.rounds);
   const state = { reviews: Number(j.reviews) || 0, rounds: j.rounds, followup: j.followup };
+  // Control state: a malformed fixRounds is never dropped, not even by the lenient commands (they fail with it and keep the file).
+  if (j.fixRounds !== undefined) state.fixRounds = cleanFixRounds(j.fixRounds);
   if (j.question !== undefined) {
     const q = cleanQuestion(j.question);
     if (q) state.question = q;
@@ -218,13 +243,17 @@ function parseDisagree(text, known) {
 
 /** Keeps the coder's answer to the newest review, once. Returns true when the state changed. */
 function answer(state, env) {
-  const n = Number(env.FACTORY_RAN_ADDRESS_RELIABILITY);
+  // The coder's answer is the one of address_reliability (a recheck loop) or of fix_findings (the one fix pass), whichever ran later.
+  const fromRecheck = Number(env.FACTORY_RAN_ADDRESS_RELIABILITY) || 0;
+  const fromList = Number(env.FACTORY_RAN_FIX_FINDINGS) || 0;
+  const n = Math.max(fromRecheck, fromList) || Number.NaN;
+  const said = fromList > fromRecheck ? env.FACTORY_OUT_FIX_FINDINGS : env.FACTORY_OUT_ADDRESS_RELIABILITY;
   const last = state.rounds.at(-1);
   if (!last || !Number.isInteger(n) || n <= Number(last.review) || last.answered !== undefined) return false;
   const known = new Set();
   for (const r of state.rounds) for (const f of Array.isArray(r.findings) ? r.findings : []) if (f?.id) known.add(f.id);
   last.answered = n;
-  last.disagree = parseDisagree(env.FACTORY_OUT_ADDRESS_RELIABILITY, known);
+  last.disagree = parseDisagree(said, known);
   return true;
 }
 
@@ -256,7 +285,9 @@ function split(state) {
     }
   });
   for (const k of fixed.keys()) later.delete(k);
-  return { fixed: [...fixed.values()], followUp: [...later.values()] };
+  // What the owner passed over (B) was neither fixed nor is it left for the follow-up story: it has its own issue.
+  const passed = new Set((state.fixRounds?.passed ?? []).map((f) => f.id));
+  return { fixed: [...fixed.values()].filter((f) => !passed.has(f.id)), followUp: [...later.values()].filter((f) => !passed.has(f.id)) };
 }
 
 function loopCost(runDir) {
@@ -292,7 +323,6 @@ function followupText(state, env) {
 
 // The hidden marks of the Foundry's comments (`<!-- claude-factory run=… -->`), and of the watcher's own `/defaults` (src/queue/watcher.ts).
 const FOUNDRY_MARK = /<!--\s*(?:claude-factory|spaghetti-code-foundry)\b/;
-const AUTO_DEFAULTS_MARK = "<!-- spaghetti-code-foundry auto-defaults -->";
 const SAFE_TEXT = (t) => String(t ?? "").replace(/<!--/g, "&lt;!--").replace(/-->/g, "--&gt;");
 const markerLine = (qid) => `<!-- claude-factory run=${process.env.FACTORY_RUN_ID} reliability=${qid} -->`;
 const runIdOk = () => /^[\w-]+$/.test(process.env.FACTORY_RUN_ID ?? "");
@@ -347,6 +377,7 @@ function questionBlock(f, n) {
 
 function questionComment(q) {
   const env = process.env;
+  if (q.kind === "rounds") return [roundsComment(q, env, SAFE_TEXT), `<!-- claude-factory run=${env.FACTORY_RUN_ID} -->`, markerLine(q.id)].join("\n");
   // The first line (FACTORY_FIRST_QUESTIONS) is put in front by the step that posts it (tests/helpers/comment-scan.ts checks that).
   const lines = [];
   lines.push("🤖 **Spaghetti Code Foundry** — the reliability review keeps reporting a problem that the coder does not want to fix. Which is right?", "");
@@ -356,14 +387,95 @@ function questionComment(q) {
   return lines.join("\n");
 }
 
+const indent = (t) => t.split("\n").map((l) => `  ${l}`).join("\n");
+
 function answersText(state) {
   const out = [];
   for (const a of state.answered ?? []) {
     out.push(`THE OWNER'S ANSWER TO THE RELIABILITY QUESTION ${a.id} (\`/defaults\` takes the recommendation, A — fix it):`);
     for (const f of a.findings) out.push(`${f.id}: ${f.text}`);
-    out.push("The answer (A means fix it, B means keep the code as it is):", a.answer.trim() || "(no text)", "");
+    // Every answer line is indented: text of the owner or the reviewer never starts a line with `NEXT:` (the flow routes on those lines).
+    out.push("The answer (A means fix it, B means keep the code as it is):", indent(a.answer.trim() || "(no text)"), "");
   }
   return out.join("\n").trimEnd();
+}
+
+// The story tool is the only way to GitHub: it is started with an argument list (never a shell), the text goes through stdin.
+const STORY = join(dirname(fileURLToPath(import.meta.url)), "story");
+const LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+function storyCall(args, input) {
+  return execFileSync(process.execPath, [STORY, ...args], {
+    encoding: "utf8", input, timeout: 120_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024 * 1024, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+  });
+}
+/**
+ * The id of the newest comment the Foundry's own account wrote on the issue (viewerDidAuthor), from its address. The issue's comment
+ * JSON of gh names an author by `login` only: an app "name" and a person "name" look the same there, so that login is never used.
+ * Throws when there is no such comment.
+ */
+function ownCommentId(view) {
+  const ids = (Array.isArray(view?.comments) ? view.comments : [])
+    .filter((c) => c && c.viewerDidAuthor === true)
+    .map((c) => /#issuecomment-([1-9]\d{0,18})$/.exec(String(c.url ?? ""))?.[1])
+    .filter(Boolean);
+  if (!ids.length) throw new Error("the login of the story tool is not known: gh has no user and the issue has no comment of the Foundry");
+  return ids.at(-1);
+}
+/** Does this login have write, maintain or admin permission? Throws when GitHub cannot say (the question stays open). */
+const canWrite = (login) => LOGIN.test(login) && mayWrite(storyCall(["permission", login]));
+
+/**
+ * The issues of the repository, open and closed, read whole by the story tool (all pages; it fails rather than list a part).
+ * Every record is checked before it is used.
+ */
+function listAllIssues(repo) {
+  const list = JSON.parse(storyCall(["open-stories", "--state", "all"]));
+  if (!Array.isArray(list)) throw new Error("the issue list is not a list");
+  const issues = list.map((i) => {
+    const author = typeof i?.author?.login === "string" ? i.author.login : undefined;
+    if (!i || !Number.isSafeInteger(i.number) || i.number < 1 || typeof i.body !== "string" || typeof i.state !== "string") throw new Error("an issue of the list is not valid");
+    const url = typeof i.url === "string" && /^\S{1,300}$/.test(i.url) ? i.url : `${repo}#${i.number}`;
+    return { number: i.number, url, body: i.body, state: i.state, author };
+  });
+  return { issues, complete: true };
+}
+
+/** `pass-over`: one follow-up issue per finding the owner passed over, and one note on the story's issue. Any failure: exit 1. */
+function passOverCommand(dir) {
+  const state = load(dir, true);
+  const env = process.env;
+  if (!runIdOk()) throw new Error("FACTORY_RUN_ID is not set");
+  const repo = env.FACTORY_VAR_GITHUB_REPO ?? "";
+  const local = repo.startsWith("local:");
+  const io = {
+    login: () => {
+      if (local) return undefined; // a local project has one writer
+      let login;
+      try {
+        login = storyCall(["login"]).trim();
+      } catch {
+        // A token of a GitHub App installation has no user (`gh api user` is refused): the account that wrote the Foundry's own
+        // comment on this issue is the account that files the issues. It is read from that one comment: there the login has the same
+        // form as in the issue list ("name[bot]" for an app).
+        login = storyCall(["comment-author", ownCommentId(JSON.parse(storyCall(["comments-labels"])))]).trim();
+      }
+      if (!LOGIN.test(login.replace(/\[bot\]$/, ""))) throw new Error("the login of the story tool is not valid");
+      return login;
+    },
+    list: () => listAllIssues(repo),
+    create: ({ title, body }) => storyCall(["create", "--title", title], body),
+    comments: () => {
+      const view = JSON.parse(storyCall(["comments-labels"]));
+      if (!view || !Array.isArray(view.comments)) throw new Error("the comments of the issue could not be read");
+      return view.comments.filter((c) => c && typeof c.body === "string");
+    },
+    note: (text) => {
+      storyCall(["comment"], text);
+    },
+    save: () => save(dir, state),
+  };
+  const { lines } = passOver(state, io, { issue: env.FACTORY_VAR_ISSUE, runId: env.FACTORY_RUN_ID, safeText: SAFE_TEXT, first: env.FACTORY_FIRST_INFO ?? "" });
+  for (const l of lines) console.log(l);
 }
 
 /** gate, posted, comment, asked, reread: they decide what is asked and posted, so every failure is exit 1. */
@@ -373,10 +485,30 @@ function stateful(command, dir) {
   if (command === "gate") {
     if (q) {
       console.log(`QUESTION: ask ${q.id}`);
+      if (q.person) console.log("QUESTION_FOR: person");
       return;
     }
-    const changed = [answer(state, process.env), add(state, process.env)].some(Boolean);
+    const answered = answer(state, process.env);
+    const added = add(state, process.env);
+    let changed = answered || added;
+    const n = Number(process.env.FACTORY_RAN_RELIABILITY_REVIEW);
+    const fr = state.fixRounds;
+    if (fr?.replay) {
+      // A new review ends the replay of the last answer. The same review again (a resume from reliability_question) asks again.
+      if (!added && fr.replay.review === n) askAgain(state, n);
+      else delete fr.replay;
+      changed = true;
+    }
     const list = toAsk(state, process.env);
+    const last = state.rounds.at(-1);
+    if (!list.length && process.env.RF_OWNER_ASK === "1" && last && Number(last.review) === n && roundsUsedUp(state) && !fixRoundsOf(state).askedFor.includes(n)) {
+      // The fix rounds are used up and the review still blocks: ask the owner (A one more round, B go on with follow-ups, C stop).
+      state.question = roundsQuestion(state, n, openFindings(state, split));
+      save(dir, state); // before anything is posted; a failure stops the step
+      console.log(`QUESTION: ask ${state.question.id}`);
+      if (state.question.person) console.log("QUESTION_FOR: person");
+      return;
+    }
     if (!list.length) {
       if (changed) {
         try {
@@ -401,6 +533,8 @@ function stateful(command, dir) {
       rmSync(join(dir, MARKER_FILE), { force: true });
       const text = answersText(state);
       if (text) console.log(text);
+      const replay = state.fixRounds?.replay;
+      if (replay) console.log(`RELIABILITY_ROUNDS: ${replay.choice}\nNEXT: ${replay.next}`);
       return;
     }
     process.stderr.write("there is no pending question\n");
@@ -432,7 +566,8 @@ function stateful(command, dir) {
     process.exit(found ? 0 : 1);
   } else if (command === "asked") {
     state.question = { ...q, posted: true };
-    state.asked = [...new Set([...(state.asked ?? []), ...q.findings.map((f) => f.id)])].sort((a, b) => idNumber(a) - idNumber(b));
+    // A rounds question is about the rounds, not about a disputed finding: it does not use up the dispute question of its findings.
+    if (q.kind !== "rounds") state.asked = [...new Set([...(state.asked ?? []), ...q.findings.map((f) => f.id)])].sort((a, b) => idNumber(a) - idNumber(b));
     save(dir, state);
     writeAtomic(join(dir, MARKER_FILE), `${q.id}\n`);
   } else {
@@ -461,15 +596,38 @@ function stateful(command, dir) {
       if (c.body.includes(AUTO_DEFAULTS_MARK)) return true;
       return !FOUNDRY_MARK.test(c.body);
     };
-    const reply = view.comments
-      .slice(at + 1)
-      .filter(isAnswer)
+    const given = view.comments.slice(at + 1).filter(isAnswer);
+    const reply = given
       .map((c) => c.body.trim())
       .filter(Boolean)
       .join("\n\n");
     if (!reply) throw new Error("there is no answer on the issue yet: the question stays open");
     if (reply.length > MAX_ANSWER_TOTAL) throw new Error(`the answer is longer than ${MAX_ANSWER_TOTAL} characters: it is not kept, and the question stays open`);
-    state.answered = [...(state.answered ?? []), { id: q.id, findings: q.findings.map((f) => ({ id: f.id, text: f.text })), answer: reply }];
+    if (q.kind === "rounds") {
+      // A, B or C (or /defaults, which is A). B and C only from a login with write access. The decision is saved with the question's removal.
+      const answers = given.map((c) => ({ body: c.body.trim(), login: typeof c.author?.login === "string" ? c.author.login : undefined, own: c.viewerDidAuthor === true }));
+      const choice = readChoice(answers, { person: q.person, permission: canWrite });
+      if (!choice) throw new Error("there is no clear answer (A, B, C or /defaults) from someone who may give it yet: the question stays open");
+      applyChoice(state, q, choice);
+      delete state.question;
+      save(dir, state);
+      rmSync(join(dir, MARKER_FILE), { force: true });
+      const text = answersText(state);
+      if (text) console.log(text);
+      console.log(`RELIABILITY_ROUNDS: ${choice.choice}\nNEXT: ${state.fixRounds.replay.next}`);
+      return;
+    }
+    // A disputed-finding answer grants fix rounds (paid work) and reaches the coder: only a login with write access may give it, or the
+    // watcher's own auto-defaults comment (written by the Foundry's account). Other replies are left out; none left keeps the question open.
+    const allowed = given.filter((c) => {
+      if (c.body.includes(AUTO_DEFAULTS_MARK)) return c.viewerDidAuthor === true;
+      const login = c.author?.login;
+      return typeof login === "string" && login !== "" && canWrite(login);
+    });
+    const allowedReply = allowed.map((c) => c.body.trim()).filter(Boolean).join("\n\n");
+    if (!allowedReply) throw new Error("there is no answer from someone who may give it yet: the question stays open");
+    state.answered = [...(state.answered ?? []), { id: q.id, findings: q.findings.map((f) => ({ id: f.id, text: f.text })), answer: allowedReply }];
+    grantAfterDispute(state);
     delete state.question;
     save(dir, state);
     rmSync(join(dir, MARKER_FILE), { force: true });
@@ -479,11 +637,30 @@ function stateful(command, dir) {
 
 const [command, runDir, arg, ...rest] = process.argv.slice(2);
 const STATEFUL = ["gate", "posted", "comment", "asked", "reread"];
-if (![...STATEFUL, "record", "settle", "made"].includes(command) || !runDir || rest.length || (command === "made") !== (arg !== undefined)) {
-  process.stderr.write("usage: risky-findings.mjs record|settle|gate|posted|comment|asked|reread <run-dir> | made <run-dir> <address>\n");
+if (![...STATEFUL, "record", "settle", "made", "pass-over"].includes(command) || !runDir || rest.length || (command === "made") !== (arg !== undefined)) {
+  process.stderr.write("usage: risky-findings.mjs record|settle|gate|posted|comment|asked|reread|pass-over <run-dir> | made <run-dir> <address>\n");
   process.exit(2);
 }
-if (STATEFUL.includes(command)) {
+if (command === "pass-over") {
+  try {
+    passOverCommand(runDir);
+  } catch (e) {
+    process.stderr.write(`reliability findings: ${e instanceof Error ? e.message : "error"}\n`);
+    process.exitCode = 1;
+  }
+} else if (command === "record") {
+  // Counts the fix round and keeps the findings. The round count is control state: a file that cannot be read or written fails the step.
+  try {
+    const state = load(runDir, true);
+    const changed = [answer(state, process.env), add(state, process.env), process.env.RF_NO_ROUND !== "1" && countRound(state, process.env)].some(Boolean);
+    if (changed) save(runDir, state);
+    const text = ledger(state);
+    if (text) console.log(text);
+  } catch (e) {
+    console.log(`reliability findings: not recorded (${e instanceof Error ? e.message : "error"})`);
+    process.exitCode = 1;
+  }
+} else if (STATEFUL.includes(command)) {
   try {
     stateful(command, runDir);
   } catch (e) {
@@ -496,19 +673,18 @@ if (STATEFUL.includes(command)) {
     state.followup = arg;
     save(runDir, state);
     rmSync(join(runDir, FOLLOWUP), { force: true });
-  } else if (command === "record") {
-    if ([answer(state, process.env), add(state, process.env)].some(Boolean)) save(runDir, state);
-    const text = ledger(state);
-    if (text) console.log(text);
   } else {
     if ([answer(state, process.env), add(state, process.env)].some(Boolean)) save(runDir, state);
     const { fixed, followUp } = split(state);
     if (state.rounds.length) {
       const cost = loopCost(runDir);
+      const passed = state.fixRounds?.passed ?? [];
       console.log(
         `RELIABILITY_FINDINGS: ${fixed.length} fixed, ${followUp.length} to a follow-up story, ${state.rounds.length} review round(s)` +
+          (passed.length ? `, ${passed.length} passed over by the owner` : "") +
           (cost === undefined ? "" : `, the review loop cost $${cost.toFixed(2)}`),
       );
+      for (const f of passed) console.log(`PASSED_OVER: ${f.id} ${state.fixRounds.filed[f.id] ?? "(no issue filed)"}`);
       if (state.followup) console.log(`FOLLOW_UP_STORY: ${state.followup}`);
       else {
         const text = followupText(state, process.env);
@@ -519,4 +695,6 @@ if (STATEFUL.includes(command)) {
   }
 } catch (e) {
   console.log(`reliability findings: not recorded (${e instanceof Error ? e.message : "error"})`);
+  // record stops the story's pass: the findings list must not go on without the ledger (#1755). settle keeps its old exit.
+  if (command === "record") process.exitCode = 1;
 }

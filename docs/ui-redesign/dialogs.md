@@ -19,6 +19,7 @@ The call-site count is only where to start. One site can serve several dialogs; 
 | `ui/views.js` | Manage views | Manage views in the row of saved views | new name (rename), none (move, delete with an inline confirmation) | Done | `modal` |
 | `ui/admin-repos.js` | Repository settings | Edit in Branches or Run settings on `#/repos/:id` (`ui/repo-admin-sections.js`); Branches shows the branch fields, Run settings the test command and docs | main branch, develop branch, protected branches / test command, docs | Save | `modal` |
 | `ui/admin-repos.js` | Definition of Ready | Edit Definition of Ready in Run settings on `#/repos/:id` | checklist items | Save | `modal` |
+| `ui/admin-repos.js` | Review rules | Edit review rules in Review rules on `#/repos/:id` (`ui/repo-admin-sections.js`) | review rules | Save | `modal` |
 | `ui/admin-repos.js` | Transfer repository | Transfer in Dangerous actions on `#/repos/:id` | new owner e-mail | Transfer | `modal` |
 | `ui/watcher-form.js` | Add a watcher / Edit a watcher | + Add watcher or Edit in Watchers on `#/repos/:id` (this repository only) | as the dialog on `#/watchers` | Save watcher | `modal` (`repoWatcherDialog`) |
 | `ui/repo-admin-sections.js` | Delete watcher | Delete on a watcher in Watchers on `#/repos/:id` | none | Delete watcher | `confirmDialog` |

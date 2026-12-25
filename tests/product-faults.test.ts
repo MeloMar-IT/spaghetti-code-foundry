@@ -11,7 +11,8 @@ import {
   AlertInputError, FaultsFullError, MAX_FAULT_TEXT, faultDue, faultFingerprint, faultSummary, faultsToInvestigate, firstFrame, mergeAlert, parseAlert, signatureOk,
   type FaultAlert, type FaultInvestigation, type ProductFault,
 } from "../src/product-faults/model.js";
-import { RedactionUnavailableError, listProductFaults, investigationsFile, readProductFaults, recordAlert, saveFaultInvestigation } from "../src/product-faults/store.js";
+import { RedactionUnavailableError, investigationsFile, readProductFaults, recordAlert, saveFaultInvestigation } from "../src/product-faults/store.js";
+import { listProductFaults } from "../src/product-faults/story-files.js";
 import { SecretCache, WindowLimiter, readRawBody, recordUnder, type LockFn } from "../src/server/api-product-faults.js";
 import { HttpError } from "../src/server/http.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";

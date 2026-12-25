@@ -194,3 +194,46 @@ describe("check_merge", () => {
     expect(out("rev-parse", "HEAD^2")).toBe(out("rev-parse", "origin/main"));
   });
 });
+
+describe("the conflict prompts", () => {
+  const prompt = (id: string): string => {
+    const step = flow.steps.find((s) => s.id === id);
+    if (!step || step.type !== "claude") throw new Error(`${id} is not a claude step`);
+    return step.prompt;
+  };
+  const ids = ["resolve_conflicts", "resolve_back"];
+
+  it("keep resolve_conflicts and resolve_back on the conflicts", () => {
+    for (const id of ids) {
+      const p = prompt(id);
+      for (const text of ["`git diff --name-only --diff-filter=U`", "^(<<<<<<< |>>>>>>> )", "a closing `>>>>>>> `", "do not build, finish or improve it here", "do not rewrite a whole file with Write", "Do not run the whole test suite", "a fix step repairs what fails"]) {
+        expect(p, `${id}: ${text}`).toContain(text);
+      }
+    }
+  });
+
+  it("keep the bounded-reading rule", () => {
+    for (const id of ids) {
+      expect(prompt(id)).toContain("Grep");
+      expect(prompt(id)).toContain("Read with offset and limit");
+    }
+  });
+
+  it("keep the build and test hints", () => {
+    for (const id of ids) {
+      for (const text of ["npm run flows", "npm test -- <file>", "npm run build"]) expect(prompt(id)).toContain(text);
+    }
+  });
+
+  it("give both steps the same conflict rules", () => {
+    const slices = ids.map((id) => {
+      const p = prompt(id);
+      const start = p.indexOf("Resolve every conflict");
+      const end = p.indexOf("Finish with one line per file");
+      expect(start).toBeGreaterThanOrEqual(0);
+      expect(end).toBeGreaterThan(start);
+      return p.slice(start, end);
+    });
+    expect(slices[0]).toBe(slices[1]);
+  });
+});

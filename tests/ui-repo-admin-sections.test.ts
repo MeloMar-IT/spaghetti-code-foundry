@@ -160,7 +160,7 @@ const show = async (r: any, opts: object = {}) => {
 describe("the admin view", () => {
   it("draws the sections in order, with Transfer inside the danger section", async () => {
     await show(rec());
-    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "branches", "run-settings", "agent-roles", "release-recipe", "release-tag", "watchers", "danger"]);
+    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "product-faults", "branches", "run-settings", "agent-roles", "release-recipe", "release-tag", "review-rules", "watchers", "danger"]);
     expect(button(section("danger"), "Transfer")).toBeDefined();
     expect(button(section("danger"), "Remove")).toBeDefined();
     expect(section("branches").textContent).toContain("develop");
@@ -218,11 +218,46 @@ describe("the admin view", () => {
     expect([label?.attrs.for, label?.textContent]).toEqual([ta!.attrs.id, "Environments (YAML or JSON)"]);
   });
 
+  it("Review rules shows None, says when they cannot be read, and Edit saves the typed text (#1733)", async () => {
+    const r = rec({ reviewRules: null });
+    await show(r);
+    expect(section("review-rules").textContent).toContain("None.");
+    const unread = rec();
+    await show(unread);
+    expect(section("review-rules").textContent).toContain("could not be loaded");
+    await show(r);
+    press(action("review-rules"));
+    await flush();
+    field(root(), "reviewRules")!.value = "Every new endpoint checks the user's role";
+    press(button(root(), "Save"));
+    await settle();
+    expect(sent.at(-1)).toEqual({ method: "PUT", url: `/api/admin/repos/${r.id}/review-rules`, body: { reviewRules: "Every new endpoint checks the user's role" } });
+    expect(toastText()).toContain("Review rules saved");
+  });
+
+  it("Review rules: a refusal shows its sentence in the dialog and marks the textarea, and an empty text clears (#1733)", async () => {
+    const r = rec({ reviewRules: "OLD" });
+    await show(r);
+    expect(section("review-rules").textContent).toContain("OLD");
+    press(action("review-rules"));
+    await flush();
+    expect(field(root(), "reviewRules")!.value).toBe("OLD");
+    answers = [{ status: 400, error: "reviewRules must be text of at most 8000 characters" }];
+    press(button(root(), "Save"));
+    await settle();
+    expect(errText(root())).toContain("reviewRules must be text");
+    expect(field(root(), "reviewRules")!.attrs["aria-invalid"]).toBe("true");
+    field(root(), "reviewRules")!.value = "  ";
+    press(button(root(), "Save"));
+    await settle();
+    expect(sent.at(-1)!.body).toEqual({ reviewRules: null });
+  });
+
   it("is plain for a user: no admin sections and no admin or watcher request", async () => {
     const r = rec();
     all = [r];
     await view.renderRepo(main(), { id: r.id, nav: () => {} });
-    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "danger"]);
+    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "product-faults", "danger"]);
     // (/api/flows is allowed: the user view asks it for the "Review this repository" button)
     expect(gets.filter((u) => u.startsWith("/api/admin/") || u.startsWith("/api/watchers"))).toEqual([]);
   });

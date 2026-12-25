@@ -91,6 +91,32 @@ function showRunEnvironments(d: unknown): string {
   return blocks([head, x.error, rows.length > 0 ? table(rows, [...cols("environment", "deployed"), { key: "reason", max: 100 }]) : "no environments to compare with"]);
 }
 
+function showSecurityGate(d: unknown): string {
+  const x = obj(d);
+  const state = x.state === "blocked" ? `${x.openCount ?? 0} open` : x.state === "unreadable" ? "the findings cannot be read" : "no findings block it";
+  const head = `security gate · run ${x.runId} · ${state}${typeof x.head === "string" ? ` · commit ${x.head}` : ""}`;
+  // the fingerprint is never cut: `accept-finding` takes it as it is
+  const rows = list(x.findings).map((f) => ({ fingerprint: f.fingerprint, level: f.level, tool: f.tool, rule: f.rule, at: f.file && f.line !== undefined ? `${f.file}:${f.line}` : f.file, message: f.message, accepted: f.accepted ? obj(f.accepted).reason : "" }));
+  return blocks([
+    head,
+    x.acceptedUnreadable === true && "the accepted findings cannot be read: none of them counts",
+    rows.length > 0 && filled(rows, [{ key: "fingerprint", max: 64 }, ...cols("level", "tool", "rule"), { key: "at", max: 60 }, { key: "message", max: 70 }, { key: "accepted", max: 50 }]),
+    x.more > 0 && `${x.more} more findings are not listed; they count as open`,
+  ]);
+}
+
+function showSecurityReport(d: unknown): string {
+  const x = obj(d);
+  if (x.state !== "ready") return `security report · run ${x.runId} · ${x.state === "unreadable" ? "the report cannot be read" : "this run has no report"}`;
+  const r = obj(x.report);
+  const rows = list(r.stories).map((s) => ({ issue: `#${s.issue}`, complete: s.complete === true ? "yes" : "no", checks: list(s.checks).map((c) => `${c.step}: ${c.result}`).join(", "), accepted: list(s.acceptances).length, title: s.title }));
+  return blocks([
+    `security report · run ${x.runId} · ${r.complete === true ? "complete" : "incomplete: some evidence is missing"}`,
+    rows.length > 0 && filled(rows, [...cols("issue", "complete"), { key: "checks", max: 90 }, ...cols("accepted"), { key: "title", max: 50 }]),
+    (r.missing ?? []).length > 0 && `missing:\n${(r.missing as string[]).join("\n")}`,
+  ]);
+}
+
 function showTranscript(d: unknown): string {
   const x = obj(d);
   const lines = list(x.events).map((e) => {
@@ -219,6 +245,12 @@ export const WORK: Cmd[] = [
   { area: "runs", action: "context", method: "GET", path: "runs/:id/context", args: ["id"], show: showContext, help: "the context sources of a run, and the ones left out with what to do about each" },
   { area: "runs", action: "test-times", method: "GET", path: "runs/:id/test-times", args: ["id"], show: showTestTimes, help: "the slowest test files of the run's last test step, with the suite total" },
   { area: "runs", action: "environments", method: "GET", path: "runs/:id/environments", args: ["id"], show: showRunEnvironments, help: "whether the run's change is deployed to each environment of its repository" },
+  { area: "runs", action: "security-gate", method: "GET", path: "runs/:id/security-gate", args: ["id"], show: showSecurityGate, help: "the findings the security gate of the run blocks on, which are accepted, and the commit the gate judged" },
+  { area: "runs", action: "accept-finding", method: "POST", path: "runs/:id/security-gate/accept", args: ["id", "fingerprint", "reason"], show: showSecurityGate,
+    help: "accept one finding that blocks the security gate, with a reason; then resume the run",
+    confirm: "This lets the run pass the security gate with this finding in it.",
+    flags: { commit: { type: "string", required: true, help: "the commit that `scf runs security-gate <id>` printed" } } },
+  { area: "runs", action: "security-report", method: "GET", path: "runs/:id/security-report", args: ["id"], show: showSecurityReport, help: "the security report of a release-build run: each story's security gates, acceptances and what evidence is missing (--json for all of it)" },
   { area: "runs", action: "issue-limit", method: "GET", path: "runs/:id/issue-limit", args: ["id"], help: "the spending limit of the run's issue: what it, its split parts and retries cost, and the limit in effect (admin only)",
     show: (d) => fields(obj(d), ["issue", "root", "spentUsd", "defaultUsd", "overrideUsd", "limitUsd", "enforced"]) },
   { area: "runs", action: "set-issue-limit", method: "PUT", path: "runs/:id/issue-limit", args: ["id"], help: "raise, set or clear (--limit null) the spending limit of the run's issue and its split parts (admin only)",

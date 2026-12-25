@@ -50,7 +50,7 @@ describe("every fault is found within its limit, with the right class", () => {
 
   it("the classes of the table: bot-prs, branch-red, ci-main-red, dead-chain, red-fix-blocked, red-fix-failed, red-fix-waiting, self-update and test-leftovers ask, the others fix alone", () => {
     const info = detectorInfo();
-    for (const f of FAULTS) expect(info.find((d) => d.name === f.detector)!.repair, f.id).toBe(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "self-update", "test-leftovers"].includes(f.detector) ? "ask" : "auto");
+    for (const f of FAULTS) expect(info.find((d) => d.name === f.detector)!.repair, f.id).toBe(["bot-prs", "branch-red", "ci-main-red","dead-chain", "develop-turn-held", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "self-update", "test-leftovers"].includes(f.detector) ? "ask" : "auto");
   });
 
   it("a detector of the work that has no replay fails this guard", () => {
