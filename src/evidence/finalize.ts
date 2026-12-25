@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { storedFlowDef } from "../agents/role-target.js";
+import { storedFlowDef, recordFlowDef } from "../agents/role-target.js";
 import { ranInContainer,recordedBase, recordedCommitPatch } from "../containers/workspace-record-read.js";
 import { redactText, secretRedactor, type Redactor } from "../credentials/redact.js";
 import { cleanEnv, pathsBaseOf, SAFE_OPTIONS } from "../engine/diff.js";
@@ -130,7 +130,7 @@ function storedFlowHash(run: RunSummary): string {
   if (plain === saved) return saved;
   try {
     const bytes = readPlainBytes(join(run.runDir, "run.json"));
-    const onDisk = bytes ? (JSON.parse(bytes.toString("utf8")) as { flowDef?: unknown } | null)?.flowDef : undefined;
+    const onDisk = bytes ? recordFlowDef(JSON.parse(bytes.toString("utf8"))) : undefined;
     if (flowDefinitionHash(onDisk) === plain) return plain;
   } catch {
     // no readable record: the saved form

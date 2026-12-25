@@ -208,6 +208,8 @@ export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode"
   allowRules?: string[];
   /** Docker's file sharing stopped (#1572): a retry waits for Docker. Not stored. */
   dockerSharing?: boolean;
+  /** An outside gate refused a step without `on_failure` (#1772): the loop stops the run with this reason. Not stored. */
+  outsideStop?: string;
 };
 
 /** Position (1-based) of each step's latest record in the run history, for the steps of `scope` (keys without the scope prefix). */
@@ -287,7 +289,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
   // only the attempt that cleared the report may read it: a refused or denied one never does
   const risky = engine.riskyAttempt === logFile ? riskyStepRecord(engine.summary.runDir, res.output ?? "") : undefined;
   if (risky?.failure) res = { ...res, ok: false, error: res.ok || !res.error ? risky.failure : `${res.error}; ${risky.failure}` };
-  const { problem: _problem, oversize: _oversize, refusedCommand: _refused,refusals: _refusals, allowRules: _allowRules, ...stored } = res;
+  const { problem: _problem, oversize: _oversize, refusedCommand: _refused,refusals: _refusals, allowRules: _allowRules, outsideStop: _outsideStop, ...stored } = res;
   // What test-slot reported about processes the tests left behind, over every try of this visit.
   const reports = slotWaitDirOf(engine.summary.runDir, logFile);
   const leftovers = readLeftovers(reports);

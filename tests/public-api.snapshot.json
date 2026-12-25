@@ -1,5 +1,5 @@
 {
-  "apiVersion": "0.6",
+  "apiVersion": "0.7",
   "exports": {
     "ApprovalStep": "type",
     "ClaudeStep": "type",
@@ -15,6 +15,11 @@
     "FlowSchema": "object",
     "FlowScope": "type",
     "FlowStep": "type",
+    "OutsideCheckResult": "type",
+    "OutsideGate": "type",
+    "OutsideGateAnswer": "type",
+    "OutsideGateContractSubject": "type",
+    "OutsideGateRequest": "type",
     "PLUGIN_API_VERSION": "string",
     "ParallelStep": "type",
     "PluginApi": "type",
@@ -35,6 +40,7 @@
     "listFlows": "function/1",
     "loadConfig": "function/0",
     "loadFlow": "function/2",
+    "outsideGateContract": "function/2",
     "parseConfigText": "function/1",
     "parseFlow": "function/1",
     "resumeRun": "function/1",

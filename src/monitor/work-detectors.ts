@@ -70,6 +70,8 @@ function stepTimeoutSec(run: RunSummary): number | undefined | "unknown" {
     const t = kids.map((k) => k!.timeout_sec ?? dflt);
     return t.some((x) => x === undefined) ? undefined : Math.max(...(t as number[]));
   }
+  // a step that waits for an outside gate is quiet by design, up to its own wait (#1772)
+  if (step.type === "approval" && step.outside) return step.outside.wait_sec ?? 3600;
   return step.timeout_sec ?? dflt;
 }
 

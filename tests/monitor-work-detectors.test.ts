@@ -81,6 +81,18 @@ describe("stuck run", () => {
     expect(find("stuck-run", { active: [at(60 * MIN + 11 * MIN)] })).toHaveLength(1);
   });
 
+  it("lets an outside gate step stay quiet for its wait_sec (#1772), and finds it past that", () => {
+    const gate = (outside: object) => flowDef([{ id: "gate", type: "approval", message: "m", timeout_sec: 600, outside }]);
+    const at = (quiet: number, outside: object) => stuck(quiet, { state: { next: "gate", steps: {}, visits: {} } }, gate(outside));
+    const own = { gate: "scanner", wait_for: "checks", wait_sec: 7200 };
+    expect(find("stuck-run", { active: [at(120 * MIN + 10 * MIN, own)] })).toEqual([]);
+    expect(find("stuck-run", { active: [at(120 * MIN + 11 * MIN, own)] })).toHaveLength(1);
+    // without wait_sec the wait is 3600 s: quiet for longer than the ordinary 600 s timeout is still fine
+    const dflt = { gate: "scanner", wait_for: "checks" };
+    expect(find("stuck-run", { active: [at(60 * MIN + 10 * MIN, dflt)] })).toEqual([]);
+    expect(find("stuck-run", { active: [at(60 * MIN + 11 * MIN, dflt)] })).toHaveLength(1);
+  });
+
   it("leaves out a run whose step waits for a local model, not one that stopped waiting", () => {
     const modelWait = { step: "build", provider: "ollama", target: "claude:ollama:q", since: ago(5 * HOUR) };
     expect(find("stuck-run", { active: [stuck(5 * HOUR, { modelWait })] })).toEqual([]);

@@ -4,6 +4,7 @@ import { RESOLVE_RANGE } from "../skills/resolve-rules.js";
 import { placeholders, varEnvName } from "../engine/template.js";
 import { REPO_OPERATIONS, type RepoOperation } from "../engine/repo-request.js";
 import { ConnectorIdListSchema } from "../workspaces/list.js";
+import { OUTSIDE_GATE_NAME_RE, OUTSIDE_WAITS } from "../plugins/outside-gates.js";
 
 /** Reserved transition targets. Anything else must be a step id. */
 /** next: following step · end: succeed · fail: fail · stop: halt as "stopped" (needs a human). */
@@ -242,12 +243,24 @@ export const ShellStepSchema = z
   })
   .strict();
 
-/** Pauses the run until a human approves (→ on_success) or rejects (→ on_failure). */
+/** An outside gate (#1772): a gate that a plugin supplies answers instead of a person. Asked at once, then every `every_sec`, for up to `wait_sec`. */
+export const OutsideSchema = z
+  .object({
+    gate: z.string().regex(OUTSIDE_GATE_NAME_RE, "must be 1 to 40 lower-case letters, digits or dashes, starting with a letter"),
+    wait_for: z.enum(OUTSIDE_WAITS),
+    every_sec: z.number().int().min(5).max(3600).optional(),
+    wait_sec: z.number().int().min(10).max(86400).optional(),
+  })
+  .strict()
+  .refine((o) => o.every_sec === undefined || o.wait_sec === undefined || o.every_sec <= o.wait_sec, { message: "every_sec must not be above wait_sec", path: ["every_sec"] });
+
+/** Pauses the run until a human approves (→ on_success) or rejects (→ on_failure). With `outside`, a plugin's gate decides instead. */
 export const ApprovalStepSchema = z
   .object({
     ...baseStep,
     type: z.literal("approval"),
     message: z.string().min(1),
+    outside: OutsideSchema.optional(),
   })
   .strict();
 

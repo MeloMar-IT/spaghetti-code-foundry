@@ -142,3 +142,22 @@ export function storedFlowDef(run: { flowDef: Flow; roles?: unknown; rolePins?: 
   const { flow, pins } = pinRoleTargets(unpinRoleTargets(run.flowDef, run.rolePins, run.roles), readRoles(run.roles));
   return { flowDef: flow, pins };
 }
+
+/**
+ * Where run.json keeps the flow of a run with an outside gate (#1772), in place of `flowDef` and `rolePins`. An engine from
+ * before outside gates reads an `outside` step as an approval of a person. It does not know this key, finds no `flowDef`
+ * and refuses to resume the run.
+ */
+export interface GatedFlow {
+  flowDef: Flow;
+  rolePins?: RolePin[];
+}
+
+/** True when a person's approval must never stand in for a step of this flow. */
+export const hasOutsideGate = (flow: Flow | undefined): boolean => Array.isArray(flow?.steps) && flow.steps.some((s) => s?.type === "approval" && s.outside !== undefined);
+
+/** The flow definition of a parsed run.json, under whichever key it was saved. */
+export function recordFlowDef(record: unknown): unknown {
+  const r = record as { flowDef?: unknown; gatedFlow?: { flowDef?: unknown } } | null | undefined;
+  return r?.gatedFlow?.flowDef ?? r?.flowDef;
+}

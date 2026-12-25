@@ -2165,6 +2165,11 @@ An **approval** step pauses the run until a person decides. Approve or reject on
 `/approve` or `/reject` on the issue (only people with write access count). A waiting run shows
 a **What happens next** block with **You** as who and the approval message as the reason.
 
+An approval step with `outside:` is decided by a plugin's gate instead of a person (see
+[PLUGIN_API.md](PLUGIN_API.md#outside-gates)). The run waits in the step and asks the gate until it passes,
+refuses or the wait time is over. A person's approval does not stand in for the gate. A refusal stops the run
+with the plugin's reason, unless the step has `on_failure`; a resume asks the gate again.
+
 ![A change waiting for a decision, with Approve and Reject in its header](images/run-waiting.png)
 
 #### What the writers may ask you to check

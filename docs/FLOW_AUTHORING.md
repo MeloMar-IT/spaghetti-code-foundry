@@ -365,6 +365,24 @@ The output is stdout + stderr (long output is trimmed to the end).
 Approved → `on_success`. Rejected → `on_failure`. The output is "approved by X: note" /
 "rejected by X: note". Not allowed inside sub-flows.
 
+With `outside`, a gate that a plugin supplies (`api.outsideGate`) answers instead of a person:
+
+```yaml
+- id: scan_gate
+  type: approval
+  message: "Is the scan clean?"
+  outside:
+    gate: scanner                   # the name the plugin gave its gate
+    wait_for: checks                # checks | approval: what the gate is asked for
+    every_sec: 30                   # ask again after this many seconds (5 to 3600, default 30)
+    wait_sec: 3600                  # give up after this many seconds (10 to 86400, default 3600)
+  on_failure: fix_findings          # without it, a refusal stops the run
+```
+
+The gate is asked at once, then every `every_sec`. Passed → `on_success`. Refused → `on_failure`, or the run
+stops with `stopped by plugin <name>: <reason>` and a resume asks again. No gate, three failed calls in a row
+or no decision within `wait_sec` also stop the run.
+
 ### `parallel` — run steps at the same time
 
 ```yaml

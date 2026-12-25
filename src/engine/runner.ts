@@ -80,6 +80,7 @@ import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pauseEntry, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
 import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isPausedForUpdate, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, runUpdatedAt, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
+import { outsideGateStep, outsideRequestBase } from "./outside-gate.js";
 import { render } from "./template.js";
 import { isPersonActor, type OutputClassifier } from "./untrusted.js";
 import { carryDepsInContainer, carryRunSkills, markPlanCheckFailed, PLAN_CHECK_STEP } from "./plan-carry.js";
@@ -1340,6 +1341,39 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
           if (!d.approved) res.error = "rejected";
           if (!d.approved && top) endCheckRound(summary); // the round ends: what worked is kept as "worked", the marks go
         }
+      } else if (top && step.outside) {
+        // an outside gate (#1772): a plugin's gate answers instead of a person; the run waits here by asking it
+        engine.accessFailed = false;
+        const began = beginStep(engine, scope, step, identity);
+        if (began?.denied) res = refuseByPolicy(engine, identity, began.denied);
+        else {
+          summary.stepStartedAt = startedAt.toISOString();
+          engine.save();
+          // The gate is told which occurrence of the step this is. `visit` is not that: a resume clears the visit counters, so it
+          // would ask about "visit 1" again. The saved history is not cleared; an interrupted ask records nothing, so a resume
+          // keeps its number, and each recorded pass or refusal gives the next occurrence a new one.
+          const occurrence = summary.history.filter((h) => h.id === step.id).length + 1;
+          const got = await outsideGateStep({ on_failure: step.on_failure, outside: step.outside }, outsideRequestBase(summary, step.id, occurrence, step.outside.wait_for), {
+            log: (l) => engine.log(redactText(l)),
+            signal: engine.signal,
+            lost: engine.lost,
+            message: redactText(render(step.message, ctx)),
+            // a plugin's pass is an approval decision: the policy sees it as one
+            beforePass: () => {
+              const consumed = engine.policy?.at("approval.consume", { step: step.id }, identity);
+              return consumed?.denied ? refuseByPolicy(engine, identity, consumed.denied) : undefined;
+            },
+          });
+          if (engine.lost?.()) return lostResult();
+          if (got === "cancelled") {
+            // nothing is recorded: the step asks again when the run goes on (a restart resumes it here)
+            visits[step.id] = visit - 1;
+            setNext(step.id);
+            summary.stepStartedAt = undefined;
+            return { outcome: "cancelled", reason: stopReason(`cancelled during step "${step.id}"`), ...here() };
+          }
+          res = got;
+        }
       } else {
         visits[step.id] = visit - 1; // waiting is not a visit
         if (!top) return { outcome: "failed", reason: "approval steps are not supported in sub-flows", ...here() };
@@ -1461,6 +1495,13 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
         engine.nestedStop ??= reason;
       }
       return { outcome: "stopped", reason, next: step.id, lastOutput, problem };
+    }
+    if (res.outsideStop !== undefined && top) {
+      // an outside gate refused, or could not decide (#1772): one stop that names why; a resume asks the gate again
+      summary.shellRetry = shellRetryBefore;
+      visits[step.id] = visit - 1;
+      setNext(step.id);
+      return { outcome: "stopped", reason: res.outsideStop, next: step.id, lastOutput };
     }
     if (engine.signal?.aborted) return { outcome: "cancelled", reason: stopReason(`cancelled during step "${step.id}"`), ...here() };
     if (engine.depsFailed !== undefined) {
