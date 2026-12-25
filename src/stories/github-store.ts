@@ -309,9 +309,11 @@ export class GitHubStore implements StoryStore {
     number(pr, "a pull request number");
     return gh(["pr", "view", String(pr), "--repo", this.repo, "--json", "reviews,comments", "--jq", REVIEWS], undefined, timeoutMs);
   }
-  async stepOpenStories(o: { limit: number; comments: boolean }): Promise<number> {
+  async stepOpenStories(o: { limit: number; comments: boolean; state?: "open" | "all"; timeoutMs?: number }): Promise<number> {
     const limit = listSize(o.limit);
-    return ghInherit(["issue", "list", "--repo", this.repo, "--state", "open", "--limit", String(limit), "--json", o.comments ? "number,title,body,labels,comments" : "number,title,body,labels"]);
+    // `state: "all"` (#1758) also lists the closed stories (the follow-up marker is looked up there); `state` is "open" and `timeoutMs` unset otherwise.
+    const fields = o.comments ? "number,title,body,labels,comments" : o.state === "all" ? "number,title,body,labels,state" : "number,title,body,labels";
+    return ghInherit(["issue", "list", "--repo", this.repo, "--state", o.state ?? "open", "--limit", String(limit), "--json", fields], undefined, o.timeoutMs);
   }
   private createArgs(o: { title: string; labels: string[] }): string[] {
     return ["issue", "create", "--repo", this.repo, "--title", o.title, "--body-file", "-", ...o.labels.flatMap((l) => ["--label", l])];

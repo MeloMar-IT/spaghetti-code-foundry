@@ -492,14 +492,16 @@ export class LocalStore implements StoryStore {
   async stepChangeText(): Promise<string> { return notYet("stepChangeText"); }
   async stepReviewComments(): Promise<string> { return notYet("stepReviewComments"); }
   async stepReviews(): Promise<string> { return notYet("stepReviews"); }
-  async stepOpenStories(o: { limit: number; comments: boolean }): Promise<number> {
-    process.stdout.write(this.openJson(listSize(o.limit), o.comments ? "number,title,body,labels,comments" : "number,title,body,labels"));
+  async stepOpenStories(o: { limit: number; comments: boolean; state?: "open" | "all" }): Promise<number> {
+    // `state: "all"` (#1758): the closed stories too, with their `state`, as the GitHub store lists them.
+    const fields = o.comments ? "number,title,body,labels,comments" : o.state === "all" ? "number,title,body,labels,state" : "number,title,body,labels";
+    process.stdout.write(this.openJson(listSize(o.limit), fields, o.state === "all"));
     return 0;
   }
-  /** The open stories, newest first, as a JSON list with these fields. A broken file is listed as "cannot be read". */
-  private openJson(limit: number, fields: string): string {
+  /** The open stories (or all of them), newest first, as a JSON list with these fields. A broken file is listed as "cannot be read". */
+  private openJson(limit: number, fields: string, all = false): string {
     checkFields(fields);
-    return jsonText(this.open().sort(desc).slice(0, limit).map((e) => pickFields(toView(e, this.author), fields)));
+    return jsonText((all ? this.all() : this.open()).sort(desc).slice(0, limit).map((e) => pickFields(toView(e, this.author), fields)));
   }
   async stepOpenChange(): Promise<number> { return notYet("stepOpenChange"); }
   async stepChecks(): Promise<number> { return notYet("stepChecks"); }
