@@ -6,7 +6,8 @@ import { ConfigSchema, type Config } from "../src/config.js";
 import type { Comment, RestIssue } from "../src/github.js";
 import type { Verdict } from "../src/monitor/guard.js";
 import { mergeAlert, type ProductFault } from "../src/product-faults/model.js";
-import { readFaultChecks, readFaultVerify, recordHealthFailure, saveFaultCheck, saveFaultStory, listProductFaults, verifyFile } from "../src/product-faults/store.js";
+import { readFaultChecks, readFaultVerify, recordVerifyHealthFailure as recordHealthFailure, saveFaultCheck, verifyFile } from "../src/product-faults/store.js";
+import { saveFaultStory, listProductFaults } from "../src/product-faults/story-files.js";
 import { checkFaultFixes, checkMarker, CLAIM_MS, type VerifyDeps } from "../src/product-faults/verify.js";
 import { releaseTagsDir, writeTagRelease, type ClosingRelease } from "../src/release/tag-claims.js";
 

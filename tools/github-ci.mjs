@@ -9,6 +9,10 @@
 //   github-ci.mjs verdict <run-dir>  Run by the test step, which holds no sign-in. Reads the file for the commit that is checked out.
 //                                    Exit 0 passed on GitHub, 1 failed on GitHub (the report is on stdout), 2 no answer: run the tests here.
 //
+//   github-ci.mjs asked <run-dir>    Exit 0 when github-tests.json is for the commit that is checked out (any answer, also none).
+//                                    Used by a batch search (tools/develop-batch.mjs): GitHub answers are also kept per commit, in
+//                                    <run-dir>/github-answers/<sha>.json, so a commit that was answered is not sent again in the run.
+//
 // repo-access: remote for run (verdict only reads the file, so a test step needs no sign-in).
 // The engine runs `run` before a test step that has `github_tests: true` (see the engine's githubTestsBefore). The test step itself
 // runs the repository's own code and never gets the token; it reads only the file this tool wrote.
@@ -27,12 +31,15 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameS
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fromLog } from "./failing-tests.mjs";
 
 export const RESULT_FILE = "github-tests.json";
 /** The longest the whole check may take, in seconds; after it come CLEANUP_SEC. Keep in step with GITHUB_HELPER_TIMEOUT_SEC in the engine. */
 export const BUDGET_SEC = 2900;
 export const CLEANUP_SEC = 300;
 export const BRANCHES_DIR = "github-ci-branches";
+/** The answers of GitHub, one file per commit (a batch search asks for several commits in one run). */
+export const ANSWERS_DIR = "github-answers";
 /** The longest a helper runs (the engine stops its step at GITHUB_HELPER_TIMEOUT_SEC). An older record cannot belong to a running helper, even when its process id is in use again. */
 export const HELPER_LIFE_SEC = 3500;
 const RECONCILE_SEC = 120;
@@ -196,12 +203,89 @@ async function waitForRuns(o, branch, sha, wanted) {
   throw new NoAnswer("GitHub did not finish in time");
 }
 
+/** The columns `gh run view --log-failed` puts before a line: job, step, and a time. */
+const LOG_PREFIX = /^[^\t]*\t[^\t]*\t(\d{4}-[\d-]+T[\d:.]+Z )?/;
+const ANSI = /\u001b\[[\d;]*[A-Za-z]/g;
+const NAMED_MAX = 20;
+const NAMED_ALL = 40;
+const MESSAGE_CHARS = 160;
+const MAX_LINE_CHARS = 600;
+
+/** The failed log by job, in GitHub's order, without the columns and colour codes. A line without a tab belongs to the job before it. */
+export function jobLogs(text) {
+  const jobs = [];
+  if (!String(text).trim()) return jobs;
+  let current;
+  for (const raw of String(text).split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    const tab = line.indexOf("\t");
+    if (tab >= 0) {
+      const name = line.slice(0, tab);
+      current = jobs.find((j) => j.name === name);
+      if (!current) {
+        current = { name, lines: [] };
+        jobs.push(current);
+      }
+    } else if (!current) {
+      current = { name: "", lines: [] };
+      jobs.push(current);
+    }
+    // The log is untrusted text: a line is cut before any pattern reads it, so the work stays bounded.
+    current.lines.push(line.replace(LOG_PREFIX, "").replace(ANSI, "").slice(0, MAX_LINE_CHARS));
+  }
+  return jobs;
+}
+
+/** How many tail lines each job gets of `total`: the short ones whole, the long ones share what is left. In the order of `lengths`. */
+export function tailShares(lengths, total) {
+  const shares = lengths.map(() => 0);
+  const order = lengths.map((len, i) => [len, i]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let left = Math.max(0, total);
+  let jobsLeft = order.length;
+  for (const [len, i] of order) {
+    const n = Math.min(len, Math.floor(left / jobsLeft));
+    shares[i] = n;
+    left -= n;
+    jobsLeft--;
+  }
+  return shares;
+}
+
+/**
+ * The tail of a failed log, job by job: jobs that name no failing test (a gate job) first, then the jobs that do. The failing
+ * tests are read from each job's whole log. `named` holds only the jobs with failing tests.
+ */
+export function failedLogLines(text, total = TAIL_LINES) {
+  const jobs = jobLogs(text).map((j) => {
+    const all = fromLog(j.lines.join("\n"));
+    return { ...j, tests: all.slice(0, NAMED_MAX), more: Math.max(0, all.length - NAMED_MAX) };
+  });
+  const ordered = [...jobs.filter((j) => !j.tests.length), ...jobs.filter((j) => j.tests.length)];
+  const shares = tailShares(ordered.map((j) => j.lines.length), total);
+  const tail = [];
+  ordered.forEach((j, i) => {
+    const n = shares[i] ?? 0;
+    const cut = n < j.lines.length ? ` (the last ${n} of ${j.lines.length} lines)` : "";
+    tail.push(`${j.name ? `  log of job "${j.name}":` : "  log:"}${cut}`);
+    if (n > 0) tail.push(...j.lines.slice(-n));
+  });
+  return { tail, named: jobs.filter((j) => j.tests.length).map((j) => ({ job: j.name, tests: j.tests.map(({ test, message }) => ({ test, message })), more: j.more })) };
+}
+
+/** A named test as lines that `fromLog` reads back as the same key: a key that ends in "]" only survives as a FAILED line. */
+function namedLines(t) {
+  const message = String(t.message ?? "").slice(0, MESSAGE_CHARS);
+  if (t.test.endsWith("]")) return [`FAILED  ${t.test}${message ? ` - ${message}` : ""}`];
+  return [`  FAIL  ${t.test}`, ...(message ? [`    ${message}`] : [])];
+}
+
 /**
  * What failed, as text for the fixer: the failed jobs and steps (only the API is needed), then the tail of the failed log when it can be read.
- * No `gh` call starts after `until` (a time in ms by `now`): the runs that are left are named only.
+ * The report ends with the failing tests that the logs name. No `gh` call starts after `until` (a time in ms by `now`): the runs that are left are named only.
  */
 export function failureReport(run, env, cwd, runs, until = Number.POSITIVE_INFINITY, now = Date.now) {
   const out = [];
+  const named = [];
   for (const r of runs.filter((x) => !GOOD.has(x.conclusion))) {
     out.push(`Workflow "${r.name}" ended as ${r.conclusion || r.status}: ${r.url}`);
     if (now() >= until) {
@@ -222,11 +306,26 @@ export function failureReport(run, env, cwd, runs, until = Number.POSITIVE_INFIN
       continue;
     }
     try {
-      const log = call(run, "gh", ["run", "view", String(r.id), "--log-failed"], env, cwd, until - now()).split("\n");
-      out.push(...log.slice(-TAIL_LINES).map((l) => l.replace(/^[^\t]*\t[^\t]*\t(\d{4}-[\d-]+T[\d:.]+Z )?/, "")));
+      const log = failedLogLines(call(run, "gh", ["run", "view", String(r.id), "--log-failed"], env, cwd, until - now()));
+      out.push(...log.tail);
+      for (const n of log.named) named.push({ workflow: r.name, ...n });
     } catch {
       out.push("  (the log of the failed run could not be read from here)");
     }
+  }
+  if (named.length) {
+    out.push("tests named on GitHub:");
+    let shown = 0;
+    // Every failing test counts, also those cut at NAMED_MAX per job.
+    const all = named.reduce((sum, j) => sum + j.tests.length + j.more, 0);
+    for (const j of named) {
+      const tests = j.tests.slice(0, Math.max(0, NAMED_ALL - shown));
+      if (!tests.length) break;
+      out.push(`  workflow "${j.workflow}" job "${j.job}":`);
+      for (const t of tests) out.push(...namedLines(t));
+      shown += tests.length;
+    }
+    if (all > shown) out.push(`  (${all - shown} more named tests not shown)`);
   }
   return out.join("\n");
 }
@@ -239,10 +338,40 @@ function readResult(dir) {
   }
 }
 
+const COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+const isAnswer = (r) => r?.status === "passed" || r?.status === "failed";
+
+/**
+ * The answer GitHub gave for this commit earlier in this run (passed or failed), kept per commit: github-tests.json holds only the
+ * latest one. The file name is built from a checked commit id, and an entry counts only when its own sha is the same.
+ * Like github-tests.json it saves a test run; it is not a security boundary.
+ */
+export function readAnswer(dir, sha) {
+  if (typeof sha !== "string" || !COMMIT.test(sha)) return undefined;
+  try {
+    const r = JSON.parse(readFileSync(join(dir, ANSWERS_DIR, `${sha}.json`), "utf8"));
+    return r?.sha === sha && isAnswer(r) ? r : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The answer for the commit: the latest file when it is for that commit, else the kept one. */
+export function answerFor(dir, sha) {
+  const r = readResult(dir);
+  return r && r.sha === sha && isAnswer(r) ? r : readAnswer(dir, sha);
+}
+
 function writeResult(dir, result) {
   const file = join(dir, RESULT_FILE);
   writeFileSync(`${file}.tmp`, JSON.stringify(result));
   renameSync(`${file}.tmp`, file);
+  if (isAnswer(result) && COMMIT.test(String(result.sha))) {
+    const kept = join(dir, ANSWERS_DIR, `${result.sha}.json`);
+    mkdirSync(join(dir, ANSWERS_DIR), { recursive: true });
+    writeFileSync(`${kept}.tmp`, JSON.stringify(result));
+    renameSync(`${kept}.tmp`, kept);
+  }
 }
 
 const recordFile = (o, branch) => join(o.dir, BRANCHES_DIR, `${branch.replaceAll("/", "_")}.json`);
@@ -421,7 +550,15 @@ export async function runCommand(input, dir) {
   } catch {
     /* no commit: ask() says so */
   }
-  const known = readResult(dir);
+  let known = readResult(dir);
+  // The kept answer is for a commit the latest file has moved on from; a latest file for this very commit decides itself.
+  if (sha && !(known && known.sha === sha)) {
+    const kept = readAnswer(dir, sha);
+    if (kept && !asksItself(o)) {
+      writeResult(dir, kept);
+      known = kept;
+    }
+  }
   if (known && known.sha === sha && sha && known.status !== "none" && !asksItself(o)) {
     say(`the answer for ${sha.slice(0, 8)} is known: ${known.status}`);
     return known;
@@ -440,29 +577,48 @@ export async function runCommand(input, dir) {
 
 /** `verdict`: the exit code and the text for the test step. */
 export function verdictCommand(o, dir) {
-  const r = readResult(dir);
+  let r = readResult(dir);
   let head = "";
   try {
     head = call(o.run, "git", ["rev-parse", "HEAD"], o.env, o.cwd);
   } catch {
     /* no commit: no answer */
   }
+  if (head && (!r || r.sha !== head)) r = readAnswer(dir, head);
   if (!r || r.sha !== head || !head) return { code: 2, text: "" };
   if (r.status === "passed") return { code: 0, text: `github tests: passed on GitHub for ${head.slice(0, 8)} (${(r.runs ?? []).map((x) => `${x.name}: ${x.conclusion}`).join(", ")}) — not run here` };
   // Every kind of line break becomes "\n": the test step prefixes each line, and no part of the log may start a line of its own.
-  if (r.status === "failed") return { code: 1, text: `github tests: failed on GitHub for ${head.slice(0, 8)} (the tests ran there twice)\n${String(r.report ?? "").replace(/\r\n|[\r\u2028\u2029]/g, "\n")}` };
+  if (r.status === "failed") return { code: 1, text: `github tests: failed on GitHub for ${head.slice(0, 8)} (the tests ran there twice)\ngithub tests: a test that passes on this computer can still fail on GitHub's machines (another system, a clean checkout); the tests named at the end of this report failed there.\n${String(r.report ?? "").replace(/\r\n|[\r\u2028\u2029]/g, "\n")}` };
   return { code: 2, text: `github tests: no answer from GitHub (${r.reason ?? "unknown"}) — the tests run here` };
+}
+
+/** The commit that is checked out, or "". */
+function headOf(o) {
+  try {
+    return call(o.run, "git", ["rev-parse", "HEAD"], o.env, o.cwd);
+  } catch {
+    return "";
+  }
+}
+
+/** `asked`: true when github-tests.json is for the commit that is checked out, whatever the answer was (also "none"). */
+export function askedCommand(o, dir) {
+  const r = readResult(dir);
+  const head = headOf(o);
+  return Boolean(head && r && r.sha === head);
 }
 
 const isMain = process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const [mode, dir, flag] = process.argv.slice(2);
-  if (!["run", "verdict"].includes(mode) || !dir || !existsSync(dir)) {
-    console.error("usage: github-ci.mjs run|verdict <run-dir> [--handoff]");
+  if (!["run", "verdict", "asked"].includes(mode) || !dir || !existsSync(dir)) {
+    console.error("usage: github-ci.mjs run|verdict|asked <run-dir> [--handoff]");
     process.exit(2);
   }
   const o = { run: spawnSync, env: process.env, cwd: process.cwd(), now: Date.now, sleep: (ms) => new Promise((r) => setTimeout(r, ms)), handoff: flag === "--handoff" };
-  if (mode === "run") {
+  if (mode === "asked") {
+    process.exitCode = askedCommand(o, dir) ? 0 : 1;
+  } else if (mode === "run") {
     await runCommand(o, dir);
   } else {
     const v = verdictCommand(o, dir);

@@ -214,7 +214,7 @@ describe.skipIf(process.platform === "linux")("processes the tests leave behind 
     expect(rec.output).toMatch(/test-slot: stopped a process the tests left behind: sleep 60 \(running \d+ s\)/);
     expect(rec.leftovers).toMatchObject(expected);
     expect(readFileSync(join(s.runDir, "live.log"), "utf8")).toContain("the tests left 1 process(es) behind — stopped (sleep)");
-    expect(stepEnd(s.runDir)).toMatchObject({ version: 13, leftovers: { stopped: 1, programs: ["sleep"] } });
+    expect(stepEnd(s.runDir)).toMatchObject({ version: 15, leftovers: { stopped: 1, programs: ["sleep"] } });
   });
 
   it("an agent's own test run is tracked, and a retry of the step does not lose what an earlier try stopped", { timeout: 30_000 }, async () => {

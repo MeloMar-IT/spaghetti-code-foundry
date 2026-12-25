@@ -61,6 +61,8 @@ export interface DetectorInput {
   queue: ReturnType<Scheduler["queue"]>;
   /** The queue with the monitor's own story jobs too: only to tell whether a bug story is live. */
   liveQueue?: ReturnType<Scheduler["queue"]>;
+  /** Every run and active run, the monitor's own story runs included: only to name who holds a lock or the merge turn. */
+  holders?: { runs: RunSummary[]; active: ActiveRun[] };
   /** The monitor's own id: its log lines are not evidence. */
   monitorId: string;
   /** When the server woke up after a sleep (set only for the check right after it). */
@@ -71,6 +73,8 @@ export interface DetectorInput {
   areaLocks?: AreaLock[];
   /** When a job last started (or the scheduler was created). */
   lastStart?: string;
+  /** When a story-lane job last started since the process began (not refinement runs or chores); undefined: none yet. */
+  storyStart?: string;
   /** Open issues with a waiting label that Needs you does not list; undefined: not known (then nothing is judged). */
   unlisted?: WaitingUnlisted[];
   /** Saved issue lists of watched repositories; undefined: not known (then nothing is judged). */
@@ -194,7 +198,23 @@ export function failure(run: RunSummary): { step: string; error: string; record?
   return { step: record?.id ?? "", error: (record?.error ?? reason).trim(), record };
 }
 
-export const ownerRepo = (r: RunSummary): string | undefined => {
+/** The failed step that started the trouble: a step that only handles another step's failure (`on_failure`) steps back to it. */
+export function rootFailure(run: RunSummary): { step: string; error: string; type?: string; output?: string } {
+  const f = failure(run);
+  const history = Array.isArray(run.history) ? run.history : [];
+  let idx = failedIndex(history);
+  let record = f.record;
+  for (let i = 0; i < 8 && record && idx > 0 && !record.parent; i++) {
+    const prev = history[idx - 1];
+    const step = prev && run.flowDef?.steps?.find((s) => s.id === prev.id);
+    if (!prev || prev.ok || prev.parent || !step || step.on_failure !== record.id) break;
+    idx--;
+    record = prev;
+  }
+  return { step: record?.id ?? f.step, error: (record?.error ?? f.error).trim(), type: record?.type, output: record?.output };
+}
+
+export const ownerRepo =(r: RunSummary): string | undefined => {
   const v = r.vars?.github_repo;
   return v && v !== "owner/repo" && /^[\w.-]+\/[\w.-]+$/.test(v) ? v : undefined;
 };
@@ -517,12 +537,25 @@ const diskLow: Detector = {
       ...(disk.runsBytes !== undefined ? [`runs/: ${gbText(disk.runsBytes)}`] : []),
       ...(disk.biggest ?? []).map((b) => `${b.name.slice(0, 80)}: ${gbText(b.bytes)}`),
     ];
+    const mb = (bytes: number): number => Math.round(bytes / 1048576);
+    const counts: Record<string, number> = { free_mb: mb(disk.freeBytes), total_mb: mb(disk.totalBytes), limit_percent: config.disk_low.percent };
+    const add = (key: string, value: number | undefined): void => { if (value !== undefined) counts[key] = value; };
+    add("data_mb", disk.dataBytes === undefined ? undefined : mb(disk.dataBytes));
+    // An estimate made when the sizes were read, so growth of the Foundry's own folders since then is not counted as outside use.
+    add("other_used_mb", disk.otherBytes === undefined ? undefined : mb(disk.otherBytes));
+    add("runs_mb", disk.runsBytes === undefined ? undefined : mb(disk.runsBytes));
+    add("runs_workspace_mb", disk.runParts === undefined ? undefined : mb(disk.runParts.workspaceBytes));
+    add("runs_home_mb", disk.runParts === undefined ? undefined : mb(disk.runParts.homeBytes));
+    add("runs_tmp_mb", disk.runParts === undefined ? undefined : mb(disk.runParts.tmpBytes));
+    add("run_workspaces", disk.runParts?.workspaces);
+    add("runs_archive_mb", disk.archiveBytes === undefined ? undefined : mb(disk.archiveBytes));
+    if (disk.sizesUnknown) counts.sizes_unknown = 1;
     return [{
       detector: "disk-low",
       fingerprint: "disk-low",
       severity: "major",
       summary: `Only ${freePercent(disk).toFixed(1)}% (${gbText(disk.freeBytes)}) of the disk of the data folder is free, under the limit of ${config.disk_low.percent}%.`,
-      evidence: { counts: { free_mb: Math.round(disk.freeBytes / 1048576), total_mb: Math.round(disk.totalBytes / 1048576), limit_percent: config.disk_low.percent }, lines },
+      evidence: { counts, lines },
       about: "foundry",
     }];
   },

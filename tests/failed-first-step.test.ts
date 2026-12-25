@@ -188,7 +188,8 @@ describe("a test step after a fix", () => {
 
   it("only the steps that follow a fix run the failed tests first", () => {
     const has = (id: string) => script(id).includes('failed-first.mjs" command');
-    for (const id of ["run_tests", "run_tests_1", "run_tests_2", "fixed_tests", "test_develop", "test_back"]) expect(has(id), id).toBe(true);
+    // run_tests_2 is not in this flow any more (#1755)
+    for (const id of ["run_tests", "run_tests_1", "fixed_tests", "test_develop", "test_back"]) expect(has(id), id).toBe(true);
     for (const id of ["baseline_tests", "baseline_main", "pretest_tests", "test_main"]) {
       expect(has(id), id).toBe(false);
       expect(script(id), id).not.toContain("failed-first.mjs");

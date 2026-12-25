@@ -12,8 +12,8 @@ import { runShellStepAlone } from "../src/flow/step-harness.js";
 const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
 const SARIF = (file: string) =>
   `{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"fk"}},"results":[{"ruleId":"fx/r","level":"error","message":{"text":"bad thing"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"${file}"},"region":{"startLine":1}}}]}]}]}`;
-// what the engine records once the fix step has run once
-const AFTER_FIX = '{"state":{"visits":{"fix_tests":1}},"history":[{"id":"fix_tests"}]}';
+// what the engine records once the fix step has run once: the story's one fix step is fix_findings (#1755, max_visits 1)
+const AFTER_FIX = '{"state":{"visits":{"fix_findings":1}},"history":[{"id":"fix_findings"}]}';
 
 describe("the fast scanners in run_tests", () => {
   let tmp: string, work: string, fake: string, runDir: string;
@@ -41,6 +41,7 @@ describe("the fast scanners in run_tests", () => {
     tool("scan-hang", "sleep 30");
     tool("scan-invalid", `printf '%s' '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"fk"}},"results":"invalid"}]}'`);
     tool("scan-failed", `printf '%s' '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"fk"}},"results":[],"invocations":[{"executionSuccessful":false}]}]}'`);
+    tool("scan-clean", "printf '%s' '{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"fk\"}},\"results\":[]}]}'");
     vi.stubEnv("FAKE", fake);
     writeFileSync(join(work, "a.txt"), "a\n");
     writeFileSync(join(work, "other.txt"), "o\n");
@@ -89,6 +90,28 @@ describe("the fast scanners in run_tests", () => {
     expect(resumed.out).toContain("the fix step gets them");
   });
 
+  it("records the rules found in changed files for the learned security rules (#1719); a later clean pass keeps them", async () => {
+    const file = join(runDir, "security-learn", "findings.json");
+    const args = { github_repo: "Acme/App", issue: "12" };
+    // a finding only in an unchanged file is not recorded
+    expect((await step({ scan_cmds: "scan-other", ...args })).status).toBe(0);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ version: 1, run: "r1", repo: "github.com/acme/app", story: "issue:12", rules: [] });
+    const first = await step({ scan_cmds: "scan-a", ...args });
+    expect(first.status, first.out).toBe(1);
+    expect(first.out).not.toContain("learned security rules");
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    expect(written.rules).toHaveLength(1);
+    expect(written.rules[0].key).toMatch(/^fk-fx-r-[0-9a-f]{16}$/);
+    expect(written.rules[0].sample).toBe("bad thing");
+    // the same finding again changes nothing
+    expect((await step({ scan_cmds: "scan-a", ...args })).status).toBe(1);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(written);
+    // the fix step removed the finding: a clean pass must not erase the rule the run already found (regression)
+    const clean = await step({ scan_cmds: "scan-clean", ...args });
+    expect(clean.status, clean.out).toBe(0);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(written);
+  });
+
   it("a finding only in an unchanged file passes", async () => {
     const r = await step({ scan_cmds: "scan-other" });
     expect(r.status, r.out).toBe(0);
@@ -119,7 +142,7 @@ describe("the fast scanners in run_tests", () => {
   });
 
   it("never fails the step when the fix step has no visit left", async () => {
-    setRun('{"state":{"visits":{"fix_tests":3}},"history":[]}');
+    setRun('{"state":{"visits":{"fix_findings":1}},"history":[]}');
     const r = await step({ scan_cmds: "scan-a" });
     expect(r.status, r.out).toBe(0);
     expect(r.out).toContain("no round left");
@@ -156,7 +179,13 @@ describe("the generated flow", () => {
     expect(flow.vars.scan_cmds).toBe("");
     expect(flow.var_info?.scan_cmds).toMatchObject({ kind: "list", separator: "line" });
   });
-  it.each(["run_tests", "run_tests_1", "run_tests_2", "run_tests_3"])("%s runs the scanners from the environment only", (id) => {
+  // run_tests_2 and fix_tests, fix_tests_1 and fix_tests_2 are not in this flow any more (#1755): one pass of the checks, one fix step
+  it("the steps of the old send-back loops are gone, and the story's passes hand their scan findings to the one fix step", () => {
+    for (const id of ["run_tests_2", "fix_tests", "fix_tests_1", "fix_tests_2"]) expect(flow.steps.some((s) => s.id === id), id).toBe(false);
+    for (const id of ["run_tests", "run_tests_1"]) expect(run(id), id).toContain(`fast-scan.mjs" "{{run.dir}}" ${id} fix_findings 1 `);
+    expect(run("run_tests_3")).toContain(" fix_tests_3 ");
+  });
+  it.each(["run_tests", "run_tests_1", "run_tests_3"])("%s runs the scanners from the environment only", (id) => {
     expect(run(id)).toContain("$FACTORY_VAR_SCAN_CMDS");
     expect(run(id)).toContain("fast-scan.mjs");
     expect(run(id)).not.toContain("{{vars.scan_cmds}}");
@@ -167,7 +196,7 @@ describe("the generated flow", () => {
   it.each(["fixed_tests", "test_develop"])("%s has no scan", (id) => {
     expect(run(id)).not.toContain("fast-scan.mjs");
   });
-  it.each(["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3"])("%s tells the coder about the scanners", (id) => {
+  it.each(["fix_findings", "fix_tests_3"])("%s tells the coder about the scanners", (id) => {
     expect(prompt(id)).toContain("fast scanners");
   });
 });

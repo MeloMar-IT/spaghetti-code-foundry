@@ -6,6 +6,8 @@ export interface WordFacts {
   ask?: boolean;
   /** `monitor_needs_you`: a story for a gap of a postmortem was filed without the build label. */
   gap?: boolean;
+  /** `monitor_needs_you`: an urgent product fault waits for "Approve hotfix" (#1805). */
+  hotfix?: boolean;
   /** `monitor_needs_you`: the investigation says only a person can fix it. */
   person?: boolean;
   /** Label of the schedule watcher's release, e.g. "17:00" (a release without a pull request). */
@@ -213,8 +215,10 @@ const GLOSSARY: Record<NextKind, Words> = {
   monitor_stopped: { status: "bug stories stopped", help: "The monitor stopped making bug stories, because many new problems appeared at once or its fixes kept failing. Look at what went wrong, then switch bug stories on again on the Watchers page." },
   monitor_silent: { status: "monitor not running", help: "The monitor is off or has not finished a check for 2 hours. Self-repair, SLO checks and CI watching do not run until it works again." },
   monitor_needs_you: {
-    status: (f) => (f.person ? "waiting for you — only a person can fix it" : f.gap ? "waiting for you — a story for a gap" : f.ask ? "waiting for you — approve a change" : "waiting for you — two fixes did not work"),
-    help: (f) => f.person
+    status: (f) => (f.hotfix ? "waiting for you — approve a hotfix" : f.person ? "waiting for you — only a person can fix it" : f.gap ? "waiting for you — a story for a gap" : f.ask ? "waiting for you — approve a change" : "waiting for you — two fixes did not work"),
+    help: (f) => f.hotfix
+      ? "A product fault is urgent. Its bug story waits for you: approve a hotfix to put the fix straight on main, or build it as a normal bug. Open the fault to decide."
+      : f.person
       ? "The monitor looked at the problem and found that no change of the code fixes it. Do what the item says, then press Make a bug story if it still occurs, or mute the finding on the Watchers page."
       : f.gap
       ?"A postmortem showed a gap and the Foundry filed a story for it, but the autonomy level of the repository does not let it be built. Add the build label to the story to have it built, or raise the level."

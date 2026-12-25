@@ -13,6 +13,7 @@ export function interruptedLockKey(watcherId: string, repo: string, run: Pick<Ru
     case "schedule": return `${repo}#chore:${watcherId}`;
     case "precheck": return `${repo}#precheck:${watcherId}`;
     case "ci": return vars.ci_workflow ? `${repo}#ci:${vars.ci_workflow}` : undefined;
+    case "pr-fix": return vars.pr ? `${repo}#${vars.pr}` : undefined;
     case "pr": return vars.pr ? `${repo}#${vars.pr}` : undefined;
     case "release-build": return vars.ref ? releaseBuildLock(repo, vars.ref) : undefined;
     default: return undefined;

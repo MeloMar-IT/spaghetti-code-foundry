@@ -10,6 +10,10 @@ export const MAX_PLUGINS = 20;
 const URL_START = /^[a-z][a-z0-9+.-]*:/i;
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
 
+/** A plugin label as a flow may name it (what `scf plugins` shows): 1 to 214 characters, no control character. */
+// eslint-disable-next-line no-control-regex
+export const FLOW_PLUGIN_NAME = /^[^\u0000-\u001f\u007f]{1,214}$/;
+
 /** Why `spec` cannot name a plugin (static checks only); undefined when it can. */
 export function pluginModuleProblem(spec: string): string | undefined {
   // eslint-disable-next-line no-control-regex

@@ -28,7 +28,7 @@ import { readFileSync } from "node:fs";
 import { PICTURE_EXT, PICTURE_MIME, PictureError, picturePath, readPictures, type PictureFile } from "../refinement/pictures.js";
 import { CHANGES_BODY_MAX, HttpError, readJson, send } from "./http.js";
 import { asOwnedProject, stillOwnsProject } from "./repo-sign-in.js";
-import { findScopedProject, sessionInScope } from "./workspace-scope.js";
+import { findScopedProject, sessionInScope, sessionPlatformRefusal } from "./workspace-scope.js";
 import type { ApiContext, Route } from "./server.js";
 
 const NOT_FOUND = "no such change request";
@@ -137,7 +137,7 @@ export const changeRoutes: Route = async (ctx, req, res, seg, method, user) => {
     if (!repo) throw new HttpError(400, "give the repository: ?repo=…");
     const body = await guardedAsync(ctx, async () => ({
       changes: listSessions(user.id)
-        .filter((s) => isChange(s) && s.state !== "dropped" && s.repo.toLowerCase() === repo.toLowerCase() && sessionInScope(user, s))
+        .filter((s) => isChange(s) && s.state !== "dropped" && s.repo.toLowerCase() === repo.toLowerCase() && sessionInScope(user, s) && sessionPlatformRefusal(user, s) === undefined)
         .map((s) => viewOf(ctx, settled(ctx, s))),
     }));
     return send(res, 200, body), true;

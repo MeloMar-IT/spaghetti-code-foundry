@@ -10,7 +10,8 @@ import { storeFor, type StoryStore } from "../stories/store.js";
 import { releasesClosing, type ClosingRelease } from "../release/tag-claims.js";
 import type { LockFn } from "./investigate.js";
 import type { ProductFault } from "./model.js";
-import { changeFaultVerify, productFaultsFile, readFaultStories, readFaultVerify, readProductFaults, saveFaultCheck, type FaultCheck, type FaultHealth, type FaultSnap } from "./store.js";
+import { changeFaultVerify, productFaultsFile, readFaultVerify, readProductFaults, saveFaultCheck, type FaultCheck, type FaultHealth, type FaultSnap } from "./store.js";
+import { readFaultStories } from "./story-files.js";
 import { faultHash } from "./stories.js";
 
 /**
