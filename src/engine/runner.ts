@@ -54,6 +54,7 @@ import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPub
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { containerTarget, containersSocket, type ContainerTarget } from "../containers/requests.js";
 import { runDockerAllowed } from "../containers/run-docker.js";
+import { reviewRulesEnv } from "../auth/review-rules.js";
 import { recordRepoImageBase, repoRunImageFor } from "../containers/repo-run-image.js";
 import { KeptStepUnknownError } from "../containers/kept-steps.js";
 import { releaseVersion } from "../containers/run-image.js";
@@ -713,6 +714,8 @@ async function drive(
       FACTORY_DECIDE_TECHNICAL: decideTechnicalEnv(summary.vars.github_repo),
       ...localRepoEnv(summary.vars.github_repo),
       ...githubReleaseTagEnv(summary.vars.github_repo, summary.owner),
+      // the team's and the repository's review rules for pr-review (#1733); FACTORY_REVIEW_RULES_ERROR when one cannot be read
+      ...reviewRulesEnv({ githubRepo: summary.vars.github_repo, owner: summary.owner, workspace: summary.workspace }),
       // the GitHub names of the owner's repositories, which a wait may name as owner/name#N (names only, no credential)
       ...ownerReposEnv(summary.owner),
       // the run's watcher answers questions itself (auto_defaults): question comments say that nothing is needed

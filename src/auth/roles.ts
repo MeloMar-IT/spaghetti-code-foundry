@@ -19,7 +19,7 @@ import { GrantSchema, ROLE_NAME_RE, readUsersFile, writeUsersFileLocked, type Gr
  */
 
 export const PERMISSIONS = [
-  "see-work", "start-work", "approve", "release", "see-costs", "manage-watchers", "manage-repos", "ask-foundry", "own-account", "manage-accounts", "manage-install",
+  "see-work", "start-work", "approve", "accept-security-findings", "release", "see-costs", "manage-watchers", "manage-repos", "ask-foundry", "own-account", "manage-accounts", "manage-install",
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
@@ -28,6 +28,7 @@ export const PERMISSION_NOTES: Record<Permission, string> = {
   "see-work": "read runs, the queue, the feed, search, repositories and refinement sessions",
   "start-work": "start, cancel, resume and archive runs; make changes and refinement sessions",
   approve: "answer, approve or reject a run, and act on a card in Your turn",
+  "accept-security-findings": "accept, with a reason, a finding that blocks the security gate of a run",
   release: "start a release build of a repository",
   "see-costs": "read the cost of work: server totals, statistics and the spending limit of an issue",
   "manage-watchers": "change and run the watchers of repositories",
@@ -41,7 +42,7 @@ export const PERMISSION_NOTES: Record<Permission, string> = {
 /** `user` holds every permission that a rule open to users (`yes` or `own`) names; a test checks it. */
 export const BUILT_IN_ROLES: Record<"admin" | "user", readonly Permission[]> = {
   admin: PERMISSIONS,
-  user: ["see-work", "start-work", "approve", "release", "manage-repos", "ask-foundry", "own-account"],
+  user: ["see-work", "start-work", "approve", "accept-security-findings", "release", "manage-repos", "ask-foundry", "own-account"],
 };
 export const isBuiltInRole = (name: string): name is "admin" | "user" => name === "admin" || name === "user";
 

@@ -552,7 +552,7 @@ describe("the one pass of issue-gitflow (#1755)", () => {
       stub("test_budget_1", "echo ok"),
       stub("review_1", "echo '[high] src/story.ts:9 the queue is not flushed'; echo 'VERDICT: CHANGES'"),
       keep("risky_check"),
-      keep("reliability_review"), keep("risky_collect"), withoutRepo("findings_list"), keep("fix_findings"),
+      keep("reliability_review"), keep("risky_collect"), withoutRepo("findings_list"), withoutRepo("rule_fix"), keep("fix_findings"),
       // the confirm pass: the tests pass now, the review is happy, the reliability blocker is still there
       stub("run_tests_1", "echo 'result: PASSED'"), stub("test_budget_2", "echo ok"),
       stub("review_2", "echo 'VERDICT: APPROVE'"), withoutRepo("findings_confirm"),
@@ -565,7 +565,7 @@ describe("the one pass of issue-gitflow (#1755)", () => {
 
     expect(s.status).toBe("failed");
     expect(s.history.map((h) => h.id), String(s.reason)).toEqual([
-      "implement", "run_tests", "test_budget_1", "review_1", "risky_check", "reliability_review", "risky_collect", "findings_list", "fix_findings",
+      "implement", "run_tests", "test_budget_1", "review_1", "risky_check", "reliability_review", "risky_collect", "findings_list", "rule_fix", "fix_findings",
       "run_tests_1", "test_budget_2", "review_2", "risky_check", "reliability_review", "risky_collect", "findings_confirm",
     ]);
     expect(s.history.filter((h) => h.id === "fix_findings")).toHaveLength(1);
@@ -604,7 +604,7 @@ describe("the one pass of issue-gitflow (#1755)", () => {
     const steps = [
       StepSchema.parse({ id: "implement", type: "claude", prompt: "Implement GitHub issue below\n# #6: a story", on_success: "run_tests" }),
       stub("run_tests", "echo 'result: PASSED'"), stub("test_budget_1", "echo ok"), stub("review_1", "echo 'VERDICT: APPROVE'"),
-      keep("risky_check"), keep("reliability_review"), keep("risky_collect"), withoutRepo("findings_list"),
+      keep("risky_check"), keep("reliability_review"), keep("risky_collect"), withoutRepo("findings_list"), withoutRepo("rule_fix"),
       // the end of the run: what the list holds is the point of the case
       plain("fix_findings", "echo fixed"),
     ];
@@ -612,7 +612,7 @@ describe("the one pass of issue-gitflow (#1755)", () => {
     const flow: Flow = { ...real, steps, workspace: "inplace" };
     const s = await runFlow(flow, { task: "t", repo: p.dir, runsDir: join(tmp, "runs"), claudeBin, codexBin, vars: VARS, config });
 
-    expect(s.history.map((h) => h.id), String(s.reason)).toEqual(["implement", "run_tests", "test_budget_1", "review_1", "risky_check", "reliability_review", "risky_collect", "findings_list", "fix_findings"]);
+    expect(s.history.map((h) => h.id), String(s.reason)).toEqual(["implement", "run_tests", "test_budget_1", "review_1", "risky_check", "reliability_review", "risky_collect", "findings_list", "rule_fix", "fix_findings"]);
     const printed = s.history.find((h) => h.id === "risky_collect")!.output;
     // the cut happened: the head of the ledger (its title, "Round 1:" and the blockers) is not in the stored output
     expect(printed.length).toBeLessThanOrEqual(20_000);

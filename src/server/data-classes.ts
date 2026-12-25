@@ -13,7 +13,7 @@ export const GRANTABLE_CLASSES: readonly GrantableClass[] = ["inbox", "summary",
 /** The rule keys (`METHOD path`) of each grantable class. Families of the inbox class are in INBOX_FAMILIES. */
 export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
   diff: ["GET runs/:id/diff"],
-  log: ["GET runs/:id/events", "GET runs/:id/transcript/:n", "GET audit", "GET repos/:id/preview", "GET product-faults/:id"],
+  log: ["GET runs/:id/events", "GET runs/:id/transcript/:n", "GET runs/:id/security-gate", "GET audit", "GET repos/:id/preview", "GET product-faults/:id"],
   inbox: [
     "POST product-faults/:id/hotfix", "POST runs/:id/not-now", "POST runs/:id/answer", "POST runs/:id/approve", "POST runs/:id/reject", "POST runs/:id/checks/add", "POST runs/:id/checks",
     "GET your-turn", "POST your-turn/dismiss", "POST your-turn/restore", "GET your-turn/detail", "POST your-turn/act", "POST your-turn/change", "GET your-turn/mine", "GET clarity", "GET notices",
@@ -34,7 +34,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
     "GET skills/lifecycle", "POST skills/lifecycle", "POST skills/lifecycle/allow-run",
     "GET repos/methods", "POST repos", "PUT repos/:id/auth", "POST repos/:id/move-to-github", "POST repos/:id/test", "POST repos/:id/safe-points/restore",
     "PUT repos/:id/run-image", "POST repos/:id/preview", "DELETE repos/:id/preview", "DELETE repos/:id", "DELETE repos/:owner/:name",
-    "GET admin/repos", "GET admin/repos/:id/budget", "PUT admin/repos/:id/budget", "PUT admin/repos/:id/workspace", "PUT admin/repos/:id/ready", "PUT admin/repos/:id/controller", "PUT admin/repos/:id/run-docker", "PUT admin/repos/:id/environments",
+    "GET admin/repos", "GET admin/repos/:id/budget", "PUT admin/repos/:id/budget", "PUT admin/repos/:id/workspace", "PUT admin/repos/:id/ready", "PUT admin/repos/:id/controller", "PUT admin/repos/:id/run-docker", "PUT admin/repos/:id/environments", "PUT admin/repos/:id/review-rules",
     "POST admin/repos/:id/transfer", "GET admin/repos/:id/watchers", "POST admin/repos/:id/watchers", "PUT admin/repos/:id/watchers/:wid", "DELETE admin/repos/:id/watchers/:wid",
     "POST admin/repos/:id/watchers/preview", "POST admin/repos/:id/watchers/:wid/preview", "POST admin/repos/:id/watchers/:wid/review", "GET admin/setting-backups", "POST admin/setting-backups/:id/undo",
     "GET admin/components", "GET help/usage", "POST audit/service-line", "GET admin/data/inventory",

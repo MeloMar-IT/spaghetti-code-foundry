@@ -35,6 +35,7 @@ export const EVENT_ACTIONS = [
   "run-answer",
   "run-archive",
   "run-unarchive",
+  "security-accept",
   "refinement-publish",
   "data-export-hold",
   "data-export-release",
