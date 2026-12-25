@@ -5415,6 +5415,16 @@ therefore holds the other stories of the repository and makes one fix story.
 
 - **What makes it red.** Two runs that stop before any change, on the same commit, with the same
   failing tests make the branch red. One clean stop also does. A stop on an older commit is ignored.
+  A failing base check (see below) is a clean stop, so it makes the branch red at once.
+- **The base check.** Before the first story of a repository starts on a commit of the base branch
+  that has no test result yet, the Foundry runs the tests of that commit once, in a test slot (a
+  `base-check` run; the story shows **checking — the tests of develop run once before stories start**).
+  A green result is recorded, and stories on that commit do not repeat the check. A red result holds
+  the other stories at once and makes the fix story, as below, without waiting for a second run. A
+  commit that is already known green or red is not checked again. When the check cannot run, cannot
+  read the branch head, or ends with no result, the stories go on as before. Hotfix stories are not
+  checked and do not wait for it. To turn the check off for one repository, set the watcher variable
+  `base_check` to `no`; then stories start at once and the rules above apply without the check.
 - **What waits.** Each other story of the repository shows **waiting — the base branch has failing
   tests**. Nothing to do; it starts by itself when a new commit lands on the branch. A story that
   names every failing test under `## Failing tests to fix` is not held, and neither is a hotfix story
@@ -5486,6 +5496,8 @@ processes](#helper-processes), which restarts a server that stands still.
 
 A line can say "waiting — the base branch has failing tests": the tests on the base branch fail, and
 the story starts by itself when a new commit lands. See [A red base branch](#a-red-base-branch).
+A line can also say "checking — the tests of develop run once before stories start": the Foundry is
+testing the base branch once, before its first story. See [A red base branch](#a-red-base-branch).
 
 Look at the **Dashboard** (Admin view: **Administration**, then **Dashboard** under **Operations**):
 the card **Waiting — what happens next** lists every labelled issue that isn't being

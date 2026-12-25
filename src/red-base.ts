@@ -21,6 +21,11 @@ const PROBLEM_CREATE = "The fix story could not be created. The Foundry tries ag
 const PROBLEM_FIX_GONE = "The fix story was closed and the tests still fail. Fix the failing tests by hand, or open a story that lists them.";
 const PROBLEM_FIX_LABEL = "The fix story cannot start (its trigger label is missing, or it has an excluded label). Fix its labels, or fix the tests by hand.";
 
+/** The built-in flow that tests a base branch commit once, before stories start on it; its run has no issue (`BaseStop.issue` 0). */
+export const BASE_CHECK_FLOW = "base-check";
+/** The var of a base-check run: the commit the watcher asked about. */
+export const BASE_CHECK_VAR = "base_check_commit";
+
 export interface BaseStop { runId: string; issue: number; branch: string; commit: string; clean: boolean; gate?: true; at: string; failing: string[]; assertions: { test: string; message: string }[] }
 export interface BaseGreen { branch: string; commit: string; at: string }
 export interface RedFix { issue: number; url?: string; tests: string[]; commit: string; label: string }
@@ -41,6 +46,8 @@ export interface RedCheck {
   noStory: () => string | undefined;
   alive: () => void; log: (msg: string) => void; now?: () => string;
   eligible: (labels: string[]) => boolean;
+  /** Read the head even without new evidence (the base-check gate saw a red commit, maybe a rollback to one). */
+  urgent?: boolean;
 }
 
 const MAX_PRIOR = 5;
@@ -140,8 +147,10 @@ const isTime = (x: unknown): x is string => isText(x) && !Number.isNaN(Date.pars
 /** The stop file of a run that stopped at the baseline; undefined when there is none or it is not well formed. */
 export function readBaseStop(run: RunSummary): BaseStop | undefined {
   if (run.status !== "failed" || !isBaselineStop(run.history)) return undefined;
-  const issue = Number(run.vars?.issue);
-  if (!Number.isInteger(issue) || issue <= 0) return undefined;
+  // a base-check run has no story: its stop counts as issue 0
+  const check = run.flow === BASE_CHECK_FLOW;
+  const issue = check ? 0 : Number(run.vars?.issue);
+  if (!check && (!Number.isInteger(issue) || issue <= 0)) return undefined;
   try {
     const file = join(run.runDir, "baseline-stop.json");
     if (!existsSync(file) || statSync(file).size > MAX_STOP_FILE) return undefined;
@@ -253,6 +262,29 @@ export function advance(cur: RedState | undefined, o: { stops: BaseStop[]; head:
   return { state: cur, held: false };
 }
 
+/** One base-check run of a commit: `ended` when it is neither queued nor running. */
+export interface BaseCheckRun { commit: string; ended: boolean }
+/** green / red: the commit is known (no check). running: a check of it is queued or runs. gave_up: a check ended without a result. start: none yet. */
+export type BaseCheckNeed = "green" | "red" | "running" | "gave_up" | "start";
+
+/**
+ * Does a story that starts on `head` need a base check? Pure. "red" is what `advance` holds on `head`: a live red state, or a stop that
+ * makes `head` red (also a rollback to a red commit that the state remembers). `checkRed` reads the head for it when asked (urgent),
+ * so the wait for the red state always ends.
+ */
+export function baseCheckNeed(o: { cur: RedState | undefined; head: string; greens: BaseGreen[]; stops: BaseStop[]; checks: BaseCheckRun[]; now?: string }): BaseCheckNeed {
+  const { cur, head } = o;
+  const adv = advance(cur, { stops: o.stops, head, greens: o.greens, now: o.now ?? new Date().toISOString() });
+  if (adv.held) return "red";
+  if (o.greens.some((g) => g.commit === head) || (!!cur?.cleared && !cur.moved && cur.commit === head)) {
+    // `cleared` with `moved` only says the branch left a red commit: that is not a green one
+    return "green";
+  }
+  const mine = o.checks.filter((c) => c.commit === head);
+  if (mine.some((c) => !c.ended)) return "running";
+  return mine.length ? "gave_up" : "start";
+}
+
 export function storyHeld(s: Pick<RedState, "failing" | "fix">, issue: { number: number; body?: string }, hotfix: boolean): boolean {
   if (hotfix || s.fix?.issue === issue.number) return false;
   return !namesAll(issue.body ?? "", s.failing);
@@ -357,7 +389,7 @@ export async function checkRed(o: RedCheck): Promise<RedResult | undefined> {
   o.alive();
   let cur = entryOf(readStateFile(o.file), o.repo, o.branch);
   const live = !!cur && !cur.cleared;
-  if (!live && !newEvidence(cur, o.stops).length) return cur ? { state: cur, held: false } : undefined;
+  if (!live && !o.urgent && !newEvidence(cur, o.stops).length) return cur ? { state: cur, held: false } : undefined;
   let head: string;
   try {
     head = await o.head();

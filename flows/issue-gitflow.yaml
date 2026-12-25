@@ -108,6 +108,7 @@ vars:
   propose_testing_doc: yes
   quarantine_max: "5"
   quarantine_protected: security, auth, login, signin, sign-in, sign_in, password, permission, deliver, merge
+  base_check: yes
 var_info:
   github_repo: &a1
     set_by_run: true
@@ -315,6 +316,10 @@ var_info:
     help: "A test whose file path, class or package contains one of these words is never quarantined. Separate words with commas. Empty: the default list (security, sign-in, delivery and merge)."
     kind: list
     separator: comma
+  base_check:
+    label: Test the base branch first
+    help: "Before the first story on a new commit of the base branch, run its tests once. no: each story finds out itself."
+    kind: yes_no
 steps:
   - id: pull_ticket
     type: shell
