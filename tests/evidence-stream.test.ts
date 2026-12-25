@@ -216,6 +216,22 @@ describe("what the engine records", () => {
     expect(existsSync(join(runDir, "evidence.incomplete"))).toBe(true);
   });
 
+  it("records a connector call with the start of the call as its time, and only its size and hash", () => {
+    const r = new RunRecorder(stream(), runDir);
+    const agent = { id: "a", visit: 1, type: "claude" as const };
+    const call = { connector: "jira", tool: "search", access: "read" as const, source: "broker" as const, startedAt: "2026-01-31T12:00:01.000Z", durationMs: 30, outcome: "ok" as const, answerBytes: 4, answerSha256: sha256Hex("done") };
+    r.connectorCalled(agent, call);
+    r.connectorCalled(agent, { ...call, outcome: "failed", answerBytes: 0, answerSha256: undefined });
+    // a call that breaks the rules is left out, and the stream stops instead of throwing
+    r.connectorCalled(agent, { ...call, tool: "a b" });
+    const all = lines();
+    expect(all).toHaveLength(2);
+    expect(all[0]).toMatchObject({ type: "connector.called", time: "2026-01-31T12:00:01.000Z", step: agent, connector: "jira", tool: "search", access: "read", source: "broker", durationMs: 30, outcome: "ok", answerBytes: 4, answerSha256: sha256Hex("done") });
+    expect("startedAt" in all[0]!).toBe(false);
+    expect("answerSha256" in all[1]!).toBe(false);
+    expect(all[1]!.prevHash).toBe(all[0]!.hash);
+  });
+
   it("marks a test step, and hashes only a plain file", () => {
     writeFileSync(join(runDir, "logs", "001-a.log"), "x");
     const r = new RunRecorder(stream(), runDir);
@@ -226,6 +242,44 @@ describe("what the engine records", () => {
     expect(hashPlainFile(join(runDir, "logs", "link.log"))).toBeUndefined();
     expect(hashPlainFile(join(runDir, "logs"))).toBeUndefined();
     expect(hashPlainFile(join(runDir, "logs", "none.log"))).toBeUndefined();
+  });
+
+  it("names the acceptance records of the security gate once each, for shell steps only (#1721)", () => {
+    const gate = join(runDir, "merge-gate");
+    mkdirSync(gate, { recursive: true });
+    const one = "acceptance-0123456789abcdef.json";
+    writeFileSync(join(gate, one), "{\"one\":1}\n");
+    writeFileSync(join(gate, "acceptance-notahexvalue0000.json"), "x");
+    writeFileSync(join(gate, "approved"), "x");
+    const r = new RunRecorder(stream(), runDir);
+    r.stepEnded(rec({ id: "claude_step", type: "claude" }));
+    r.stepEnded(rec({ id: "merge_scan_gate" }));
+    // a record left by an attempt that stopped before its step ended is named by the next step's end
+    writeFileSync(join(gate, "acceptance-fedcba9876543210.json"), "{\"two\":2}\n");
+    r.stepEnded(rec({ id: "merge_scan_gate", visit: 2 }));
+    r.stepEnded(rec({ id: "later" }));
+    const named = lines().map((e) => ((e as { artifacts?: { kind: string; path: string; sha256: string; required: boolean }[] }).artifacts ?? []).filter((a) => a.path.startsWith("merge-gate/")));
+    expect(named[0]).toEqual([]);
+    expect(named[1]).toEqual([{ kind: "other", path: `merge-gate/${one}`, sha256: sha256Hex("{\"one\":1}\n"), bytes: 10, required: true }]);
+    expect(named[2]).toEqual([expect.objectContaining({ kind: "other", path: "merge-gate/acceptance-fedcba9876543210.json", sha256: sha256Hex("{\"two\":2}\n"), required: true })]);
+    expect(named[3]).toEqual([]);
+    expect(said).toEqual([]);
+  });
+
+  it("names the record the server wrote for an accepted finding at the next shell step, even when the gate still blocks (#1721)", () => {
+    const name = "acceptance-aaaaaaaaaaaaaaaa.json";
+    const text = "{\"reason\":\"checked\"}\n";
+    writeFileSync(join(runDir, "logs", name), text);
+    const r = new RunRecorder(stream(), runDir);
+    r.stepEnded(rec({ id: "merge_scan_gate" }));
+    const arts = (lines()[0] as { artifacts?: { kind: string; path: string; required: boolean; sha256: string }[] }).artifacts ?? [];
+    expect(arts.filter((a) => a.path.startsWith("logs/acceptance-"))).toEqual([
+      { kind: "other", path: `logs/${name}`, sha256: sha256Hex(text), bytes: Buffer.byteLength(text), required: true },
+    ]);
+    // named once: the next shell step does not name it again
+    r.stepEnded(rec({ id: "merge_scan_gate", visit: 2 }));
+    const again = (lines()[1] as { artifacts?: { path: string }[] }).artifacts ?? [];
+    expect(again.filter((a) => a.path.startsWith("logs/acceptance-"))).toEqual([]);
   });
 
   it("leaves out what has no valid form instead of guessing", () => {

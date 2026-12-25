@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PLUGIN_API_VERSION } from "../src/index.js";
 import { ConfigSchema, parseConfigText } from "../src/config.js";
+import { pluginHostLookup } from "../src/plugins/needs.js";
 import {
   emptyRegistry, insideFolder, loadPlugins, PluginLoadError, pluginLabel, pluginModuleProblem, pluginProblems, pluginsView, readFilePlugins,
   type PluginEntry,
@@ -192,7 +193,7 @@ describe("api.onUsage", () => {
     });
 
   it("reports version 0.2 and lists the handlers in `registered`", async () => {
-    expect(PLUGIN_API_VERSION).toBe("0.7");
+    expect(PLUGIN_API_VERSION).toBe("0.11");
     const reg = await load([(api) => (api.onUsage(() => {}), api.onUsage(() => {}))]);
     expect(reg.plugins[0]!.registered).toEqual([{ point: "usage", name: "onUsage" }, { point: "usage", name: "onUsage" }]);
     reg.dispose!();
@@ -265,5 +266,138 @@ describe("api.onUsage", () => {
     expect(view.problems).toEqual(reg.problems);
     expect(JSON.stringify(view)).not.toContain("TOP-SECRET");
     reg.dispose!();
+  });
+});
+
+describe("the declared plugin API version and kind", () => {
+  const loadMods = (mods: Record<string, unknown>[], calls: string[] = []) =>
+    loadPlugins(mods.map((_, i) => entry(`/abs/p${i}.mjs`)), {
+      blockedDirs: [],
+      resolve: (s) => s,
+      importModule: async (url) => {
+        const i = Number(/p(\d+)\.mjs/.exec(url)![1]);
+        const m = mods[i]!;
+        const def = m.default as Record<string, unknown> | undefined;
+        const wrap = (f: unknown) => (typeof f === "function" ? () => (calls.push(`p${i}`), (f as () => void)()) : undefined);
+        return { ...m, register: wrap(m.register), ...(def ? { default: { ...def, register: wrap(def.register) } } : {}) };
+      },
+    });
+  const noop = () => {};
+
+  it("refuses a plugin that needs a newer plugin API before register(api) runs, and loads no later plugin", async () => {
+    for (const apiVersion of ["0.11", "1.0"]) {
+      const calls: string[] = [];
+      const err = await failure(loadMods([{ apiVersion, register: noop }, { register: noop }], calls));
+      expect(err).toBeInstanceOf(PluginLoadError);
+      expect(err.message).toContain('plugin "/abs/p0.mjs"');
+      expect(err.message).toContain(`needs plugin API ${apiVersion}`);
+      expect(err.message).toContain(`has plugin API ${PLUGIN_API_VERSION}`);
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it("refuses a declaration on the default export too", async () => {
+    const calls: string[] = [];
+    const err = await failure(loadMods([{ default: { apiVersion: "0.11", register: noop } }], calls));
+    expect(err.message).toContain("needs plugin API 0.11");
+    expect(calls).toEqual([]);
+  });
+
+  it("loads a plugin that needs 0.5 or an older supported version, and shows kind and needed API", async () => {
+    const r = await loadMods([{ apiVersion: "0.5", kind: "audit", register: noop }, { default: { apiVersion: "0.3", register: noop } }]);
+    expect(r.plugins[0]).toMatchObject({ kind: "audit", needsApi: "0.5" });
+    expect(r.plugins[1]).toMatchObject({ needsApi: "0.3" });
+    expect(r.plugins[1]).not.toHaveProperty("kind");
+    const view = pluginsView(r, r.entries);
+    expect(view.plugins[0]).toMatchObject({ kind: "audit", needsApi: "0.5" });
+    r.dispose?.();
+  });
+
+  it("loads a plugin without a declaration, with no kind or needsApi key", async () => {
+    const r = await loadPlugins([entry(fx("order-a.mjs"))], { blockedDirs: [] });
+    expect(r.plugins[0]).not.toHaveProperty("kind");
+    expect(r.plugins[0]).not.toHaveProperty("needsApi");
+    expect(JSON.stringify(pluginsView(r, r.entries))).not.toContain("options");
+  });
+
+  it("refuses a malformed apiVersion or an invalid kind and names the plugin", async () => {
+    const a = await failure(loadMods([{ apiVersion: 0.5, register: noop }]));
+    expect(a.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares an apiVersion that is not a version like "0\.10"/);
+    const k = await failure(loadMods([{ kind: "Not Valid", register: noop }]));
+    expect(k.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares a kind that is not/);
+    expect(k.message).not.toContain("Not Valid");
+  });
+});
+
+describe("needs (#1771)", () => {
+  const loadNeeds = (mods: { path?: string; options?: Record<string, unknown>; mod: Record<string, unknown> }[], log?: (m: string) => void) =>
+    loadPlugins(mods.map((m, i) => entry(m.path ?? `/abs/n${i}.mjs`, m.options ?? {})), {
+      blockedDirs: [],
+      resolve: (s) => s,
+      importModule: async (url) => mods[Math.max(0, mods.findIndex((m, i) => url.endsWith(m.path ?? `/abs/n${i}.mjs`)))]!.mod,
+      ...(log ? { log } : {}),
+    });
+  const noop = () => {};
+
+  it("shows `needs` only for a plugin that exports it, also on the default export", async () => {
+    const reg = await loadNeeds([{ mod: { register: noop } }, { mod: { register: noop, needs: { hosts: ["a.example.invalid"] } } }, { mod: { default: { register: noop, needs: { secrets: ["t"] } } } }]);
+    expect(reg.plugins.map((p) => p.needs)).toEqual([undefined, { secrets: [], hosts: ["a.example.invalid"] }, { secrets: ["t"], hosts: [] }]);
+    expect("needs" in reg.plugins[0]!).toBe(false);
+    const view = pluginsView(reg, reg.entries);
+    view.plugins[1]!.needs!.hosts.push("changed.example.invalid");
+    expect(reg.plugins[1]!.needs!.hosts).toEqual(["a.example.invalid"]); // the view is a copy
+    reg.dispose!();
+  });
+
+  it("gives only the declared settings, with one problem per left-out key and no value", async () => {
+    let got: Record<string, unknown> = {};
+    const log: string[] = [];
+    const reg = await loadNeeds([{ options: { site: "kept", extra: "leak-1", "bad key": "leak-2" }, mod: { needs: { settings: ["site"] }, register: (api: { options: Record<string, unknown> }) => void (got = { ...api.options }) } }], (m) => log.push(m));
+    expect(got).toEqual({ site: "kept" });
+    expect(reg.problems.map((p) => p.reason)).toEqual([
+      'option "extra" is not declared in needs.settings; it is not given to the plugin',
+      "option (invalid name) is not declared in needs.settings; it is not given to the plugin",
+    ]);
+    expect(JSON.stringify(reg.problems) + log.join("\n")).not.toMatch(/leak-/);
+    reg.dispose!();
+  });
+
+  it("gives all options to a plugin that declares no settings", async () => {
+    let got: Record<string, unknown> = {};
+    const reg = await loadNeeds([{ options: { a: 1, b: 2 }, mod: { needs: { hosts: [] }, register: (api: { options: Record<string, unknown> }) => void (got = { ...api.options }) } }]);
+    expect(got).toEqual({ a: 1, b: 2 });
+    expect(reg.problems).toEqual([]);
+    reg.dispose!();
+  });
+
+  it("stops that plugin's load for invalid needs, names it, and never runs register", async () => {
+    const register = vi.fn();
+    const err = await failure(loadNeeds([{ options: { site: "http://leak-3.example.invalid" }, mod: { needs: { hosts: [{ option: "site" }] }, register } }]));
+    expect(err).toBeInstanceOf(PluginLoadError);
+    expect(err.message).toContain('plugin "/abs/n0.mjs" has needs that are not valid');
+    expect(err.message).not.toContain("leak-3");
+    expect(register).not.toHaveBeenCalled();
+    expect(pluginHostLookup("n0.mjs").kind).toBe("missing");
+    for (const needs of [{ hosts: ["*.example.invalid"] }, { hosts: ["localhost"] }, { hosts: ["10.0.0.1"] }, { surprise: [] }]) {
+      expect((await failure(loadNeeds([{ mod: { needs, register } }]))).message).toContain("has needs that are not valid");
+    }
+  });
+
+  it("records the hosts per label: ok after load, missing after dispose and after a later plugin fails", async () => {
+    const reg = await loadNeeds([{ mod: { needs: { hosts: ["a.example.invalid"] }, register: noop } }]);
+    expect(pluginHostLookup("n0.mjs")).toEqual({ kind: "ok", hosts: ["a.example.invalid"] });
+    reg.dispose!();
+    expect(pluginHostLookup("n0.mjs").kind).toBe("missing");
+    await failure(loadNeeds([{ mod: { needs: { hosts: ["a.example.invalid"] }, register: noop } }, { mod: { register: () => { throw new Error("x"); } } }]));
+    expect(pluginHostLookup("n0.mjs").kind).toBe("missing");
+  });
+
+  it("makes a file name two plugins share a problem for both, and no flow can name it", async () => {
+    const reg = await loadNeeds([{ path: "/abs/a/dup.mjs", mod: { needs: { hosts: ["a.example.invalid"] }, register: noop } }, { path: "/abs/b/dup.mjs", mod: { needs: { hosts: ["b.example.invalid"] }, register: noop } }]);
+    expect(reg.plugins.map((p) => p.label)).toEqual(["dup.mjs", "dup.mjs"]);
+    expect(reg.problems.map((p) => p.reason)).toEqual(Array(2).fill('plugin file name "dup.mjs" is shared with another plugin; flows cannot name either'));
+    expect(pluginHostLookup("dup.mjs")).toEqual({ kind: "shared" });
+    reg.dispose!();
+    expect(pluginHostLookup("dup.mjs").kind).toBe("missing");
   });
 });

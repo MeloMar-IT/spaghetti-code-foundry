@@ -519,7 +519,7 @@ describe("refusals", () => {
 });
 
 describe("the shipped flows", () => {
-  const WITH = ["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_security", "fix_tests_security", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"];
+  const WITH = ["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_security", "fix_tests_security", "fix_fixed_tests", "fix_findings", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"];
   const MARKER = "REFUSED_COMMAND: <the command>";
   for (const name of ["issue-gitflow", "issue-code-daily"]) {
     it(`${name}: the code steps carry allow_commands, the reviewers and docs do not`, () => {
@@ -597,7 +597,9 @@ describe("what the writers are told the agents may run", () => {
   }
 
   it("the commands follow the permission rules, in the shipped flow and in the generator", () => {
-    const expected = (flowOf("flows/issue-gitflow.yaml").defaults?.allowed_tools ?? []).map(strip);
+    // issue-gitflow's coder also gets `factory-check` (#1754); the writers' block lists the other commands only.
+    const gateCheck = (r: string) => r.startsWith("factory-check");
+    const expected = (flowOf("flows/issue-gitflow.yaml").defaults?.allowed_tools ?? []).map(strip).filter((r) => !gateCheck(r));
     expect(expected.length).toBeGreaterThan(5);
     expect(generatorTools().map(strip)).toEqual(expected);
     const found = [...cells(reference, "Tools"), ...cells(reference, "Build and test tools"), ...cells(reference, "Read-only checks")];

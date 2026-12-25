@@ -292,7 +292,7 @@ steps:
       printf '%s\n' "$base" | grep -Eq '^[0-9a-f]{40}$' || { echo "the base commit is not known"; exit 1; }
       printf '%s\n' "$main" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' || { echo "main_branch is not a plain branch name"; exit 1; }
       case "$issue" in ''|*[!0-9]*) echo "set the issue variable to an issue number"; exit 1;; esac
-      git add -A -- "skills/$name" || { echo "could not stage the skill"; exit 1; }
+      node "$FACTORY_TOOLS/commit-guard.mjs" "skills/$name" || { echo "could not stage the skill"; exit 1; }
       tree=$(git write-tree --prefix="skills/$name/") || { echo "could not record the skill"; exit 1; }
       if [ -n "$FACTORY_CLI_BIN" ]; then out=$("$FACTORY_CLI_BIN" skills effect "skills/$name" 2>&1); code=$?
       else out=$(node "$FACTORY_TOOLS/../dist/cli.js" skills effect "skills/$name" 2>&1); code=$?; fi
@@ -376,6 +376,7 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     jump_only: true
     description: Commit exactly the measured skill to main and push it (safe to run again)
     run: |-
@@ -396,7 +397,7 @@ steps:
       if [ "$(git rev-parse HEAD)" = "$base" ]; then
         chk=$(node "$FACTORY_TOOLS/skill-check" "$name" "$base") || { printf '%s\n' "$chk"; echo "the check crashed"; exit 1; }
         printf '%s\n' "$chk" | grep -q '^CHECK: ok' || { printf '%s\n' "$chk"; echo "the skill no longer passes the check"; exit 1; }
-        git add -A -- "skills/$name" || exit 1
+        node "$FACTORY_TOOLS/commit-guard.mjs" "skills/$name" || exit 1
         for c in $changelogs; do git add -- "$c" || exit 1; done
         [ "$(git write-tree --prefix="skills/$name/")" = "$tree" ] || { echo "the skill is not the one that was measured"; exit 1; }
         git commit -q -m "$subject" -m "Foundry run $FACTORY_RUN_ID" || { echo "could not commit"; exit 1; }

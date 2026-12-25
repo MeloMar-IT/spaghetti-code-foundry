@@ -14,7 +14,7 @@ import { buildStory } from "../src/monitor/story.js";
 import { loadFindings, mergeFindings, type FindingInput } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { BUDGET_READING_MS, errorBudgetResolved, median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
-import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, shellFreeStep, SloInputCache, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
+import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, shellFreeStep, SloInputCache, stoppedTestRun, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
 import { ALL_DETECTORS, detectorInfo } from "../src/monitor/work-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { emitRunMeasured } from "../src/monitor/measures.js";
@@ -699,7 +699,44 @@ describe("files", () => {
       // an unrecorded count gives no time sample at all; a failed visit keeps its whole time
       const unrecorded = await buildVisits([{ testRuns: { full: 3 }, testRunsMissing: true }]);
       expect(unrecorded[0]!.visits.map((v) => v.durationMs)).toEqual([undefined]);
-      expect(minutesOf(await buildVisits([{ ok: false, testRunsMissing: true }]))).toEqual([120]);
+      const failedMissing = await buildVisits([{ ok: false, testRunsMissing: true }]);
+      expect(failedMissing[0]!.visits.map((v) => v.durationMs)).toEqual([undefined]);
+      expect(minutesOf(await buildVisits([{ ok: false, testRunsMissing: true, exitCode: 124 }]))).toEqual([120]);
+    });
+
+    it("knows when a test run was stopped (#1858)", () => {
+      for (const r of [{ exitCode: 124 }, { error: "timed out" }, { exitCode: 1, testRuns: { full: 2, stopped: 1 } }, { output: "x\ntest-silence: stopped — no output for 20 min, twice\n" }, { output: "test-slot: stopped after 900 s — the time limit is 900 s\n" }, { output: "x\ntest-silence: no output for 20 min — the tests were stopped and run once more\n" }]) {
+        expect(stoppedTestRun(r)).toBe(true);
+      }
+      for (const r of [{ testRuns: { stopped: 0 } }, { testRuns: { stopped: "1" } }, { testRuns: 3 }, { exitCode: 1, output: "result: FAILED (exit 1)" }, { output: "see test-silence: stopped" }, { output: 42 }, { exitCode: "124" }, { envFailed: true, error: "the machine was too busy for the tests" }, {}]) {
+        expect(stoppedTestRun(r)).toBe(false);
+      }
+    });
+
+    it("measures 39 test_develop visits per full run, and counts failed slow ones (#1858)", async () => {
+      const build = async (output: string) => {
+        const specs = Array.from({ length: 39 }, (_, i) => (i < 37 ? { ok: true, durationMs: 20 * MIN, testRuns: { full: 1 } } : { ok: false, exitCode: 1, durationMs: (i === 37 ? 156 : 165) * MIN, testRuns: { full: 3 }, output }));
+        const history = specs.map((s, i) => rec({ id: "test_develop", visit: i + 1, startedAt: iso(at(10 * 60 * MIN - i * MIN)), ...s }));
+        const r = makeRun({ history: history as never }, []);
+        return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures;
+      };
+      const plain = await build("result: FAILED (exit 1)");
+      expect(minutesOf(plain).slice(37)).toEqual([52, 55]);
+      expect(find("step-latency-p95", { measures: plain })).toEqual([]);
+      const stopped = await build("test-silence: stopped — no output for 20 min, twice\n");
+      expect(minutesOf(stopped).slice(37)).toEqual([156, 165]);
+      const f = find("step-latency-p95", { measures: stopped });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("step-latency-p95|acme/app|issue-gitflow|test_develop");
+      expect(f[0]!.evidence.counts).toEqual({ visits: 39, slow_visits: 2, p95_minutes: 156, slowest_minutes: 165, failed_slow_visits: 2 });
+    });
+
+    it("keeps the whole time after a watchdog rerun, and divides a load-check stop (#1858)", async () => {
+      const rerun = "test-silence: no output for 20 min — the tests were stopped and run once more\nresult: FAILED (exit 1)";
+      expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2 }, output: rerun }]))).toEqual([120]);
+      // the stop is in the test-runs record, the output lines are cut
+      expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2, stopped: 1 }, output: "line 199\nresult: FAILED (exit 1)" }]))).toEqual([120]);
+      expect(minutesOf(await buildVisits([{ ok: false, envFailed: true, error: "the machine was too busy for the tests", testRuns: { full: 2 } }]))).toEqual([60]);
     });
 
     it("leaves out slot waits before it divides, and keeps the real end (#1474)", async () => {
@@ -707,14 +744,18 @@ describe("files", () => {
       expect(minutesOf(m)).toEqual([45]);
     });
 
-    it("keeps the whole working time of a failed visit, such as a hung rerun cut short by its limit (#1474)", async () => {
-      expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2 } }]))).toEqual([120]);
-      // a visit that passed after two full runs is still divided
+    it("divides a failed visit per full run, keeps the whole time of a stopped one (#1858)", async () => {
+      expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2 } }]))).toEqual([60]);
+      for (const stop of [{ exitCode: 124 }, { error: "timed out" }, { output: "test-silence: stopped — no output\n" }]) {
+        expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2 }, ...stop }]))).toEqual([120]);
+      }
       expect(minutesOf(await buildVisits([{ ok: true, testRuns: { full: 2 } }]))).toEqual([60]);
-      const hung = [1, 2, 3, 4, 5].map(() => ({ ok: false, testRuns: { full: 2 } }));
+      const hung = [1, 2, 3, 4, 5].map(() => ({ ok: false, exitCode: 124, testRuns: { full: 2 } }));
       const f = find("step-latency-p95", { measures: await buildVisits(hung) });
       expect(f).toHaveLength(1);
-      expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120 });
+      expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120, failed_slow_visits: 5 });
+      const plain = [1, 2, 3, 4, 5].map(() => ({ ok: false, testRuns: { full: 2 } }));
+      expect(find("step-latency-p95", { measures: await buildVisits(plain) })).toEqual([]);
     });
 
     it("takes only a failed run with a reason that starts with the word as interrupted", () => {

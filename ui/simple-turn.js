@@ -402,8 +402,12 @@ export function checkCard(card, turns, answer) {
         rows: 3, maxlength: 5000, disabled: off, "data-focus": `simple-check-box-${card.id}`, "aria-label": CHECK.what, placeholder: CHECK.what, value: d.text,
         onInput: (e) => { d.text = String(e?.target?.value ?? box.value ?? ""); },
       });
+      // Four-eyes (#1703): no yes button for a change this person started; the reason takes its place.
+      const refused = d.detail?.approveRefused ?? card.approveRefused;
       parts.push(
-        h("button", { type: "button", class: "btn primary simple-big", disabled: off, "data-focus": `simple-check-yes-${card.id}`, onClick: () => decide(d, card, item, false) }, approveLabel(card.checkRun, CHECK.yes)),
+        refused
+          ? h("p", { class: "muted", "data-part": "approve-refused" }, refused)
+          : h("button", { type: "button", class: "btn primary simple-big", disabled: off, "data-focus": `simple-check-yes-${card.id}`, onClick: () => decide(d, card, item, false) }, approveLabel(card.checkRun, CHECK.yes)),
         h("details", { open: d.open ? true : undefined, onToggle: (e) => { d.open = e?.target?.open === true || e?.target?.hasAttribute?.("open") === true; } },
           h("summary", { "data-focus": `simple-check-no-${card.id}` }, CHECK.no),
           box,

@@ -33,9 +33,9 @@ describe("comment sentences", () => {
     const env = nextStepEnv();
     expect(Object.keys(env).sort()).toEqual([
       "FACTORY_FIRST_APPROVAL", "FACTORY_FIRST_APPROVE_PLAN", "FACTORY_FIRST_APPROVE_SPLIT", "FACTORY_FIRST_DECIDED", "FACTORY_FIRST_DRAFT", "FACTORY_FIRST_FIXED", "FACTORY_FIRST_INFO", "FACTORY_FIRST_LOOK", "FACTORY_FIRST_MERGE_BACK",
-      "FACTORY_FIRST_MERGE_PR", "FACTORY_FIRST_MERGE_RELEASE", "FACTORY_FIRST_NOTHING", "FACTORY_FIRST_OPEN_PR", "FACTORY_FIRST_PLANNER_QUESTIONS", "FACTORY_FIRST_PLANNER_QUESTIONS_PERSON", "FACTORY_FIRST_QUESTIONS",
+      "FACTORY_FIRST_MERGE_PR", "FACTORY_FIRST_MERGE_RELEASE", "FACTORY_FIRST_NOTHING", "FACTORY_FIRST_OPEN_PR", "FACTORY_FIRST_PLANNER_QUESTIONS", "FACTORY_FIRST_PLANNER_QUESTIONS_PERSON", "FACTORY_FIRST_QUESTIONS", "FACTORY_FIRST_QUESTIONS_PERSON",
       "FACTORY_FIRST_SHIPS", "FACTORY_FIRST_START_CODING", "FACTORY_FIRST_START_PARTS",
-      "FACTORY_NEXT_APPROVAL", "FACTORY_NEXT_APPROVE_PLAN", "FACTORY_NEXT_APPROVE_SPLIT", "FACTORY_NEXT_PLANNER_QUESTIONS", "FACTORY_NEXT_PLANNER_QUESTIONS_PERSON", "FACTORY_NEXT_QUESTIONS",
+      "FACTORY_NEXT_APPROVAL", "FACTORY_NEXT_APPROVE_PLAN", "FACTORY_NEXT_APPROVE_SPLIT", "FACTORY_NEXT_PLANNER_QUESTIONS", "FACTORY_NEXT_PLANNER_QUESTIONS_PERSON", "FACTORY_NEXT_QUESTIONS", "FACTORY_NEXT_QUESTIONS_PERSON",
       "FACTORY_PARK_HINT",
     ]);
     expect(env.FACTORY_PARK_HINT).toContain("/park");
@@ -245,6 +245,27 @@ describe("next-step records, one per kind", () => {
     const n = nextStep("monitor_needs_you", base, { reason: "A sign-in ended.", todo: "Sign in again.", monitor: { finding: "0123456789abcdef", act: "person" } });
     expect(n).toMatchObject({ who: "You", status: "waiting for you — only a person can fix it", action: "Sign in again." });
     expect(n.why).toBe("The monitor found a problem only a person can fix: A sign-in ended");
+  });
+
+  it("words a product fault only a person can fix, with a link to the fault page and no monitor button (#1808)", () => {
+    const id = "a".repeat(64);
+    const n = nextStep("monitor_needs_you", { ...base, repo: "acme/shop" }, { reason: "product fault aaaaaaaaaaaa of acme/shop", fault: { id, person: true } });
+    expect(n).toMatchObject({ who: "You", status: "waiting for you — only a person can fix it", where: { label: "Product fault", url: `#/product-faults/${id}` } });
+    expect(n.why).toContain("acme/shop");
+    expect(n.monitor).toBeUndefined();
+    expect(n.help).toContain("Open the fault");
+    expect(nextStep("monitor_needs_you", { ...base, repo: "acme/shop" }, { fault: { id } }).status).toBe("waiting for you — approve a hotfix");
+  });
+
+  it("words an urgent product fault that waits for a hotfix decision, with a link to the fault page and no monitor button (#1805)", () => {
+    const id = "a".repeat(64);
+    const n = nextStep("monitor_needs_you", { ...base, repo: "acme/shop" }, { reason: "product fault aaaaaaaaaaaa of acme/shop", fault: { id } });
+    expect(n).toMatchObject({ who: "You", status: "waiting for you — approve a hotfix", action: "Approve hotfix, or build it as a normal bug", where: { label: "Product fault", url: `#/product-faults/${id}` } });
+    expect(n.why).toContain("acme/shop");
+    expect(n.monitor).toBeUndefined();
+    expect(n.help).toContain("hotfix");
+    // the other monitor items keep their words
+    expect(nextStep("monitor_needs_you", base, { reason: "x", monitor: { finding: "0123456789abcdef", act: "gap" } }).status).toBe("waiting for you — a story for a gap");
   });
 
   it("words the first line for spot checks and odd records", () => {

@@ -72,6 +72,8 @@ Every address of the audit (`inventory.md`) still works. New places get new addr
 | `#/board/:id` | admin | Board with the repository picked | yes | |
 | `#/epics` | admin | Epics in the nav | yes | Not prototyped |
 | `#/epics/:id` | admin | Epics in the nav (detail page) | yes | Not prototyped |
+| `#/campaigns` | admin | Campaigns link on the Epics page | yes | Not prototyped |
+| `#/campaigns/:id` | admin | Campaigns link on the Epics page (detail page) | yes | Not prototyped |
 | `#/refinement` | both | Refinement in the nav | yes | Not prototyped; list unchanged |
 | `#/refinement/:id` | both | Session page | yes | Not prototyped; unchanged |
 | `#/flows` | admin | Flows in the nav | yes | Not prototyped |
@@ -86,6 +88,7 @@ Every address of the audit (`inventory.md`) still works. New places get new addr
 | `#/runs/:id` | both | Run (`run.html`) | yes | |
 | `#/repos` | both | Repositories, scope Mine (`repositories.html`) | yes | |
 | `#/repos/:id` | both | One repository, in sections | yes | Not prototyped |
+| `#/product-faults` | both | Product faults page (reached by address, no nav entry) | yes | Not prototyped |
 | `#/all-repos` | admin | Repositories, scope All | yes | |
 | `#/credentials` | admin | Repositories, Credentials column and settings panel | yes | |
 | `#/ai-accounts` | admin | Administration, AI accounts (title only) | yes | |
@@ -103,6 +106,7 @@ Every address of the audit (`inventory.md`) still works. New places get new addr
 | `#/users` | admin | Administration, Users | yes | |
 | `#/users/:id` | admin | Administration, Users, name | yes | |
 | `#/audit` | admin | Administration, Audit (title only) | yes | |
+| `#/access-report` | admin | Administration, Access report (title only) | yes | |
 | `#/autonomy` | admin | Administration, Autonomy | yes | |
 | `/user/#/start` | user | Start work panel, any page | yes | |
 | `/user/#/setup` | user | Setup check page | yes | |
@@ -117,6 +121,8 @@ Every address of the audit (`inventory.md`) still works. New places get new addr
 | `/user/#/repos/:id` | user | One repository, in sections | yes | Not prototyped |
 | `/user/#/epics` | user | Epics in the nav | yes | Not prototyped |
 | `/user/#/epics/:id` | user | Epics in the nav (detail page) | yes | Not prototyped |
+| `/user/#/campaigns` | user | Campaigns link on the Epics page | yes | Not prototyped |
+| `/user/#/campaigns/:id` | user | Campaigns link on the Epics page (detail page) | yes | Not prototyped |
 | `/user/#/refinement` | user | Refinement in the nav | yes | Not prototyped |
 | `/user/#/refinement/:id` | user | Session page | yes | Not prototyped |
 | `/` (no hash) | admin | Home | yes | Nothing waiting: Home, empty state (was Flows) |

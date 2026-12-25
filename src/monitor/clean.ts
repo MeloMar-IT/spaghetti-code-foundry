@@ -109,6 +109,7 @@ reset resolve resolved resource response result results resume resumed retry ret
 settings short shell should signal size skipped slow socket source space specified start started state status step steps stop stopped stream string success successfully support supported syntax system target task
 temporary test tests text threshold time timed timeout times token tokens tool tools total trace tracking tree trigger true try type unable unauthorized unexpected unknown unrecognized unsupported update
 upload url user valid value values version wait waiting want warning watcher watchers work working write written wrong yaml
+queued starting soon held fewer now goes bug story reliability
 pass_if pass if ok eof dns tcp tls ssh sha url uri utf json http https api cli gh
 bad gateway service unavailable too many requests internal server not modified forbidden unauthorized conflict unprocessable entity gone found moved
 bash edit multiedit glob grep webfetch websearch notebookedit todowrite

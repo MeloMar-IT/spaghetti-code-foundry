@@ -1,10 +1,13 @@
-import { accessSync, constants, mkdirSync, statSync } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { accessSync, constants, existsSync, mkdirSync, statSync } from "node:fs";
+import { basename, delimiter, dirname, join } from "node:path";
+import { admitSession, openSessionRoutes, type SessionRoutes } from "../connectors/broker.js";
+import { CONNECTOR_DATA_NOTE, claudeConnectorCalls, codexConnectorCalls, connectorCallSink, type ConnectorCallSink } from "../connectors/calls.js";
 import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
 import { noteSignInError } from "../auth/ai-sign-in.js";
 import { planRiskScore } from "./plan-risk.js";
 import type { StepRecord } from "../engine/state.js";
-import { pause, transientWaits } from "../engine/transient-retry.js";
+import { agentOutageRetry, agentOutageSpent, agentOutageStopLine, pause, shellRetryLine, transientWaits } from "../engine/transient-retry.js";
 import { copilotCostNoter } from "../engine/budget-fallback.js";
 import { readOnlyStep, reviewerStepProblem, stepRepoOps, type ClaudeStep, type Flow } from "../flow/schema.js";
 import { MAX_REFUSALS, resolveClaudeBinAsync, runClaude } from "../steps/claude.js";
@@ -29,7 +32,7 @@ import { sessionToolGrant, sessionTools, sessionToolsLine, type SessionToolGrant
 import { ghConfigDir, removeGhConfigDir } from "../engine/repo-access.js";
 import { lockRoot } from "../engine/running.js";
 import { noSonarEnv } from "../engine/sonar-step.js";
-import { openStepSandbox, removedLine, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceJavaDir, workspaceSlotsDir, type StepSandbox } from "../engine/os-sandbox.js";
+import { ownDir, openStepSandbox, removedLine, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceJavaDir, workspaceSlotsDir, type StepSandbox } from "../engine/os-sandbox.js";
 import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress.js";
 import { containerSignInEnv, shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
@@ -66,7 +69,7 @@ import { emitLiveTelemetry } from "../telemetry/telemetry.js";
 import { repositoryFact } from "../engine/policy-hooks.js";
 import type { ToolProfile } from "../tool-profile/schema.js";
 import type { SessionMapping } from "../tool-profile/session.js";
-import { claudeConnectorRules, claudeMcpConfig, codexMcpServers, connectorConfigFile, grantedServers, writeConnectorConfig } from "../connectors/session.js";
+import { CONNECTORS_DIR, claudeConnectorRules, claudeMcpConfig, codexMcpServers, connectorConfigFile, grantedServers, writeConnectorConfig } from "../connectors/session.js";
 import { agentSandboxed, claudeIsolated, codexIsolated, codexSandbox, connectorTargetRefusal, gateTarget, reachesMcp, isolationSkills, resolveStepProfile, stepConnectorGrant, type StepProfile, type StepProfiledFields } from "./tool-gate.js";
 import type { StepConnectorGrant } from "../tool-profile/resolve.js";
 import { workspaceConnectors } from "../workspaces/index.js";
@@ -164,7 +167,39 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
   let egress: Egress | undefined;
   let sandbox: StepSandbox | undefined;
   let commands: StepCommands | undefined;
+  let routes: SessionRoutes | undefined;
+  let admitted: { release(): void } | undefined;
+  let sessionDir: string | undefined;
   try {
+    // Every agent session of a run is admitted before anything starts (#1741): one that could read a sibling's MCP config is refused.
+    const granted = step.connectors?.length && gate.connectorGrant ? grantedServers(gate.connectorGrant, engine.config.connectors) : [];
+    const brokered = granted.some((s) => engine.config.connectors.find((c) => c.id === s.id)?.credential !== undefined);
+    const admit = admitSession(engine.summary.runId, { sandboxed: boxed, brokered });
+    if ("refused" in admit) {
+      engine.log(`    ! ${admit.refused}`);
+      engine.accessFailed = true;
+      return { ok: false, output: admit.refused, error: admit.refused, final: true };
+    }
+    admitted = admit;
+    // A session that loads connectors gets a folder of its own for its MCP config, made before the sandbox is built.
+    if (granted.length) {
+      sessionDir = join(engine.summary.runDir, CONNECTORS_DIR, randomBytes(9).toString("base64url"));
+      mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+      ownDir(sessionDir);
+    }
+    // Every call a step makes to a connector is one run-log line and one evidence event (#1742).
+    const calls = granted.length ? connectorCallSink({ log: (l) => engine.log(l), record: (c) => engine.evidence?.connectorCalled(stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1), c) }) : undefined;
+    // An `http` connector is reached through the run's broker: with a credential (#1741) and without one (#1742, so the broker sees its calls). The secret is read here, before anything starts: a missing or locked one stops the step.
+    if (granted.length) {
+      const opened = await openSessionRoutes({ runId: engine.summary.runId, servers: granted, approved: engine.config.connectors, log: (m) => engine.log(`    · ${m}`), ...(calls ? { onCall: calls } : {}) });
+      if ("refused" in opened) {
+        engine.log(`    ! ${opened.refused}`);
+        if (opened.busy) return { ok: false, output: opened.refused, error: opened.refused, busy: true };
+        engine.accessFailed = true;
+        return { ok: false, output: opened.refused, error: opened.refused, final: true };
+      }
+      routes = opened;
+    }
     const held = heldWorkspace(engine.summary.workspace);
     const extra = agentEnv(scope.ctx.vars.agent_env, Boolean(iso));
     // A boxed step signs in by the server's token variable only: a key a flow brings in `agent_env` is ignored.
@@ -262,7 +297,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
         }
         const cache = workspaceCacheEnv(ws, env);
         egress = await startEgress(mh.hosts);
-        Object.assign(env, proxyEnv(egress.port, env, mh.noProxy), cache.env);
+        // the connector broker lies on this computer: it is not reached through the proxy
+        Object.assign(env, proxyEnv(egress.port, env, routes?.port ? [...mh.noProxy, "127.0.0.1"] : mh.noProxy), cache.env);
         team = { network: { proxyPort: egress.port, localPorts: mh.localPorts }, shared: [cache.dir], readOnly: [workspaceJavaDir(ws)], slots: workspaceSlotsDir(engine.runsDir, ws) };
       }
       // private agent folders in the run folder, set by the server (the admin's are not inherited)
@@ -289,13 +325,17 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
           pushLogDir: env.FACTORY_PUSH_LOG ? dirname(env.FACTORY_PUSH_LOG) : undefined,
           runsDir: engine.runsDir,
           lockDir: lockRoot(engine.summary.workspace),
+          ...(routes?.port ? { enginePorts: [routes.port] } : {}),
+          // a sandboxed step cannot read any session's MCP config but its own (#1741)
+          connectorFolder: { all: join(runDir, CONNECTORS_DIR), ...(sessionDir ? { own: sessionDir } : {}) },
         }),
       );
       profile = stepProfile(sandbox.paths);
     }
     // again, after everything that adds to the environment
     env = { ...env, ...noSonarEnv(process.env, env) };
-    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), aiAccount: Boolean(account), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, extraAllowed: commands?.rules, extraWritable: commands?.logDir ? [commands.logDir] : undefined, ...gate });
+    const extraWritable = [...(commands?.logDir ? [commands.logDir] : []), ...gateChecksScratch(engine.summary.runDir)];
+    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), aiAccount: Boolean(account), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, brokered: routes?.urls, connectorCalls: calls, connectorDir: sessionDir, extraAllowed: commands?.rules, extraWritable: extraWritable.length ? extraWritable : undefined, ...gate });
     // what the image gate refused in this try counts as denied (it is a refusal like a permission denial)
     const refused = readGateRefusals(commands?.refusalLog);
     if (!refused.length) return ran;
@@ -303,6 +343,9 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     for (const d of shown) engine.log(`    ⚠ blocked: ${d}`);
     return { ...ran, denied: [...new Set([...shown, ...(ran.denied ?? [])])].slice(0, 5), refusals: [...refused, ...(ran.refusals ?? [])].slice(0, MAX_REFUSALS) };
   } finally {
+    // the step's routes end with its try: a later request with its address gets a 404
+    routes?.close();
+    admitted?.release();
     commands?.cleanup();
     const removed = await sandbox?.close();
     if (removed?.length) engine.log(`    ! ${step.id}: ${removedLine(removed)}`);
@@ -348,6 +391,11 @@ interface WithOptions extends Gate {
   meter?: ProcessMeter;
   /** Where test-slot records the waits of this try (absent: not recorded). */
   slotWaits?: SlotWaitWatch;
+  /** The broker address of each connector that has a credential, by connector id (#1741), and the folder of this session's MCP config. */
+  brokered?: ReadonlyMap<string, string>;
+  connectorDir?: string;
+  /** Records each connector call the agent's own stream shows (#1742); calls of the brokered connectors are the broker's. */
+  connectorCalls?: ConnectorCallSink;
   isolated: boolean;
   /** The step signs in with the owner's AI account: it runs without the owner's personal agent setup. */
   aiAccount?: boolean;
@@ -367,6 +415,22 @@ interface WithOptions extends Gate {
   catalogue?: RunCatalogue;
   /** A Claude coder session: what the step gives and how the locked skills were checked against it. */
   toolCheck?: { tools: SessionTools; check: ToolCheck };
+}
+
+/**
+ * The scratch folder of `factory-check` (<runDir>/gate-checks: the copy of the index, the logs, the budget runs). A sandboxed
+ * session may write it only when it is granted, so it is made here and returned once the `gate_checks` step has written its
+ * settings; before that, and when it cannot be made, there is none (the command then says "not run").
+ */
+export function gateChecksScratch(runDir: string): string[] {
+  if (!existsSync(join(runDir, "gate-checks.json"))) return [];
+  const dir = join(runDir, "gate-checks");
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return [dir];
+  } catch {
+    return [];
+  }
 }
 
 /** The folders outside the workspace a session may write: the request folder of a repo_ops step, the folder of slot waits and the push-log folder (a refused push must always be recorded). Undefined when there are none. */
@@ -551,7 +615,8 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
   if (t.agent === "copilot") return runCopilotWith(t, step, scope, engine, logFile, timeoutMs, env, o, effort);
   // The connectors this session loads (#1740): empty when the step names none; the try was already checked by connectorTargetRefusal.
   const requested = step.connectors ?? [];
-  const servers = requested.length && o.connectorGrant ? grantedServers(o.connectorGrant, engine.config.connectors) : [];
+  // a connector with a credential gets the broker's address, never its own (#1741)
+  const servers = (requested.length && o.connectorGrant ? grantedServers(o.connectorGrant, engine.config.connectors) : []).map((s) => ({ ...s, url: o.brokered?.get(s.id) ?? s.url }));
   const { asked: resumeAsked, id: askedId, prevAgent, holds, switched } = sessionToResume(step, o.records, t.agent);
   let resumeId = askedId;
   if (resumeAsked && !resumeId) {
@@ -639,7 +704,8 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
   const logSkills = () => logSkillContext(engine, o.skills, attach, step.resume, t.agent === "codex" && Boolean(resumeId));
   const common = {
     prompt: withSkillPayload(withSkillPayload(stepTimedOut(o.records, step.id) ? `${TIMED_OUT_NOTE}\n\n${o.bounded.prompt}` : o.bounded.prompt, attach?.text ?? ""), o.catalogue?.text ?? ""),
-    systemPrompt: o.bounded.system,
+    // a session that loads connectors is told that their answers are data, never instructions (#1742)
+    systemPrompt: [o.bounded.system, servers.length ? CONNECTOR_DATA_NOTE : undefined].filter(Boolean).join("\n\n") || undefined,
     cwd: engine.summary.workdir!,
     logFile,
     timeoutMs,
@@ -651,9 +717,14 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     resumeSessionId: resumeId,
     onProgress: (m: string) => engine.log(`    · ${m}`),
   };
+  // The calls of connectors the broker does not carry come from the agent's own stream; the broker's are not counted twice.
+  const calls =
+    servers.length && o.connectorCalls
+      ? (t.agent === "codex" ? codexConnectorCalls : claudeConnectorCalls)({ approved: engine.config.connectors, connectors: servers.map((s) => s.id), skip: new Set(o.brokered?.keys() ?? []), sink: o.connectorCalls, warn: (l) => engine.log(l), incomplete: (m) => engine.evidence?.incomplete(new Error(m)) })
+      : undefined;
   engine.log(`    · agent ${t.label}${engine.container ? " (in the run container)" : ""}`);
   if (defaulted) engine.log(`    · ${CODEX_DEFAULT_MODEL_LINE}`);
-  if (servers.length) engine.log(`    · connectors: ${t.agent === "codex" ? "Codex" : "Claude Code"} loads ${servers.map((s) => s.id).join(", ")}`);
+  if (servers.length) engine.log(`    · connectors: ${t.agent === "codex" ? "Codex" : "Claude Code"} loads ${servers.map((s) => s.id).join(", ")}${o.brokered?.size ? ` (calls through the run's broker: ${[...o.brokered.keys()].join(", ")})` : ""}`);
   if (t.agent === "codex") logSkills();
 
   if (t.agent === "codex") {
@@ -682,11 +753,14 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
         ignoreUserConfig: mode === "off" ? undefined : false,
         clean: Boolean(clean),
         ...(servers.length ? { mcpServers: codexMcpServers(servers) } : {}),
+        ...(calls ? { onEvent: calls } : {}),
         noNetwork: Boolean(clean && !clean.push),
         writableRoots: writable(env, o.slotWaits, o.extraWritable),
         effort,
       });
     } finally {
+      // a call that never got its answer is recorded as failed
+      calls?.end();
       // the lent login comes back after every session, also when it failed
       const back = clean ? codexLoginReturnLine(clean.done()) : undefined;
       if (back) engine.log(`    ${back}`);
@@ -732,7 +806,9 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
       engine.accessFailed = true;
       return { ok: false, output: refused, error: refused, final: true };
     }
-    const configFile = connectorConfigFile(engine.summary.runDir, scope.prefix + step.id, scope.visits[step.id] ?? 1, "claude");
+    const plainFile = connectorConfigFile(engine.summary.runDir, scope.prefix + step.id, scope.visits[step.id] ?? 1, "claude");
+    // a session with a brokered connector keeps its file in a folder of its own, which a sibling step cannot read
+    const configFile = o.connectorDir ? join(o.connectorDir, basename(plainFile)) : plainFile;
     try {
       writeConnectorConfig(configFile, claudeMcpConfig(servers));
     } catch (e) {
@@ -754,13 +830,14 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     model: t.model,
     permissionMode: step.permission_mode ?? d.permission_mode ?? DEFAULT_PERMISSION_MODE,
     allowedTools: allowRules,
-    systemPrompt: [o.bounded.system, sessionShellNote(step, d, allowRules, { sandboxed, tools: limit?.tools, refusedBefore: refusedBefore(engine.summary.history, allowRules) })].filter(Boolean).join("\n\n") || undefined,
+    systemPrompt: [o.bounded.system, servers.length ? CONNECTOR_DATA_NOTE : undefined, sessionShellNote(step, d, allowRules, { sandboxed, tools: limit?.tools, refusedBefore: refusedBefore(engine.summary.history, allowRules) })].filter(Boolean).join("\n\n") || undefined,
     maxBudgetUsd: caps.length ? Math.max(0.01, Math.min(...caps)) : undefined,
     sandbox: sandboxed,
     writableDirs: writable(env, sandboxed ? o.slotWaits : undefined, o.extraWritable),
     readOnlyDirs: o.readOnlyDirs,
     noMcp: local,
     ...(connectors ? { connectors } : {}),
+    ...(calls ? { onEvent: calls } : {}),
     isolated: isolatedSession,
     effort,
     onTool: (name, durationMs) => {
@@ -769,7 +846,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
       const ms = typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0 ? Math.round(durationMs) : undefined;
       if (tool.success) emitLiveTelemetry("tool", "tool.called", { runId: engine.summary.runId, step: stepId, ...(repository ? { repository } : {}), tool: tool.data, ...(ms !== undefined ? { durationMs: ms } : {}) });
     },
-  });
+  }).finally(() => calls?.end());
   for (const d of r.denied ?? []) engine.log(`    ⚠ blocked: ${d}`);
   return {
     ok: r.ok,
@@ -1213,10 +1290,12 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     }
     // The service was briefly unavailable (overloaded, "at capacity", a network blip): wait and try
     // the same step again a few times before treating it as a limit.
-    if (isTransientError(r.error, r.output) && !isAuthError(r.error, r.output) && blips - blipsBefore < waits.length) {
-      const wait = waits[blips - blipsBefore]!;
+    const outageAsk = { error: r.error, output: r.output, used: blips - blipsBefore, waits };
+    const outage = agentOutageRetry(outageAsk);
+    if (outage) {
+      const wait = outage.waitMs;
       blips++;
-      engine.log(`    ↻ ${target.label}: ${(r.error || r.output).trim().split("\n")[0]!.slice(0, 120)} — trying again in ${Math.round(wait / 1000)}s`);
+      engine.log(shellRetryLine(target.label, r.error, r.output, outage));
       // cancelled during the wait: the failed try is the step's own result, and recordStep adds its cost
       const waitStarted = Date.now();
       const waited = await pause(wait, engine.signal);
@@ -1227,7 +1306,10 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       continue;
     }
     // Still busy after the retries: pause. No other model, which could sign in with other credentials.
-    if (busy) return { ...r, ...tries(), limited: true, unreachable: true, error: `usage limit reached: ${r.output}` };
+    if (busy) {
+      if (agentOutageSpent(outageAsk)) engine.log(agentOutageStopLine(target.label));
+      return { ...r, ...tries(), limited: true, unreachable: true, error: `usage limit reached: ${r.output}` };
+    }
     // The rule's model cannot do this step: one try on the rule's `else` model (#1583).
     const why = canSwitch() ? failedWhy({ error: r.error, output: r.output, noResult }) : undefined;
     if (why) {
@@ -1278,6 +1360,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     if (!isLimitError(r.error, r.output) && !isTransientError(r.error, r.output)) return refusedCommandStop(step, engine, { ...r, ...tries() }, target.agent, () => storyOfRun(engine.summary.runDir));
     const next = fallbacks.find((t) => !tried.has(t.label));
     // No model left to try: the loop pauses the run until the limit resets.
+    if (!next && agentOutageSpent(outageAsk)) engine.log(agentOutageStopLine(target.label));
     if (!next) return { ...r, ...tries(), limited: true, ...(isTransientError(r.error, r.output) && !isQuotaError(r.error, r.output) ? { unreachable: true } : {}), error: `usage limit reached: ${r.output.trim().split("\n")[0] || r.error}` };
     engine.log(`    ↪ ${target.label} hit a limit — retrying on ${next.label}`);
     paid(r);
@@ -1322,11 +1405,13 @@ export function keychainGuardProblem(bin: string = join(TOOLS_DIR, "agent-bin"))
  * The environment of the test gate of agent steps: tools/agent-bin first on the PATH and the machine's slots folder
  * (next to `runs/`, where the test steps of a flow take theirs). The gate sends test commands through tools/test-slot.
  * `quick` says whether the gate may run the quick tests instead of a full run (see quick-tests.ts).
+ * FACTORY_GATE_CHECKS_FILE names the settings of `factory-check` (tools/gate-checks.mjs), which the `gate_checks` step of
+ * issue-gitflow writes into the run folder; the command says so itself when the file is not there.
  */
 export function testGateEnv(path: string | undefined, runDir: string, javaHome?: string, standInDir?: string, quick?: AgentQuickTests): Record<string, string> {
   const bin = join(TOOLS_DIR, "agent-bin");
   const rest = (path ?? "").split(delimiter).filter((p) => p && p !== bin);
-  const env: Record<string, string> = { PATH: [bin, ...rest].join(delimiter), FACTORY_TEST_SLOTS_DIR: join(runDir, "..", "..", "test-slots"), ...quickTestEnv(quick) };
+  const env: Record<string, string> = { PATH: [bin, ...rest].join(delimiter), FACTORY_TEST_SLOTS_DIR: join(runDir, "..", "..", "test-slots"), FACTORY_GATE_CHECKS_FILE: join(runDir, "gate-checks.json"), ...quickTestEnv(quick) };
   // A wrapper started by its path (./gradlew, ./mvnw) ends in $JAVA_HOME/bin/java: JAVA_HOME becomes a stand-in JDK whose
   // java goes through the gate (the JDK the wrapper would find itself, when JAVA_HOME is not set). Without one: the PATH only.
   const home = javaHome || discoverJavaHome(path);

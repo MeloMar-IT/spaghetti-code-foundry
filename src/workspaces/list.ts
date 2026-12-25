@@ -66,6 +66,13 @@ export const WorkspaceSchema = z
     hosts: z.array(HostEntry).max(100).default([]),
     /** Connectors (#1739) the steps of this workspace may use, when they name them. Default: none. */
     connectors: ConnectorIdListSchema.default([]),
+    /** The team's review rules for the pr-review flow (#1733): text, at most 8000 characters, no control characters except tab and line ends. */
+    review_rules: z
+      .string()
+      .max(8000)
+      // eslint-disable-next-line no-control-regex
+      .refine((v) => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(v), { message: "no control characters" })
+      .optional(),
   })
   .strict();
 

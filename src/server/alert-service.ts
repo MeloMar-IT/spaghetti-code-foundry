@@ -1,6 +1,7 @@
 import { factoryHome } from "../home.js";
 import type { Incident } from "../monitor/incidents.js";
-import { noticeChannels, notifyAlertCommand, type Notice } from "../notify.js";
+import { builtInChannels, notifyAlertCommand, type Notice } from "../notify.js";
+import { suppliedNoticeChannels } from "../notice-channels/contract.js";
 import { refOf } from "../notices.js";
 import { appBase } from "../public-url.js";
 import { alertFor, alertsFile, markDelivered, MAX_ATTEMPTS, pendingFile, queueAlerts, readAlerts, releaseDelivery, settleAlerts, startDelivery, type Alert } from "../reliability/alerts.js";
@@ -45,7 +46,19 @@ function channelsOf(ctx: ApiContext, a: Alert, signal: AbortSignal | undefined):
       },
     });
   }
-  out.push(...noticeChannels(n, cfg.notify));
+  for (const c of builtInChannels(cfg.notify)) {
+    out.push({
+      id: c.name,
+      send: async () => {
+        try {
+          return (await c.send(n, signal ?? new AbortController().signal)) === true;
+        } catch {
+          return false;
+        }
+      },
+    });
+  }
+  for (const h of suppliedNoticeChannels()) out.push({ id: `plugin:${h.name}`, send: () => h.send(n) });
   const command = cfg.notify.command;
   if (command) out.push({ id: "command", send: () => notifyAlertCommand(command, `${a.title}: ${a.text}`.slice(0, MAX_MESSAGE), undefined, signal) });
   return out;

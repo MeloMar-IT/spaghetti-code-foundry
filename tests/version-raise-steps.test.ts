@@ -1,0 +1,295 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { loadFlow } from "../src/flow/load.js";
+import type { Flow, Step } from "../src/flow/schema.js";
+import { runShellStepAlone } from "../src/flow/step-harness.js";
+
+// The version raise of release-daily (#1845): the shape of the steps, and the steps run alone on real git repositories (a bare remote
+// and a clone of it): the raise, a repeated run, nothing to release, a push that was refused, and the whole chain raise → tests → push → end.
+// test-budget: git repositories are made once (a template); every case clones it.
+const IDS = ["version_raise", "version_risky", "version_tests", "version_push", "version_end"];
+let root: string, template: string, release: Flow, story: Flow;
+const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8" }).trim();
+
+const PKG = (v: string) => `{\n  "name": "demo",\n  "version": "${v}",\n  "type": "module"\n}\n`;
+const LOCK = (v: string) => `{\n  "name": "demo",\n  "version": "${v}",\n  "lockfileVersion": 3,\n  "packages": {\n    "": {\n      "name": "demo",\n      "version": "${v}"\n    }\n  }\n}\n`;
+const LOG = (line: string) => `# Changelog\n\n## Unreleased\n\n${line}\n\n## 0.4.0 — 2026-01-01\n\n- Added (#0): first\n`;
+
+beforeAll(() => {
+  root = mkdtempSync(join(tmpdir(), "scf-version-raise-"));
+  release = loadFlow("release-daily", root).flow;
+  story = loadFlow("issue-gitflow", root).flow;
+  // the template remote: main has 0.4.0, develop one story more
+  template = join(root, "template.git");
+  const seed = join(root, "seed");
+  mkdirSync(seed);
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", template]);
+  git(seed, "init", "-q", "-b", "main");
+  mkdirSync(join(seed, "docs"));
+  writeFileSync(join(seed, "package.json"), PKG("0.4.0"));
+  writeFileSync(join(seed, "package-lock.json"), LOCK("0.4.0"));
+  writeFileSync(join(seed, "docs", "CHANGELOG.md"), LOG(""));
+  git(seed, "add", "-A");
+  git(seed, "commit", "-q", "-m", "release 0.4.0");
+  git(seed, "checkout", "-q", "-b", "develop");
+  writeFileSync(join(seed, "a.txt"), "a\n");
+  writeFileSync(join(seed, "docs", "CHANGELOG.md"), LOG("- Added (#1): a thing"));
+  git(seed, "add", "-A");
+  git(seed, "commit", "-q", "-m", "Merge #1: a thing");
+  git(seed, "remote", "add", "origin", template);
+  git(seed, "push", "-q", "origin", "main", "develop");
+});
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+const stepOf = (flow: Flow, id: string): Step => {
+  const s = flow.steps.find((x) => x.id === id);
+  if (!s) throw new Error(`no step ${id}`);
+  return s;
+};
+const runOf = (flow: Flow, id: string): string => {
+  const s = stepOf(flow, id);
+  return s.type === "shell" ? s.run : "";
+};
+
+describe("the version steps in the flow", () => {
+  it("five steps sit between release_gate and verify, and every jump stays inside the flow", () => {
+    const ids = release.steps.map((s) => s.id);
+    const first = ids.indexOf("version_raise");
+    expect(ids[first - 1]).toBe("release_gate");
+    expect(ids.slice(first, first + 5)).toEqual(IDS);
+    expect(ids[first + 5]).toBe("verify");
+    for (const id of IDS) {
+      const s = stepOf(release, id);
+      expect(s.jump_only === true).toBe(id !== "version_raise");
+      for (const target of [s.on_success, s.on_failure, ...(s.routes ?? []).map((r) => r.goto)]) {
+        if (target !== undefined) expect(ids).toContain(target);
+      }
+    }
+  });
+
+  it("the raise skips or goes on, the end hands on to verify or holds, and no step pushes a tag", () => {
+    expect(stepOf(release, "version_raise").routes).toEqual([{ if: "^VERSION: (?:skip|unchanged)", goto: "verify" }, { if: "^VERSION: (?:not raised|settled|failed)", goto: "version_end" }]);
+    const end = stepOf(release, "version_end");
+    expect(end.on_success).toBe("verify");
+    expect(end.on_failure).toBeUndefined();
+    expect(end.routes).toEqual([{ if: "^VERSION: held", goto: "release_held" }]);
+    expect(stepOf(release, "version_push").routes?.find((r) => r.if.includes("MOVED"))?.goto).toBe("version_raise");
+    for (const id of IDS) expect(runOf(release, id)).not.toMatch(/git push[^\n]*tag|--tags|git tag/);
+    expect(runOf(release, "version_raise")).not.toContain("git push");
+  });
+
+  it("the test and push steps are the story's, with only the message and one line changed", () => {
+    const untested = /echo "(Resume this run at merge_develop[^"]*)"/.exec(runOf(story, "test_develop"))?.[1] ?? "";
+    expect(untested).not.toBe("");
+    const back = (id: string) => runOf(release, id).replace(/The version is not raised[^"]*/, untested);
+    expect(back("version_tests")).toBe(runOf(story, "test_develop"));
+    const push = back("version_push");
+    expect(push.startsWith("FACTORY_VAR_DELETE_MERGED_BRANCHES=no\n")).toBe(true);
+    expect(push.slice("FACTORY_VAR_DELETE_MERGED_BRANCHES=no\n".length)).toBe(runOf(story, "push_develop"));
+  });
+
+  it("raise_version is a choice that is auto by default", () => {
+    expect(release.vars?.raise_version).toBe("auto");
+    expect(release.var_info?.raise_version).toMatchObject({ kind: "choice", choices: ["auto", "yes", "no"] });
+  });
+});
+
+describe("the version steps run alone on git repositories", () => {
+  let remote: string, work: string, runDir: string;
+  const OWN = { FACTORY_SELF_REPO: "acme/app" };
+  const step = (stepId: string, o: { outputs?: [string, string][]; vars?: Record<string, string>; env?: Record<string, string | undefined> } = {}) =>
+    runShellStepAlone({
+      flow: release,
+      stepId,
+      workspace: work,
+      runDir,
+      runId: "r1",
+      outputs: o.outputs ?? [],
+      vars: { github_repo: "acme/app", test_cmd: "true", ...o.vars },
+      env: { ...OWN, ...o.env },
+      timeoutMs: 120_000,
+    });
+  const remoteSha = (branch: string) => git(remote, "rev-parse", `refs/heads/${branch}`);
+  const pkgOf = (ref: string) => (JSON.parse(git(work, "show", `${ref}:package.json`)) as { version: string }).version;
+
+  beforeEach(() => {
+    const dir = mkdtempSync(join(root, "case-"));
+    remote = join(dir, "remote.git");
+    work = join(dir, "work");
+    runDir = join(dir, "run");
+    mkdirSync(runDir);
+    execFileSync("git", ["clone", "-q", "--bare", template, remote]);
+    execFileSync("git", ["clone", "-q", remote, work]);
+    git(work, "checkout", "-q", "-B", "develop", "origin/develop");
+  });
+
+  it("a minor bump: one new commit with the three files, not pushed, no tag", async () => {
+    const before = git(work, "rev-parse", "HEAD");
+    const r = await step("version_raise");
+    expect(r.exitCode).toBe(0);
+    expect(r.output).toContain("VERSION: raised 0.4.0 → 0.5.0 (minor)");
+    expect(git(work, "rev-parse", "HEAD~1")).toBe(before);
+    expect(git(work, "show", "--name-only", "--format=%s", "HEAD").split("\n").filter(Boolean).sort((a, b) => (a < b ? -1 : 1))).toEqual(["Release 0.5.0: raise the version", "docs/CHANGELOG.md", "package-lock.json", "package.json"]);
+    expect(pkgOf("HEAD")).toBe("0.5.0");
+    expect(JSON.parse(git(work, "show", "HEAD:package-lock.json")).packages[""].version).toBe("0.5.0");
+    expect(git(work, "show", "HEAD:docs/CHANGELOG.md")).toContain("## Unreleased\n\n## 0.5.0 — ");
+    expect(remoteSha("develop")).toBe(before);
+    expect(git(work, "tag")).toBe("");
+    expect(git(remote, "tag")).toBe("");
+    expect(existsSync(join(runDir, "version", "moved"))).toBe(true);
+    expect(existsSync(join(runDir, "version", "active"))).toBe(true);
+  });
+
+  it("a patch bump when there is no Added line", async () => {
+    git(work, "commit", "-q", "--amend", "-m", "x");
+    writeFileSync(join(work, "docs", "CHANGELOG.md"), LOG("- Fixed (#1): a bug"));
+    git(work, "commit", "-q", "-am", "fixed only");
+    git(work, "push", "-q", "-f", "origin", "develop");
+    expect((await step("version_raise")).output).toContain("VERSION: raised 0.4.0 → 0.4.1 (patch)");
+  });
+
+  it("a repeated run finds the version raised and changes nothing", async () => {
+    writeFileSync(join(work, "package.json"), PKG("0.5.0"));
+    git(work, "commit", "-q", "-am", "raise");
+    git(work, "push", "-q", "origin", "develop");
+    const head = git(work, "rev-parse", "HEAD");
+    const r = await step("version_raise");
+    expect(r.exitCode).toBe(0);
+    expect(r.output).toContain("VERSION: unchanged — develop has 0.5.0, main has 0.4.0");
+    expect(git(work, "rev-parse", "HEAD")).toBe(head);
+    expect(existsSync(join(runDir, "version", "moved"))).toBe(false);
+  });
+
+  it("nothing to release: skip, nothing changes", async () => {
+    git(work, "checkout", "-q", "-B", "develop", "origin/main");
+    git(work, "push", "-q", "-f", "origin", "develop");
+    const head = git(work, "rev-parse", "HEAD");
+    const r = await step("version_raise");
+    expect(r.output).toContain("VERSION: skip — nothing to release");
+    expect(git(work, "rev-parse", "HEAD")).toBe(head);
+    expect(existsSync(join(runDir, "version", "active"))).toBe(false);
+  });
+
+  it("not the Foundry's own repository: skip with auto, raised with yes, skip with no", async () => {
+    const other = { FACTORY_SELF_REPO: "other/repo" };
+    expect((await step("version_raise", { env: other })).output).toMatch(/^VERSION: skip — /m);
+    expect((await step("version_raise", { env: { ...OWN, FACTORY_NO_PUSH: "1" } })).output).toMatch(/^VERSION: skip — pushing is off/m);
+    expect((await step("version_raise", { vars: { raise_version: "no" } })).output).toMatch(/^VERSION: skip — /m);
+    expect(git(work, "log", "--format=%s", "-1")).toBe("Merge #1: a thing");
+    expect((await step("version_raise", { env: other, vars: { raise_version: "yes" } })).output).toContain("VERSION: raised 0.4.0 → 0.5.0");
+  });
+
+  it("a damaged version on develop is not raised, and the checkout stays as it was", async () => {
+    writeFileSync(join(work, "package.json"), PKG("next"));
+    git(work, "commit", "-q", "-am", "damaged");
+    git(work, "push", "-q", "origin", "develop");
+    const head = git(work, "rev-parse", "HEAD");
+    const r = await step("version_raise");
+    expect(r.exitCode).toBe(0);
+    expect(r.output).toMatch(/^VERSION: not raised — develop has version "next"/m);
+    expect(git(work, "rev-parse", "HEAD")).toBe(head);
+    expect(existsSync(join(runDir, "version", "moved"))).toBe(false);
+  });
+
+  it("version_end: an unpushed bump is dropped, and a release whose version is not higher is held", async () => {
+    await step("version_raise");
+    const remoteHead = remoteSha("develop");
+    expect(git(work, "rev-parse", "HEAD")).not.toBe(remoteHead);
+    const r = await step("version_end", { outputs: [["version_raise", "VERSION: raised 0.4.0 → 0.5.0 (minor)"]] });
+    expect(r.exitCode).toBe(0);
+    expect(git(work, "rev-parse", "HEAD")).toBe(remoteHead);
+    expect(r.output).toContain("VERSION: held — the version on develop is not higher than on main");
+    const gate = readFileSync(join(runDir, "gate.md"), "utf8");
+    expect(gate).toContain("The release is held");
+    expect(gate).toContain("Stage version_raise: VERSION: raised 0.4.0 → 0.5.0 (minor)");
+    expect(gate).toContain("main has 0.4.0, this pull request has 0.4.0");
+  });
+
+  it("version_end without the marker of a raise holds the release: a raise that could not start is not a skip", async () => {
+    writeFileSync(join(work, "keep.txt"), "kept\n");
+    git(work, "add", "keep.txt");
+    git(work, "commit", "-q", "-m", "local");
+    const head = git(work, "rev-parse", "HEAD");
+    const r = await step("version_end");
+    expect(r.exitCode).toBe(0);
+    expect(r.output).toContain("VERSION: held");
+    expect(readFileSync(join(runDir, "gate.md"), "utf8")).toContain("The version raise did not start");
+    expect(git(work, "rev-parse", "HEAD")).toBe(head);
+  });
+
+  it("a version tool that cannot run is not a skip: the raise reports it, and version_end holds the release", async () => {
+    const noTools = mkdtempSync(join(root, "no-tools-"));
+    const raised = await step("version_raise", { env: { FACTORY_TOOLS: noTools } });
+    expect(raised.exitCode).toBe(0);
+    expect(raised.output).toContain("VERSION: not raised — the version tool could not run");
+    expect(raised.output).not.toMatch(/^VERSION: (skip|unchanged)/m);
+    expect(stepOf(release, "version_raise").routes?.some((r) => new RegExp(r.if).test(raised.output.trim()) && r.goto === "verify")).toBe(false);
+    const end = await step("version_end", { outputs: [["version_raise", raised.output]] });
+    expect(end.output).toContain("VERSION: held");
+    expect(readFileSync(join(runDir, "gate.md"), "utf8")).toContain("the version tool could not run");
+  });
+
+  it("a run folder that cannot be set up fails the raise, and version_end holds the release", async () => {
+    writeFileSync(join(runDir, "version"), "a file where the folder should be\n");
+    const raised = await step("version_raise");
+    expect(raised.exitCode).not.toBe(0);
+    const end = await step("version_end", { outputs: [["version_raise", raised.output]] });
+    expect(end.output).toContain("VERSION: held");
+  });
+
+  it("a push that develop refused leaves a local bump, and the next raise starts from the remote and gives the turn up", async () => {
+    await step("version_raise");
+    const bumped = git(work, "rev-parse", "HEAD");
+    // another commit reaches the remote develop before the push
+    const other = join(root, `other-${Date.now()}`);
+    execFileSync("git", ["clone", "-q", remote, other]);
+    git(other, "checkout", "-q", "develop");
+    writeFileSync(join(other, "b.txt"), "b\n");
+    git(other, "add", "-A");
+    git(other, "commit", "-q", "-m", "someone else");
+    git(other, "push", "-q", "origin", "develop");
+    const pushed = await step("version_push", { outputs: [["version_raise", "x"]] });
+    // no tested commit: the story's push refuses, and nothing arrives on the remote
+    expect(pushed.exitCode).not.toBe(0);
+    expect(remoteSha("develop")).not.toBe(bumped);
+    // the second visit of version_raise raises again on the newest develop (3 merges at most), taking the turn once more
+    const again = await step("version_raise");
+    expect(again.output).toContain("VERSION: raised 0.4.0 → 0.5.0 (minor)");
+    expect(git(work, "rev-parse", "HEAD~1")).toBe(remoteSha("develop"));
+    expect(git(work, "tag")).toBe("");
+  });
+
+  it("the whole chain: raise → risky gate → tests → push → end; the remote gets exactly the tested commit and the release is not held", async () => {
+    const raised = await step("version_raise");
+    expect(raised.output).toContain("VERSION: raised 0.4.0 → 0.5.0 (minor)");
+    const commit = git(work, "rev-parse", "HEAD");
+    const outputs: [string, string][] = [["version_raise", raised.output]];
+    const risky = await step("version_risky", { outputs });
+    expect(risky.exitCode, `${risky.output}\n${risky.stderr}`).toBe(0);
+    expect(risky.output).not.toContain("RISKY_RECHECK");
+    outputs.push(["version_risky", risky.output]);
+    // the story's test step records the tested commit
+    const tests = await step("version_tests", { outputs });
+    expect(tests.exitCode).toBe(0);
+    expect(tests.output).not.toContain("NOT_ON_DEVELOP");
+    expect(readFileSync(join(runDir, "develop-tested"), "utf8").trim()).toBe(commit);
+    outputs.push(["version_tests", tests.output]);
+    const pushed = await step("version_push", { outputs });
+    expect(pushed.exitCode).toBe(0);
+    expect(pushed.output).toContain(`COMMIT: ${commit}`);
+    expect(remoteSha("develop")).toBe(commit);
+    expect(git(remote, "tag")).toBe("");
+    outputs.push(["version_push", pushed.output]);
+    const end = await step("version_end", { outputs });
+    expect(end.exitCode).toBe(0);
+    expect(end.output).toContain("VERSION: ok — develop is higher than main");
+    expect(git(work, "rev-parse", "HEAD")).toBe(commit);
+    // a second visit of the raise, as after a lost answer, finds the pushed version and settles without a new commit
+    const again = await step("version_raise", { outputs });
+    expect(again.output).toContain("VERSION: settled — develop has 0.5.0, main has 0.4.0");
+    expect(git(work, "rev-parse", "HEAD")).toBe(commit);
+  });
+});

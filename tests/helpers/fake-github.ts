@@ -22,6 +22,14 @@ export interface FakeIssue {
   pull_request?: unknown;
 }
 
+/** A review thread as the fake gh prints it (the shape the store reads). */
+export interface FakeThread { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number }
+
+/** A planted thread: one comment by `foundry-owner` in review 1, unresolved, unless `o` says otherwise. */
+export function fakeThread(id: string, o: Partial<FakeThread> = {}): FakeThread {
+  return { id, isResolved: false, isOutdated: false, path: "src/app.js", line: 2, comments: 1, author: "foundry-owner", body: `Comment of ${id}`, reviewId: 1, ...o };
+}
+
 /** A release as the fake gh stores it (the REST shape). */
 export interface FakeRelease {
   id: number;
@@ -156,11 +164,22 @@ export function fakeGithub() {
     /** The pull request `pr view` answers for the pr-review flow (`gh pr view --json number,state,title,body,baseRefName,headRefOid`); without it the view fails. */
     setPrView: (v: { number: number; state: string; title: string; body: string; baseRefName: string; headRefOid: string }) => writeFileSync(`${ghLog}.pr-view.json`, JSON.stringify(v)),
     /** The reviews of the pull request: planted by a test, and kept by the fake review POST. */
-    prReviews: (): { body: string; commitId: string; login: string }[] => (existsSync(`${ghLog}.pr-reviews.json`) ? (JSON.parse(readFileSync(`${ghLog}.pr-reviews.json`, "utf8")) as { body: string; commitId: string; login: string }[]) : []),
-    setPrReviews: (list: { body: string; commitId: string; login: string }[]) => writeFileSync(`${ghLog}.pr-reviews.json`, JSON.stringify(list)),
+    prReviews: (): { body: string; commitId: string; login: string; id?: number }[] => (existsSync(`${ghLog}.pr-reviews.json`) ? (JSON.parse(readFileSync(`${ghLog}.pr-reviews.json`, "utf8")) as { body: string; commitId: string; login: string; id?: number }[]) : []),
+    setPrReviews: (list: { body: string; commitId: string; login: string; id?: number }[]) => writeFileSync(`${ghLog}.pr-reviews.json`, JSON.stringify(list)),
+    /** The review threads of the pull request (flat, as the fake gh prints them): planted by a test, and changed by the fake resolve. */
+    prThreads: (): FakeThread[] => (existsSync(`${ghLog}.pr-threads.json`) ? (JSON.parse(readFileSync(`${ghLog}.pr-threads.json`, "utf8")) as FakeThread[]) : []),
+    setPrThreads: (list: FakeThread[]) => {
+      writeFileSync(`${ghLog}.pr-threads.json`, JSON.stringify(list));
+      rmSync(`${ghLog}.resolves`, { force: true });
+    },
+    /** The ids of the threads the fake gh was asked to resolve, in order. */
+    resolvedThreads: (): string[] => [...readFileSync(ghLog, "utf8").matchAll(/^--- resolve thread (\S+)$/gm)].map((m) => m[1]!),
     /** The review payloads the fake gh was asked to post (as sent on stdin). */
     postedReviews: (): { commit_id: string; body: string; event: string; comments: { path: string; line: number; side: string; body: string }[] }[] =>
       [...readFileSync(ghLog, "utf8").matchAll(/^--- pr review:\n([\s\S]*?)\n--- end pr review$/gm)].map((m) => JSON.parse(m[1]!)),
+    /** The commit statuses the fake gh was asked to set (as sent on stdin), oldest first. */
+    commitStatuses: (): { sha: string; state: string; context: string; description: string; target_url?: string }[] =>
+      [...readFileSync(ghLog, "utf8").matchAll(/^--- commit status ([0-9a-f]+):\n([\s\S]*?)\n--- end commit status$/gm)].map((m) => ({ sha: m[1]!, ...JSON.parse(m[2]!) })),
     /** The releases the fake gh holds (see the header of fake-gh.sh), and a way to plant some before a run. */
     releases: (): FakeRelease[] => (existsSync(releasesFile) ? (JSON.parse(readFileSync(releasesFile, "utf8")) as FakeRelease[]) : []),
     setReleases: (list: FakeRelease[]) => writeFileSync(releasesFile, JSON.stringify(list)),

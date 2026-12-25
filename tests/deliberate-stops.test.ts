@@ -21,6 +21,7 @@ const DELIBERATE_STOPS: Record<string, Record<string, string>> = {
     risk_gate: "an invalid skill request stops it",
     feature_branch: "may push develop, then stops on a conflict",
     hotfix_branch: "stops on a merge conflict with main",
+    commit_back_fix: "the commit guard refuses a nested repository or a login file",
     baseline_failed: "stop step: the tests fail before any change",
     risky_check: NO_VERDICT,
     risky_approve: "creates the follow-up story, then may stop",
@@ -60,6 +61,7 @@ const DELIBERATE_STOPS: Record<string, Record<string, string>> = {
     final_merge: "merges and tags; stops on a conflict",
     final_close: "closes issues and comments, then stops when one of them failed",
   },
+  "base-check": { baseline_failed: "stop step: the tests fail on the base branch", clone: "refuses a commit id that is not hexadecimal" },
   "release-build": { lock: "stops after a 24-hour lock wait" },
   "epic-questions": { read_issues: "refuses a value that is not an issue number" },
   "contracts-nightly": { clone: REPO_CHECK, file_stories: "files stories, then fails the run" },
@@ -67,7 +69,8 @@ const DELIBERATE_STOPS: Record<string, Record<string, string>> = {
   "refine-brief": { clone: REPO_CHECK, check_brief: "verdict on the brief" },
   "refine-round": { clone: REPO_CHECK, check_round: "verdict on the form of the answer" },
   "repo-review": { clone: REPO_CHECK, checks: "refuses invalid variables", plan_stories: "verdict on the findings of the audit" },
-  "pr-review": { read_pr: "refuses a pull request that is not open, or a bad variable", clone: REPO_CHECK, check_review: "verdict on the form of the review answer" },
+  // Every other step of pr-review fails over to status_error (the commit status), which ends the run as failed.
+  "pr-review": { status_error: "ends the run as failed after it sets the error status (refused variable, closed pull request, bad review answer)" },
   "nightly-slow-tests": { clone: REPO_CHECK, slow_tests: "red slow-test verdict after hours" },
   "skill-write": {
     clone: "refuses a main_branch that is not a plain name",

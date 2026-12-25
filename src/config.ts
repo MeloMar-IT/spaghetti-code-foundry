@@ -8,13 +8,15 @@ import { z } from "zod";
 import { editYamlText, removeYamlKey, setYamlKey } from "./config-edit.js";
 import { validGithubName } from "./auth/repo-url.js";
 import { type Connector, ConnectorListSchema, connectorLabel } from "./connectors/schema.js";
+import { HealthCheckListSchema } from "./product-faults/health.js";
 import { DEFAULT_NIGHTLY_TOOLS, DEFAULT_RELEASE_TOOLS, TOOL_NAME } from "./contracts/config.js";
 import { factoryHome } from "./flow/load.js";
 import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
 import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
-import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/load.js";
+import { CODE_PLATFORM_NAME_RE } from "./code-platforms/contract.js";
+import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/rules.js";
 import { ConnectorIdListSchema, WorkspaceListSchema } from "./workspaces/list.js";
 import { GroupRoleListSchema } from "./auth/group-roles.js";
 import { STATUS_LABEL_NAMES } from "./words.js";
@@ -574,6 +576,23 @@ const ServiceSchema = z
   .strict();
 export type ServiceConfig = z.infer<typeof ServiceSchema>;
 
+/** A GitHub Enterprise Server host the admin lists (#1729), with the CA certificate file its TLS certificate is checked against. */
+const EnterpriseHostSchema = z
+  .object({
+    host: z
+      .string()
+      .regex(/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/, "a host name in lower case, without scheme or port")
+      .refine((h) => h !== "github.com" && !h.endsWith(".ghe.com"), "github.com and *.ghe.com are not GitHub Enterprise Server hosts"),
+    ca_file: z
+      .string()
+      .max(1024)
+      .refine((p) => isAbsolute(p), "must be an absolute path")
+      .refine((p) => !/[\u0000-\u001f\u007f]/.test(p), "no control characters")
+      .optional(),
+  })
+  .strict();
+export type EnterpriseHost = z.infer<typeof EnterpriseHostSchema>;
+
 /** The id of a starter (the name of its folder). */
 export const STARTER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
@@ -659,6 +678,8 @@ export const ConfigSchema = z
     isolate_agents: z.boolean().default(true),
     /** Block pushes whose new commits add secrets (API keys, private keys, .env files). */
     secret_scan: z.boolean().default(true),
+    /** Approvals (#1703). `four_eyes`: nobody approves a change they started (a run or a story), and service accounts approve nothing. */
+    approvals: z.object({ four_eyes: z.boolean().default(false) }).strict().prefault({}),
     /** The redesigned pages (still being built); off by default. */
     ui: z.object({ redesign: z.boolean().default(false) }).strict().prefault({}),
     /** The Simple view. `help_contact`: who a person can ask, shown as plain text on the Help page (`#/help`); not set: the line is hidden. */
@@ -1237,6 +1258,11 @@ export const ConfigSchema = z
      * the groups decide the role, grants and workspaces; a person with no matching row gets no access. Empty: the answer's `roles` and `workspace` apply.
      */
     identity: z.object({ group_roles: GroupRoleListSchema.default([]) }).strict().prefault({}),
+    /**
+     * Platform access (#1711): when on, a person who is not an admin gets no more in the Foundry than their linked GitHub login has
+     * on GitHub (read to see a repository and its runs, write to start or change things). Off: nothing is checked.
+     */
+    platform_access: z.object({ enabled: z.boolean().default(false) }).strict().prefault({}),
     /** Plugins: code loaded once when the server starts, in this order. Set in config.yaml only; applies after a restart. */
     plugins: z
       .array(PluginEntrySchema)
@@ -1251,6 +1277,12 @@ export const ConfigSchema = z
       .default([]),
     /** Approved MCP connectors (#1738). Set in config.yaml only; nothing is connected yet. */
     connectors: ConnectorListSchema.default([]),
+    /** GitHub Enterprise Server hosts and their CA files (#1729). Set in config.yaml only; the API never shows them. */
+    github_enterprise: z
+      .array(EnterpriseHostSchema)
+      .max(20, "at most 20 hosts")
+      .refine((l) => new Set(l.map((h) => h.host)).size === l.length, "names the same host twice")
+      .default([]),
     /**
      * Product alerts (#1799): per repository ("owner/name", lower case), the signed webhook a product calls. `secret` is the
      * name of a stored token credential (never its value); `owner` is the e-mail of the account that holds it (default: the first admin).
@@ -1276,10 +1308,33 @@ export const ConfigSchema = z
                   })
                   .strict()
                   .optional(),
+                /** Health addresses the Foundry calls itself (#1800): two failed checks in a row open a fault of kind `health`. */
+                health: HealthCheckListSchema.optional(),
+                /** Hours a fixed fault must stay quiet after its release before its story is closed (#1806). */
+                verify_hours: z.number().int().min(1).max(720).optional(),
               })
               .strict(),
           )
           .refine((r) => Object.keys(r).length <= 50, "at most 50 repositories")
+          .default({}),
+      })
+      .strict()
+      .prefault({}),
+    /**
+     * The code platform per repository (#1875): "owner/name" (lower case) → "github" or the name of a platform a plugin supplies.
+     * A repository that is not listed uses github.
+     */
+    code_platform: z
+      .object({
+        repositories: z
+          .record(
+            z
+              .string()
+              .regex(/^[a-z0-9][a-z0-9_.-]{0,99}\/[a-z0-9_.-]{1,100}$/, 'must be a repository as "owner/name" in lower case')
+              .refine((k) => !k.endsWith(".git"), 'must be written without a trailing ".git"'),
+            z.string().regex(CODE_PLATFORM_NAME_RE, 'must be "github" or the name of a code platform a plugin supplies (1 to 40 lower-case letters, digits or dashes, starting with a letter)'),
+          )
+          .refine((r) => Object.keys(r).length <= 200, "at most 200 repositories")
           .default({}),
       })
       .strict()
