@@ -189,6 +189,8 @@ export interface NextData {
   /** `budget_first`: the error budget is spent. `line` is the notice (already redacted). */
   budgetFirst?: { line: string };
   redBase?: { branch: string; line: string; fix?: { issue: number; url?: string }; problem?: string };
+  /** `checking` for the base check: the tests of the base branch run once before stories start. */
+  baseCheck?: { branch: string };
   blockingRun?: string;
   /** `chore_late`: the time of the slot, the name of the run ("release" or "schedule run") and why it waits. */
   choreAt?: string;
@@ -1005,7 +1007,8 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       why = "It is in the queue"; say = "nothing to do, it starts when a slot is free";
       break;
     case "checking":
-      why = "It is being checked for open questions"; say = "nothing to do, it starts after the check";
+      why = d.baseCheck ? `The tests of ${d.baseCheck.branch} run once before stories start` : "It is being checked for open questions";
+      say = "nothing to do, it starts after the check";
       break;
     case "starting":
       why = d.maxPerTick ? `It starts at the next check (${d.maxPerTick} per check)` : "It starts at the next check";

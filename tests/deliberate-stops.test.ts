@@ -61,6 +61,7 @@ const DELIBERATE_STOPS: Record<string, Record<string, string>> = {
     final_merge: "merges and tags; stops on a conflict",
     final_close: "closes issues and comments, then stops when one of them failed",
   },
+  "base-check": { baseline_failed: "stop step: the tests fail on the base branch", clone: "refuses a commit id that is not hexadecimal" },
   "release-build": { lock: "stops after a 24-hour lock wait" },
   "epic-questions": { read_issues: "refuses a value that is not an issue number" },
   "contracts-nightly": { clone: REPO_CHECK, file_stories: "files stories, then fails the run" },

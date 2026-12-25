@@ -216,7 +216,7 @@ describe("evidence events", () => {
   it("names the events that end a run, and the file names", () => {
     expect(TERMINAL_EVENT_TYPES).toEqual(["run.cancelled", "run.failed", "run.completed"]);
     expect([EVIDENCE_EVENTS_FILE, EVIDENCE_MANIFEST_FILE]).toEqual(["evidence.jsonl", "evidence.json"]);
-    expect([EVIDENCE_EVENT_VERSION, RUN_EVIDENCE_VERSION]).toEqual([14, 1]);
+    expect([EVIDENCE_EVENT_VERSION, RUN_EVIDENCE_VERSION]).toEqual([15, 1]);
     expect(STEP_TYPES).toEqual(["claude", "shell", "approval", "parallel", "flow"]);
   });
 
@@ -418,9 +418,9 @@ describe("the run manifest", () => {
 
 describe("versions and migration", () => {
   it("refuses a version it does not support, in one clear sentence", () => {
-    const e = problems(() => parseEvidenceEvent({ ...EVENTS["run.queued"], version: 15 }));
+    const e = problems(() => parseEvidenceEvent({ ...EVENTS["run.queued"], version: 16 }));
     expect([e.kind, e.code]).toEqual(["event", "unsupported-version"]);
-    expect(e.message).toBe("evidence event: version 15 is not supported; this Foundry reads versions 1 to 14. It was written by a newer Foundry: update to read it");
+    expect(e.message).toBe("evidence event: version 16 is not supported; this Foundry reads versions 1 to 15. It was written by a newer Foundry: update to read it");
     expect(problems(() => upgradeEvidence({ version: 9 }, "manifest", 3, {})).message).toContain("this Foundry reads versions 1 to 3");
   });
 
@@ -453,9 +453,11 @@ describe("versions and migration", () => {
   });
 
   it("checks a migrated record against the current schema", () => {
-    // A version 14 record is current, so the step table is only used for lower versions.
+    // A version 15 record is current, so the step table is only used for lower versions.
     const typed: EvidenceEvent = parseEvidenceEvent(EVENTS["run.queued"], { 1: () => ({ version: 2 }) });
-    expect(typed.version).toBe(14);
+    expect(typed.version).toBe(15);
+    // a version 14 line of an older Foundry reads as 15 (#1876): only the version changes
+    expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 14 })).toEqual(EVENTS["run.queued"]);
     // version 1, 2, 6, 7 and 8 lines of an older Foundry read as version 13 (the real migrations only set the version)
     expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 8 })).toEqual(EVENTS["run.queued"]);
     expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 7 })).toEqual(EVENTS["run.queued"]);

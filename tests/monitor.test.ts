@@ -703,6 +703,52 @@ describe("monitor", () => {
       expect(stored()).toContain("develop-red|acme/app");
     }, 60_000);
 
+    it("lastStoryStart is unset after a restart and moves only for a story job, not a chore", async () => {
+      const flow = parseFlow("name: x\nworkspace: inplace\nsteps:\n  - {id: a, type: shell, run: 'true'}\n");
+      expect(scheduler.lastStoryStart()).toBeUndefined();
+      const chore = scheduler.submit({ kind: "run", flow, task: "", repo: gh.tmp, vars: {} }, { source: "watcher w schedule" });
+      await scheduler.wait(chore);
+      expect(scheduler.lastStoryStart()).toBeUndefined();
+      const story = scheduler.submit({ kind: "run", flow, task: "", repo: gh.tmp, vars: {} });
+      await scheduler.wait(story);
+      expect(scheduler.lastStoryStart()).toBeDefined();
+    });
+
+    it("lastStoryStart survives a restart (a new scheduler on the same queue file), and a chore does not set it", async () => {
+      const flow = parseFlow("name: x\nworkspace: inplace\nsteps:\n  - {id: a, type: shell, run: 'true'}\n");
+      const queueFile = join(gh.tmp, "restart-queue", "queue.json");
+      const first = new Scheduler({ runsDir: join(gh.tmp, "runs"), queueFile, config: () => config });
+      await first.wait(first.submit({ kind: "run", flow, task: "", repo: gh.tmp, vars: {} }, { source: "watcher w schedule" }));
+      expect(new Scheduler({ runsDir: join(gh.tmp, "runs"), queueFile, config: () => config }).lastStoryStart()).toBeUndefined();
+      await first.wait(first.submit({ kind: "run", flow, task: "", repo: gh.tmp, vars: {} }));
+      const started = first.lastStoryStart();
+      expect(started).toBeDefined();
+      const second = new Scheduler({ runsDir: join(gh.tmp, "runs"), queueFile, config: () => config });
+      expect(second.lastStoryStart()).toBe(started);
+      expect(Date.parse(second.lastStart())).toBeGreaterThanOrEqual(Date.parse(started ?? ""));
+      writeFileSync(`${queueFile}.story-start`, "not a time");
+      expect(new Scheduler({ runsDir: join(gh.tmp, "runs"), queueFile, config: () => config }).lastStoryStart()).toBeUndefined();
+    });
+
+    it("a story start that cannot be saved or read is reported and never stops the job", async () => {
+      const flow = parseFlow("name: x\nworkspace: inplace\nsteps:\n  - {id: a, type: shell, run: 'true'}\n");
+      const queueFile = join(gh.tmp, "broken-queue", "queue.json");
+      // the temporary file's path is a folder: the write fails, and so would the removal of a plain file
+      mkdirSync(join(`${queueFile}.story-start.tmp`, "inner"), { recursive: true });
+      const problems: string[] = [];
+      const s = new Scheduler({ runsDir: join(gh.tmp, "runs"), queueFile, config: () => config, onProblem: (l) => problems.push(l) });
+      const id = s.submit({ kind: "run", flow, task: "", repo: gh.tmp, vars: {} });
+      await s.wait(id);
+      expect(s.lastStoryStart()).toBeDefined(); // the job started, and memory has it
+      expect(problems.some((p) => p.includes("could not be saved"))).toBe(true);
+      // a saved start that is not a time: reported, progress unknown
+      writeFileSync(`${queueFile}.story-start`, "not a time");
+      const again: string[] = [];
+      const t = new Scheduler({ runsDir: join(gh.tmp, "runs"), queueFile, config: () => config, onProblem: (l) => again.push(l) });
+      expect(t.lastStoryStart()).toBeUndefined();
+      expect(again.some((p) => p.includes("not a time"))).toBe(true);
+    });
+
     it("the scheduler's lastStart moves when a job starts", async () => {
       const first = scheduler.lastStart();
       await new Promise((r) => setTimeout(r, 15));

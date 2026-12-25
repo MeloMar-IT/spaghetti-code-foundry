@@ -7,6 +7,7 @@ export const SETTING_EXCEPTIONS: Record<string, string> = {
   "roles.reviewer": "Chosen from lists with a readiness check on the Models page (ui/agent-roles.js), not by a generated Settings control.",
   "roles.repositories.*.coder": "Chosen from lists with a readiness check in the repository view (ui/agent-roles.js), not by a generated Settings control.",
   "roles.repositories.*.reviewer": "Chosen from lists with a readiness check in the repository view (ui/agent-roles.js), not by a generated Settings control.",
+  "platform_access.enabled": "A security switch an admin sets in config.yaml or through PUT config; a Settings control is a follow-up (#1711).",
   "help.disabled_accounts": "A list of account ids cannot be typed sensibly; a switch per account on the account page is a follow-up.",
   "help.pilot_accounts": "A list of account ids cannot be typed sensibly; a switch per account on the account page is a follow-up.",
   "governance.owner": "An account id cannot be typed sensibly; the owner who approves a promotion is set in config.yaml, and a control on the account page is a follow-up.",

@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { addRepo } from "../src/auth/repos.js";
@@ -300,5 +301,39 @@ describe.skipIf(!basic)("a user's shell step in the OS sandbox", () => {
     const nested = /nested=(\d+)/.exec(out(s))?.[1];
     expect(nested).toBeDefined();
     expect(nested).not.toBe("0");
+  });
+});
+
+// The request folders of the shell channels (#1876), with the real program: a step writes its own folder, and can neither read
+// nor write a sibling's folder, nor replace its own folder by a link. Skipped where sandbox-exec does not work (a person checks it).
+describe.skipIf(!basic)("the request folders of the shell channels, in sandbox-exec", () => {
+  it("lets a step write its own folder only", () => {
+    const runDir = realpathSync(mkdtempSync(join(tmpdir(), "scf-plat-")));
+    try {
+      const all = join(runDir, "platform-requests");
+      const own = join(all, "0123456789abcdef");
+      const other = join(all, "fedcba9876543210");
+      mkdirSync(own, { recursive: true });
+      mkdirSync(other, { recursive: true });
+      writeFileSync(join(other, "x.req.json"), "secret");
+      const profile = ["(version 1)", "(allow default)", `(deny file-read* (subpath "${all}"))`, `(allow file-read* (subpath "${own}"))`, "(deny file-write*)", `(allow file-write* (subpath "${runDir}"))`, `(deny file-write* (subpath "${all}"))`, `(allow file-write* (subpath "${own}"))`, `(deny file-write* (literal "${own}"))`].join("\n");
+      const script = [
+        `echo ok > "${own}/a.req.json" && echo OWN-WRITE-OK`,
+        `cat "${other}/x.req.json" 2>/dev/null || echo SIBLING-READ-DENIED`,
+        `echo no > "${other}/y.req.json" 2>/dev/null || echo SIBLING-WRITE-DENIED`,
+        `mv "${own}" "${own}.old" 2>/dev/null || echo MOVE-DENIED`,
+        `rm -rf "${own}" 2>/dev/null; test -d "${own}" && echo OWN-STILL-THERE`,
+      ].join("\n");
+      const r = spawnSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", script], { encoding: "utf8" });
+      expect(r.stdout).toContain("OWN-WRITE-OK");
+      expect(r.stdout).toContain("SIBLING-READ-DENIED");
+      expect(r.stdout).toContain("SIBLING-WRITE-DENIED");
+      expect(r.stdout).toContain("MOVE-DENIED");
+      expect(r.stdout).toContain("OWN-STILL-THERE");
+      expect(r.stdout).not.toContain("secret");
+      expect(existsSync(join(other, "y.req.json"))).toBe(false);
+    } finally {
+      rmSync(runDir, { recursive: true, force: true });
+    }
   });
 });
