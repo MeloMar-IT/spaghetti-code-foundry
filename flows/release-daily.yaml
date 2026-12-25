@@ -9,6 +9,7 @@
 #       → develop ahead of main? ─┬─ no → end
 #                                 └─ release gate: develop's tests (the red-base record) or the last GitHub CI run on develop red → release held:
 #                                    no pull request is opened (an open one becomes a draft), the output and the PR say which check is red, one fix story per red commit → end
+#                                    → raise_version (auto: the Foundry's own repository): the version on develop goes above main's (minor with an Added line in Unreleased, else patch), delivered like a story's change; already raised → goes on; a version that cannot be raised holds the release; never a tag
 #                                    full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)
 #                                    (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)
 #                                    (github_tests: a trusted step sends the commit to GitHub first; a pass or a failure there counts and the
@@ -48,6 +49,7 @@ vars:
   trigger_label: ""
   release_pr_waits: 120 180
   release_pr_sign_in: ""
+  raise_version: auto
   sonar_fix: yes
   sonar_fix_size: "10"
   sonar_learn_size: "30"
@@ -113,6 +115,14 @@ var_info:
     label: Release pull request sign-in
     help: "Empty: the release pull request is opened with the repository's sign-in. Otherwise the name of a GitHub token the owner of the run stored with the credentials API; only this step uses it (user guide: \"Opening the release pull request with your own sign-in\")."
     kind: text
+  raise_version:
+    label: Raise the version
+    help: "Before the release checks, raise the version in package.json above main's (minor with an Added line under Unreleased, else patch) and deliver it to develop like a story's change. A release that cannot be raised is held. auto: only the Foundry's own repository."
+    kind: choice
+    choices:
+      - auto
+      - yes
+      - no
   sonar_fix:
     label: Fix SonarQube findings
     help: "The daily release fixes SonarQube findings on a local branch: Claude fixes a batch; a guard, tests, a new scan and a Codex review decide if it is kept (3 rounds at most). Kept fixes go into develop like a story's change; if that fails, develop stays as it was. yes (default) or no."
@@ -620,6 +630,486 @@ steps:
         else echo "CI on $dev could not be read: $(head -c 300 "{{run.dir}}/ci-last.err" | tr '\n' ' ')"; fi ;;
       esac
       node "$FACTORY_TOOLS/release-gate" "{{run.dir}}" --head "$sha" --ci "{{run.dir}}/ci-last.json"
+  - id: version_raise
+    type: shell
+    repo_access: true
+    sign: true
+    max_visits: 4
+    timeout_sec: 4000
+    description: "Raise the version on the newest develop above main's (own repository, raise_version): one commit under the merge turn, not pushed yet"
+    routes:
+      - if: "^VERSION: (?:skip|unchanged)"
+        goto: verify
+      - if: "^VERSION: (?:not raised|settled|failed)"
+        goto: version_end
+    run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; d="{{run.dir}}/version"
+      mkdir -p "$d" || exit 1
+      no() { echo "VERSION: not raised — $1"; exit 0; }
+      # After the merge turn was taken, a visit never ends in skip or unchanged: version_end gives the turn up and cleans the checkout.
+      say() { if [ -f "$d/moved" ]; then echo "VERSION: settled — $2"; else echo "VERSION: $1 — $2"; fi; exit 0; }
+      # A tool that cannot run is not a skip: version_end holds the release (no marker, no raise).
+      gate=$(node "$FACTORY_TOOLS/next-version.mjs" gate) || { echo "VERSION: not raised — the version tool could not run"; exit 0; }
+      case "$gate" in "VERSION GATE: go") ;; *) printf '%s\n' "$gate" | head -n 1; exit 0 ;; esac
+      : > "$d/active" || exit 1
+      readmain() { git show "origin/$main:package.json" > "$d/main-package.json" 2>/dev/null || : > "$d/main-package.json"; }
+      # The decision is made on fresh remote refs, never on a local commit of an earlier visit: a push that was refused leaves one.
+      git fetch -q origin "$dev" "$main" || no "the remote could not be read"
+      n=$(git rev-list --count "origin/$main..origin/$dev" 2>/dev/null) || no "$dev and $main could not be compared"
+      [ "$n" -gt 0 ] || { rm -f "$d/active"; say skip "nothing to release"; }
+      readmain; today=$(date -u +%Y-%m-%d)
+      p="$d/probe"; rm -rf "$p"; mkdir -p "$p/docs" || exit 1
+      for f in package.json package-lock.json docs/CHANGELOG.md; do git show "origin/$dev:$f" > "$p/$f" 2>/dev/null || rm -f "$p/$f"; done
+      r=$(node "$FACTORY_TOOLS/next-version.mjs" bump "$d/main-package.json" --dir "$p" --date "$today" --dry-run) || no "the version tool failed"
+      case "$r" in
+        "VERSION: raised "*) ;;
+        "VERSION: unchanged — "*) say unchanged "${r#VERSION: unchanged — }" ;;
+        "VERSION: not raised — "*) printf '%s\n' "$r" | head -n 1; exit 0 ;;
+        *) no "the version tool gave no answer" ;;
+      esac
+      c=$(($(cat "$d/merges" 2>/dev/null || echo 0) + 1)); echo "$c" > "$d/merges" || exit 1; [ "$c" -le 3 ] || no "$dev kept moving"
+      # A new commit is never pushed on the strength of an earlier test.
+      rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed"
+      : > "{{run.dir}}/feature-branch" || exit 1
+      "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 3600 >/dev/null || no "the merge turn of $dev was not free"
+      : > "$d/moved" || exit 1
+      git merge --abort >/dev/null 2>&1 || true; { git reset -q --hard && git clean -qfd; } || no "the checkout could not be cleaned"
+      git fetch -q origin "$dev" "$main" || no "the remote could not be read"
+      git checkout -q -B "$dev" "origin/$dev" || no "the checkout of $dev failed"
+      readmain
+      rm -rf "$d/bump-state"
+      r=$(node "$FACTORY_TOOLS/next-version.mjs" bump "$d/main-package.json" --dir . --date "$today" --state "$d/bump-state") || { printf '%s\n' "$r" | head -n 1; no "a file could not be written"; }
+      case "$r" in
+        "VERSION: raised "*) ;;
+        "VERSION: unchanged — "*) say unchanged "${r#VERSION: unchanged — }" ;;
+        "VERSION: not raised — "*) printf '%s\n' "$r" | head -n 1; exit 0 ;;
+        *) no "the version tool gave no answer" ;;
+      esac
+      # Only a version of the form 1.2.3 goes into the commit message.
+      to=$(printf '%s\n' "$r" | sed -n 's/^VERSION: raised [0-9.]* → \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\) (.*$/\1/p')
+      case "$to" in ""|*[!0-9.]*) no "the new version could not be read" ;; esac
+      for f in package.json package-lock.json docs/CHANGELOG.md; do if [ -f "$f" ]; then git add -- "$f" || no "git add failed"; fi; done
+      git commit -q -m "Release $to: raise the version" -m "Automated by Spaghetti Code Foundry (run $FACTORY_RUN_ID)" || no "the commit failed"
+      printf '%s\n' "$r" | head -n 1
+    on_success: version_risky
+    on_failure: version_end
+  - id: version_risky
+    type: shell
+    jump_only: true
+    max_visits: 3
+    description: "A version commit that touches a risky area is not pushed: it needs a reliability approval a release cannot give"
+    run: |-
+      out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" events); code=$?; printf '%s\n' "$out"
+      case "$code" in
+        0) ;;
+        1) echo "version_push" > "{{run.dir}}/risky-return"; echo "RISKY_RECHECK: the code changed after the reliability approval — the chain tests and the reliability review run again"; exit 0 ;;
+        *) echo "risky approval: it could not be checked — nothing is committed or pushed, and the work is kept"; exit 1 ;;
+      esac
+    routes:
+      - if: "^RISKY_RECHECK:"
+        goto: version_end
+    on_success: version_tests
+    on_failure: version_end
+  - id: version_tests
+    type: shell
+    timeout_sec: 28800
+    github_tests: true
+    description: The version commit on the newest develop must pass the story's tests before it is pushed
+    run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null); rm -f "{{run.dir}}/develop-tested"
+      # Only the merge on develop is tested: push_develop pushes exactly the commit that passed here.
+      untested() { echo "$1 — nothing is tested or pushed."; echo "The version is not raised: develop stays as it was, and the release is held."; echo "NOT_ON_DEVELOP"; exit 0; }
+      on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+      [ "$on" = "$dev" ] || untested "the workspace is on ${on:-no branch}, not on $dev"
+      tip=""; [ -n "$f" ] && tip=$(git rev-parse -q --verify "refs/heads/$f")
+      [ -z "$tip" ] || git merge-base --is-ancestor "$tip" HEAD || untested "$f has commits that are not in $dev"
+      [ -z "$(git status --porcelain --untracked-files=no)" ] || untested "$dev has changes that are not committed (they are kept, but the tests would not test a commit)"
+      tested=$(git rev-parse HEAD)
+      holds_develop=yes
+      if [ -f "{{run.dir}}/static-due" ]; then
+      if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
+      else
+      sc="$FACTORY_VAR_STATIC_CHECK_CMD"
+      case "$sc" in
+        ""|off|no|none) sc=""; echo "static checks: off (static_check_cmd is empty or off)" ;;
+        auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
+      esac
+      if [ -n "$sc" ]; then
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
+        case "$scode" in
+          0) echo "static checks passed" ;;
+          126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
+          *) tail -150 "{{run.dir}}/static.log"; echo "static checks FAILED (exit $scode) — the tests of this loop did not run"
+            rm -f "{{run.dir}}/tests.log"; touch "{{run.dir}}/tests.marker"
+            echo; echo "=== summary ==="; echo "result: FAILED (static checks, exit $scode)" | tee "{{run.dir}}/last-tests.txt"
+            exit 1 ;;
+        esac
+      fi
+      fi
+      rm -f "{{run.dir}}/static-due"
+      fi
+      export FACTORY_VAR_TEST_SLOTS=0
+      [ -f "{{run.dir}}/baseline-red.json" ] && export FACTORY_VAR_REUSE_TEST_RESULTS=no
+      alone_red() {
+        if [ -s "{{run.dir}}/batch-alone-red" ] && [ "$(cat "{{run.dir}}/batch-alone-red")" = "$(git rev-parse HEAD)" ]; then
+          node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null || true
+          echo; echo "=== summary ==="
+          echo "result: FAILED — this merge, with only this story, failed in the batch search; it is not tested again" | tee -a "{{run.dir}}/last-tests.txt"
+          exit 1
+        fi
+      }
+      alone_red
+      gh_on=""; if [ -f "{{run.dir}}/batch.json" ] && [ ! -f "{{run.dir}}/baseline-red.json" ] && [ -f "{{run.dir}}/github-tests.json" ] && [ "$FACTORY_VAR_GITHUB_TESTS" != no ]; then gh_on=yes; fi
+      gh_ready() {
+        [ -z "$gh_on" ] && return 0
+        node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" >/dev/null 2>&1; [ $? -le 1 ] && return 0
+        node "$FACTORY_TOOLS/github-ci.mjs" asked "{{run.dir}}" && return 0
+        [ "$(cat "{{run.dir}}/batch-github-asked" 2>/dev/null)" = "$(git rev-parse HEAD)" ] && { echo "batch: GitHub gave no result for this commit — it is tested here"; return 0; }
+        return 1
+      }
+      to_github() { echo "batch: $1 goes to GitHub — this step runs again when GitHub has answered"; git rev-parse HEAD > "{{run.dir}}/batch-github-asked"; echo "BATCH_GITHUB"; exit 0; }
+      if [ -f "{{run.dir}}/batch.json" ]; then
+        while :; do
+          node "$FACTORY_TOOLS/develop-batch.mjs" next "{{run.dir}}"; ncode=$?
+          [ "$ncode" -eq 0 ] || break
+          gh_ready || to_github "the next test run of the search"
+          ( rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
+            cmd="$FACTORY_VAR_TEST_CMD"
+            if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
+            if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+            suite="$cmd"
+            export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
+            [ ! -f "$FACTORY_TOOLS/test-activity/env.sh" ] || . "$FACTORY_TOOLS/test-activity/env.sh"
+            marker="{{run.dir}}/tests.marker"; touch "$marker"
+            passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""
+            if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum -a 256 | cut -c1-64); fi
+            alt=""; bare=$(printf '%s\n' "$cmd" | sed -E '1s/^(npm ci|npm install|pnpm install --frozen-lockfile|yarn install --frozen-lockfile|bun install) && //')
+            [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum -a 256 | cut -c1-64)
+            if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
+            echo "\$ $cmd"
+            gh_out=""; gh_code=2
+            [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+            [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+            if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
+              code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
+              [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
+              echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
+            elif [ "$gh_code" -le 1 ]; then
+              if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+              printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+              echo; echo "=== summary ==="
+              { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+            else
+              node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+              FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+              if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+              tail -150 "{{run.dir}}/tests.log"
+              echo; echo "=== summary ==="
+              { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+              node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
+              node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+              # Remember a pass: the tree must still be clean and the same (the tests may not change tracked files or move HEAD).
+              if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf 'run %s, %s, checked %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi
+            fi
+            exit "$code" ); bcode=$?
+          if [ -s "$FACTORY_ENV_STOP_FILE" ]; then node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; exit 1; fi
+          outcome=fail; [ "$bcode" -ne 0 ] || outcome=pass
+          if [ "$bcode" -ne 0 ] && grep -qs "^test-silence: " "{{run.dir}}/tests.log"; then outcome=unfinished; fi
+          node "$FACTORY_TOOLS/develop-batch.mjs" result "{{run.dir}}" "$outcome" || { ncode=1; break; }
+        done
+        # A signed batch is not merged here (this step runs the tests, so it never holds the key): sign_rebuild makes the merges, then this step tests again.
+        case "$ncode" in
+          4) echo "SIGN_REBUILD"; exit 0 ;;
+          5) echo "The signed batch must be made again, but the note for it could not be written, so nothing was tested or pushed. Resume this run at test_develop (scf resume $FACTORY_RUN_ID --from test_develop) to try again."; echo "SIGN_STOP"; exit 0 ;;
+        esac
+        tested=$(git rev-parse HEAD)
+        alone_red
+        gh_ready || to_github "the test of this commit"
+      fi
+      rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
+      cmd="$FACTORY_VAR_TEST_CMD"
+      if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
+      if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
+      export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
+      [ ! -f "$FACTORY_TOOLS/test-activity/env.sh" ] || . "$FACTORY_TOOLS/test-activity/env.sh"
+      marker="{{run.dir}}/tests.marker"; touch "$marker"
+      node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
+      passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""
+      if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum -a 256 | cut -c1-64); fi
+      alt=""; bare=$(printf '%s\n' "$cmd" | sed -E '1s/^(npm ci|npm install|pnpm install --frozen-lockfile|yarn install --frozen-lockfile|bun install) && //')
+      [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum -a 256 | cut -c1-64)
+      if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
+      echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
+        code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
+        [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
+        echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
+      elif [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+      else
+        loads=0; alone_failed=""; alone_left=""
+        trap 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi' EXIT
+        load_check() {
+          FACTORY_ENV_STOP_FILE=/dev/null node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" no-hung >/dev/null 2>&1 || return 2
+          alone=$(node "$FACTORY_TOOLS/load-check.mjs" judge "$marker" "{{run.dir}}" "$1") && [ -n "$alone" ] || return 2
+          excuse=""; if [ -n "$quarantine_ok" ] && node "$FACTORY_TOOLS/quarantine.mjs" check "{{run.dir}}" "$1"; then excuse=yes; fi
+          [ "$2" != quarantine ] || [ -n "$excuse" ] || return 2
+          echo "load check: every failing test failed by a timeout — running only those test files, with one worker:"; echo "\$ $alone"
+          adir="{{run.dir}}/load-alone"; rm -rf "$adir"; rm -f "{{run.dir}}/tests.alone.log"
+          mkdir -p "$adir" && node "$FACTORY_TOOLS/load-check.mjs" snapshot "$adir" || return 2
+          w=SCF; env "${w}_TEST_WORKERS=1" PYTEST_XDIST_AUTO_NUM_WORKERS=1 FACTORY_TEST_REPORT_DIR="$adir" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$alone" > "{{run.dir}}/tests.alone.log" 2>&1; acode=$?
+          alone_left=yes
+          result=$(node "$FACTORY_TOOLS/load-check.mjs" alone "{{run.dir}}" "$adir" "{{run.dir}}/tests.alone.log" "$acode") || result=unproven
+          if [ "$result" = failed ]; then alone_failed=$acode; node "$FACTORY_TOOLS/quarantine.mjs" real "{{run.dir}}" || true; return 1; fi
+          if [ "$result" != passed ]; then
+            if [ "$result" = unfinished ]; then echo "load check: the run alone did not finish or could not run (exit $acode) — the step goes on as without this check"
+            else echo "load check: cannot tell that the run alone ran the tests of every one of those files — the step goes on as without this check"; fi
+            echo "the end of the run alone:"; tail -15 "{{run.dir}}/tests.alone.log"
+            echo "load check: the end of the failed run:"; tail -60 "{{run.dir}}/tests.log"; return 2
+          fi
+          node "$FACTORY_TOOLS/quarantine.mjs" note "{{run.dir}}" || true
+          if [ -n "$excuse" ]; then alone_left=""; node "$FACTORY_TOOLS/quarantine.mjs" show "{{run.dir}}" || true; return 3; fi
+          loads=$((loads + 1)); alone_left=""
+          if [ "$loads" -ge 2 ]; then
+            if [ -n "$holds_develop" ]; then "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || echo "load check: could not give up develop"; fi
+            node "$FACTORY_TOOLS/load-check.mjs" busy "{{run.dir}}"; exit 1
+          fi
+          echo "load check: failed on load, passed alone — the whole suite runs once more when the machine is calmer"
+          node "$FACTORY_TOOLS/load-check.mjs" calm "{{run.dir}}" || true
+          return 0
+        }
+        pass_quarantined() { code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "result: PASSED except quarantined tests (they failed by a timeout and passed alone)" | tee -a "{{run.dir}}/last-tests.txt"; }
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+        first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
+        if [ -n "$first" ]; then
+          full="$cmd"; cmd="$first"
+          echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
+          FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+          cmd="$full"; loaded=""
+          if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
+            tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
+            { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
+            node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
+            load_check "$cmd"; lc=$?
+            if [ "$lc" -eq 0 ] || [ "$lc" -eq 3 ]; then loaded=yes
+            else
+              node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
+              exit 1
+            fi
+          fi
+          if [ -n "$loaded" ]; then
+            cmd="$suite"; echo "\$ $cmd"
+            node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+          else
+            node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || { node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"; exit 1; }
+            if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
+          fi
+          touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
+        fi
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        tail -150 "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+        node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
+        node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
+        if [ "$code" -ne 0 ]; then
+          load_check "$cmd"; lc=$?; again=""
+          if [ "$lc" -eq 0 ]; then
+            again=load; cmd="$suite"; echo "\$ $cmd"
+            node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+          elif [ "$lc" -eq 3 ]; then pass_quarantined
+          elif [ "$lc" -eq 2 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then
+            again=once; echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"
+          fi
+          while [ -n "$again" ]; do
+            alone_left=""; touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
+            mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"
+            FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+            tail -150 "{{run.dir}}/tests.log"
+            echo; echo "=== summary ==="
+            { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+            node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
+            node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
+            again=""
+            if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi
+            if [ "$code" -ne 0 ]; then
+              load_check "$cmd"; lc=$?
+              if [ "$lc" -eq 0 ]; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; elif [ "$lc" -eq 3 ]; then pass_quarantined; fi
+            fi
+          done
+        elif [ "$cmd" = "$suite" ]; then node "$FACTORY_TOOLS/quarantine.mjs" clean "{{run.dir}}" || true
+        fi
+        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
+        # Remember a pass: the tree must still be clean and the same (the tests may not change tracked files or move HEAD).
+        if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf 'run %s, %s, checked %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi
+      fi
+      if [ -z "$alone_left" ] && [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi
+      # Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.
+      if [ "$code" -eq 0 ] && [ "$(git rev-parse HEAD)" = "$tested" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then printf '%s\n' "$tested" > "{{run.dir}}/develop-tested"; fi
+      # Isolating a failing batch moved HEAD: a commit the security gate did not scan is scanned (batch_scan_gate) before it is pushed.
+      gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
+      case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
+      if [ "$code" -eq 0 ] && [ "$gate_on" = yes ] && [ -s "{{run.dir}}/develop-tested" ] && ! [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ]; then echo "MERGE_RESCAN: the tested commit is not the one the security gate scanned"; fi
+      exit "$code"
+    max_visits: 3
+    routes:
+      - if: ^NOT_ON_DEVELOP\s*$
+        goto: version_end
+    on_success: version_push
+    on_failure: version_end
+    jump_only: true
+  - id: version_push
+    on_failure: version_end
+    type: shell
+    repo_access: true
+    sign: true
+    description: Push the tested version commit to develop (the story's push, with its rules); no tag
+    run: |-
+      FACTORY_VAR_DELETE_MERGED_BRANCHES=no
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"
+      # Only the commit that test_develop passed is pushed (it is recorded in develop-tested); anything else is refused.
+      f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null); tested=$(cat "{{run.dir}}/develop-tested" 2>/dev/null)
+      refuse() { echo "$1 — nothing was pushed to $dev."; echo "The version is not raised: develop stays as it was, and the release is held."; exit 1; }
+      # A signed batch that lost a story is made again by sign_rebuild and tested again first; until then this is not the commit to push.
+      node "$FACTORY_TOOLS/develop-batch.mjs" signed-due "{{run.dir}}" || { echo "a signed rebuild of the batch is due, so this is not the commit to push — nothing was pushed to $dev. Resume this run at sign_rebuild (scf resume $FACTORY_RUN_ID --from sign_rebuild)."; exit 1; }
+      # Tested and pushed by the story that led a batch: nothing to push, once git shows the work really is in develop.
+      if [ -s "{{run.dir}}/batch-landed" ]; then
+        read -r c id stories < "{{run.dir}}/batch-landed"
+        git fetch -q origin "$dev" || refuse "cannot fetch $dev"
+        tip=$(git rev-parse -q --verify "refs/heads/$f")
+        [ -n "$tip" ] && git merge-base --is-ancestor "$tip" "$c" && git merge-base --is-ancestor "$c" "origin/$dev" || refuse "the batch commit with this story is not in $dev"
+        "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" >/dev/null
+        echo "BATCH: $id passed $c stories $stories"; echo "COMMIT: $c"
+        if [ "$FACTORY_VAR_DELETE_MERGED_BRANCHES" != no ]; then git push -q origin --delete "$f" 2>/dev/null && echo "deleted the merged branch $f"; fi
+        exit 0
+      fi
+      on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+      [ "$on" = "$dev" ] || refuse "the workspace is on ${on:-no branch}, not on $dev"
+      [ -n "$tested" ] || refuse "$dev was not tested in this run (or the tests failed)"
+      [ "$tested" = "$(git rev-parse HEAD)" ] || refuse "$dev is not the commit that test_develop tested"
+      # With merge_gate_cmds set, only the merge result the security gate approved is pushed (merged_scan_gate writes it to merge-gate/approved).
+      gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
+      case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
+      [ "$gate_on" = no ] || [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ] || refuse "the security gate did not approve this merge result of $dev (merge_gate_cmds is set)"
+      [ -z "$(git status --porcelain --untracked-files=no)" ] || refuse "$dev has changes that are not committed, so it is not the tested commit (they are kept)"
+      tip=""; [ -n "$f" ] && tip=$(git rev-parse -q --verify "refs/heads/$f")
+      [ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$tested" || refuse "$f has commits that are not in $dev"
+      # A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop
+      # sends it back; this is for a run that was resumed at this step).
+      out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" events); rcode=$?; [ "$rcode" -eq 0 ] || { printf '%s\n' "$out"; refuse "the reliability approval is missing or out of date"; }
+      # With "Require signed commits": a tested commit that has an unsigned commit (a run saved before the gate, resumed here) is not pushed.
+      if [ "${FACTORY_REQUIRE_SIGNED:-}" = yes ]; then
+        sc_list=$(git rev-list "origin/$dev..$tested") || { echo "could not list the commits to merge — nothing was merged"; exit 1; }
+        sc_bad=""; sc_n=0
+        for sc_c in $sc_list; do
+          if [ "$(git log -1 --format=%G? "$sc_c" 2>/dev/null)" = G ] && git cat-file commit "$sc_c" | sed '/^$/q' | grep -q '^gpgsig -----BEGIN SSH SIGNATURE-----$'; then continue; fi
+          sc_n=$((sc_n + 1)); [ "$sc_n" -gt 20 ] || sc_bad="$sc_bad $(git rev-parse --short "$sc_c")"
+        done
+        [ "$sc_n" -eq 0 ] || { echo "UNSIGNED:$sc_bad"; echo "Nothing was pushed: this repository requires signed commits, and the commits above have no good SSH signature of its key or of an allowed signer. Sign them, then run the story again."; exit 1; }
+      fi
+      loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
+      [ ! -s "{{run.dir}}/batch-left" ] || echo "BATCH: $(cat "{{run.dir}}/batch-left") left-out"
+      # Every story of the batch must still wait for this push (a cancelled one must not reach develop).
+      if [ -f "{{run.dir}}/batch.json" ]; then
+        node "$FACTORY_TOOLS/develop-batch.mjs" ready "{{run.dir}}" "$tested" || { rm -f "{{run.dir}}/batch.json"; : > "{{run.dir}}/batch-never"; echo "merging again without the other stories"; echo "BATCH_CHANGED"; exit 0; }
+      fi
+      # A local project: develop moves in the owner's folder (never by a push into a checked-out branch); see tools/local-branch.
+      if [ "$loc" = yes ]; then
+        [ "$(git rev-parse -q --verify "refs/heads/$dev")" = "$tested" ] || refuse "$dev moved after it was tested"
+        out=$(node "$FACTORY_TOOLS/local-branch" update "$dev" --sha "$tested" 2>&1); code=$?; printf '%s\n' "$out"
+        case "$code" in
+          0) "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" >/dev/null; echo "COMMIT: $tested"; rm -f "{{run.dir}}/remote-push"
+             # "Also push to the remote": plain git push of develop from the owner's folder; a failure is reported, the merge stays.
+             if [ "$FACTORY_LOCAL_PUSH" = yes ]; then node "$FACTORY_TOOLS/local-branch" push "$dev" --sha "$tested" 2>&1 | head -1 > "{{run.dir}}/remote-push"; cat "{{run.dir}}/remote-push"; fi
+             grep -qs "^stopped=yes" "{{run.dir}}/develop-moves" && echo "DEVELOP_LANDED: after $dev kept moving"
+             exit 0 ;;
+          3) echo "$dev in your folder moved meanwhile — merging again"; echo "MOVED"; exit 0 ;;
+          4) echo "LOCAL_BUSY"; exit 0 ;;
+          *) echo "bringing $dev into your folder failed (see above)"; exit 1 ;;
+        esac
+      fi
+      # A problem on the side of GitHub (a server error, a dropped connection) passes: try again, twice, before failing.
+      tries=0; pushed=no
+      while :; do
+        # The tested commit itself is pushed, never the branch name: develop may move in the workspace meanwhile.
+        if out=$(git push origin "$tested:refs/heads/$dev" 2>&1); then pushed=yes; break; fi
+        tries=$((tries + 1))
+        if [ "$tries" -le 2 ] && printf '%s\n' "$out" | grep -qiE "Internal Server Error|HTTP 5[0-9][0-9]|RPC failed|timed out|unexpected disconnect|early EOF|Could not resolve host"; then
+          printf '%s\n' "$out"; echo "GitHub had a problem — trying the push again in ${FACTORY_PUSH_RETRY_SEC:-30} seconds (try $((tries + 1)) of 3)"; sleep "${FACTORY_PUSH_RETRY_SEC:-30}"
+        else break; fi
+      done
+      if [ "$pushed" = yes ]; then
+        echo "PUSHED: $dev $(git rev-parse --short "$tested")"; "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" >/dev/null
+        echo "COMMIT: $tested"
+        # Gitflow: the merged feature branch is no longer needed (its commits are in develop).
+        if [ "$FACTORY_VAR_DELETE_MERGED_BRANCHES" != no ] && [ -n "$f" ] && git merge-base --is-ancestor "$f" "$tested" 2>/dev/null; then
+          git push -q origin --delete "$f" 2>/dev/null && echo "deleted the merged branch $f"
+        fi
+        grep -qs "^stopped=yes" "{{run.dir}}/develop-moves" && echo "DEVELOP_LANDED: after $dev kept moving"
+        exit 0
+      fi
+      printf '%s\n' "$out"
+      # GitHub refused the push because of a branch rule: that is not "the branch moved", and merging again cannot help.
+      if printf '%s\n' "$out" | grep -qE "GH013|GH006|rule violations|through a pull request|protected branch"; then echo "GitHub refused the push: a branch rule of the repository does not let this account push to $dev directly. Let it bypass the rule (Settings → Rules), then retry this step."; exit 1; fi
+      if printf '%s\n' "$out" | grep -qE "\[rejected\]|fetch first|non-fast-forward|Invalid revision range"; then echo "develop moved meanwhile — merging again"; echo "MOVED"; exit 0; fi
+      echo "pushing $dev failed (see above)"; exit 1
+    routes:
+      - if: ^MOVED\s*$
+        goto: version_raise
+      - if: ^LOCAL_BUSY\s*$
+        goto: version_end
+      - if: ^BATCH_CHANGED\s*$
+        goto: version_end
+    on_success: version_end
+    jump_only: true
+    max_visits: 3
+  - id: version_end
+    type: shell
+    repo_access: true
+    timeout_sec: 900
+    jump_only: true
+    description: Give up the merge turn; put the checkout on the remote develop; hold the release when its version is not higher than main's
+    routes:
+      - if: "^VERSION: held"
+        goto: release_held
+    on_success: verify
+    run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; d="{{run.dir}}/version"
+      "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || true
+      # Only after the raise took the merge turn is there anything to put back (a bump that was not pushed is dropped).
+      if [ -f "$d/moved" ]; then
+        git merge --abort >/dev/null 2>&1 || true
+        { git reset -q --hard && git clean -qfd; } || { echo "VERSION: the checkout could not be cleaned — the run stops here"; exit 1; }
+        git fetch -q origin "$dev" "$main" || { echo "VERSION: the remote could not be read — the run stops here"; exit 1; }
+        git checkout -q -B "$dev" "origin/$dev" || { echo "VERSION: the checkout of $dev failed — the run stops here"; exit 1; }
+      fi
+      # The release carries a higher version than main, or it is held. This step is reached only after a raise that began or failed:
+      # a skip (raise off, other repository, nothing to release) goes straight to verify. No marker here means the raise could not
+      # start (the version tool or the run folder failed), and a release that is not known to carry a raised version is held.
+      hold() {
+        stage="$1"
+        { echo "### The version is not raised"; echo; echo "The release is held: \`$dev\` must have a higher version than \`$main\` in package.json before the release pull request is opened."
+          echo; echo "- $stage"; [ -z "$msg" ] || echo "- $msg"; echo; echo "Raise the version on \`$dev\` and the next daily check opens the pull request."; } > "{{run.dir}}/gate.md"
+        echo "VERSION: held — the version on $dev is not higher than on $main"; exit 0
+      }
+      raise=$(printf '%s\n' "$FACTORY_OUT_VERSION_RAISE" | grep "^VERSION: " | tail -n 1 | head -c 300)
+      msg=""; [ -f "$d/active" ] || hold "The version raise did not start. Stage version_raise: ${raise:-no answer}"
+      git show "origin/$main:package.json" > "$d/main-package.json" 2>/dev/null || : > "$d/main-package.json"
+      git show "origin/$dev:package.json" > "$d/develop-package.json" 2>/dev/null || : > "$d/develop-package.json"
+      if msg=$(node "$FACTORY_TOOLS/next-version.mjs" check "$d/main-package.json" "$d/develop-package.json" --base-name "$main"); then
+        echo "VERSION: ok — $dev is higher than $main"; exit 0
+      fi
+      msg=$(printf '%s\n' "$msg" | head -n 1 | head -c 300)
+      if [ -s "{{run.dir}}/develop-tested" ]; then hold "The tests passed, but the push to $dev did not deliver the new version."
+      elif [ -n "$FACTORY_OUT_VERSION_TESTS" ]; then hold "The tests of $dev with the new version did not pass."
+      else hold "Stage version_raise: ${raise:-no answer}"; fi
   - id: verify
     type: shell
     description: Full tests and build on develop

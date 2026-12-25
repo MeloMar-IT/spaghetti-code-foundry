@@ -106,6 +106,7 @@ const VAR_INFO = {
   develop_branch: { label: "Develop branch", help: "The branch that feature branches are merged into.", kind: "text" },
   main_branch: { label: "Main branch", help: "The branch that releases go to.", kind: "text" },
   feature_prefix: { label: "Feature branch prefix", help: "Feature branches start with this text, followed by the issue.", kind: "text" },
+  raise_version: { label: "Raise the version", help: "Before the release checks, raise the version in package.json above main's (minor with an Added line under Unreleased, else patch) and deliver it to develop like a story's change. A release that cannot be raised is held. auto: only the Foundry's own repository.", kind: "choice", choices: ["auto", "yes", "no"] },
   sonar_fix: { label: "Fix SonarQube findings", help: "The daily release fixes SonarQube findings on a local branch: Claude fixes a batch; a guard, tests, a new scan and a Codex review decide if it is kept (3 rounds at most). Kept fixes go into develop like a story's change; if that fails, develop stays as it was. yes (default) or no.", kind: "yes_no" },
   sonar_fix_size: { label: "Findings per fix batch", help: "How many SonarQube findings the fix step gets at once, highest severity first. 1 to 50.", kind: "number", min: 1, max: 50 },
   security_learn_stories: { label: "Stories before a scanner rule is learned", help: "A rule of the fast scanners that is found in this many different stories becomes one checked line in CLAUDE.md (or AGENTS.md), by a pull request from the daily release. 0 turns it off. 0 to 50.", kind: "number", min: 0, max: 50 },
@@ -5311,6 +5312,166 @@ const SONAR_DELIVER_STEPS = (() => {
   ];
 })();
 
+// ── The version of a release (#1845) ──
+// Every release pull request carries a higher version than main. Before the release checks, the version on develop is raised by
+// tools/next-version.mjs (the rule: minor with an Added line under Unreleased, else patch; the same tool is the check of pr-policy.yml)
+// and delivered like a story's change: merge turn → one commit on the newest develop → risky gate → the story's tests → the story's push.
+// The test and push steps are copies of test_develop and push_develop. No tag is pushed. version_end always gives up the merge turn and
+// puts the checkout where it belongs: an unpushed bump is dropped, a pushed one (even when its answer was lost) is the new head.
+// A release whose version is not higher than main's after all this is held (release_held): it must not carry the old version.
+const VERSION_END = "version_end";
+const VERSION_NOT = "The version is not raised: develop stays as it was, and the release is held.";
+const VERSION_TOOL = 'node "$FACTORY_TOOLS/next-version.mjs"';
+const VERSION_STEPS = (() => {
+  const { testDevelop, pushDevelop, RISKY_GATE, UNTESTED } = STORY_DEVELOP;
+  const tests = structuredClone(testDevelop);
+  const push = structuredClone(pushDevelop);
+  Object.assign(tests, {
+    id: "version_tests",
+    jump_only: true,
+    max_visits: 3,
+    description: "The version commit on the newest develop must pass the story's tests before it is pushed",
+    run: swap(tests.run, UNTESTED, VERSION_NOT),
+    routes: [{ if: "^NOT_ON_DEVELOP\\s*$", goto: VERSION_END }],
+    on_success: "version_push",
+    on_failure: VERSION_END,
+  });
+  Object.assign(push, {
+    id: "version_push",
+    jump_only: true,
+    max_visits: 3,
+    description: "Push the tested version commit to develop (the story's push, with its rules); no tag",
+    // There is no feature branch: nothing to delete.
+    run: "FACTORY_VAR_DELETE_MERGED_BRANCHES=no\n" + swap(push.run, UNTESTED, VERSION_NOT),
+    // A develop that moved goes back to version_raise, which starts again from the fresh remote and gives the turn up when nothing is left to do.
+    routes: [{ if: "^MOVED\\s*$", goto: "version_raise" }, { if: "^LOCAL_BUSY\\s*$", goto: VERSION_END }, { if: "^BATCH_CHANGED\\s*$", goto: VERSION_END }],
+    on_success: VERSION_END,
+    on_failure: VERSION_END,
+  });
+  return [
+    {
+      id: "version_raise",
+      type: "shell",
+      repo_access: true,
+      sign: true,
+      max_visits: 4,
+      timeout_sec: 4000,
+      description: "Raise the version on the newest develop above main's (own repository, raise_version): one commit under the merge turn, not pushed yet",
+      // skip and unchanged: nothing was taken, so the run goes on. Anything else (a commit, not raised, settled) ends in version_end.
+      routes: [{ if: "^VERSION: (?:skip|unchanged)", goto: "verify" }, { if: "^VERSION: (?:not raised|settled|failed)", goto: VERSION_END }],
+      run: [
+        'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; d="{{run.dir}}/version"',
+        'mkdir -p "$d" || exit 1',
+        'no() { echo "VERSION: not raised — $1"; exit 0; }',
+        '# After the merge turn was taken, a visit never ends in skip or unchanged: version_end gives the turn up and cleans the checkout.',
+        'say() { if [ -f "$d/moved" ]; then echo "VERSION: settled — $2"; else echo "VERSION: $1 — $2"; fi; exit 0; }',
+        '# A tool that cannot run is not a skip: version_end holds the release (no marker, no raise).',
+        'gate=$(' + VERSION_TOOL + ' gate) || { echo "VERSION: not raised — the version tool could not run"; exit 0; }',
+        'case "$gate" in "VERSION GATE: go") ;; *) printf \'%s\\n\' "$gate" | head -n 1; exit 0 ;; esac',
+        ': > "$d/active" || exit 1',
+        'readmain() { git show "origin/$main:package.json" > "$d/main-package.json" 2>/dev/null || : > "$d/main-package.json"; }',
+        '# The decision is made on fresh remote refs, never on a local commit of an earlier visit: a push that was refused leaves one.',
+        'git fetch -q origin "$dev" "$main" || no "the remote could not be read"',
+        'n=$(git rev-list --count "origin/$main..origin/$dev" 2>/dev/null) || no "$dev and $main could not be compared"',
+        '[ "$n" -gt 0 ] || { rm -f "$d/active"; say skip "nothing to release"; }',
+        'readmain; today=$(date -u +%Y-%m-%d)',
+        'p="$d/probe"; rm -rf "$p"; mkdir -p "$p/docs" || exit 1',
+        'for f in package.json package-lock.json docs/CHANGELOG.md; do git show "origin/$dev:$f" > "$p/$f" 2>/dev/null || rm -f "$p/$f"; done',
+        'r=$(' + VERSION_TOOL + ' bump "$d/main-package.json" --dir "$p" --date "$today" --dry-run) || no "the version tool failed"',
+        'case "$r" in',
+        '  "VERSION: raised "*) ;;',
+        '  "VERSION: unchanged — "*) say unchanged "${r#VERSION: unchanged — }" ;;',
+        '  "VERSION: not raised — "*) printf \'%s\\n\' "$r" | head -n 1; exit 0 ;;',
+        '  *) no "the version tool gave no answer" ;;',
+        'esac',
+        'c=$(($(cat "$d/merges" 2>/dev/null || echo 0) + 1)); echo "$c" > "$d/merges" || exit 1; [ "$c" -le 3 ] || no "$dev kept moving"',
+        '# A new commit is never pushed on the strength of an earlier test.',
+        'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed"',
+        ': > "{{run.dir}}/feature-branch" || exit 1',
+        '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 3600 >/dev/null || no "the merge turn of $dev was not free"',
+        ': > "$d/moved" || exit 1',
+        'git merge --abort >/dev/null 2>&1 || true; { git reset -q --hard && git clean -qfd; } || no "the checkout could not be cleaned"',
+        'git fetch -q origin "$dev" "$main" || no "the remote could not be read"',
+        'git checkout -q -B "$dev" "origin/$dev" || no "the checkout of $dev failed"',
+        'readmain',
+        // A journal of an earlier visit would put old files back over this fresh checkout: it is removed first.
+        'rm -rf "$d/bump-state"',
+        'r=$(' + VERSION_TOOL + ' bump "$d/main-package.json" --dir . --date "$today" --state "$d/bump-state") || { printf \'%s\\n\' "$r" | head -n 1; no "a file could not be written"; }',
+        'case "$r" in',
+        '  "VERSION: raised "*) ;;',
+        '  "VERSION: unchanged — "*) say unchanged "${r#VERSION: unchanged — }" ;;',
+        '  "VERSION: not raised — "*) printf \'%s\\n\' "$r" | head -n 1; exit 0 ;;',
+        '  *) no "the version tool gave no answer" ;;',
+        'esac',
+        '# Only a version of the form 1.2.3 goes into the commit message.',
+        'to=$(printf \'%s\\n\' "$r" | sed -n \'s/^VERSION: raised [0-9.]* → \\([0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\\) (.*$/\\1/p\')',
+        'case "$to" in ""|*[!0-9.]*) no "the new version could not be read" ;; esac',
+        'for f in package.json package-lock.json docs/CHANGELOG.md; do if [ -f "$f" ]; then git add -- "$f" || no "git add failed"; fi; done',
+        'git commit -q -m "Release $to: raise the version" -m "Automated by Spaghetti Code Foundry (run $FACTORY_RUN_ID)" || no "the commit failed"',
+        'printf \'%s\\n\' "$r" | head -n 1',
+      ].join("\n"),
+      on_success: "version_risky",
+      on_failure: VERSION_END,
+    },
+    {
+      id: "version_risky",
+      type: "shell",
+      jump_only: true,
+      max_visits: 3,
+      description: "A version commit that touches a risky area is not pushed: it needs a reliability approval a release cannot give",
+      run: RISKY_GATE("version_push", "events").join("\n"),
+      routes: [{ if: "^RISKY_RECHECK:", goto: VERSION_END }],
+      on_success: "version_tests",
+      on_failure: VERSION_END,
+    },
+    tests,
+    push,
+    {
+      // No on_failure: an unknown checkout must not be released.
+      id: VERSION_END,
+      type: "shell",
+      // The remote is asked here, after the push: a push whose answer was lost shows as a develop that holds the version.
+      repo_access: true,
+      timeout_sec: 900,
+      jump_only: true,
+      description: "Give up the merge turn; put the checkout on the remote develop; hold the release when its version is not higher than main's",
+      routes: [{ if: "^VERSION: held", goto: "release_held" }],
+      on_success: "verify",
+      run: [
+        'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; d="{{run.dir}}/version"',
+        '"$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || true',
+        '# Only after the raise took the merge turn is there anything to put back (a bump that was not pushed is dropped).',
+        'if [ -f "$d/moved" ]; then',
+        '  git merge --abort >/dev/null 2>&1 || true',
+        '  { git reset -q --hard && git clean -qfd; } || { echo "VERSION: the checkout could not be cleaned — the run stops here"; exit 1; }',
+        '  git fetch -q origin "$dev" "$main" || { echo "VERSION: the remote could not be read — the run stops here"; exit 1; }',
+        '  git checkout -q -B "$dev" "origin/$dev" || { echo "VERSION: the checkout of $dev failed — the run stops here"; exit 1; }',
+        'fi',
+        '# The release carries a higher version than main, or it is held. This step is reached only after a raise that began or failed:',
+        '# a skip (raise off, other repository, nothing to release) goes straight to verify. No marker here means the raise could not',
+        '# start (the version tool or the run folder failed), and a release that is not known to carry a raised version is held.',
+        'hold() {',
+        '  stage="$1"',
+        '  { echo "### The version is not raised"; echo; echo "The release is held: \\`$dev\\` must have a higher version than \\`$main\\` in package.json before the release pull request is opened."',
+        '    echo; echo "- $stage"; [ -z "$msg" ] || echo "- $msg"; echo; echo "Raise the version on \\`$dev\\` and the next daily check opens the pull request."; } > "{{run.dir}}/gate.md"',
+        '  echo "VERSION: held — the version on $dev is not higher than on $main"; exit 0',
+        '}',
+        'raise=$(printf \'%s\\n\' "$FACTORY_OUT_VERSION_RAISE" | grep "^VERSION: " | tail -n 1 | head -c 300)',
+        'msg=""; [ -f "$d/active" ] || hold "The version raise did not start. Stage version_raise: ${raise:-no answer}"',
+        'git show "origin/$main:package.json" > "$d/main-package.json" 2>/dev/null || : > "$d/main-package.json"',
+        'git show "origin/$dev:package.json" > "$d/develop-package.json" 2>/dev/null || : > "$d/develop-package.json"',
+        'if msg=$(' + VERSION_TOOL + ' check "$d/main-package.json" "$d/develop-package.json" --base-name "$main"); then',
+        '  echo "VERSION: ok — $dev is higher than $main"; exit 0',
+        'fi',
+        'msg=$(printf \'%s\\n\' "$msg" | head -n 1 | head -c 300)',
+        'if [ -s "{{run.dir}}/develop-tested" ]; then hold "The tests passed, but the push to $dev did not deliver the new version."',
+        'elif [ -n "$FACTORY_OUT_VERSION_TESTS" ]; then hold "The tests of $dev with the new version did not pass."',
+        'else hold "Stage version_raise: ${raise:-no answer}"; fi',
+      ].join("\n"),
+    },
+  ];
+})();
+
 // A skill branch that was pushed without a pull request (#1498) gets one in a later run. It runs first, before the run can end because
 // develop has nothing new, and never stops the release. The branch is the only record: its content is checked (tools/sonar-skill
 // verify-pending), and gh says whether it had a pull request, so a closed one is never opened again. A run has a time budget and opens
@@ -5707,6 +5868,7 @@ write("release-daily", {
     "      → develop ahead of main? ─┬─ no → end",
     "                                └─ release gate: develop's tests (the red-base record) or the last GitHub CI run on develop red → release held:",
     "                                   no pull request is opened (an open one becomes a draft), the output and the PR say which check is red, one fix story per red commit → end",
+    "                                   → raise_version (auto: the Foundry's own repository): the version on develop goes above main's (minor with an Added line in Unreleased, else patch), delivered like a story's change; already raised → goes on; a version that cannot be raised holds the release; never a tag",
     "                                   full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   (github_tests: a trusted step sends the commit to GitHub first; a pass or a failure there counts and the",
@@ -5731,7 +5893,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", release_pr_sign_in: "", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", security_learn_stories: "3", review_learn_stories: "3", review_learn_size: "30", static_check_cmd: "auto", delete_merged_branches: "yes", github_tests: "yes", merge_gate_cmds: "", merge_gate_level: "error" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", release_pr_sign_in: "", raise_version: "auto", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", security_learn_stories: "3", review_learn_stories: "3", review_learn_size: "30", static_check_cmd: "auto", delete_merged_branches: "yes", github_tests: "yes", merge_gate_cmds: "", merge_gate_level: "error" },
   steps: [
     clone,
     SONAR_SKILL_PENDING,
@@ -5770,6 +5932,7 @@ write("release-daily", {
         'node "$FACTORY_TOOLS/release-gate" "{{run.dir}}" --head "$sha" --ci "{{run.dir}}/ci-last.json"',
       ].join("\n"),
     },
+    ...VERSION_STEPS,
     {
       id: "verify",
       type: "shell",      description: "Full tests and build on develop",
