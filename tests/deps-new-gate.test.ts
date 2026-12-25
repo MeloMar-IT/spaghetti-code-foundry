@@ -82,7 +82,9 @@ function repo(develop = true) {
   };
   const env = (extra: Record<string, string>): NodeJS.ProcessEnv => {
     const base: NodeJS.ProcessEnv = {};
-    for (const [k, v] of Object.entries(process.env)) if (!/^(?:FACTORY_|SCF_|FAKE_OSV)/.test(k)) base[k] = v;
+    // NODE_OPTIONS too: the preload of a Foundry test step (tools/test-activity/env.sh) is not there when a step
+    // runs the tool, and Node would read the checkout's package.json for it (an invalid one stops Node at start)
+    for (const [k, v] of Object.entries(process.env)) if (k !== "NODE_OPTIONS" && !/^(?:FACTORY_|SCF_|FAKE_OSV)/.test(k)) base[k] = v;
     // a private home folder: the tool's redaction finds no stored credentials and never reads the real ones
     return { ...base, FACTORY_HOME: home, FACTORY_OSV_BIN: wrapper, FAKE_OSV_LOG: log, ...extra };
   };
@@ -210,20 +212,20 @@ describe("tools/deps-new.mjs", () => {
     const big = repo();
     big.put("package.json", "x".repeat(2000));
     const b = big.tool({ FACTORY_DEPS_MANIFEST_MAX_BYTES: SMALL_CAP });
-    expect(b.code).toBe(3);
+    expect(b.code, b.out + b.err).toBe(3);
     expect(b.out).toContain("it is too large");
 
     const link = repo();
     link.put("elsewhere.txt", "flask==1.0\n");
     symlinkSync(join(link.work, "elsewhere.txt"), join(link.work, "requirements.txt"));
     const s = link.tool();
-    expect(s.code).toBe(3);
+    expect(s.code, s.out + s.err).toBe(3);
     expect(s.out).toContain("symbolic link");
 
     const many = repo();
     for (let i = 0; i < 65; i++) many.put(`m${i}/requirements.txt`, "# nothing\n");
     const n = many.tool();
-    expect(n.code).toBe(3);
+    expect(n.code, n.out + n.err).toBe(3);
     expect(n.out).toContain("more than 64");
   });
 
@@ -246,17 +248,32 @@ describe("tools/deps-new.mjs", () => {
     const a = repo();
     a.addLodash();
     const ta = a.tool(missing);
-    expect([ta.code, ta.out]).toEqual([0, `${OSV_MISSING_LINE}\n`]);
+    expect([ta.code, ta.out], ta.err).toEqual([0, `${OSV_MISSING_LINE}\n`]);
 
     const none = repo(false);
     none.put("requirements.txt", "flask==1.0\n");
     const tn = none.tool(missing);
-    expect([tn.code, tn.out]).toEqual([0, `${OSV_MISSING_LINE}\n`]);
+    expect([tn.code, tn.out], tn.err).toEqual([0, `${OSV_MISSING_LINE}\n`]);
 
     const big = repo();
     big.put("package.json", "x".repeat(2000));
     const tb = big.tool({ ...missing, FACTORY_DEPS_MANIFEST_MAX_BYTES: SMALL_CAP });
-    expect([tb.code, tb.out]).toEqual([0, `${OSV_MISSING_LINE}\n`]);
+    expect([tb.code, tb.out], tb.err).toEqual([0, `${OSV_MISSING_LINE}\n`]);
+  });
+
+  it("the Node preload of a Foundry test step does not reach the tool: a manifest that is not JSON still gives exit 3", () => {
+    const saved = process.env.NODE_OPTIONS;
+    process.env.NODE_OPTIONS = `--require "${resolve("tools/test-activity/preload.cjs")}"`;
+    try {
+      const big = repo();
+      big.put("package.json", "x".repeat(2000));
+      const b = big.tool({ FACTORY_DEPS_MANIFEST_MAX_BYTES: SMALL_CAP });
+      expect(b.code, b.out + b.err).toBe(3);
+      expect(b.out).toContain("it is too large");
+    } finally {
+      if (saved === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = saved;
+    }
   });
 
   it("a DEPENDENCY_KEPT line clears a finding of its own ecosystem, and the reason is kept for the next loop", () => {
