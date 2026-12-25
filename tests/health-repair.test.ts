@@ -15,8 +15,9 @@ import {
   CLEANUP_RETRY_MS, LIST_WAIT_MS, containerServiceControl, DependencyRepair, indexedStaleRuns, PERIODS_FILE, staleRunContainers, type RepairOptions, type ServiceControl, type StaleRun,
 } from "../src/health/repair.js";
 import type { SystemdHost } from "../src/platform/linux-services.js";
-import { alertsFile, claimAlerts, dependencyAlert, type Alert } from "../src/reliability/alerts.js";
+import { alertsFile, dependencyAlert, type Alert } from "../src/reliability/alerts.js";
 import type { ServiceHost } from "../src/service.js";
+import { claimAlerts } from "./helpers/alerts.js";
 
 let dir: string;
 let runsDir: string;

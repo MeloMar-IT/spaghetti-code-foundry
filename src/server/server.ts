@@ -50,7 +50,9 @@ import { copilotTokenRoutes } from "./api-copilot-token.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
-import { alertsOfIncidents, sendAlerts } from "./alert-service.js";
+import { suppliedAlertSources } from "../alert-sources/contract.js";
+import { alertsOfIncidents, resumeAlerts, sendAlerts } from "./alert-service.js";
+import { startAlertSourceSweep } from "./alert-source-sweep.js";
 import { startWeekReport } from "./week-report-service.js";
 import { startBackups } from "./backup-service.js";
 import { budgetService } from "./budget-service.js";
@@ -190,6 +192,8 @@ export interface ServerOptions {
   campaignSweepMs?: number;
   /** How often runs that stopped for the AI sign-in are looked at again, in ms (default 60000). */
   signInSweepMs?: number;
+  /** How often the alert sources that plugins supply are polled, in ms (#1774; default 60000). */
+  alertSourceSweepMs?: number;
   /** The clock of the sign-in waits and locks, in ms (default Date.now). A test moves it. */
   signInClock?: () => number;
   /** The clock of the "view as user" previews, in ms (default Date.now). A test moves it. */
@@ -672,6 +676,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopCampaignSweep: () => void = () => {};
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
+  let stopAlertSourceSweep: () => Promise<void> = () => Promise.resolve();
+  const alertResume = new AbortController();
+  let alertsResumed: Promise<unknown> = Promise.resolve();
   let stopCopilotRecovery: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
     if (!retired()) fn();
@@ -725,6 +732,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     const dependencySweep = startDependencySweep({ scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, containersUp, log: sink, off: retired });
     stopDependencySweep = dependencySweep.stop;
     kickDependencySweep = () => void dependencySweep.kick();
+    // Urgent alerts that an earlier server did not finish are sent now.
+    if (!retired()) alertsResumed = resumeAlerts(ctx, alertResume.signal);
+    // Alert sources that plugins supply are polled every minute; their alerts go through sendAlerts like the built-in ones (#1774).
+    stopAlertSourceSweep = startAlertSourceSweep({ sources: () => suppliedAlertSources(), send: (a, signal) => sendAlerts(ctx, a, new Date(), signal), log: sink, off: retired }, opts.alertSourceSweepMs).stop;
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, copilotPurgeKeeperLocked));
@@ -1193,6 +1204,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopCampaignSweep();
       stopSignInSweep();
       stopDependencySweep();
+      // deliveries in progress are cancelled; the close waits (at most 5 s) until they gave back their attempt
+      alertResume.abort();
+      const alertsIdle = Promise.race([Promise.all([stopAlertSourceSweep(), alertsResumed]), new Promise<void>((resolve) => setTimeout(resolve, 5000).unref())]);
       stopCopilotRecovery();
       clearInterval(helpTimer);
       runWatches?.stop();
@@ -1231,7 +1245,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // no plugin handler gets another event; queued ones are dropped
       plugins.dispose?.();
       void usageIdle(2000);
-      return listenerClosed;
+      return Promise.all([listenerClosed, alertsIdle]).then(() => undefined);
     },
   };
   if (warming) result.begin = begin;

@@ -198,20 +198,78 @@ export function hasChannel(n: NotifyConfig): boolean {
   return (n.macos && desktopPossible()) || !!n.slack_webhook;
 }
 
-/** Sends a notice through the desktop and Slack channels. True when at least one channel got it. Never throws. */
-export async function deliver(n: Notice, cfg: NotifyConfig): Promise<boolean> {
-  const jobs: Promise<boolean>[] = [];
-  if (cfg.macos && desktopPossible()) jobs.push(sendDesktop(n).catch(() => false));
-  if (cfg.slack_webhook) jobs.push(sendSlack(cfg.slack_webhook, n));
-  return (await Promise.all(jobs)).some(Boolean);
+export interface NoticeChannel {
+  id: "desktop" | "slack";
+  /** True when the channel got the notice. Never rejects. */
+  send: () => Promise<boolean>;
 }
 
-/** Runs the notify command for an urgent alert (#1035): `FACTORY_EVENT=reliability.alert`, the alert in `FACTORY_MESSAGE`. Never throws. */
-export async function notifyAlertCommand(command: string, message: string): Promise<void> {
-  await new Promise((r) => {
-    const child = spawn("/bin/sh", ["-c", command], { stdio: "ignore", env: withScfAliases({ ...process.env, FACTORY_EVENT: "reliability.alert", FACTORY_MESSAGE: message }) });
-    child.on("close", r);
-    child.on("error", r);
+/** The desktop and Slack channels that are switched on, each ready to send `n`. */
+export function noticeChannels(n: Notice, cfg: NotifyConfig): NoticeChannel[] {
+  const out: NoticeChannel[] = [];
+  if (cfg.macos && desktopPossible()) out.push({ id: "desktop", send: () => sendDesktop(n).catch(() => false) });
+  const webhook = cfg.slack_webhook;
+  if (webhook) out.push({ id: "slack", send: () => sendSlack(webhook, n) });
+  return out;
+}
+
+/** Sends a notice through the desktop and Slack channels. True when at least one channel got it. Never throws. */
+export async function deliver(n: Notice, cfg: NotifyConfig): Promise<boolean> {
+  return (await Promise.all(noticeChannels(n, cfg).map((c) => c.send()))).some(Boolean);
+}
+
+/** The notify command of an urgent alert is killed after this long, so a hung command does not pile up (#1774). */
+export const ALERT_COMMAND_TIMEOUT_MS = 20_000;
+
+/** Runs the notify command for an urgent alert (#1035): `FACTORY_EVENT=reliability.alert`, the alert in `FACTORY_MESSAGE`. Killed after `timeoutMs`. True when the shell ended with exit code 0. Never throws. */
+export async function notifyAlertCommand(command: string, message: string, timeoutMs = ALERT_COMMAND_TIMEOUT_MS, signal?: AbortSignal): Promise<boolean> {
+  // cancelled before it started: nothing is launched
+  if (signal?.aborted) return false;
+  return new Promise<boolean>((r) => {
+    // its own process group: a timeout or a cancel kills the shell and everything it started, not only the shell
+    const child = spawn("/bin/sh", ["-c", command], { stdio: "ignore", detached: true, env: withScfAliases({ ...process.env, FACTORY_EVENT: "reliability.alert", FACTORY_MESSAGE: message }) });
+    const kill = () => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+    };
+    const timer = setTimeout(kill, timeoutMs);
+    timer.unref();
+    signal?.addEventListener("abort", kill, { once: true });
+    // true while something of the process group still runs (a background job the shell left behind)
+    const groupAlive = (): boolean => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, 0);
+        return child.pid !== undefined;
+      } catch {
+        return false;
+      }
+    };
+    let settled = false;
+    const done = (v: unknown) => {
+      if (settled) return;
+      // The delivery is over only when the whole group is gone: a background job keeps it open until it ends or the kill timer
+      // fires, so the caller's one-delivery-at-a-time guard holds until the cleanup is complete.
+      const finish = () => {
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", kill);
+        // `close` gives the exit code (null when killed), `error` gives an Error
+        r(v === 0);
+      };
+      if (!groupAlive()) return finish();
+      const watch = setInterval(() => {
+        if (groupAlive()) return;
+        clearInterval(watch);
+        finish();
+      }, 50);
+    };
+    child.on("close", done);
+    child.on("error", done);
+    // a cancel that came while the process was starting
+    if (signal?.aborted) kill();
   });
 }
 

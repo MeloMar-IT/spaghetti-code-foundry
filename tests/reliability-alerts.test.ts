@@ -1,14 +1,16 @@
 // Urgent alerts (#1035): the rules, the record of what was sent, and the channels. A temporary folder and a fake config; no server.
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { notifyAlertCommand } from "../src/notify.js";
 import { checkIncidents } from "../src/monitor/incident-check.js";
 import type { Incident } from "../src/monitor/incidents.js";
-import { alertFor, alertsFile, budgetAlert, claimAlerts, farTargets, readAlerts } from "../src/reliability/alerts.js";
+import { alertFor, alertsFile, budgetAlert, farTargets, markDelivered, pendingFile, queueAlerts, readAlerts, releaseDelivery, settleAlerts, startDelivery } from "../src/reliability/alerts.js";
 import { settleBudget } from "../src/reliability/budget-record.js";
-import { alertsOfIncidents, sendAlerts } from "../src/server/alert-service.js";
+import { alertsOfIncidents, resumeAlerts, sendAlerts } from "../src/server/alert-service.js";
 import type { ApiContext } from "../src/server/server.js";
+import { claimAlerts } from "./helpers/alerts.js";
 
 const NOW = new Date("2026-12-07T06:30:00.000Z");
 const inc = (kind: Incident["kind"], over: Partial<Incident> = {}, evidence: Incident["evidence"] = {}): Incident => ({
@@ -163,5 +165,377 @@ describe("the channels", () => {
     expect(notices).toEqual([]);
     delete process.env.FACTORY_NO_NOTIFY;
     expect(await sendAlerts(ctxOf({}, notices, []), alertsOfIncidents([inc("watchdog-restart")], NOW), NOW)).toBe(1);
+  });
+});
+
+describe("plugin alerts (#1774)", () => {
+  let dir: string;
+  const old = { home: process.env.FACTORY_HOME, no: process.env.FACTORY_NO_NOTIFY };
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "alerts-plugin-")); process.env.FACTORY_HOME = dir; delete process.env.FACTORY_NO_NOTIFY; });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (old.home === undefined) delete process.env.FACTORY_HOME; else process.env.FACTORY_HOME = old.home;
+    if (old.no === undefined) delete process.env.FACTORY_NO_NOTIFY; else process.env.FACTORY_NO_NOTIFY = old.no;
+  });
+  const mk = (key: string, kind: "plugin" | "budget" = "plugin") => ({ key, kind, title: "t", text: "x" });
+  const at = (n: number) => new Date(NOW.getTime() + n * 1000);
+
+  it("never resends a plugin key that keeps firing, across more than 1000 later plugin keys and a reload", () => {
+    const file = alertsFile(dir);
+    claimAlerts(file, [mk("plugin|fake|a1")], NOW);
+    // the alert still fires on every sweep, so each sweep sees it again
+    for (let i = 0; i < 110; i++) claimAlerts(file, [mk("plugin|fake|a1"), ...Array.from({ length: 10 }, (_, j) => mk(`plugin|fake|k${i}-${j}`))], at(i + 1));
+    expect(claimAlerts(file, [mk("plugin|fake|a1")], at(2000))).toEqual([]);
+    expect(Object.keys(readAlerts(file).sent)).toContain("plugin|fake|a1");
+  });
+
+  it("kills a notify command that hangs, and the processes it started (a real shell command)", async () => {
+    // not in the data folder: that one only holds what the catalogue knows
+    const pidDir = mkdtempSync(join(tmpdir(), "alerts-pid-"));
+    const pidFile = join(pidDir, "child.pid");
+    const started = performance.now();
+    // the shell starts a background sleep, writes its pid and waits for it
+    await notifyAlertCommand(`sleep 30 & echo $! > '${pidFile}'; wait`, "x", 1500);
+    // generous: the command would run for 30 s if it were not killed
+    expect(performance.now() - started).toBeLessThan(15_000);
+    const pid = Number.parseInt(readFileSync(pidFile, "utf8"), 10);
+    expect(Number.isSafeInteger(pid)).toBe(true);
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    // the kill is already sent; wait for the event (the process is gone), up to a generous limit
+    for (let i = 0; i < 100 && alive(); i++) await new Promise((r) => setTimeout(r, 50));
+    rmSync(pidDir, { recursive: true, force: true });
+    expect(alive()).toBe(false);
+  });
+
+  it("kills a background job that a notify command left behind when the shell exited, at the time limit (a real shell command)", async () => {
+    const pidDir = mkdtempSync(join(tmpdir(), "alerts-pid-"));
+    const pidFile = join(pidDir, "child.pid");
+    // the shell starts a background sleep and exits at once
+    await notifyAlertCommand(`sleep 30 > /dev/null 2>&1 & echo $! > '${pidFile}'`, "x", 1000);
+    const pid = Number.parseInt(readFileSync(pidFile, "utf8"), 10);
+    expect(Number.isSafeInteger(pid)).toBe(true);
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    // the kill timer fires at the limit; wait for the event (the process is gone), up to a generous limit
+    for (let i = 0; i < 200 && alive(); i++) await new Promise((r) => setTimeout(r, 50));
+    rmSync(pidDir, { recursive: true, force: true });
+    expect(alive()).toBe(false);
+  });
+
+  it("kills a running notify command when its delivery is cancelled, and starts none after (real shell commands)", async () => {
+    const pidDir = mkdtempSync(join(tmpdir(), "alerts-pid-"));
+    const pidFile = join(pidDir, "child.pid");
+    const marker = join(pidDir, "ran");
+    const cancel = new AbortController();
+    const running = notifyAlertCommand(`sleep 30 & echo $! > '${pidFile}'; wait`, "x", 60_000, cancel.signal);
+    // wait for the event: the command wrote its pid
+    for (let i = 0; i < 200; i++) {
+      try {
+        readFileSync(pidFile, "utf8");
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+    const started = performance.now();
+    cancel.abort();
+    await running;
+    expect(performance.now() - started).toBeLessThan(15_000);
+    const pid = Number.parseInt(readFileSync(pidFile, "utf8"), 10);
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    for (let i = 0; i < 100 && alive(); i++) await new Promise((r) => setTimeout(r, 50));
+    expect(alive()).toBe(false);
+    // an already cancelled delivery starts nothing
+    await notifyAlertCommand(`echo x > '${marker}'`, "x", 60_000, cancel.signal);
+    expect(() => readFileSync(marker, "utf8")).toThrow();
+    rmSync(pidDir, { recursive: true, force: true });
+  });
+
+  it("releases the keys of alerts a cancel cut short, so the next start sends them again (a real command, killed)", async () => {
+    const pidDir = mkdtempSync(join(tmpdir(), "alerts-pid-"));
+    const pidFile = join(pidDir, "child.pid");
+    const notices: unknown[] = [];
+    const command = `echo $$ > '${pidFile}'; sleep 30`;
+    const ctx = { config: () => ({ notify: { macos: false, successes: false, throttle_minutes: 5, command }, server: {} }), notices: { record: (r: unknown[]) => notices.push(...r) }, diagLog: () => {} } as unknown as ApiContext;
+    const alerts = [mk("plugin|fake|a1"), mk("plugin|fake|a2")];
+    const cancel = new AbortController();
+    const sending = sendAlerts(ctx, alerts, NOW, cancel.signal);
+    // wait for the event: the first command runs
+    for (let i = 0; i < 200; i++) {
+      try {
+        readFileSync(pidFile, "utf8");
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+    cancel.abort();
+    // nothing was fully sent: the second alert never started, the first was killed
+    expect(await sendAlerts(ctx, [], NOW)).toBe(0);
+    expect(await sending).toBe(0);
+    rmSync(pidDir, { recursive: true, force: true });
+    // the second alert was never claimed (no write needed to give it back), the first one was released
+    expect(Object.keys(readAlerts(alertsFile(dir)).sent)).toEqual([]);
+    // both keys are free again
+    expect(claimAlerts(alertsFile(dir), alerts, at(5)).map((a) => a.key)).toEqual(["plugin|fake|a1", "plugin|fake|a2"]);
+    // the notice of the first alert was recorded once; the second never started
+    expect(notices).toHaveLength(1);
+  });
+
+  it("a cancel does not wait for a slow channel: the key is released at once", async () => {
+    // a Slack call that never answers
+    vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+    try {
+      const ctx = { config: () => ({ notify: { macos: false, successes: false, throttle_minutes: 5, slack_webhook: "https://example.invalid/hook" }, server: {} }), notices: { record: () => {} }, diagLog: () => {} } as unknown as ApiContext;
+      const cancel = new AbortController();
+      const sending = sendAlerts(ctx, [mk("plugin|fake|a1")], NOW, cancel.signal);
+      // wait for the event: the Slack call was started
+      while (vi.mocked(fetch).mock.calls.length === 0) await new Promise((r) => setTimeout(r, 5));
+      cancel.abort();
+      expect(await sending).toBe(0);
+      expect(claimAlerts(alertsFile(dir), [mk("plugin|fake|a1")], at(5))).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("a record that cannot be written leaves the alert pending, never sent", () => {
+    const file = alertsFile(dir);
+    queueAlerts(file, [mk("plugin|fake|a1")], NOW);
+    startDelivery(file, "plugin|fake|a1");
+    // a folder where the temporary file goes: no save works
+    mkdirSync(`${file}.${process.pid}.tmp`);
+    expect(settleAlerts(file, ["plugin|fake|a1"])).toBe(false);
+    expect(releaseDelivery(file, "plugin|fake|a1")).toBe(false);
+    expect(markDelivered(file, "plugin|fake|a1", "slack")).toBe(false);
+    expect(startDelivery(file, "plugin|fake|a1")).toBeUndefined();
+    expect(queueAlerts(file, [mk("plugin|fake|a2")], NOW)).toBeUndefined();
+    expect(readAlerts(file)).toMatchObject({ sent: {}, pending: { "plugin|fake|a1": { attempts: 1, done: [] } } });
+  });
+
+  it("does not replace unfinished deliveries when the pending file cannot be read for a moment", () => {
+    const file = alertsFile(dir);
+    queueAlerts(file, [mk("plugin|fake|a1")], NOW);
+    const pending = pendingFile(file);
+    const kept = `${pending}.kept`;
+    renameSync(pending, kept);
+    // a folder where the file is: reading it fails with something other than "not there"
+    mkdirSync(pending);
+    expect(queueAlerts(file, [mk("plugin|fake|a2")], NOW)).toBeUndefined();
+    expect(startDelivery(file, "plugin|fake|a1")).toBeUndefined();
+    rmSync(pending, { recursive: true });
+    renameSync(kept, pending);
+    // nothing was lost: the first alert is still pending, and the second can be queued now
+    expect(Object.keys(readAlerts(file).pending)).toEqual(["plugin|fake|a1"]);
+    expect(queueAlerts(file, [mk("plugin|fake|a2")], NOW)).toEqual(["plugin|fake|a2"]);
+    expect(Object.keys(readAlerts(file).pending).sort((x, y) => x.localeCompare(y))).toEqual(["plugin|fake|a1", "plugin|fake|a2"]);
+  });
+
+  it.each([
+    ["sent", "{ not json"],
+    ["sent", '{"version":2,"sent":{}}'],
+    ["sent", '{"version":1,"sent":{"k":"no time"}}'],
+    ["pending", "{ not json"],
+    ["pending", ""],
+    ["pending", '{"version":1,"pending":{"k":{}}}'],
+  ])("changes neither file when the %s file is corrupt: %s", (which, bad) => {
+    const file = alertsFile(dir);
+    queueAlerts(file, [mk("plugin|fake|a1")], NOW);
+    claimAlerts(file, [mk("plugin|fake|a0")], NOW);
+    const target = which === "sent" ? file : pendingFile(file);
+    writeFileSync(target, bad);
+    const both = () => [file, pendingFile(file)].map((f) => readFileSync(f, "utf8"));
+    const before = both();
+    expect(queueAlerts(file, [mk("plugin|fake|a2")], NOW)).toBeUndefined();
+    expect(startDelivery(file, "plugin|fake|a1")).toBeUndefined();
+    expect(settleAlerts(file, ["plugin|fake|a1"])).toBe(false);
+    expect(both()).toEqual(before);
+  });
+
+  it("does not replace the sent record when it cannot be read (as with a failing disk)", () => {
+    const file = alertsFile(dir);
+    mkdirSync(file);
+    expect(queueAlerts(file, [mk("plugin|fake|a1")], NOW)).toBeUndefined();
+    expect(() => readFileSync(pendingFile(file))).toThrow();
+    // the data catalogue knows this path as a file only
+    rmSync(file, { recursive: true });
+  });
+
+  it("changes nothing while another live server holds the lock, and takes over the lock of a dead one", () => {
+    const file = alertsFile(dir);
+    const lock = `${file}.lock`;
+    mkdirSync(lock);
+    // a live process that is not this one
+    writeFileSync(join(lock, "pid"), String(process.ppid));
+    expect(queueAlerts(file, [mk("plugin|fake|a1")], NOW)).toBeUndefined();
+    // no process has this pid
+    writeFileSync(join(lock, "pid"), "999999999");
+    expect(queueAlerts(file, [mk("plugin|fake|a1")], NOW)).toEqual(["plugin|fake|a1"]);
+    // left by an earlier process with the pid of this one
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), String(process.pid));
+    expect(startDelivery(file, "plugin|fake|a1")?.attempts).toBe(1);
+  });
+
+  it("reads a record that stopped between its two files as sent", () => {
+    const file = alertsFile(dir);
+    queueAlerts(file, [mk("plugin|fake|a1")], NOW);
+    writeFileSync(file, JSON.stringify({ version: 1, sent: { "plugin|fake|a1": NOW.toISOString() } }));
+    expect(queueAlerts(file, [mk("plugin|fake|a1")], NOW)).toEqual([]);
+    expect(startDelivery(file, "plugin|fake|a1")).toBeUndefined();
+  });
+
+  it("keeps the newest 300 built-in keys, whatever the plugin keys do", () => {
+    const file = alertsFile(dir);
+    for (let i = 0; i < 350; i++) claimAlerts(file, [mk(`budget|r${i}|s`, "budget")], at(i + 1));
+    expect(Object.keys(readAlerts(file).sent).filter((k) => k.startsWith("budget|"))).toHaveLength(300);
+  });
+
+  it("keeps the newest 1000 plugin keys apart from the built-in ones", () => {
+    const file = alertsFile(dir);
+    claimAlerts(file, [mk("budget|keep|s", "budget")], NOW);
+    claimAlerts(file, Array.from({ length: 1005 }, (_, i) => mk(`plugin|fake|k${i}`)), at(1));
+    const keys = Object.keys(readAlerts(file).sent);
+    expect(keys.filter((k) => k.startsWith("plugin|"))).toHaveLength(1000);
+    expect(keys).toContain("budget|keep|s");
+  });
+
+  it("logs the kind and key of an urgent plugin alert, not its text", async () => {
+    const logs: string[] = [];
+    const notices: { text: string }[] = [];
+    const ctx = { config: () => ({ notify: { macos: false, successes: false, throttle_minutes: 5 }, server: {} }), notices: { record: (r: { text: string }[]) => notices.push(...r) }, diagLog: (l: string) => logs.push(l) } as unknown as ApiContext;
+    const text = "token=fake-secret-value-for-test";
+    expect(await sendAlerts(ctx, [{ key: "plugin|fake|a1", kind: "plugin", title: "fake · t", text }], NOW)).toBe(1);
+    expect(logs.join("\n")).toContain("urgent alert (plugin): plugin|fake|a1");
+    expect(logs.join("\n")).not.toContain("fake-secret-value-for-test");
+    expect(notices).toHaveLength(1);
+  });
+});
+
+describe("unfinished deliveries", () => {
+  let dir: string;
+  let outDir: string;
+  let posts: number;
+  let slackOk: boolean;
+  let onPost: () => void;
+  const old = { home: process.env.FACTORY_HOME, no: process.env.FACTORY_NO_NOTIFY };
+  const a = { key: "incident|abc", kind: "rollback" as const, title: "t", text: "x" };
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "alerts-pending-"));
+    outDir = mkdtempSync(join(tmpdir(), "alerts-pending-out-"));
+    process.env.FACTORY_HOME = dir;
+    delete process.env.FACTORY_NO_NOTIFY;
+    posts = 0;
+    slackOk = true;
+    onPost = () => {};
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      posts++;
+      // Slack answers a moment later, after the quick channels
+      await new Promise((r) => setImmediate(r));
+      onPost();
+      return { ok: slackOk };
+    }));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outDir, { recursive: true, force: true });
+    if (old.home === undefined) delete process.env.FACTORY_HOME; else process.env.FACTORY_HOME = old.home;
+    if (old.no === undefined) delete process.env.FACTORY_NO_NOTIFY; else process.env.FACTORY_NO_NOTIFY = old.no;
+    vi.unstubAllGlobals();
+  });
+  const notices: unknown[] = [];
+  const ctx = (command?: string) => ({
+    config: () => ({ notify: { macos: false, successes: false, throttle_minutes: 5, slack_webhook: "https://example.invalid/hook", ...(command ? { command } : {}) }, server: {} }),
+    notices: { record: (r: unknown[]) => notices.push(...r) },
+    diagLog: () => {},
+  }) as unknown as ApiContext;
+  beforeEach(() => { notices.length = 0; });
+  const record = () => readAlerts(alertsFile(dir));
+
+  it("sends again after a restart when the outcome could not be saved", async () => {
+    const tmp = `${alertsFile(dir)}.${process.pid}.tmp`;
+    // the disk fills while the alert is on its way
+    onPost = () => mkdirSync(tmp);
+    await sendAlerts(ctx(), [a], NOW);
+    expect(record().sent).toEqual({});
+    expect(record().pending[a.key]).toMatchObject({ attempts: 1, done: ["notices"] });
+    rmSync(tmp, { recursive: true });
+    onPost = () => {};
+    expect(await resumeAlerts(ctx())).toBe(1);
+    expect(posts).toBe(2);
+    expect(notices).toHaveLength(1);
+    expect(Object.keys(record().sent)).toEqual([a.key]);
+    expect(record().pending).toEqual({});
+    expect(await resumeAlerts(ctx())).toBe(0);
+  });
+
+  it("tries only the failed channel again", async () => {
+    const ran = join(outDir, "ran");
+    const command = `echo x >> '${ran}'`;
+    slackOk = false;
+    await sendAlerts(ctx(command), [a], NOW);
+    expect(record().pending[a.key]?.done.sort((x, y) => x.localeCompare(y))).toEqual(["command", "notices"]);
+    slackOk = true;
+    await resumeAlerts(ctx(command));
+    expect(posts).toBe(2);
+    expect(readFileSync(ran, "utf8")).toBe("x\n");
+    expect(notices).toHaveLength(1);
+    expect(Object.keys(record().sent)).toEqual([a.key]);
+  });
+
+  it("gives up after 3 attempts, a failing command included", async () => {
+    slackOk = false;
+    await sendAlerts(ctx("exit 1"), [a], NOW);
+    for (let i = 0; i < 4; i++) await resumeAlerts(ctx("exit 1"));
+    expect(posts).toBe(3);
+    expect(Object.keys(record().sent)).toEqual([a.key]);
+    expect(record().pending).toEqual({});
+  });
+
+  it("does not send an alert twice at the same time", async () => {
+    await Promise.all([sendAlerts(ctx(), [a], NOW), sendAlerts(ctx(), [a], NOW)]);
+    expect(posts).toBe(1);
+  });
+
+  it("keeps an unfinished delivery when an older build saves the sent file (it never touches the pending file)", async () => {
+    slackOk = false;
+    await sendAlerts(ctx(), [a], NOW);
+    expect(record().pending[a.key]).toMatchObject({ attempts: 1, done: ["notices"] });
+    // an older build reads `sent` and writes it back in its own form, with a new claim
+    const old = JSON.parse(readFileSync(alertsFile(dir), "utf8")) as { version: number; sent: Record<string, string> };
+    writeFileSync(alertsFile(dir), JSON.stringify({ version: 1, sent: { ...old.sent, "incident|older": NOW.toISOString() } }));
+    expect(record().pending[a.key]).toMatchObject({ attempts: 1, done: ["notices"] });
+    slackOk = true;
+    expect(await resumeAlerts(ctx())).toBe(1);
+    expect(Object.keys(record().sent).sort((x, y) => x.localeCompare(y))).toEqual([a.key, "incident|older"]);
+    expect(record().pending).toEqual({});
+  });
+
+  it("reads a record of an older build, and keeps its form while nothing is pending", async () => {
+    writeFileSync(alertsFile(dir), JSON.stringify({ version: 1, sent: { [a.key]: NOW.toISOString() } }));
+    expect(await sendAlerts(ctx(), [a], NOW)).toBe(0);
+    await sendAlerts(ctx(), [{ ...a, key: "incident|def" }], NOW);
+    expect(posts).toBe(1);
+    expect(Object.keys(JSON.parse(readFileSync(alertsFile(dir), "utf8")) as object)).toEqual(["version", "sent"]);
   });
 });

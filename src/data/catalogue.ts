@@ -164,6 +164,8 @@ const SERVER: CatalogueItem[] = [
   item("state", "reliability-up.json", "the minutes in which the server was up, for the reliability targets", VERSIONED),
   item("state", "reliability-releases.json", "the releases of main with the time each was installed", VERSIONED),
   item("state", "reliability-alerts.json", "the urgent reliability alerts that were sent, so none is sent twice", VERSIONED),
+  item("state", "reliability-alerts-pending.json", "the urgent reliability alerts that are still being sent, and the channels that got them", VERSIONED),
+  tree("lock", "reliability-alerts.json.lock", "held while the record of urgent alerts is changed"),
   item("state", "ci-watch.json", "GitHub CI of the watched repositories and its bug stories"),
   item("state", "docker-api-stories.json", "stories made about the Docker API"),
   item("state", "hand-merged.json", "stories whose work was merged on GitHub by hand", VERSIONED),
