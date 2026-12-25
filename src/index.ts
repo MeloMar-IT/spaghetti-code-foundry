@@ -15,6 +15,9 @@ export type { NoticeChannelContractSubject } from "./notice-channels/contract-su
 export type { IdentityAnswer, IdentityProvider, IdentityRequest } from "./auth/identity.js";
 export { identityProviderContract } from "./auth/identity-contract.js";
 export type { IdentityProviderContractSubject } from "./auth/identity-contract.js";
+export type { OutsideCheckResult, OutsideGate, OutsideGateAnswer, OutsideGateRequest } from "./plugins/outside-gates.js";
+export { outsideGateContract } from "./plugins/outside-gates-suite.js";
+export type { OutsideGateContractSubject } from "./plugins/outside-gates-suite.js";
 export type { AlertSource, PluginAlert } from "./alert-sources/contract.js";
 export { alertSourceContract } from "./alert-sources/contract-suite.js";
 export type { AlertSourceContractSubject } from "./alert-sources/contract-suite.js";

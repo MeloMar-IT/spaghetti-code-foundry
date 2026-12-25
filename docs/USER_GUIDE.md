@@ -2287,6 +2287,11 @@ a **What happens next** block with **You** as who and the approval message as th
 
 **A second person approves (four-eyes rule, #1703).** With **Settings → Approvals → A second person approves** on, nobody may approve a change they started (a run or a story), and a service account may not approve at all. Approve is then greyed out for your own waiting change, with the reason shown under the header; Reject still works. The server refuses the approval too (403 with the same reason), so a direct API call or `scf approve` gets the same answer. In Your turn, the proposal of your own plan has no Approve button, only Reject. Another person can approve the change as usual. With the setting off (the default), approvals work as before.
 
+An approval step with `outside:` is decided by a plugin's gate instead of a person (see
+[PLUGIN_API.md](PLUGIN_API.md#outside-gates)). The run waits in the step and asks the gate until it passes,
+refuses or the wait time is over. A person's approval does not stand in for the gate. A refusal stops the run
+with the plugin's reason, unless the step has `on_failure`; a resume asks the gate again.
+
 ![A change waiting for a decision, with Approve and Reject in its header](images/run-waiting.png)
 
 #### What the writers may ask you to check
