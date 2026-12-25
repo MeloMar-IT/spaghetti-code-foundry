@@ -42,7 +42,7 @@ export const SHIPPED_STEPS = [
   "risky_check", "risky_round", "reliability_review", "reliability_question", "reliability_reread", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3",
   "security_gate", "security_review", "security_round", "address_security", "run_tests_security", "fix_tests_security", "security_settle",
   "read_pr", "check_review", "post_review", "read_fix", "check_change", "reply_fix",
-  "risky_collect", "findings_list", "fix_findings", "findings_confirm",
+  "risky_collect", "findings_list", "rule_fix", "fix_findings", "findings_confirm",
   "risky_approve", "risky_gate_develop", "risky_gate_back", "risky_check_back", "reliability_review_back", "risky_back_stop",
 ] as const;
 

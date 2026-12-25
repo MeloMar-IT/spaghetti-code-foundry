@@ -5699,6 +5699,16 @@ finding, and the tests still run. The round counts as one send-back in the Outco
 `issue-code-daily` keeps its earlier steps (`fix_tests`, `address_review_1`, `address_review_2`
 and the others). A run started before this change keeps its own steps when it is resumed.
 
+#### Fixes by rule, without a model
+
+Before `fix_findings`, a shell step (`rule_fix`) fixes the findings that a fixed rule can repair. No model runs for them, so these rounds cost no model time.
+
+- **Formatting.** A finding that only the static check raised is fixed by the repository's own formatter, but only when the repository has one: a formatter pinned for the repository, or else one that `tools/detect-commands` finds (a `format` script in `package.json`, `gofmt`, `cargo fmt`, Spotless, or a `format:` target in a Makefile). The formatter may change only the story's files. Every other file goes back as it was, and the static check runs again. A passing check takes the finding off the list.
+- **Version bumps.** A review finding that names one manifest (`package.json`, `Cargo.toml`, `pyproject.toml` or `gradle.properties`) and one higher version (`x.y.z`) is applied by rule, in the form "bump the version in <file> to <x.y.z>". The repository's test command must pass with the bump, or the bump is undone and the finding goes to the fix step. A bumped finding stays on the list, marked as applied, until the review confirms it. A finding that asks for something else, or names two files, is left to the fix step.
+- **What is left.** Findings that were not fixed this way go to `fix_findings`, unchanged. When none is left, no fix agent runs and the story goes on to the docs step. A run that has risky collect in it skips this step.
+
+The fixes are checked again by the same checks. A static check that still fails leaves its finding on the list. The log says which findings were fixed by rule and why any were not.
+
 #### Test rules for fix agents
 
 The fix steps of a story (`fix_tests`, `fix_tests_1`) and the `address_review` steps that act on

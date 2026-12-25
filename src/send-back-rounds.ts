@@ -30,14 +30,19 @@ function causeOfStep(name: string): RoundCause | undefined {
 
 const historyNames = (run: RunSummary): string[] => (Array.isArray(run?.history) ? run.history.map((h) => nameOf(h?.id)) : []);
 
-/** The cause of the one fix step of issue-gitflow (#1755): the `ROUND_CAUSE:` line of the latest `findings_list` before it. Default: review. */
+/**
+ * The cause of the one fix step of issue-gitflow (#1755): the newest `ROUND_CAUSE:` line of `rule_fix` (#1757) or `findings_list`
+ * before it (`rule_fix` recomputes it after its fixes). Default: review.
+ */
 function findingsCause(run: RunSummary, index: number): RoundCause {
   const history = Array.isArray(run?.history) ? run.history : [];
   for (let i = index - 1; i >= 0; i--) {
-    if (nameOf(history[i]?.id) !== "findings_list") continue;
+    const name = nameOf(history[i]?.id);
+    if (name !== "findings_list" && name !== "rule_fix") continue;
     const output = history[i]?.output;
     const m = typeof output === "string" ? /^ROUND_CAUSE: (tests|review)\s*$/m.exec(output) : null;
-    return m?.[1] === "tests" ? "tests" : "review";
+    if (m) return m[1] === "tests" ? "tests" : "review";
+    if (name === "findings_list") return "review";
   }
   return "review";
 }
