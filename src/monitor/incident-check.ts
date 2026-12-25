@@ -12,7 +12,9 @@ import type { CleanDeps, Names } from "./clean.js";
 import { failure } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { GapPolicy } from "./gap-stories.js";
-import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCESSES, mergeIncidents, readIncidents, saveIncidents, type Incident, type IncidentFile, type IncidentInput, type WorkflowProgress } from "./incidents.js";
+import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCESSES, mergeIncidents, readIncidents, saveIncidents, type Incident, type IncidentFile, type IncidentInput, type ProductFaultInput, type WorkflowProgress } from "./incidents.js";
+import type { RepoVisibility } from "../github.js";
+import type { ProductFaultFacts } from "./postmortem.js";
 import { factoryHome } from "../home.js";
 import { repairsSince } from "./repair-log.js";
 import { budgetFile, readBudgetFile } from "../reliability/budget-record.js";
@@ -72,6 +74,16 @@ export interface IncidentSources {
   ghTimeoutMs?: number;
   /** Told of the incidents recorded by this check, once each (urgent alerts, #1035). Never allowed to stop the check. */
   fresh?: (incidents: Incident[]) => void;
+  /** The product faults with a bug story (#1807). Not set or throws: not known, so no record ends. */
+  productFaults?: () => ProductFaultInput[] | undefined;
+  /** The cleaned facts of one product fault, cut at `until` (the end of its incident). Undefined: not on record. */
+  productFault?: (id: string, until?: string) => ProductFaultFacts | undefined;
+  /** Runs GitHub calls with the sign-in of this repository only. Throws when it has none: there is no fallback to ambient credentials. */
+  repoSignIn?: <T>(repo: string, fn: () => Promise<T>) => Promise<T>;
+  /** Is the repository private? Without it, `gh api repos/<o>/<n>`. */
+  visibility?: (repo: string) => Promise<RepoVisibility>;
+  /** May stories be made now? Without it, always. */
+  storyGuard?: () => { go: boolean };
 }
 
 /**
@@ -205,6 +217,7 @@ async function check(o: IncidentCheck, counted: { calls: number }): Promise<void
     release: read?.release,
     budgets: budgetsSpent(s.budgetFile ?? budgetFile(process.env.FACTORY_HOME ?? factoryHome())),
     drill: drillState(s.backupFile ?? backupStateFile(process.env.FACTORY_HOME ?? factoryHome())),
+    productFaults: attempt(s.productFaults),
   });
   const merged = mergeIncidents(cur.incidents, results, o.now, cur.droppedBefore);
   const release = read?.progress ?? cur.release;

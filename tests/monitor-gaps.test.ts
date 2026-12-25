@@ -8,7 +8,7 @@ import { gapPolicyFor, heldGaps } from "../src/monitor/gap-stories.js";
 import { GAP_KINDS, GAPS_OF, gapHash, gapLines, gapMarker, gapsOf, gapStory, gapTitle, withGaps } from "../src/monitor/gaps.js";
 import { INCIDENT_KINDS, readIncidents, saveIncidents, type Incident } from "../src/monitor/incidents.js";
 import { gapStoryLabels } from "../src/monitor/report.js";
-import { hashIn } from "../src/monitor/story.js";
+import { hashIn, markerFor, markerHash } from "../src/monitor/story.js";
 import { heldGapStories } from "../src/server/your-turn.js";
 import { buildTurn } from "../src/your-turn.js";
 
@@ -19,7 +19,7 @@ const incident = (over: Partial<Incident> = {}): Incident => ({
 
 describe("the gaps of an incident", () => {
   it("are chosen from a fixed list of three kinds, a few for each kind of incident", () => {
-    expect([...GAP_KINDS]).toEqual(["detector", "chain-test", "retry"]);
+    expect([...GAP_KINDS]).toEqual(["detector", "chain-test", "retry", "cause-test", "early-signal"]);
     for (const k of INCIDENT_KINDS) {
       expect(GAPS_OF[k].length, k).toBeGreaterThan(0);
       expect(new Set(GAPS_OF[k]).size, k).toBe(GAPS_OF[k].length);
@@ -99,5 +99,38 @@ describe("Your turn", () => {
     expect(turn.data.groups[0]!.items[0]!.dismissable).toBe(true);
     // Dismissed: it is gone from the page.
     expect(buildTurn(sources, { dismissed: { [sources[0]!.key]: { since: sources[0]!.stamp } } }).data.count).toBe(0);
+  });
+});
+
+describe("the gaps of a product fault (#1807)", () => {
+  const ID_A = "aaaaaaaaaaaa";
+  const ID_B = "bbbbbbbbbbbb";
+
+  it("are the test for the cause and the earlier signal", () => {
+    expect(GAPS_OF["product-fault"]).toEqual(["cause-test", "early-signal"]);
+    expect(gapTitle("product-fault", "cause-test")).toBe("Add a test for the cause after: A serious product fault");
+    expect(gapTitle("product-fault", "early-signal")).toBe("Report this fault sooner after: A serious product fault");
+  });
+
+  it("keep the old markers of the old kinds byte for byte", () => {
+    expect(gapMarker("failed-runs", "chain-test")).toBe(markerFor("postmortem-gap|failed-runs|chain-test"));
+    expect(gapHash("red-branch", "detector")).toBe(markerHash("postmortem-gap|red-branch|detector"));
+    // An id given for an old kind changes nothing.
+    expect(gapMarker("release", "retry", ID_A)).toBe(markerFor("postmortem-gap|release|retry"));
+  });
+
+  it("have a marker with the incident id: two faults never share a story", () => {
+    expect(gapHash("product-fault", "cause-test", ID_A)).not.toBe(gapHash("product-fault", "cause-test", ID_B));
+    expect(gapHash("product-fault", "cause-test", ID_A)).not.toBe(gapHash("product-fault", "early-signal", ID_A));
+    expect(gapHash("product-fault", "cause-test", ID_A)).toBe(markerHash(`postmortem-gap|product-fault|${ID_A}|cause-test`));
+  });
+
+  it("tell the bug story in the text, carry the id marker, and have no epic line", () => {
+    const s = gapStory(incident({ kind: "product-fault", id: ID_A, evidence: { story: 7 } }), "cause-test", { postmortem: "#9" });
+    expect(s.title).toBe("Add a test for the cause after: A serious product fault");
+    expect(s.body).toContain("Bug story: #7");
+    expect(s.body).toContain("Postmortem: #9");
+    expect(s.body).toContain(gapMarker("product-fault", "cause-test", ID_A));
+    expect(s.body).not.toContain("Epic");
   });
 });

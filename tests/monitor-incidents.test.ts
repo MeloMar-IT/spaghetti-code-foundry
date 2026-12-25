@@ -7,7 +7,7 @@ import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import type { RunBrief } from "../src/engine/state.js";
 import type { Finding } from "../src/monitor/findings.js";
 import { checkIncidents, incidentsCommand, redBranchSources, releaseDue, type IncidentCheck, type ReleaseReader } from "../src/monitor/incident-check.js";
-import { detectIncidents, loadIncidents, MAX_INCIDENTS, mergeIncidents, readIncidents, saveIncidents, type Incident, type IncidentInput } from "../src/monitor/incidents.js";
+import { detectIncidents, faultIncidentsFile, loadIncidents, MAX_INCIDENTS, mergeIncidents, productFaultIncidents, readIncidents, saveIncidents, type Incident, type IncidentInput } from "../src/monitor/incidents.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { recordRepair, wedgedServerRestart, type RepairEntry } from "../src/monitor/repair-log.js";
 import { liveReds, redFile, writeRed } from "../src/red-base.js";
@@ -34,6 +34,126 @@ const release = (runs: CiRun[]): IncidentInput["release"] =>
 const watchdog = (minutes: number, result: "done" | "failed" = "done"): RepairEntry =>
   ({ at: ago(minutes), repair: "restart-wedged-server", class: "auto", what: "w", where: "this server", result, key: "k" });
 const finding = (over: Partial<Finding>): Finding => ({ detector: "develop-red", fingerprint: "develop-red|acme/app", repo: "acme/app", gone: false, firstSeen: ago(120), ...over }) as Finding;
+
+const FID = "f".repeat(64);
+const pf = (over: Partial<NonNullable<IncidentInput["productFaults"]>[number]> = {}): NonNullable<IncidentInput["productFaults"]>[number] =>
+  ({ id: FID, repo: "acme/shop", start: ago(300), story: 7, serious: "urgent", lastSeen: ago(300), ...over });
+
+describe("product-fault incidents (#1807)", () => {
+  it("an old file with the seven old kinds reads back unchanged and whole", () => {
+    const file = tmp();
+    const old: Incident[] = ["self-update", "red-branch", "release", "failed-runs", "watchdog-restart", "budget", "restore-drill"].map((kind, n) => ({
+      id: `${n}`.repeat(12), kind: kind as Incident["kind"], subject: `s${n}`, key: `k${n}`, start: ago(100), seenAt: ago(90), summary: "x", evidence: { times: [ago(100)] },
+      postmortem: { file: `2026-06-10-${kind}-${`${n}`.repeat(12)}.md`, at: ago(10), repo: "acme/alpha", issue: 5, gaps: [{ kind: (["detector", "chain-test", "retry"] as const)[n % 3]!, repo: "acme/alpha", issue: 6 }], gapsListed: true },
+    }));
+    saveIncidents({ version: 1, incidents: old }, file);
+    const r = readIncidents(file);
+    expect(r.partial).toBeUndefined();
+    expect(r.file.incidents).toEqual(old);
+  });
+
+  it("a record keeps fault, story and serious; bad values are dropped", () => {
+    const file = tmp();
+    const good: Incident = { id: "1".repeat(12), kind: "product-fault", subject: "s", key: "k", start: ago(100), seenAt: ago(90), summary: "x", evidence: { fault: FID, story: 7, serious: "back" } };
+    const bad = { ...good, id: "2".repeat(12), key: "k2", evidence: { fault: "xyz", story: 0, serious: "x" } };
+    writeFileSync(file, JSON.stringify({ version: 1, incidents: [good, bad] }));
+    const r = readIncidents(file).file.incidents;
+    expect(r[0]).toEqual(good);
+    expect(r[1]!.evidence).toEqual({});
+  });
+
+  it("a serious fault gives a signal without an end; gone gives the end; a fault that is not serious only keeps", () => {
+    const urgent = productFaultIncidents([pf()])!.signals[0]!;
+    expect(urgent).toMatchObject({ kind: "product-fault", subject: `acme/shop|${FID}`, repo: "acme/shop", summary: "A product fault was marked urgent.", evidence: { fault: FID, story: 7, serious: "urgent" } });
+    expect(urgent.end).toBeUndefined();
+    expect(urgent.onlyKeep).toBeUndefined();
+    expect(productFaultIncidents([pf({ serious: "back" })])!.signals[0]!.summary).toBe("A product fault came back after its fix was released.");
+    expect(productFaultIncidents([pf({ end: ago(5) })])!.signals[0]!.end).toBe(ago(5));
+    expect(productFaultIncidents([pf({ serious: undefined })])!.signals[0]!.onlyKeep).toBe(true);
+    expect(productFaultIncidents(undefined)).toBeUndefined();
+    expect(productFaultIncidents([pf({ id: "short" }), pf({ start: "never" })])!.signals).toEqual([]);
+  });
+
+  it("merging: one record over two checks; a not serious fault ends a record but makes none; an ended record does not change", () => {
+    const first = mergeIncidents([], [productFaultIncidents([pf()])!], NOW);
+    expect(first.fresh).toHaveLength(1);
+    const again = mergeIncidents(first.incidents, [productFaultIncidents([pf()])!], NOW);
+    expect(again.incidents).toHaveLength(1);
+    expect(again.fresh).toEqual([]);
+    const ended = mergeIncidents(again.incidents, [productFaultIncidents([pf({ serious: undefined, end: ago(5) })])!], NOW);
+    expect(ended.incidents[0]!.end).toBe(ago(5));
+    expect(ended.ended).toHaveLength(1);
+    // The same ended episode seen again (the check still says gone): nothing changes.
+    const same = mergeIncidents(ended.incidents, [productFaultIncidents([pf({ end: ago(5) })])!], NOW);
+    expect(same.incidents).toEqual(ended.incidents);
+    expect(same.fresh).toEqual([]);
+    // Not serious and no record: none is made.
+    expect(mergeIncidents([], [productFaultIncidents([pf({ serious: undefined })])!], NOW).incidents).toEqual([]);
+  });
+
+  it("merging: recovery, recurrence and recovery again are three episodes; the ended ones stay as they were", () => {
+    const sig = (over: Partial<NonNullable<IncidentInput["productFaults"]>[number]>) => [productFaultIncidents([pf(over)])!];
+    const one = mergeIncidents([], sig({ end: ago(100) }), NOW);
+    const first = one.incidents[0]!;
+    expect(first.end).toBe(ago(100));
+    // It comes back: a new open episode, with the first one untouched.
+    const back = mergeIncidents(one.incidents, sig({ serious: "back", lastSeen: ago(50) }), NOW);
+    expect(back.fresh).toHaveLength(1);
+    expect(back.incidents).toHaveLength(2);
+    expect(back.incidents[0]).toEqual(first);
+    const second = back.incidents[1]!;
+    expect(second).toMatchObject({ kind: "product-fault", start: ago(50), evidence: { serious: "back" } });
+    expect(second.end).toBeUndefined();
+    expect(second.id).not.toBe(first.id);
+    // Seen again while open: still one record for the episode.
+    expect(mergeIncidents(back.incidents, sig({ serious: "back", lastSeen: ago(50) }), NOW).incidents).toHaveLength(2);
+    // It recovers again: the second episode ends; the first is still as it was.
+    const again = mergeIncidents(back.incidents, sig({ serious: undefined, end: ago(1), lastSeen: ago(50) }), NOW);
+    expect(again.incidents).toHaveLength(2);
+    expect(again.incidents[1]!.end).toBe(ago(1));
+    expect(again.incidents[0]).toEqual(first);
+    expect(again.ended.map((i) => i.id)).toEqual([second.id]);
+    // And a third time.
+    const third = mergeIncidents(again.incidents, sig({ serious: "back", lastSeen: NOW.toISOString() }), NOW);
+    expect(third.incidents).toHaveLength(3);
+    expect(new Set(third.incidents.map((i) => i.id)).size).toBe(3);
+  });
+
+  it("merging: gone, then a newer release is verified, then gone again, with no new alert, is not a new episode", () => {
+    const sig = (over: Partial<NonNullable<IncidentInput["productFaults"]>[number]>) => [productFaultIncidents([pf(over)])!];
+    const one = mergeIncidents([], sig({ end: ago(100) }), NOW);
+    // The check is made again (no end; the urgent mark stays) and then decided again later: the last alert is still the old one.
+    const verifying = mergeIncidents(one.incidents, sig({}), NOW);
+    expect(verifying.incidents).toEqual(one.incidents);
+    expect(verifying.fresh).toEqual([]);
+    const gone = mergeIncidents(verifying.incidents, sig({ end: ago(5) }), NOW);
+    expect(gone.incidents).toEqual(one.incidents);
+    expect(gone.fresh).toEqual([]);
+    expect(gone.ended).toEqual([]);
+  });
+
+  it("an older version that drops kinds it does not know, writes the file, and the new version still has the records", () => {
+    const file = tmp();
+    const fault = mergeIncidents([], [productFaultIncidents([pf({ end: ago(5) })])!], NOW).incidents;
+    const other: Incident = { id: "9".repeat(12), kind: "release", subject: "r", key: "r", start: ago(50), seenAt: ago(50), summary: "x", evidence: {} };
+    saveIncidents({ version: 1, incidents: [other, ...fault] }, file);
+    // The main file holds only kinds an older version knows.
+    const main = JSON.parse(readFileSync(file, "utf8")) as { incidents: { kind: string }[] };
+    expect(main.incidents.map((i) => i.kind)).toEqual(["release"]);
+    // The old version reads the main file, drops what it does not know (nothing is there), and saves it back as it always did.
+    writeFileSync(file, JSON.stringify({ version: 1, incidents: main.incidents.map((i) => ({ ...i, touchedByOldVersion: true })) }));
+    const back = readIncidents(file);
+    expect(back.partial).toBeUndefined();
+    expect(back.file.incidents.map((i) => i.kind).sort((a, b) => a.localeCompare(b))).toEqual(["product-fault", "release"]);
+    expect(back.file.incidents.find((i) => i.kind === "product-fault")).toEqual(fault[0]);
+    // A damaged file of faults is kept apart and does not take the main file with it.
+    writeFileSync(faultIncidentsFile(file), "{not json");
+    const broken = loadIncidents(file);
+    expect(broken.broken).toBe(true);
+    expect(existsSync(`${faultIncidentsFile(file)}.broken`)).toBe(true);
+    expect(readIncidents(file).file.incidents.map((i) => i.kind)).toEqual(["release"]);
+  });
+});
 
 describe("incident kinds", () => {
   it("self-update: a rollback or three tries, not two", () => {
