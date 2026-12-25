@@ -10,8 +10,9 @@ import { HttpError } from "../src/server/http.js";
 import { canSeeCampaign } from "../src/server/api-campaigns.js";
 import { NO_ACCESS, READ_ONLY, disposePlatformAccess, refreshStream, usePlatformAccess } from "../src/server/platform-access.js";
 import {
-  EXEMPT, briefInScope, callerWorkspaces, checkPlatformScope, checkScope, findScopedProject, findScopedRepo, inWorkspaces, jobInScope, platformTargetOf, platformWatchTarget, runInScope, scopedRepos, sessionInScope, sessionPlatformRefusal, userWorkspaces,
+  EXEMPT, accountWorkspaces, briefInScope, callerWorkspaces, checkPlatformScope, checkScope, findScopedProject, findScopedRepo, inWorkspaces, jobInScope, platformTargetOf, platformWatchTarget, runInScope, scopedRepos, sessionInScope, sessionPlatformRefusal, userWorkspaces,
 } from "../src/server/workspace-scope.js";
+import { usersPath } from "../src/auth/users.js";
 import { disposeWorkspaces, supplyWorkspaces } from "../src/workspaces/list.js";
 
 // The session and its repository record are read from these, so a test can place them (#817).
@@ -64,6 +65,21 @@ describe("callerWorkspaces", () => {
     expect([...userWorkspaces(ANN)]).toEqual(["default"]);
     supply("not a list");
     expect([...userWorkspaces(ANN)]).toEqual(["default"]);
+  });
+  it("accountWorkspaces falls back to the member lists for a missing record", () => {
+    supply(TEAMS);
+    expect([...accountWorkspaces(ANN, undefined)]).toEqual(["team-a"]);
+    expect([...accountWorkspaces(CAT, undefined)]).toEqual(["default"]);
+  });
+  it("accountWorkspaces gives a provider account its one workspace, or the known ones of its groups", () => {
+    supply(TEAMS);
+    const provider = { id: ANN, source: "provider" } as never;
+    expect([...accountWorkspaces(ANN, provider)]).toEqual(["default"]);
+    expect([...accountWorkspaces(ANN, { id: ANN, source: "provider", groupAccess: { workspaces: ["team-a", "unknown"] } } as never)]).toEqual(["team-a"]);
+  });
+  it("userWorkspaces is empty when the account cannot be read", () => {
+    writeFileSync(usersPath(), "not json");
+    expect([...userWorkspaces(ANN)]).toEqual([]);
   });
 });
 

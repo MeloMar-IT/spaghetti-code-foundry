@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { reviewRulesPath } from "../src/auth/review-rules.js";
 import { runFlow } from "../src/engine/runner.js";
 import { loadFlow } from "../src/flow/load.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
@@ -97,6 +98,25 @@ describe("pr-review flow", { timeout: 60_000 }, () => {
     expect(ids(again)).toEqual(["read_pr"]);
     expect(posted()).toHaveLength(1);
     expect(existsSync(join(again.workdir!, "repo"))).toBe(false);
+  });
+
+  it("stops at the clone step when a review rule cannot be read, and a rerun after the repair writes rules.md (#1733)", async () => {
+    try {
+      writeFileSync(reviewRulesPath(), "{ not json");
+      const failed = await run();
+      expect(failed.status).toBe("failed");
+      // the failing clone step leads to status_error (the commit status), which ends the run as failed; nothing is reviewed or posted
+      expect(ids(failed)).toEqual(["read_pr", "clone", "status_error"]);
+      expect(posted()).toHaveLength(0);
+      expect(existsSync(join(failed.workdir!, "rules.md"))).toBe(false);
+      writeFileSync(reviewRulesPath(), JSON.stringify({ version: 1, repos: {} }));
+      const again = await run();
+      expect(again.status).toBe("succeeded");
+      expect(readFileSync(join(again.workdir!, "rules.md"), "utf8")).toContain("# Review rules");
+      expect(posted()).toHaveLength(1);
+    } finally {
+      rmSync(reviewRulesPath(), { force: true });
+    }
   });
 
   it("sends a wrong verify answer back to the verify agent once, then posts", async () => {

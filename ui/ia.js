@@ -64,6 +64,7 @@ export const PAGES = [
   adminPage("credentials", "Credentials", "access"),
   adminPage("ai-accounts", "AI accounts", "access"),
   adminPage("audit", "Audit", "access"),
+  adminPage("access-report", "Access report", "access"),
   adminPage("autonomy", "Autonomy", "access"),
   adminPage("settings", "Settings", "system"),
   adminPage("maintenance", "Maintenance", "system"),

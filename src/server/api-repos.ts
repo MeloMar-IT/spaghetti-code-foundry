@@ -5,6 +5,7 @@ import { changeDetail, watcherChanges } from "../auth/audit-changes.js";
 import { spentTodayByProject, type ProjectRef } from "../engine/state.js";
 import { REPO_METHODS, type RepoRecord, RepoError, addRepo, allowRemotePush, checkNewRepo, checkRepoAuth, checkRepoBudget, getRepo, projectDailyBudget, setRepoBudget, setRepoWorkspace, listAllRepos, listRepos, ownsRepo, readRepoSecret, removeGithubRepo, removeRepo, setRepoAuth, setRepoReady, setRepoConnection, setRepoSettings, transferRepo, watchersRemovedDetail } from "../auth/repos.js";
 import { checkRepoSettings } from "../auth/repo-settings.js";
+import { checkReviewRulesBody, readReviewRules, setRepoReviewRules } from "../auth/review-rules.js";
 import { checkStandingInput, readStandingDecisions, standingAuditDetail, standingKeyOf, standingView, writeStandingDecisions } from "../repos/standing-decisions.js";
 import { localHasRemote, localRepoName } from "../auth/local-repo.js";
 import { RecipeError, parseRecipe } from "../release/recipe.js";
@@ -307,6 +308,12 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
       } catch {
         dockerAllowed = undefined; // unreadable: the field is left out, the page says so
       }
+      let rules: Record<string, string> | undefined;
+      try {
+        rules = readReviewRules();
+      } catch {
+        rules = undefined; // unreadable: the field is left out, the page says so
+      }
       const dockerOn = (r: RepoRecord): { runDocker: { on: boolean } } | Record<string, never> => {
         if (!dockerAllowed) return {};
         try {
@@ -315,7 +322,7 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
           return {};
         }
       };
-      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id), sonar: sonarProjectView(r, config, sonar), ...(off ? { controller: { on: !off.has(r.id), foundryOn: config.controller.enabled } } : {}), ...dockerOn(r) }));
+      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id), sonar: sonarProjectView(r, config, sonar), ...(off ? { controller: { on: !off.has(r.id), foundryOn: config.controller.enabled } } : {}), ...dockerOn(r), ...(rules ? { reviewRules: rules[r.id] ?? null } : {}) }));
     });
     return send(res, 200, rows, publicKeys(rows)), true;
   }
@@ -350,6 +357,15 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
     const r = guardedRepos(ctx, () => setRepoRunDocker({ id, all: idsOfRecord(rec) }, on));
     if (r.changed) auditAction(ctx.diagLog, by, "repo-change", id, on ? "run containers: Docker for tests on for this repository" : "run containers: Docker for tests off for this repository");
     return send(res, 200, { on: r.on }), true;
+  }
+  if (seg.length === 4 && seg[3] === "review-rules" && method === "PUT") {
+    const body = await readJson(req);
+    const text = guardedRepos(ctx, () => checkReviewRulesBody(body));
+    const id = seg[2]!;
+    const r = guardedRepos(ctx, () => setRepoReviewRules(id, text));
+    // the audit line names the change, never the text
+    if (r.changed) auditAction(ctx.diagLog, by, "repo-change", id, text ? `review rules: set (${text.length} characters)` : "review rules: cleared");
+    return send(res, 200, { reviewRules: r.reviewRules }), true;
   }
   if (seg.length === 4 && seg[3] === "ready" && method === "PUT") {
     const body = await readJson(req);

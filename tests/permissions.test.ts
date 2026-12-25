@@ -17,7 +17,7 @@ import { controllerSuggestionsPath, offerControllerSuggestion, suggestionKey } f
 import { addRepoWatcher, listRepoWatchers, removeRepoWatcher } from "../src/repos/watchers.js";
 import { HttpError } from "../src/server/http.js";
 import { disposeWorkspaces, supplyWorkspaces } from "../src/workspaces/list.js";
-import { RULES, authorizePlugin, checkReleaseRef, findPluginRule, findRule, isReleaseBuildFlow, permissionTable, ruleKey } from "../src/server/permissions.js";
+import { RULES, authorizePlugin, checkReleaseRef, findPluginRule, findRule, isReleaseBuildFlow, neverGranted, permissionTable, ruleKey, serviceAllows } from "../src/server/permissions.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
 import { TEST_PASSWORD, signInAs, type TestSession } from "./helpers/session.js";
@@ -298,6 +298,8 @@ const EXAMPLES: Record<string, Example> = {
   "GET audit": no("audit", 200),
   // the walk reads every answer as JSON; a good export is CSV and is covered in audit-api.test.ts
   "GET audit/export": no("audit/export?user=x", 400),
+  "GET access-report": no("access-report", 200),
+  "GET access-report/export": no("access-report/export?format=x", 400),
   // only a service account writes its own line: an admin person gets 403 too (#884)
   "POST audit/service-line": no("audit/service-line", 403, { event: "x", result: "ok" }),
   "DELETE credentials/:id": { path: `credentials/${UNKNOWN}`, user: 404, admin: 404 },
@@ -328,6 +330,8 @@ const EXAMPLES: Record<string, Example> = {
   "POST campaigns/:id/take-back": { path: `campaigns/${UNKNOWN}/take-back`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
   "GET repos/:id/environments": { path: `repos/${UNKNOWN}/environments`, user: 404, admin: 404 },
+  "POST repos/:id/environments/:env/deploy": { path: `repos/${UNKNOWN}/environments/staging/deploy`, body: { ref: "develop" }, user: 404, admin: 404 },
+  "GET repos/:id/deploys": { path: `repos/${UNKNOWN}/deploys`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
   "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },
   "GET repos/:id/safe-points": { path: `repos/${UNKNOWN}/safe-points`, user: 404, admin: 404 },
@@ -445,6 +449,7 @@ const EXAMPLES: Record<string, Example> = {
   "PUT admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404, {}),
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
   "PUT admin/repos/:id/controller": no(`admin/repos/${UNKNOWN}/controller`, 404, { on: false }),
+  "PUT admin/repos/:id/review-rules": no(`admin/repos/${UNKNOWN}/review-rules`, 404, { reviewRules: "x" }),
   "PUT admin/repos/:id/run-docker": no(`admin/repos/${UNKNOWN}/run-docker`, 404, { on: true }),
   "PUT admin/repos/:id/environments": no(`admin/repos/${UNKNOWN}/environments`, 404, { environments: null }),
   "GET admin/controller-suggestions": no("admin/controller-suggestions", 200),
@@ -533,6 +538,16 @@ describe("the table", () => {
     expect(findRule("GET", ["audit", "export"])?.path).toBe("audit/export");
     expect(findRule("GET", ["audit", "export", "x"])).toBeUndefined();
     expect(findRule("POST", ["audit"])).toBeUndefined();
+    expect(findRule("GET", ["access-report"])?.path).toBe("access-report");
+    expect(findRule("GET", ["access-report", "export"])?.path).toBe("access-report/export");
+    expect(findRule("GET", ["access-report", "export", "x"])).toBeUndefined();
+    expect(findRule("POST", ["access-report"])).toBeUndefined();
+    // no service account can hold the report, also when its stored scope names it
+    for (const p of [["access-report"], ["access-report", "export"]]) {
+      const rule = findRule("GET", p)!;
+      expect(neverGranted(rule.path)).toBe(true);
+      expect(serviceAllows({ scope: [`GET ${rule.path}`, "class:secret"] }, rule)).toBe(false);
+    }
     expect(findRule("GET", ["refinement", "backlog"])?.path).toBe("refinement/backlog");
     expect(findRule("GET", ["changes"])?.path).toBe("changes");
     expect(findRule("GET", ["changes", "a"])?.path).toBe("changes/:id");

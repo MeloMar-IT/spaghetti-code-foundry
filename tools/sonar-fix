@@ -29,6 +29,7 @@ if (!command || !dirArg) {
   process.exit(1);
 }
 const mod = await import(new URL("../dist/sonar-fix.js", import.meta.url).href);
+const guardMod = await import(new URL("../dist/commit-guard.js", import.meta.url).href);
 const claimsMod = await import(new URL("../dist/sonar-claims.js", import.meta.url).href);
 const exc = await import(new URL("../dist/sonar-exceptions.js", import.meta.url).href);
 const del = await import(new URL("../dist/sonar-deliver.js", import.meta.url).href);
@@ -366,7 +367,19 @@ function guard() {
     resetTo(good);
     return say(mod.GUARD_LINES[next.result]);
   }
-  git("add", "-A");
+  // the commit guard (#1890): temporary folders stay out, a nested repository or a login file stops the fix
+  const staged = guardMod.stageWork(
+    (args, extraEnv = {}) => {
+      const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
+        encoding: "utf8", maxBuffer: 256 * 1024 * 1024, env: { ...process.env, ...extraEnv },
+      });
+      return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+    },
+    process.cwd(),
+    [],
+  );
+  for (const l of staged.lines) say(l);
+  if (!staged.ok) throw new Error("the commit guard refused the change (see above)");
   if (agreed.length > 0) git("add", "-f", "--", exc.EXCEPTIONS_PATH);
   if (!ok("diff", "--cached", "--quiet")) git(...identity(), "commit", "-q", "--no-verify", "-m", `SonarQube fix, round ${state.round}`);
   // an agreed finding counts only when its entry is in the candidate commit

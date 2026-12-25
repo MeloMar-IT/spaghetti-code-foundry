@@ -293,6 +293,10 @@ describe("authorize for a service", () => {
   it("refuses a never-grantable rule that was written into the file by hand", () => {
     expect(code(() => authorize(ctx, service(["GET users"]), rule("GET", "users"), ["users"]))).toBe(403);
     expect(code(() => authorize(ctx, service(["POST repos/:id/publish-remote"]), rule("POST", "repos/x/publish-remote"), ["repos", "x", "publish-remote"]))).toBe(403);
+    // a deploy (#1790) can never be given to a service account, and its rule is of the secret class
+    const deploy = rule("POST", "repos/x/environments/staging/deploy");
+    expect(code(() => authorize(ctx, service(["POST repos/:id/environments/:env/deploy"]), deploy, ["repos", "x", "environments", "staging", "deploy"]))).toBe(403);
+    expect(dataClassOf(deploy)).toBe("secret");
     expect(serviceAllows({ scope: ["GET users"] }, rule("GET", "users"))).toBe(false);
     expect(serviceAllows({ scope: ["GET *"] }, rule("GET", "runs"))).toBe(false);
   });
