@@ -227,6 +227,8 @@ export const RULES: Rule[] = [
   r("POST", "skills/lifecycle/allow-run", "no", "let one run go on with a quarantined skill version (`runId`, `key`, `reason`); the version is checked against the skills folder of the run's own workspace; 409 for a revoked version or a run that does not lock it; resume the run afterwards"),
   r("GET", "audit", "no", "read the audit log, newest first, with filters"),
   r("GET", "audit/export", "no", "download the audit log as CSV, with the same filters"),
+  r("GET", "access-report", "no", "who holds which role where, and where it comes from (local, group, provider; scim is kept for later): every account, also service accounts with their scope; never a secret"),
+  r("GET", "access-report/export", "no", "download the access report: ?format=csv (default) or json"),
   r("POST", "audit/service-line", "no", "for a service account only (a person, also an admin, gets 403): write one line of its own into the audit log (`event`, `result` ok, refused or failed, optional `code` and `detail` of at most 300 characters), with its client label and the person it acts for; the text is the program's claim; at most 120 lines a minute (429 with Retry-After); granted only by its own key"),
   r("GET", "repos", "yes", "your repositories, each with its autonomy level"),
   r("GET", "repos/methods", "yes", "the sign-in methods you may choose (`none` and `local` only for an admin), and the link to install the GitHub App"),
@@ -267,6 +269,7 @@ export const RULES: Rule[] = [
   r("DELETE", "repos/:owner/:name", "yes", "remove a GitHub repository by name (old form)"),
   r("GET", "admin/repos", "no", "the repositories of all accounts, with their settings and autonomy level"),
   r("PUT", "admin/repos/:id/settings", "no", "set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`), the release tag pattern (`release_tag`, e.g. `release-{date}`; `{date}` and `{n}`; no v1.2.3-like names) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work"),
+  r("PUT", "admin/repos/:id/review-rules", "no", "set (text up to 8000 characters) or clear (`{ reviewRules: null }`) the review rules of a repository, which the pr-review flow gives its agents; writes an audit line without the text"),
   r("PUT", "admin/repos/:id/run-docker", "no", "allow or forbid Docker for tests in the run containers of one repository (`{ on: boolean }`); on, its run containers get a rootless Docker of their own with a loosened sandbox; the host's Docker is never shared; writes an audit line"),
   r("PUT", "admin/repos/:id/environments", "no", "set the environments of a repository (`{ environments: [...] }`, or YAML or JSON text of the list; `null`, `[]` or empty text clears it): at most 10, each with `name` and `github_environment`, optional `production` (one at most), `workflow`, `watch_minutes` and `smoke`; covers every record of the same GitHub repository; a bad list gets 400 starting with the field path; writes an audit line"),
   r("PUT", "admin/repos/:id/controller", "no", "turn the controller on or off for one repository (`{ on: boolean }`); off, it changes, offers, approves and rolls back nothing there; writes an audit line"),
@@ -396,13 +399,13 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
 /**
  * Routes a service account (#866) can never be given: the `secret` data class (#869, see dataClassOf). As path prefixes (a path matches when it is the prefix or goes on with `/`):
  * credentials, accounts (also service accounts and view-as), settings (the test command and release recipe are settings, so
- * `repos/:id/publish-remote`, which saves repository settings, is here too), autonomy, self-update, plugins, the audit export
+ * `repos/:id/publish-remote`, which saves repository settings, is here too), autonomy, self-update, plugins, the audit export, the access report
  * and the own-account routes (`account`: the sharing answer of a person, #887; a service account has none).
  */
 export const NEVER_GRANTED: readonly string[] = [
   "credentials", "admin/credentials", "admin/ai-accounts", "users", "roles", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "repos/:id/publish-remote", "repos/:id/environments/:env/deploy",
-  "autonomy", "self-update", "plugins", "connectors", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/copilot", "admin/deploy", "admin/controller-suggestions",
+  "autonomy", "self-update", "plugins", "connectors", "audit/export", "access-report", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/copilot", "admin/deploy", "admin/controller-suggestions",
 ];
 
 /** True when no scope may hold a rule with this path. */

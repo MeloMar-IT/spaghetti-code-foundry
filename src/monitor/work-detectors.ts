@@ -9,7 +9,7 @@ import { bugStoryLive, honestHold, judgedWait, LONG_WAIT_KINDS } from "../queue/
 import { nextStep, queuedNext, type NextKind } from "../next-step.js";
 import { branchRed, redFixBlocked, redFixFailed, redFixWaiting } from "./branch-red.js";
 import { deadChains } from "./chains.js";
-import { firstOwnFix, redVisitKeys, storiesAlike, summaryPending, type StoryTests } from "./develop-red-tests.js";
+import { alikeParts, batchRed, firstOwnFix, redVisitKeys, staticChecksFailed, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
 import { developTurnHeld, developTurnTimeout } from "./develop-turn.js";
 import { DETECTORS, failure, HOUR, rootFailure, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
@@ -469,27 +469,32 @@ const restartOverdue: Detector = {
  * not pushed yet, so one story that fails again and again says nothing about develop. A story is its issue, or its run.
  * Stories that fail on different tests do not show a shared cause: enough of them must list one same test, or have failing
  * tests that cannot be named. A failure counts once the story's own first fix has been tried, or its time has run out.
+ * Runs the test environment stopped and reds of a batch are not test results of the story: they are left out. Failed static
+ * checks are a group of their own, never compared with test names: they count with other failed static checks or with
+ * tests that could not be named.
  */
 const developRed: Detector = {
   name: "develop-red",
   repair: "auto",
-  description: "The tests after a merge into develop failed for several stories in a row, on the same or unnamed tests. A failure that the story's own first fix is still working on does not count.",
+  description: "The tests after a merge into develop failed for several stories in a row, on the same or unnamed tests. Not counted: a failure the story's own first fix still works on, a run the test environment stopped, a batch red.",
   run({ now, config, runs }) {
     const { failures, within_hours } = config.develop_red;
     const from = now.getTime() - within_hours * HOUR;
-    const byRepo = new Map<string, { at: number; ok: boolean; story: string; flow: string; keys: ReadonlySet<string> | undefined }[]>();
+    const byRepo = new Map<string, { at: number; ok: boolean; story: string; flow: string; keys: ReadonlySet<string> | undefined; staticChecks: boolean }[]>();
     for (const run of runs) {
       if (run.status === "cancelled") continue;
       const history = Array.isArray(run.history) ? run.history : [];
       for (const [i, r] of history.entries()) {
-        if (r.id !== "test_develop" || r.parent || r.limited || /^cancelled/.test(r.error ?? "")) continue;
+        if (r.id !== "test_develop" || r.parent || r.limited || r.envFailed || r.accessFailed || /^cancelled/.test(r.error ?? "")) continue;
         const at = num(r.startedAt) + (Number.isFinite(r.durationMs) ? r.durationMs : 0);
         if (!at || at < from || at > now.getTime()) continue;
         if (!r.ok && summaryPending(run, i, at, now.getTime())) continue; // judged once red_develop has named the tests
         if (!r.ok && firstOwnFix(run, i, at, now.getTime())) continue; // the story's own first fix answers it first
+        if (!r.ok && batchRed(history, i)) continue; // a batch is dropped: the story's own test follows
         const list = byRepo.get(repoOf(run)) ?? [];
         const story = run.vars?.issue ? `issue:${run.vars.issue}` : `run:${run.runId}`;
-        list.push({ at, ok: r.ok, story, flow: run.flow, keys: r.ok ? undefined : redVisitKeys(history, i) });
+        const staticChecks = !r.ok && staticChecksFailed(r.output ?? "");
+        list.push({ at, ok: r.ok, story, flow: run.flow, keys: r.ok || staticChecks ? undefined : redVisitKeys(history, i), staticChecks });
         byRepo.set(repoOf(run), list);
       }
     }
@@ -500,19 +505,21 @@ const developRed: Detector = {
       const red = list.slice(0, streak < 0 ? list.length : streak);
       const tests = new Map<string, StoryTests>();
       for (const x of red) {
-        const story = tests.get(x.story) ?? { unknown: false, keys: new Set<string>() };
-        if (!x.keys) story.unknown = true;
+        const story: StoryTests = tests.get(x.story) ?? { unknown: false, keys: new Set<string>() };
+        if (x.staticChecks) story.staticChecks = true;
+        else if (!x.keys) story.unknown = true;
         for (const key of x.keys ?? []) story.keys.add(key);
         tests.set(x.story, story);
       }
       const stories = tests.size;
-      if (stories < failures || storiesAlike(tests) < failures) continue;
+      const parts = alikeParts(tests);
+      if (stories < failures || parts.unknown + parts.shared < failures) continue;
       out.push({
         detector: "develop-red",
         fingerprint: `develop-red|${repo}`,
         severity: "critical",
         summary: `The tests after a merge into develop failed for ${stories === 1 ? "1 story" : `${stories} different stories in a row`}${repo ? ` in ${repo}` : ""}.`,
-        evidence: { counts: { failures_in_a_row: red.length, stories }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(compareCodeUnits), ...(repo ? { repos: [repo] } : {}) },
+        evidence: { counts: { failures_in_a_row: red.length, stories, stories_with_unnamed_tests: parts.unknown, stories_with_one_same_test: parts.shared }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(compareCodeUnits), ...(repo ? { repos: [repo] } : {}) },
         about: "project",
         ...(repo ? { repo } : {}),
       });

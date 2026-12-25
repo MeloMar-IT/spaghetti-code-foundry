@@ -153,7 +153,7 @@ lists every place of the Admin view and the pages in it:
 | **Board** | Board | `#/board`. Admin view only. Where every change is, in columns per repository |
 | **Repositories** | My repositories | `#/repos`. The repositories you work in, and how the Foundry signs in to them. In the Advanced view the place itself is called **My repositories** |
 | **Flows** | Flows, Library | Admin view only. Flows: your flows and the built-in ones: edit, create, run. Library: reusable blocks of steps to drop into flows |
-| **Administration** | Overview, Problems, Trends, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | `#/operations`. Admin view only. Overview: what needs attention, on one page; the Problems page lists what the monitor found. Watchers: automatic runs from GitHub issues, PR comments, red CI, or a schedule. Models: which agents and models are available, and which model runs which step. Dashboard: spend, success rate, where runs fail, eval results. Users: the accounts: add, edit, block and delete them. All repositories: the repositories of all accounts, their settings, and transfer to another account. Credentials: the stored credentials of all accounts, without any secret. AI accounts: the shared AI accounts for Claude and Codex steps; add and remove them, no secret is shown. Audit: who did what, with filters and a CSV export. Autonomy: the autonomy level of every repository and flow, and the requests that wait. Settings: budget, safety, notifications, bot identity. Maintenance: clean up old run workspaces |
+| **Administration** | Overview, Problems, Trends, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Access report, Autonomy, Settings, Maintenance | `#/operations`. Admin view only. Overview: what needs attention, on one page; the Problems page lists what the monitor found. Watchers: automatic runs from GitHub issues, PR comments, red CI, or a schedule. Models: which agents and models are available, and which model runs which step. Dashboard: spend, success rate, where runs fail, eval results. Users: the accounts: add, edit, block and delete them. All repositories: the repositories of all accounts, their settings, and transfer to another account. Credentials: the stored credentials of all accounts, without any secret. AI accounts: the shared AI accounts for Claude and Codex steps; add and remove them, no secret is shown. Audit: who did what, with filters and a CSV export. Autonomy: the autonomy level of every repository and flow, and the requests that wait. Settings: budget, safety, notifications, bot identity. Maintenance: clean up old run workspaces |
 
 Which of these places you see depends on your view:
 
@@ -1019,6 +1019,18 @@ The run needs a GitHub repository and the GitHub App with `pull_requests: write`
 
 **Merge check (optional).** Add `--var review_status=<severity>` (`critical`, `high`, `medium` or `low`) to set the commit status `foundry/pr-review` on the head commit. It is `pending` while the review runs, then `failure` when the posted review has a confirmed finding of that severity or worse, and `success` otherwise. `error` means the run failed. The default `off` sets no status. To block merges with it, make it a required check (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)).
 
+#### Review rules
+
+The review agents apply your own rules. The clone step writes them to `rules.md`, in this order (the later section wins when two disagree):
+
+1. **Team rules.** The `review_rules` text of the team's workspace in `config.yaml` (at most 8000 characters).
+2. **Agent rules of the base branch.** The `CLAUDE.md` and `AGENTS.md` at the root of the base branch. They are read from git, never from the checkout. A file over 1 MB, a link or a folder is left out, and the review says so. A longer file is cut at 32000 characters.
+3. **Repository rules.** The text set on the repository's page under **Review rules** (**Edit**, an admin), at most 8000 characters. They come last, so they win over the rules above.
+
+The pull request cannot change its own rules: the `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` and `.claude/` folders of the pull request (at any depth) are taken out of `repo/` before the review starts. Their changes stay in `pr.diff` and, when they were cut from the checkout, in `head-instructions/` as material to read, never as rules.
+
+The rules are passed as files and variables, never in a shell command. A rule that exists but cannot be read stops the run before anything is reviewed; repair it and start the run again. An admin sets the repository's rules with `PUT /api/admin/repos/:id/review-rules` (see the API table).
+
 ### Review a whole repository
 
 `repo-review` reviews a whole repository and files what it confirms as stories the Foundry can build. You write no issues yourself.
@@ -1656,6 +1668,14 @@ When the Foundry writes a story file in a local project, it also makes one git c
 - A write that changes nothing makes no commit.
 - The Foundry does not commit your hand edits. A story you edit by hand is still read the next time, and it is committed only when the Foundry writes that same story.
 - The file is saved before the commit. If the commit fails, the story keeps the change, and the Foundry reports the story number, the file, the branch (when known) and the reason. Typical reasons: the folder is not a git repository, git is not installed, or git took longer than the time limit.
+
+### What a run commits
+
+A story run commits only the files that belong to the story. The steps that commit (the story's commit, the fix commits, the merges of `main` and `develop`, and the skill steps) do not add every file in the workspace:
+
+- A temporary folder at the top of the workspace, such as `tmp/`, `.scf-tmp/` or `temp-1/`, is left out of the commit. The Foundry adds it to `.git/info/exclude` for that workspace only; your `.gitignore` is not changed. A folder that git already tracks is not left out. Tests and tools should write temporary files to `$TMPDIR`, not to a folder inside the project.
+- A commit stops, and nothing is committed or pushed, when the change would add a nested git repository (a folder with its own `.git`), a login or key file such as `auth.json`, `credentials.json`, `.netrc` or `id_rsa`, or a temporary folder that a `.gitignore` rule keeps visible. The run log names the file and says what to do. Delete the file, or commit it by hand if it belongs to the project, then run again.
+- New story files are committed as before.
 
 ### Move a local project to GitHub
 
@@ -4738,6 +4758,13 @@ Notes:
   it while the run is running (or interrupted) and the fix, its commit, the merge turn, the
   conflict step and the test are still within their time limits. Once the fixed merge has been
   tested again, the next result counts on its own.
+- A merge test that the test environment stopped (a run stopped or a step that could not get its
+  access or environment) does not count, and it does not break a streak either.
+- A red of a batch (the tests of several stories together, dropped before the story is tested on
+  its own) does not count; the story's own test result does.
+- A failed static check (a check other than the tests, such as the lint or type check) counts only
+  with other failed static checks, or with tests that could not be named. It is never compared with
+  the names of failing tests.
 - A lock without owner is counted from the check that first saw it. A lock whose owner's `run.json`
   cannot be read is counted the same way.
 - Repeated tool denial does not count refused shell commands (`Bash`) that the command rules of a
@@ -7321,7 +7348,7 @@ For what each setting does, its default and the values it takes, see [chapter 17
 | Group | Pages | Address |
 |---|---|---|
 | **Operations** | Overview, Problems, Trends, Watchers, Models, Dashboard | `#/operations`, `#/problems`, `#/trends`, `#/watchers`, `#/models`, `#/dashboard` |
-| **People and access** | Users, All repositories, Credentials, AI accounts, Audit, Autonomy | `#/users`, `#/all-repos`, `#/credentials`, `#/ai-accounts`, `#/audit`, `#/autonomy` |
+| **People and access** | Users, All repositories, Credentials, AI accounts, Audit, Access report, Autonomy | `#/users`, `#/all-repos`, `#/credentials`, `#/ai-accounts`, `#/audit`, `#/access-report`, `#/autonomy` |
 | **System** | Settings, Maintenance | `#/settings`, `#/maintenance` |
 
 To change a setting, open **Administration** in the sidebar, then **Settings** under **System**. Users with the role `user` never see Administration; the server refuses its calls for them (see [Roles and permissions](#roles-and-permissions)).
@@ -7762,6 +7789,10 @@ An account with the role `user` never sees the link or the page; a user who open
 **Reading the audit log over the API.** Admins only; a user gets 403. `GET /api/audit` answers `{entries, more}`. An `actor` is `{type: "cli"}`, `{type: "anonymous"}` or `{type: "account", id, name}`; a `target` is an account in the same form, `{type: "text", text}`, or `null`. Account lines show `result: "ok"` and the account as target; a role change has `detail` like `user -> admin`, and a block that stops work has `stop work`. `name` is the current name, or `deleted user`; the file keeps ids only. Filters: `user` (the account id exactly as stored; it matches the actor or the target account), `action`, `client` (the label of a service request, part of it, case-insensitive; `client` is set per entry in the answer), `from` and `to` (ISO times with seconds, such as `2026-10-02T09:00:00Z`; both are included). A `+` in an offset must be written `%2B`. An unknown, empty or repeated filter, a `user` that is not an id, an `action` that is not an audit action, a bad time, or `from` after `to` answers 400. At most 500 entries come back, newest first by the order of the lines; when `more` is true, narrow the filters or use the export. `GET /api/audit/export` takes the same filters and downloads every matching line as `audit.csv`, in the order of the file (oldest first), with the header row `time,actor,actor_name,action,target,target_name,result,detail`. A cell that starts with `=`, `+`, `-` or `@` gets a `'` in front. Stored secrets are hidden as in every other answer; a CSV row that would show one is hidden whole. Lines that do not parse are left out. An unreadable file answers a plain 500, and the log says `audit: audit.jsonl unreadable`. A download that breaks half-way is cut off, not ended early.
 
 **How long the audit log is kept.** Lines older than `audit.retention_days` (Settings → Safety, "Keep the audit log for … days"; 1 to 3650, default 180) are removed when the server starts and once a day after that. A changed setting counts at the next round, without a restart. There is no "keep for ever": download the log with `GET /api/audit/export`, or copy `audit.jsonl`, before lines age out. Only a line that can be read and is too old is removed. A Copilot token line (the set or clear of the GitHub Copilot token, chapter 7) stays while its change is still pending, so that the next start can tell whether the change succeeded (#1699). Lines that cannot be read stay, also a line with bytes that are not valid UTF-8; the order and the mode `0600` stay. The file is replaced in one step and is not touched when no line is old enough. If the clean-up fails or `auth.lock` is busy, the server keeps running, the log says `audit: <file> <kind> (clean-up)`, and the next round tries again. `scf` commands never remove lines. The first start after an upgrade removes lines older than 180 days; to keep more, set `audit.retention_days` in `config.yaml` before that start.
+
+**Access report (#1712).** An auditor reviews who holds which role, where, and where that right comes from. Admins only: **Administration → Access report** (`#/access-report`), or `GET /api/access-report` (JSON). The page lists every account with each role it holds and, per row, the place (everywhere, a workspace, or one repository, with its id and name), the source, and whether it is active and reachable now. The sources are **Local** (a built-in role or a hand-set grant), **Identity provider group** (the names of the groups are shown, see below), **Identity provider** (an account of an identity provider whose access is not from groups), and **SCIM**. SCIM is in the format for the SCIM part of #1631, but no account gets it yet. A hand-set grant that waits while the groups decide is marked as waiting, and a grant the account cannot use now (a workspace it is not in, or a repository it does not own any more) is marked not reachable. Service accounts are in the report with their scope, the person they act for, and the state of their token; a service account never holds the report's routes. **Export CSV** and **Export JSON** download the same data (`GET /api/access-report/export?format=csv` is the default, `format=json` the other; the files are `access-report.csv` and `access-report.json`). The CSV has one line per role, and an account without any still has one line. No password hash, link id or token hash is in it, and a secret never is.
+
+The group names are not stored on the account. The report reads them at the time it is asked, from the current group mapping (`identity.group_roles` in `config.yaml`): a group is listed as possible when its row gives the same role in the same workspace or repository. The person may not have been in those groups. The other columns (the grants, the workspaces) are as they were at the person's last sign-in. An unknown parameter, a repeated `format`, or another format answers 400; an unreadable file answers a plain 500, and the server log says which file and kind, never a value.
 
 **Sign-in and sessions.** The UI and its API need a signed-in account; only the sign-in, sign-out,
 first-admin and set-password calls and the static files are open. A session is kept on the server in
@@ -8352,6 +8383,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/skills/lifecycle/allow-run` | yes | no | admin | let one run go on with a quarantined skill version (`runId`, `key`, `reason`); the version is checked against the skills folder of the run's own workspace; 409 for a revoked version or a run that does not lock it; resume the run afterwards |
 | `GET /api/audit` | yes | no | log | read the audit log, newest first, with filters |
 | `GET /api/audit/export` | yes | no | secret | download the audit log as CSV, with the same filters |
+| `GET /api/access-report` | yes | no | secret | who holds which role where, and where it comes from (local, group, provider; scim is kept for later): every account, also service accounts with their scope; never a secret |
+| `GET /api/access-report/export` | yes | no | secret | download the access report: ?format=csv (default) or json |
 | `POST /api/audit/service-line` | yes | no | admin | for a service account only (a person, also an admin, gets 403): write one line of its own into the audit log (`event`, `result` ok, refused or failed, optional `code` and `detail` of at most 300 characters), with its client label and the person it acts for; the text is the program's claim; at most 120 lines a minute (429 with Retry-After); granted only by its own key |
 | `GET /api/repos` | yes | yes | summary | your repositories, each with its autonomy level |
 | `GET /api/repos/methods` | yes | yes | admin | the sign-in methods you may choose (`none` and `local` only for an admin), and the link to install the GitHub App |
@@ -8392,6 +8425,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/repos/:owner/:name` | yes | yes | admin | remove a GitHub repository by name (old form) |
 | `GET /api/admin/repos` | yes | no | admin | the repositories of all accounts, with their settings and autonomy level |
 | `PUT /api/admin/repos/:id/settings` | yes | no | secret | set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`), the release tag pattern (`release_tag`, e.g. `release-{date}`; `{date}` and `{n}`; no v1.2.3-like names) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work |
+| `PUT /api/admin/repos/:id/review-rules` | yes | no | admin | set (text up to 8000 characters) or clear (`{ reviewRules: null }`) the review rules of a repository, which the pr-review flow gives its agents; writes an audit line without the text |
 | `PUT /api/admin/repos/:id/run-docker` | yes | no | admin | allow or forbid Docker for tests in the run containers of one repository (`{ on: boolean }`); on, its run containers get a rootless Docker of their own with a loosened sandbox; the host's Docker is never shared; writes an audit line |
 | `PUT /api/admin/repos/:id/environments` | yes | no | admin | set the environments of a repository (`{ environments: [...] }`, or YAML or JSON text of the list; `null`, `[]` or empty text clears it): at most 10, each with `name` and `github_environment`, optional `production` (one at most), `workflow`, `watch_minutes` and `smoke`; covers every record of the same GitHub repository; a bad list gets 400 starting with the field path; writes an audit line |
 | `PUT /api/admin/repos/:id/controller` | yes | no | admin | turn the controller on or off for one repository (`{ on: boolean }`); off, it changes, offers, approves and rolls back nothing there; writes an audit line |
@@ -14755,7 +14789,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `monitor.queue_stalled.minutes` | **Queue stalled (minutes):** Queued jobs with free slots and nothing started for this long are reported. | `15` | whole number from 1 to 1440 | at once | Problems |
 | `monitor.restart_overdue.hours` | **Restart overdue (hours):** A new version is installed and the server waited longer than this to restart. | `2` | number from 0.1 to 168 | at once | Problems |
 | `monitor.monitor_blind.minutes` | **Blind monitor (minutes):** A measure that should move (runs started, watcher checks, log lines) that stands still this long, with no detector reporting it, is reported. | `60` | whole number from 5 to 1440 | at once | Problems |
-| `monitor.develop_red.failures` | **Develop red: failures:** The tests after a merge into develop failed for this many different stories in a row, with the same failing tests (or tests that could not be named); a failure that the story's own first fix is still working on does not count. | `2` | whole number from 1 to 100 | at once | Problems |
+| `monitor.develop_red.failures` | **Develop red: failures:** The tests after a merge into develop failed for this many different stories in a row, with the same failing tests (or tests that could not be named); a failure that the story's own first fix is still working on does not count, nor does a run the test environment stopped or a red of a batch; failed static checks count only with other failed static checks or with unnamed tests. | `2` | whole number from 1 to 100 | at once | Problems |
 | `monitor.develop_red.within_hours` | **Develop red window (hours):** How far back the failed tests after merges are looked at. | `24` | whole number from 1 to 720 | at once | Problems |
 | `monitor.slow_step.factor` | **Slow step: factor:** A step that took more than this many times its usual time counts as slow. | `3` | number from 1.5 to 100 | at once | Problems |
 | `monitor.slow_step.times` | **Slow step: times:** A report is made when a step was slow at least this many times more than its usual times show, and more than twice as often, within the window below. | `3` | whole number from 1 to 1000 | at once | Problems |
@@ -14975,6 +15009,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `workspaces.*.id` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.name` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.members` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.review_rules` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.hosts` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.limits.max_concurrent` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.limits.test_slots` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |

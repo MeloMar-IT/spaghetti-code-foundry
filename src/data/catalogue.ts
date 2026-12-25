@@ -99,6 +99,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "repo-signing.pending.json", "an unfinished change of the signing settings, put right at the next read", { ...PERSONAL, ...VERSIONED }),
   item("state", "repo-signing.unresolved.*.json", "an unfinished change of the signing settings that did not match the files, kept to be looked at (one file each)", PERSONAL),
   item("essential", "controller-off.json", "repositories where the controller changes nothing", VERSIONED),
+  item("essential", "review-rules.json", "the review rules of each repository, for the pr-review flow", VERSIONED),
   item("essential", "run-docker.json", "repositories whose run containers get a Docker of their own for tests", VERSIONED),
   item("essential", "environments.json", "the environments an admin named for each repository (name, GitHub deployment environment, workflow, smoke paths)", VERSIONED),
   item("essential", "run-images.json", "the run image each repository names as its own, and the base version its last run found", VERSIONED),

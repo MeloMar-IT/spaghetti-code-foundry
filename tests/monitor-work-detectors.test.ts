@@ -759,6 +759,50 @@ describe("develop is red", () => {
     expect(found("x", "y", "")).toEqual([]);
   });
 
+  describe("reds that are not test failures of the merge (#1899)", () => {
+    const stopped = (m: number, flag: "envFailed" | "accessFailed") => story([visit(false, m, { [flag]: true })]);
+    const batch = rec({ id: "red_develop", output: "batch b1: the tests fail on the merge\nRETEST\n" });
+    const batchOnly = (m: number) => story([visit(false, m), batch]);
+    const staticRed = (m: number, items: string[] = []) =>
+      story([visit(false, m, { output: "static checks FAILED (exit 2)\n\n=== summary ===\nresult: FAILED (static checks, exit 2)\n" }), ...(items.length ? [redDev(...items)] : [])]);
+
+    it("leaves out runs the test environment stopped, and does not break a streak with them", () => {
+      for (const flag of ["envFailed", "accessFailed"] as const) {
+        expect(find("develop-red", { runs: [stopped(60, flag), stopped(30, flag)] })).toEqual([]);
+        expect(find("develop-red", { runs: [stopped(60, flag), failedOn(30, "tests/a.test.ts > one: x")] })).toEqual([]);
+      }
+      const f = find("develop-red", { runs: [failedOn(90, "tests/a.test.ts > one: x"), stopped(60, "envFailed"), failedOn(30, "tests/a.test.ts > two: x")] });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ failures_in_a_row: 2 });
+    });
+
+    it("leaves out the red of a batch: the story's own test follows", () => {
+      expect(find("develop-red", { runs: [batchOnly(60), failedOn(30, "tests/a.test.ts > one: x")] })).toEqual([]);
+      const own = story([visit(false, 90), batch, visit(false, 60), redDev("tests/a.test.ts > one: x")]);
+      const f = find("develop-red", { runs: [own, failedOn(30, "tests/a.test.ts > two: x")] });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ failures_in_a_row: 2 });
+    });
+
+    it("counts failed static checks only with other failed static checks or unnamed tests", () => {
+      expect(find("develop-red", { runs: [staticRed(60), staticRed(30)] })).toHaveLength(1);
+      expect(find("develop-red", { runs: [staticRed(60), failedOn(30, "tests/a.test.ts > one: x")] })).toEqual([]);
+      expect(find("develop-red", { runs: [staticRed(60), failedOn(30)] })).toHaveLength(1);
+    });
+
+    it("does not match a test item named (static checks) with a static-check red", () => {
+      expect(find("develop-red", { runs: [staticRed(60), failedOn(30, "(static checks): failure")] })).toEqual([]);
+    });
+
+    it("says how many stories had unnamed tests and how many shared one test, without names", () => {
+      const unnamed = find("develop-red", { runs: [failedOn(60), failedOn(30)] });
+      expect(unnamed[0]!.evidence.counts).toEqual({ failures_in_a_row: 2, stories: 2, stories_with_unnamed_tests: 2, stories_with_one_same_test: 0 });
+      const shared = find("develop-red", { runs: [failedOn(60, "tests/a.test.ts > one: x"), failedOn(30, "tests/a.test.ts > two: x")] });
+      expect(shared[0]!.evidence.counts).toEqual({ failures_in_a_row: 2, stories: 2, stories_with_unnamed_tests: 0, stories_with_one_same_test: 2 });
+      expect(JSON.stringify(shared)).not.toContain("a.test.ts");
+    });
+  });
+
   it("waits for the summary of a run that is at red_develop, also after an interruption, but not for ever", () => {
     // the shipped flow: red_develop has the default time limit of 40 minutes
     const shipped = parseFlow(readFileSync("flows/issue-gitflow.yaml", "utf8"));
@@ -799,7 +843,7 @@ describe("develop is red", () => {
       const f = find("develop-red", { runs: [a, b] });
       expect(f).toHaveLength(1);
       // the first reds count too: their fixes were tested again, so all four reds are in a row
-      expect(f[0]!.evidence.counts).toEqual({ failures_in_a_row: 4, stories: 2 });
+      expect(f[0]!.evidence.counts).toEqual({ failures_in_a_row: 4, stories: 2, stories_with_unnamed_tests: 0, stories_with_one_same_test: 2 });
     });
 
     it("counts a story's first red once its fix was tested again, even when the failures differ (regression)", () => {
@@ -808,7 +852,7 @@ describe("develop is red", () => {
       const b = story([visit(false, 60), named(fixLine(1)), visit(false, 30), named(fixLine(2), "tests/c.test.ts > three: x")], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: "2" } });
       const f = find("develop-red", { runs: [a, b] });
       expect(f).toHaveLength(1);
-      expect(f[0]!.evidence.counts).toEqual({ failures_in_a_row: 4, stories: 2 });
+      expect(f[0]!.evidence.counts).toEqual({ failures_in_a_row: 4, stories: 2, stories_with_unnamed_tests: 0, stories_with_one_same_test: 2 });
     });
 
     it("counts a first-fix red of a run that has ended, or that waited past its timeouts", () => {
