@@ -146,7 +146,7 @@ describe.skipIf(!CAN_SIGN)("a signed batch that loses a story, through the engin
       },
       steps: [
         setup(opts),
-        { ...real("test_develop"), jump_only: false, github_tests: undefined, on_success: "push_develop", on_failure: "fail" },
+        { ...real("test_develop"), jump_only: false, github_tests: undefined, on_success: "push_develop", on_failure: "fail", routes: (real("test_develop").routes ?? []).filter((r) => r.goto !== "batch_scan_gate") },
         { ...real("sign_rebuild") },
         { ...real("push_develop"), repo_access: undefined, routes: [], on_success: undefined, on_failure: "fail" },
       ],
