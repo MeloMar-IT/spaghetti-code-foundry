@@ -484,6 +484,17 @@ const CODING_TOOLS = [
   "Bash(ls*)", "Bash(find *)", "Bash(grep *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
 ];
 
+// issue-gitflow's coder also runs `factory-check` (tools/agent-bin, tools/gate-checks.mjs): the checks of the gates as commands (#1754).
+const GATE_CHECK_RULES = ["Bash(factory-check)", "Bash(factory-check *)"];
+// The list of the gate_checks step goes into the prompts of the coder. A run resumed without its output renders an empty section.
+const GATE_CHECKS_AGAIN = [
+  "After you, the flow runs these gate checks; each can send the work back. Run them once after your last change, before you hand over",
+  "(test runs wait for a test slot; don't run them after every edit). A check that says \"not run\" is run by the gate after you: go on.",
+  "Fix what a check reports; never weaken a check or a test.",
+  "",
+  "{{steps.gate_checks.output}}",
+].join("\n");
+
 // ── What the coding agents may run: one block for every step that writes a plan, a split, story text or criteria ──
 // Commands that only read (the other Bash rules of CODING_TOOLS are build and test tools).
 const READ_ONLY_CHECKS = ["git status", "git diff", "git log", "git show", "ls", "find", "grep", "cat", "head", "tail", "wc"];
@@ -1903,22 +1914,22 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
           "A reliability review of your change found the problems below. Work only on the findings of the newest round (the last",
           "`Round N:` block) marked `<- blocks`. If the list is empty or has no such block, use the [high]",
           "points of the review. A point the newest round does not repeat is settled: do not work on it again. Leave [medium], [low]",
-          "and [untouched] points alone. Make the smallest change that fixes each blocking point. If you do not fix one, write",
+          "and [untouched] points alone. Fix each blocking point with the smallest change. If you do not fix one, write",
           "`DISAGREE F<n>: <your reason>` (id from the list), or it is reported again.",
-          "For a blocking point you fix that has no real-chain test, add one (extend a chain test if one fits).",
+          "For a fixed blocking point with no real-chain test, add one (or extend one).",
           "Add no tests for other points. Keep tests passing; no docs yet.",
           RISKY_RULE,
           "",
           TEST_RULES,
           "",
-          "The findings with their ids:",
+          "Findings with their ids:",
           "{{steps.risky_round.output}}",
           "",
           "The review:",
           "{{steps.reliability_review.output}}",
           "",
-          "The owner's answers on findings you disputed (empty if none). `A — fix it` or `/defaults`: fix the finding, and do not write a",
-          "DISAGREE line for it again. `B — keep it`: the code stays; leave it alone.",
+          "The owner's answers on disputed findings (may be empty). `A — fix it` or `/defaults`: fix it, write no DISAGREE line for it again.",
+          "`B — keep it`: leave that code.",
           "{{steps.reliability_reread.output}}",
         ].join("\n"),
         on_success: "run_tests_3",
@@ -2008,28 +2019,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   ];
 
   // Checks after coding (and, with checkDocs, after the docs step).
+  // The rules live in tools/change-guard.sh: `factory-check guard` (tools/gate-checks.mjs) runs the same script.
   const guardRun = (checkDocs) => [
-        "git add -A -N >/dev/null 2>&1 || true",
-        "changed=$(git diff HEAD --name-only)",
-        '[ -n "$changed" ] || { echo "no changes were made"; exit 1; }',
-        "bad=0",
-        "for p in $FACTORY_VAR_FORBIDDEN_PATHS; do",
-        '  hits=$(printf \'%s\\n\' "$changed" | grep "^$p" || true)',
-        '  [ -n "$hits" ] && { echo "changes in forbidden path $p:"; printf \'%s\\n\' "$hits"; bad=1; }',
-        "done",
-        "added=$(git diff HEAD -U0 | grep '^+' | grep -v '^+++' || true)",
-        "removed=$(git diff HEAD -U0 | grep '^-' | grep -v '^---' || true)",
-        "skips=$(printf '%s\\n' \"$added\" | grep -E '@Disabled|@Ignore\\b|\\.skip\\(|\\bxit\\(|\\bxdescribe\\(|@pytest\\.mark\\.skip|t\\.Skip\\(' || true)",
-        '[ -n "$skips" ] && { echo "tests were disabled or skipped:"; printf \'%s\\n\' "$skips"; bad=1; }',
-        "pat='@Test\\b|@ParameterizedTest|\\bit\\(|\\btest\\(|def test_'",
-        "rt=$(printf '%s\\n' \"$removed\" | grep -Ec \"$pat\" || true); at=$(printf '%s\\n' \"$added\" | grep -Ec \"$pat\" || true)",
-        '[ "$rt" -gt "$at" ] && { echo "tests were removed ($rt removed, $at added)"; bad=1; }',
-        ...(checkDocs ? [
-          "for f in $FACTORY_VAR_DOCS_REQUIRED; do",
-          '  printf \'%s\\n\' "$changed" | grep -qx "$f" || { echo "documentation not updated: $f"; bad=1; }',
-          "done",
-        ] : []),
-        '[ "$bad" = 0 ] && echo "guard ok: $(printf \'%s\\n\' "$changed" | wc -l | tr -d " ") files changed"',
+        'sh "$FACTORY_TOOLS/change-guard.sh"' + (checkDocs ? " docs" : "") + "; bad=$?",
         ...(checkDocs ? ['[ "$bad" = 0 ] && [ -f "{{run.dir}}/baseline-red.json" ] && echo "BASELINE: red — next: check the tests this issue fixes"'] : []),
         'exit "$bad"',
       ].join("\n");
@@ -3213,6 +3205,19 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     routes: [{ if: "^WAIT_AREA\\s*$", goto: "wait_for_area" }, { if: "^RESUME: reliability_reread\\s*$", goto: "reliability_reread" }],
     on_success: "implement",
   };
+  // The checks of the gates as a list for the coder (#1754): tools/gate-checks.mjs writes gate-checks.json (no gate reads it) and
+  // prints the list. It never fails a story. A container step has no `factory-check` on its fixed PATH: the gates run the checks.
+  const gateChecks = {
+    id: "gate_checks",
+    type: "shell",
+    description: "Lists every gate check of the story for the coder, with a command each (factory-check); never fails",
+    run: [
+      'if [ -n "$FACTORY_RUN_DOCKER" ]; then echo "Gate checks: not available in this session (a container step); the gate runs every check after you."; exit 0; fi',
+      'node "$FACTORY_TOOLS/gate-checks.mjs" list "{{run.dir}}" || echo "gate checks: could not be listed — run the test command before you hand over"',
+      "exit 0",
+    ].join("\n"),
+    on_success: "implement",
+  };
   const waitForArea = {
     id: "wait_for_area",
     type: "shell",
@@ -4169,7 +4174,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       prompt: [
         "The checks and reviews of your change are done. Everything they found is in ONE list, the file {{run.dir}}/findings.json",
         "(read it; the key `collect.findings` has every finding, with id, sources, severity, file, line, text and `blocking`). This is the",
-        "only fix round: there is no second one. After it, every check and review runs again, and a blocking finding that is left stops the story.",
+        "only fix round. After it, every check and review runs again, and a blocking finding that is left stops the story.",
         "- Fix every point marked BLOCKS (failing tests or static checks, a chain test without proof, a [high] [changed] reliability point).",
         "- Fix every code-review point you agree with; for each one you do not fix, say why in one line.",
         "- Fix every [high] and [medium] security point; a [low] one may stay.",
@@ -4187,9 +4192,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         "The list, blocking points first (the file has all of it):",
         "{{steps.findings_list.output}}",
         "",
-        "A fixed rule (the repository's formatter, a simple version bump) may already have fixed some points: they are under `collect.fixedByRule`",
+        "A fixed rule (formatter, version bump) may already have fixed some points: they are under `collect.fixedByRule`",
         "in the file and named below; do not fix them again. A point marked `appliedByRule` is a version bump that a rule already applied to the",
-        "file: do not apply it again, and leave it be (the review of the confirm pass checks it).",
+        "file: do not apply it again, and leave it be.",
         "{{steps.rule_fix.output}}",
         "",
         "The tests of the first pass:",
@@ -4268,8 +4273,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     planRewrite,
     approvePlan,
     closeParts,
-    claimAreas,
+    { ...claimAreas, on_success: "gate_checks" },
     waitForArea,
+    gateChecks,
     implement,
     ...onePass(s.slice(s.findIndex((x) => x.id === "guard"), s.findIndex((x) => x.id === "commit")).map((x) => structuredClone(x))),
     byId("commit"),
@@ -4385,6 +4391,17 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       ].join("\n"),
     };
   }
+  // The gate checks (#1754): the coder gets the list before it hands over, and again when a gate sends the work back (copies).
+  const AGAIN_STEPS = ["fix_guard", "fix_tests_3", "fix_chain", "address_reliability", "fix_fixed_tests"];
+  for (const [i, x] of gitflowSteps.entries()) {
+    if (x.id === "implement") {
+      const closing = "Finish with a short summary of what you changed (files and why).";
+      gitflowSteps[i] = { ...x, prompt: swap(x.prompt, closing, GATE_CHECKS_AGAIN + "\n\n" + closing) };
+    } else if (x.id === "address_reliability" || x.id === "fix_tests_3" || x.id === "fix_findings") {
+      // These prompts are near their size limit, and they resume the session of `implement`, which has the list.
+      gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\nGate checks to run (`factory-check`), weaken none:\n{{steps.gate_checks.output}}" };
+    } else if (AGAIN_STEPS.includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + GATE_CHECKS_AGAIN };
+  }
   const gitflowVars = {
     github_repo: "owner/repo", issue: "", test_cmd: "auto",
     develop_branch: "develop", main_branch: "main", feature_prefix: "feature/",
@@ -4412,7 +4429,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       "  → risk > 75 or Factory_review_plan → wait for /approve",
       "  → a split parent built as one change: close its open parts, their dependants wait for it",
       "  → lock the plan's code areas (runs on other areas code at the same time)",
-      "  → Sonnet codes → one pass of every check and review: tests → review → security review (when a risk is named)",
+      "  → the gate checks are listed → Sonnet codes and runs them (factory-check)",
+      "  → one pass of every check and review: tests → review → security review (when a risk is named)",
       "      → chain tests (risky areas) → reliability review; all findings go into one list (findings.json)",
       "  → fixed rules first, no model (the repository's formatter, a simple version bump); an empty list goes on",
       "  → else ONE fix step gets what is left, then every check and review runs again (confirm):",
@@ -4425,7 +4443,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   }, {
     description: "Gitflow: plan (size limit, risk gate, auto-split) and code an issue on its own feature branch, merge it into develop; parallel runs on different code areas",
     workspace: "empty",
-    defaults: { agent_role: "coder", model: "claude-sonnet-5-5", timeout_sec: 2400, max_budget_usd: 6, allowed_tools: CODING_TOOLS },
+    defaults: { agent_role: "coder", model: "claude-sonnet-5-5", timeout_sec: 2400, max_budget_usd: 6, allowed_tools: [...CODING_TOOLS, ...GATE_CHECK_RULES] },
     limits: { max_cost_usd: 40 },
     vars: gitflowVars,
     // Each loop needs a step with its own limit (scf validate warns otherwise). 5 is the engine's default.

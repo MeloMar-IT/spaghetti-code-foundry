@@ -10,7 +10,8 @@
 #   → risk > 75 or Factory_review_plan → wait for /approve
 #   → a split parent built as one change: close its open parts, their dependants wait for it
 #   → lock the plan's code areas (runs on other areas code at the same time)
-#   → Sonnet codes → one pass of every check and review: tests → review → security review (when a risk is named)
+#   → the gate checks are listed → Sonnet codes and runs them (factory-check)
+#   → one pass of every check and review: tests → review → security review (when a risk is named)
 #       → chain tests (risky areas) → reliability review; all findings go into one list (findings.json)
 #   → fixed rules first, no model (the repository's formatter, a simple version bump); an empty list goes on
 #   → else ONE fix step gets what is left, then every check and review runs again (confirm):
@@ -63,6 +64,8 @@ defaults:
     - Bash(head *)
     - Bash(tail *)
     - Bash(wc *)
+    - Bash(factory-check)
+    - Bash(factory-check *)
 limits:
   max_cost_usd: 40
 vars:
@@ -1571,7 +1574,7 @@ steps:
         goto: wait_for_area
       - if: "^RESUME: reliability_reread\\s*$"
         goto: reliability_reread
-    on_success: implement
+    on_success: gate_checks
   - id: wait_for_area
     type: shell
     jump_only: true
@@ -1580,6 +1583,14 @@ steps:
     max_visits: 1000
     run: printf '%s\n' "$FACTORY_OUT_CLAIM_AREAS" | grep "^waiting for run" | tail -1
     on_success: stop
+  - id: gate_checks
+    type: shell
+    description: Lists every gate check of the story for the coder, with a command each (factory-check); never fails
+    run: |-
+      if [ -n "$FACTORY_RUN_DOCKER" ]; then echo "Gate checks: not available in this session (a container step); the gate runs every check after you."; exit 0; fi
+      node "$FACTORY_TOOLS/gate-checks.mjs" list "{{run.dir}}" || echo "gate checks: could not be listed — run the test command before you hand over"
+      exit 0
+    on_success: implement
   - id: implement
     type: claude
     timeout_sec: 3600
@@ -1628,6 +1639,12 @@ steps:
       Things learned from earlier runs in this repo:
       {{learnings}}
 
+      After you, the flow runs these gate checks; each can send the work back. Run them once after your last change, before you hand over
+      (test runs wait for a test slot; don't run them after every edit). A check that says "not run" is run by the gate after you: go on.
+      Fix what a check reports; never weaken a check or a test.
+
+      {{steps.gate_checks.output}}
+
       Finish with a short summary of what you changed (files and why).
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
@@ -1639,22 +1656,7 @@ steps:
     type: shell
     description: No forbidden paths, no disabled or deleted tests, something changed
     run: |-
-      git add -A -N >/dev/null 2>&1 || true
-      changed=$(git diff HEAD --name-only)
-      [ -n "$changed" ] || { echo "no changes were made"; exit 1; }
-      bad=0
-      for p in $FACTORY_VAR_FORBIDDEN_PATHS; do
-        hits=$(printf '%s\n' "$changed" | grep "^$p" || true)
-        [ -n "$hits" ] && { echo "changes in forbidden path $p:"; printf '%s\n' "$hits"; bad=1; }
-      done
-      added=$(git diff HEAD -U0 | grep '^+' | grep -v '^+++' || true)
-      removed=$(git diff HEAD -U0 | grep '^-' | grep -v '^---' || true)
-      skips=$(printf '%s\n' "$added" | grep -E '@Disabled|@Ignore\b|\.skip\(|\bxit\(|\bxdescribe\(|@pytest\.mark\.skip|t\.Skip\(' || true)
-      [ -n "$skips" ] && { echo "tests were disabled or skipped:"; printf '%s\n' "$skips"; bad=1; }
-      pat='@Test\b|@ParameterizedTest|\bit\(|\btest\(|def test_'
-      rt=$(printf '%s\n' "$removed" | grep -Ec "$pat" || true); at=$(printf '%s\n' "$added" | grep -Ec "$pat" || true)
-      [ "$rt" -gt "$at" ] && { echo "tests were removed ($rt removed, $at added)"; bad=1; }
-      [ "$bad" = 0 ] && echo "guard ok: $(printf '%s\n' "$changed" | wc -l | tr -d " ") files changed"
+      sh "$FACTORY_TOOLS/change-guard.sh"; bad=$?
       exit "$bad"
     on_failure: fix_guard
   - id: fix_guard
@@ -1668,6 +1670,12 @@ steps:
       {{steps.guard.output}}
 
       Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
+
+      After you, the flow runs these gate checks; each can send the work back. Run them once after your last change, before you hand over
+      (test runs wait for a test slot; don't run them after every edit). A check that says "not run" is run by the gate after you: go on.
+      Fix what a check reports; never weaken a check or a test.
+
+      {{steps.gate_checks.output}}
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
     on_success: guard
@@ -2239,6 +2247,12 @@ steps:
 
       {{steps.risky_check.output}}
 
+      After you, the flow runs these gate checks; each can send the work back. Run them once after your last change, before you hand over
+      (test runs wait for a test slot; don't run them after every edit). A check that says "not run" is run by the gate after you: go on.
+      Fix what a check reports; never weaken a check or a test.
+
+      {{steps.gate_checks.output}}
+
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
     on_success: run_tests_3
     allow_commands:
@@ -2254,9 +2268,9 @@ steps:
       A reliability review of your change found the problems below. Work only on the findings of the newest round (the last
       `Round N:` block) marked `<- blocks`. If the list is empty or has no such block, use the [high]
       points of the review. A point the newest round does not repeat is settled: do not work on it again. Leave [medium], [low]
-      and [untouched] points alone. Make the smallest change that fixes each blocking point. If you do not fix one, write
+      and [untouched] points alone. Fix each blocking point with the smallest change. If you do not fix one, write
       `DISAGREE F<n>: <your reason>` (id from the list), or it is reported again.
-      For a blocking point you fix that has no real-chain test, add one (extend a chain test if one fits).
+      For a fixed blocking point with no real-chain test, add one (or extend one).
       Add no tests for other points. Keep tests passing; no docs yet.
       Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
 
@@ -2280,15 +2294,18 @@ steps:
         the file that starts with `test-budget:` and gives the reason.
       - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
-      The findings with their ids:
+      Findings with their ids:
       {{steps.risky_round.output}}
 
       The review:
       {{steps.reliability_review.output}}
 
-      The owner's answers on findings you disputed (empty if none). `A — fix it` or `/defaults`: fix the finding, and do not write a
-      DISAGREE line for it again. `B — keep it`: the code stays; leave it alone.
+      The owner's answers on disputed findings (may be empty). `A — fix it` or `/defaults`: fix it, write no DISAGREE line for it again.
+      `B — keep it`: leave that code.
       {{steps.reliability_reread.output}}
+
+      Gate checks to run (`factory-check`), weaken none:
+      {{steps.gate_checks.output}}
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
     on_success: run_tests_3
@@ -2507,6 +2524,9 @@ steps:
 
       Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
 
+      Gate checks to run (`factory-check`), weaken none:
+      {{steps.gate_checks.output}}
+
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
     on_success: run_tests_3
     allow_commands:
@@ -2601,7 +2621,7 @@ steps:
     prompt: |-
       The checks and reviews of your change are done. Everything they found is in ONE list, the file {{run.dir}}/findings.json
       (read it; the key `collect.findings` has every finding, with id, sources, severity, file, line, text and `blocking`). This is the
-      only fix round: there is no second one. After it, every check and review runs again, and a blocking finding that is left stops the story.
+      only fix round. After it, every check and review runs again, and a blocking finding that is left stops the story.
       - Fix every point marked BLOCKS (failing tests or static checks, a chain test without proof, a [high] [changed] reliability point).
       - Fix every code-review point you agree with; for each one you do not fix, say why in one line.
       - Fix every [high] and [medium] security point; a [low] one may stay.
@@ -2637,9 +2657,9 @@ steps:
       The list, blocking points first (the file has all of it):
       {{steps.findings_list.output}}
 
-      A fixed rule (the repository's formatter, a simple version bump) may already have fixed some points: they are under `collect.fixedByRule`
+      A fixed rule (formatter, version bump) may already have fixed some points: they are under `collect.fixedByRule`
       in the file and named below; do not fix them again. A point marked `appliedByRule` is a version bump that a rule already applied to the
-      file: do not apply it again, and leave it be (the review of the confirm pass checks it).
+      file: do not apply it again, and leave it be.
       {{steps.rule_fix.output}}
 
       The tests of the first pass:
@@ -2647,6 +2667,9 @@ steps:
 
       The risky check:
       {{steps.risky_check.output}}
+
+      Gate checks to run (`factory-check`), weaken none:
+      {{steps.gate_checks.output}}
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
     on_success: run_tests_1
@@ -2940,25 +2963,7 @@ steps:
     max_visits: 8
     description: "Same checks as guard, plus: required docs were updated"
     run: |-
-      git add -A -N >/dev/null 2>&1 || true
-      changed=$(git diff HEAD --name-only)
-      [ -n "$changed" ] || { echo "no changes were made"; exit 1; }
-      bad=0
-      for p in $FACTORY_VAR_FORBIDDEN_PATHS; do
-        hits=$(printf '%s\n' "$changed" | grep "^$p" || true)
-        [ -n "$hits" ] && { echo "changes in forbidden path $p:"; printf '%s\n' "$hits"; bad=1; }
-      done
-      added=$(git diff HEAD -U0 | grep '^+' | grep -v '^+++' || true)
-      removed=$(git diff HEAD -U0 | grep '^-' | grep -v '^---' || true)
-      skips=$(printf '%s\n' "$added" | grep -E '@Disabled|@Ignore\b|\.skip\(|\bxit\(|\bxdescribe\(|@pytest\.mark\.skip|t\.Skip\(' || true)
-      [ -n "$skips" ] && { echo "tests were disabled or skipped:"; printf '%s\n' "$skips"; bad=1; }
-      pat='@Test\b|@ParameterizedTest|\bit\(|\btest\(|def test_'
-      rt=$(printf '%s\n' "$removed" | grep -Ec "$pat" || true); at=$(printf '%s\n' "$added" | grep -Ec "$pat" || true)
-      [ "$rt" -gt "$at" ] && { echo "tests were removed ($rt removed, $at added)"; bad=1; }
-      for f in $FACTORY_VAR_DOCS_REQUIRED; do
-        printf '%s\n' "$changed" | grep -qx "$f" || { echo "documentation not updated: $f"; bad=1; }
-      done
-      [ "$bad" = 0 ] && echo "guard ok: $(printf '%s\n' "$changed" | wc -l | tr -d " ") files changed"
+      sh "$FACTORY_TOOLS/change-guard.sh" docs; bad=$?
       [ "$bad" = 0 ] && [ -f "{{run.dir}}/baseline-red.json" ] && echo "BASELINE: red — next: check the tests this issue fixes"
       exit "$bad"
     on_failure: docs
@@ -3167,6 +3172,12 @@ steps:
       {{steps.fixed_tests.output}}
 
       A failed static check (type check, lint) counts as a failing test: fix what it reports. A failed dependency check counts as a failing test: replace or remove each package it lists, or keep it with a line `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>` in your answer. A check that could not run or is incomplete cannot be kept.
+
+      After you, the flow runs these gate checks; each can send the work back. Run them once after your last change, before you hand over
+      (test runs wait for a test slot; don't run them after every edit). A check that says "not run" is run by the gate after you: go on.
+      Fix what a check reports; never weaken a check or a test.
+
+      {{steps.gate_checks.output}}
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
     on_success: final_guard

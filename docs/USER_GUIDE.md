@@ -5834,6 +5834,40 @@ the settings page:
 
 A repository that has `docs/TESTING.md` follows it where it differs from the Foundry's rules.
 
+#### Gate checks for the coder
+
+The coding step (`implement`, and each fix step) gets the checks of the gates of its story as a list
+before it hands over. Each check that the coder can run has a command, so a check that would send the
+work back is seen first and the gates only confirm:
+
+- `factory-check guard`: the change rules (something changed, no forbidden path, no skipped, disabled
+  or removed test).
+- `factory-check static`: the static checks of the test steps, when the repository sets them.
+- The test command of the repository. A test run waits for a test slot, like the other test runs.
+- `factory-check budget`: the time budget of the new and changed test files (see above).
+- `factory-check all`: the three checks above in one go.
+
+Run each check once after your last change. Do not run the test runs after every edit: they wait for
+a test slot.
+
+Some checks cannot be run by the coder. The list names them under "Checked by the gate only", each
+with its reason:
+
+- **Size gate.** It reads the size line of the plan and the permission for a size exception.
+- **Chain tests of risky areas.** The flow keeps the verdict and its proof in the run folder, so a
+  run of the coder would not be the gate's verdict.
+- **Required docs.** The docs step writes them after the coder.
+- **Security gate.** It only decides whether a security review runs.
+
+A check that says **not run** (no test slot came free within the wait, or the folder of the slots is
+missing) is run by the gate after the coder. The gate still runs every check after the code is written
+and gives the same verdict as before; no gate is weakened or removed. In a run container the list says
+"not available in this session" and the gate runs every check.
+
+The `factory-check` checks use the same rules as their gates. `guard` works on a temporary copy of the
+git index, so the real index is not changed. The wait for a test slot is limited by
+`FACTORY_TEST_SLOT_MAX_WAIT_SEC` (at most 600 seconds).
+
 #### A red base branch
 
 When the tests on the base branch fail, every new story would stop at the same place. The Foundry
