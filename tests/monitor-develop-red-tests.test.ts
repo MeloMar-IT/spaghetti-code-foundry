@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunSummary, StepRecord } from "../src/engine/state.js";
-import { failingTestKey, firstOwnFix, redVisitKeys, storiesAlike, summaryTestKeys, type StoryTests } from "../src/monitor/develop-red-tests.js";
+import { alikeParts, batchRed, failingTestKey, firstOwnFix, staticChecksFailed, redVisitKeys, storiesAlike, summaryTestKeys, type StoryTests } from "../src/monitor/develop-red-tests.js";
 
 const header = (from = "the test log", n = 1) => `| The failing tests (from ${from}), ${n} in all:`;
 const keys = (output: string) => [...(summaryTestKeys(output) ?? [])];
@@ -68,6 +68,60 @@ describe("storiesAlike", () => {
     [[unknown, unknown], 2],
   ])("counts %#", (stories, count) => {
     expect(storiesAlike(new Map(stories.map((s, i) => [String(i), s])))).toBe(count);
+  });
+});
+
+describe("alikeParts", () => {
+  const known = (...k: string[]): StoryTests => ({ unknown: false, keys: new Set(k) });
+  const unknown: StoryTests = { unknown: true, keys: new Set() };
+  const statics: StoryTests = { unknown: false, keys: new Set(), staticChecks: true };
+  const parts = (...stories: StoryTests[]) => alikeParts(new Map(stories.map((s, i) => [String(i), s])));
+
+  it("splits the unknown stories from the stories that share one test", () => {
+    expect(parts()).toEqual({ unknown: 0, shared: 0 });
+    expect(parts(unknown, known("y"))).toEqual({ unknown: 1, shared: 1 });
+    expect(parts(known("x"), known("x", "y"))).toEqual({ unknown: 0, shared: 2 });
+  });
+
+  it("counts failed static checks as a group of their own", () => {
+    expect(parts(statics, statics)).toEqual({ unknown: 0, shared: 2 });
+    expect(parts(statics, known("x"), known("x"))).toEqual({ unknown: 0, shared: 2 });
+    expect(parts(statics, known("x"))).toEqual({ unknown: 0, shared: 1 });
+  });
+});
+
+describe("batchRed", () => {
+  const rec = (id: string, output: string, over: Partial<StepRecord> = {}) => ({ id, output, ...over }) as StepRecord;
+  const test = rec("test_develop", "");
+  const batch = (output: string, over: Partial<StepRecord> = {}) => batchRed([test, rec("red_develop", output, over)], 0);
+
+  it("is true for the output of a batch red", () => {
+    expect(batch("batch b1: the tests fail on the merge — this story is tested on its own\nbatch b1: develop held for 3 min…\nRETEST\n")).toBe(true);
+    expect(batch("RETEST")).toBe(true);
+    expect(batch("RETEST \r\n")).toBe(true);
+    expect(batch("BATCH_RED\ncould not give up develop (the area-lock release failed)\n")).toBe(true);
+  });
+
+  it("is false for other red_develop outputs and records", () => {
+    expect(batch(`| The tests did not finish (the step ran out of time). The end of the test log:\nRETEST`)).toBe(false);
+    expect(batch(`${header()}\n|   - a.test.ts > one: x\nfix attempt 1 of 2, on feature/1-x\n`)).toBe(false);
+    expect(batch("RETEST", { parent: "sub" })).toBe(false);
+    expect(batch("x\u2028RETEST")).toBe(false);
+    expect(batchRed([test, rec("merge_develop", "RETEST")], 0)).toBe(false);
+    expect(batchRed([test], 0)).toBe(false);
+  });
+});
+
+describe("staticChecksFailed", () => {
+  it("is true when the last non-empty line is the static-check result", () => {
+    expect(staticChecksFailed("static checks FAILED (exit 2)\n\n=== summary ===\nresult: FAILED (static checks, exit 2)\n")).toBe(true);
+    expect(staticChecksFailed("a\r\nresult: FAILED (static checks, exit 12)\r\n\r\n")).toBe(true);
+  });
+
+  it("is false for other results", () => {
+    expect(staticChecksFailed("result: FAILED (static checks, exit 2)\nresult: FAILED (exit 1)\n")).toBe(false);
+    expect(staticChecksFailed("result: FAILED (static checks, exit x)")).toBe(false);
+    expect(staticChecksFailed("")).toBe(false);
   });
 });
 
