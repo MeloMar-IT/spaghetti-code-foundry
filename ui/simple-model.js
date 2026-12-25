@@ -100,6 +100,8 @@ export function cardOf(entry) {
   }
   if (group === "check") {
     card.todo = words.todo;
+    // Four-eyes (#1703): the server says this person may not approve the change (display only)
+    if (typeof run?.approveRefused === "string" && run.approveRefused) card.approveRefused = run.approveRefused;
     const l = recordLink(n, "user", idOf(entry));
     if (l) card.link = { href: l.href, external: !!l.external };
     // a question card can be answered in place when the page finds the run among the items the person may answer

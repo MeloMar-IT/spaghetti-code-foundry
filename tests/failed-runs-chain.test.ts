@@ -1,11 +1,18 @@
 // The whole chain after runs failed in a row (#1245, from postmortem #1244): three runs fail through the real scheduler and
 // engine → the monitor records one "failed-runs" incident → a successful run ends it → the postmortem and its gap stories.
+// The second chain (#1870, postmortem #1869): runs that fail at the real wait_develop of issue-gitflow while another run holds
+// the merge turn of develop, with the 8-hour wait cut to a fraction of a second.
 // Real modules in one process, with the fake gh; no real GitHub. Not covered: the failure comments of a watcher.
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
+import { lockRoot } from "../src/engine/running.js";
 import { parseFlow } from "../src/flow/load.js";
+import type { Flow, ShellStep } from "../src/flow/schema.js";
+import { failure, rootFailure } from "../src/monitor/detectors.js";
+import { developTurnTimeout } from "../src/monitor/develop-turn.js";
 import { NO_NAMES } from "../src/monitor/clean.js";
 import { gapPolicyFor } from "../src/monitor/gap-stories.js";
 import { gapMarker, gapTitle } from "../src/monitor/gaps.js";
@@ -20,6 +27,46 @@ const MIN = 60_000;
 const FLOW = parseFlow(
   "name: chain-runs\nworkspace: empty\nsteps:\n  - id: build\n    type: shell\n    run: '[ \"$FACTORY_VAR_OUTCOME\" = ok ] || { echo \"the build broke\"; exit 1; }'\n",
 );
+
+const SHORT_WAIT_SEC = "0.2";
+const HOLDER = "holder";
+const DEVELOP_LOCKED = "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run";
+const GITFLOW = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
+
+function gitflowStep(id: string): ShellStep {
+  const step = GITFLOW.steps.find((x) => x.id === id);
+  if (step?.type !== "shell") throw new Error(`issue-gitflow has no shell step "${id}"`);
+  return step;
+}
+
+/** The real wait_develop, with its one --wait-sec made short. Throws when the step no longer has exactly one. */
+function shortWait(): ShellStep {
+  const step = gitflowStep("wait_develop");
+  if ((step.run.match(/--wait-sec \d+/g) ?? []).length !== 1) throw new Error('wait_develop must have exactly one "--wait-sec N"');
+  return { ...step, run: step.run.replace(/--wait-sec \d+/, `--wait-sec ${SHORT_WAIT_SEC}`) };
+}
+
+/** The real merge_develop with its real WAIT_DEVELOP route (the other routes lead to steps this flow does not have). */
+function mergeDevelop(): ShellStep {
+  const step = gitflowStep("merge_develop");
+  const routes = (step.routes ?? []).filter((r) => r.goto === "wait_develop");
+  if (routes.length !== 1) throw new Error("merge_develop must have one route to wait_develop");
+  return { ...step, jump_only: false, routes, on_success: "merged" };
+}
+
+const DEVELOP_FLOW: Flow = parseFlow(
+  JSON.stringify({
+    name: "chain-develop",
+    workspace: "empty",
+    vars: { develop_branch: "develop", feature_prefix: "feature/" },
+    steps: [mergeDevelop(), shortWait(), { id: "merged", type: "shell", run: "echo merged" }],
+  }),
+);
+
+const lock = (...args: string[]) =>
+  spawnSync(resolve("tools/area-lock"), args, {
+    encoding: "utf8", timeout: 20_000, env: { ...process.env, FACTORY_LOCK_DIR: lockRoot(), FACTORY_VAR_GITHUB_REPO: REPO },
+  });
 
 /** A value that must be there; the message names what was missing. */
 function need<T>(value: T | undefined, what: string): T {
@@ -65,7 +112,16 @@ describe("the chain of runs that failed in a row, from the failed runs to the ga
     scheduler = undefined;
     for (const id of ids.splice(0)) s?.cancel(id);
     s?.close();
-    if (s) await settle(s);
+    try {
+      if (s) await settle(s);
+    } finally {
+      try {
+        // Letting go of a lock nobody holds is a no-op; a failing release would block the next case.
+        expect(lock("release", HOLDER).status, "the holder let go of the merge turn").toBe(0);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
   });
 
   const world = () => {
@@ -84,20 +140,22 @@ describe("the chain of runs that failed in a row, from the failed runs to the ga
       },
     });
     /** Runs one run to its end, one at a time, so the finish times are in order. The wait has a limit. */
-    const run = async (outcome: "ok" | "fail") => {
-      const id = s.submit({ kind: "run", flow: FLOW, task: "t", repo: data, vars: { github_repo: REPO, outcome } });
+    const runOf = async (flow: Flow, vars: Record<string, string>) => {
+      const id = s.submit({ kind: "run", flow, task: "t", repo: data, vars });
       ids.push(id);
       await settle(s);
       const summary = need(s.get(id), "the run");
       return { id, summary, finishedAt: Date.parse(need(summary.finishedAt, "the finish time of the run")) };
     };
+    const run = (outcome: "ok" | "fail") => runOf(FLOW, { github_repo: REPO, outcome });
+    const runDevelop = () => runOf(DEVELOP_FLOW, { github_repo: REPO, issue: "6" });
     const check = async (at: number) => {
       clock = at;
       await monitor.tick(true);
       return monitor.status.lastError;
     };
     const incidents = () => readIncidents(join(data, "monitor-incidents.json")).file.incidents.filter((i) => i.kind === "failed-runs");
-    return { s, run, check, incidents, monitor, postmortemDir: join(data, "postmortems") };
+    return { s, data, run, runDevelop, check, incidents, monitor, postmortemDir: join(data, "postmortems") };
   };
 
   const postmortems = () => gh.createdBodies().filter((b) => b.labels.includes(POSTMORTEM_LABEL));
@@ -160,6 +218,68 @@ describe("the chain of runs that failed in a row, from the failed runs to the ga
     expect(await w.check(ok.finishedAt + 20 * MIN), "step 5: the monitor check ran").toBeUndefined();
     expect(gh.createdBodies(), "step 5: 1 postmortem and 2 gap stories").toHaveLength(3);
     expect(w.incidents(), "step 5: still one incident").toHaveLength(1);
+  });
+
+  it("runs that cannot get develop in time fail at the real wait_develop; one incident names it; then the postmortem and its gap stories", async () => {
+    vi.stubEnv("AREA_LOCK_POLL_MS", "50");
+    const w = world();
+
+    // step 0: another run holds the merge turn; the wait of the step is short
+    const holderDir = join(w.data, "holder");
+    mkdirSync(holderDir);
+    writeFileSync(join(holderDir, "run.json"), JSON.stringify({ status: "running" }));
+    expect(lock("acquire", HOLDER, holderDir, "@develop", "--wait-sec", "0").status, "step 0: the holder takes the merge turn").toBe(0);
+    const waitStep = DEVELOP_FLOW.steps.find((x) => x.id === "wait_develop") as ShellStep;
+    expect(waitStep.run.match(/--wait-sec [\d.]+/g), "step 0: the wait is short").toEqual([`--wait-sec ${SHORT_WAIT_SEC}`]);
+    const route = (DEVELOP_FLOW.steps[0] as ShellStep).routes;
+    expect(route, "step 0: the real route to wait_develop").toEqual([{ if: "^WAIT_DEVELOP\\s*$", goto: "wait_develop" }]);
+
+    // step 1: three runs fail at wait_develop
+    const failed = [await w.runDevelop(), await w.runDevelop(), await w.runDevelop()];
+    for (const f of failed) {
+      expect(f.summary.status, `step 1: run ${f.id} failed`).toBe("failed");
+      expect(f.summary.history.map((h) => h.id), "step 1: the history").toEqual(["merge_develop", "wait_develop"]);
+      expect(f.summary.history[0]?.output, "step 1: merge_develop sends the run to the wait").toMatch(/^WAIT_DEVELOP$/m);
+      expect(failure(f.summary).step, "step 1: the failed step").toBe("wait_develop");
+      const rec = need(f.summary.history[1], "step 1: the wait_develop record");
+      expect(rec.ok, "step 1: wait_develop failed").toBe(false);
+      expect(rec.output, "step 1: the message of the incident").toContain(DEVELOP_LOCKED);
+      expect(rec.output, "step 1: the line of area-lock").toContain("TIMEOUT: waiting for run holder (@develop)");
+      expect(developTurnTimeout(rootFailure(f.summary)), "step 1: the detector of #1878 reads it").toBe("holder");
+    }
+    const last = need(failed[2], "step 1: the third run").finishedAt;
+
+    // step 2: one open incident naming wait_develop
+    expect(await w.check(last + MIN), "step 2: the monitor check ran").toBeUndefined();
+    const open = w.incidents();
+    expect(open, "step 2: one incident").toHaveLength(1);
+    expect(open[0], "step 2: it names the repository").toMatchObject({ repo: REPO, kind: "failed-runs" });
+    expect(open[0]?.end, "step 2: it has no end").toBeUndefined();
+    expect(open[0]?.evidence.steps, "step 2: it names the failed step").toEqual(["wait_develop"]);
+    expect(open[0]?.evidence.runs, "step 2: the three runs are the evidence").toHaveLength(3);
+    expect(fresh.map((i) => i.id), "step 2: it was announced once").toEqual(open.map((i) => i.id));
+    expect(postmortems(), "step 2: no postmortem yet").toEqual([]);
+
+    // step 3: the holder lets go, a successful run ends the incident
+    expect(lock("release", HOLDER).status, "step 3: the holder lets go").toBe(0);
+    const ok = await w.run("ok");
+    expect(ok.summary.status, "step 3: the run succeeded").toBe("succeeded");
+    expect(await w.check(ok.finishedAt + MIN), "step 3: the monitor check ran").toBeUndefined();
+    expect(need(w.incidents()[0], "step 3: the incident").end, "step 3: it ends at the successful run").toBe(new Date(ok.finishedAt).toISOString());
+    expect(postmortems(), "step 3: no postmortem yet").toEqual([]);
+
+    // step 4: the postmortem names the step; both gap stories are filed
+    expect(await w.check(ok.finishedAt + 11 * MIN), "step 4: the monitor check ran").toBeUndefined();
+    const done = need(w.incidents()[0], "step 4: the incident");
+    expect(postmortems().map((p) => p.title), "step 4: one postmortem issue").toEqual([postmortemTitle(done)]);
+    expect(postmortemTitle(done), "step 4: the title").toMatch(/: Runs failed in a row$/);
+    const ref = need(done.postmortem, "step 4: the postmortem record");
+    expect(readFileSync(join(w.postmortemDir, ref.file), "utf8"), "step 4: the timeline names the step").toContain("failed at step `wait_develop`");
+    expect(gapStories().map((g) => g.title), "step 4: the gap stories").toEqual([gapTitle("failed-runs", "chain-test"), gapTitle("failed-runs", "retry")]);
+
+    // step 5: nothing is made twice
+    expect(await w.check(ok.finishedAt + 20 * MIN), "step 5: the monitor check ran").toBeUndefined();
+    expect(gh.createdBodies(), "step 5: 1 postmortem and 2 gap stories").toHaveLength(3);
   });
 
   it("two failed runs and then a successful run record no incident", async () => {

@@ -66,6 +66,7 @@ beforeEach(() => {
       if (url === "/api/repos/methods") return reply({ methods: ["github-token", "ssh-deploy-key", "none"], githubApp: { available: false } });
       if (url.startsWith("/api/runs")) return reply([]);
       if (url.endsWith("/preview")) return reply({ state: "stopped" });
+      if (url.endsWith("/environments")) return reply({ environments: [], list: [] });
       if (url.endsWith("/agent-roles")) return reply(rolesAnswer);
       if (url === "/api/watchers") return watchers === "fail" ? reply({ error: "x" }, 500) : reply(watchers);
       if (url === "/api/flows") return reply([{ name: "issue-gitflow" }]);
@@ -159,7 +160,7 @@ const show = async (r: any, opts: object = {}) => {
 describe("the admin view", () => {
   it("draws the sections in order, with Transfer inside the danger section", async () => {
     await show(rec());
-    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "branches", "run-settings", "agent-roles", "release-recipe", "release-tag", "watchers", "danger"]);
+    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "branches", "run-settings", "agent-roles", "release-recipe", "release-tag", "review-rules", "watchers", "danger"]);
     expect(button(section("danger"), "Transfer")).toBeDefined();
     expect(button(section("danger"), "Remove")).toBeDefined();
     expect(section("branches").textContent).toContain("develop");
@@ -208,11 +209,55 @@ describe("the admin view", () => {
     expect(section("release-tag").textContent).toContain("build-{date}.{n}");
   });
 
+  it("has the labelled Environments editor in the environments section", async () => {
+    await show(rec());
+    await settle();
+    const ta = walk(section("environments")).find((e) => e.tag === "textarea");
+    const label = walk(section("environments")).find((e) => e.tag === "label");
+    expect(ta).toBeDefined();
+    expect([label?.attrs.for, label?.textContent]).toEqual([ta!.attrs.id, "Environments (YAML or JSON)"]);
+  });
+
+  it("Review rules shows None, says when they cannot be read, and Edit saves the typed text (#1733)", async () => {
+    const r = rec({ reviewRules: null });
+    await show(r);
+    expect(section("review-rules").textContent).toContain("None.");
+    const unread = rec();
+    await show(unread);
+    expect(section("review-rules").textContent).toContain("could not be loaded");
+    await show(r);
+    press(action("review-rules"));
+    await flush();
+    field(root(), "reviewRules")!.value = "Every new endpoint checks the user's role";
+    press(button(root(), "Save"));
+    await settle();
+    expect(sent.at(-1)).toEqual({ method: "PUT", url: `/api/admin/repos/${r.id}/review-rules`, body: { reviewRules: "Every new endpoint checks the user's role" } });
+    expect(toastText()).toContain("Review rules saved");
+  });
+
+  it("Review rules: a refusal shows its sentence in the dialog and marks the textarea, and an empty text clears (#1733)", async () => {
+    const r = rec({ reviewRules: "OLD" });
+    await show(r);
+    expect(section("review-rules").textContent).toContain("OLD");
+    press(action("review-rules"));
+    await flush();
+    expect(field(root(), "reviewRules")!.value).toBe("OLD");
+    answers = [{ status: 400, error: "reviewRules must be text of at most 8000 characters" }];
+    press(button(root(), "Save"));
+    await settle();
+    expect(errText(root())).toContain("reviewRules must be text");
+    expect(field(root(), "reviewRules")!.attrs["aria-invalid"]).toBe("true");
+    field(root(), "reviewRules")!.value = "  ";
+    press(button(root(), "Save"));
+    await settle();
+    expect(sent.at(-1)!.body).toEqual({ reviewRules: null });
+  });
+
   it("is plain for a user: no admin sections and no admin or watcher request", async () => {
     const r = rec();
     all = [r];
     await view.renderRepo(main(), { id: r.id, nav: () => {} });
-    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "danger"]);
+    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "danger"]);
     // (/api/flows is allowed: the user view asks it for the "Review this repository" button)
     expect(gets.filter((u) => u.startsWith("/api/admin/") || u.startsWith("/api/watchers"))).toEqual([]);
   });

@@ -1,6 +1,8 @@
 #!/bin/sh
 # Print the command to test / lint / build / statically check the repo in the current directory.
-# Usage: detect-commands test|lint|build|check|slow     (prints nothing if unknown)
+# Usage: detect-commands test|lint|build|check|slow|format     (prints nothing if unknown)
+# format: the repository's own formatter (a format script, Spotless, gofmt, cargo fmt with a rustfmt.toml, a make format target);
+#   pinned as format_cmd (off prints nothing).
 # check: type check and lint without running tests; pinned as static_check_cmd (off prints nothing).
 # slow: large and slow tests; only a pinned slow_test_cmd, never found from the project files.
 # A repo can pin commands in .claude-factory/config.yaml:  vars: { test_cmd: "make check" }
@@ -8,7 +10,7 @@ kind="${1:-test}"
 key="${kind}_cmd"; [ "$kind" = check ] && key=static_check_cmd; [ "$kind" = slow ] && key=slow_test_cmd
 
 pinned=$(sed -n "s/^[[:space:]]*${key}:[[:space:]]*//p" .claude-factory/config.yaml 2>/dev/null | head -1 | sed 's/^["'"'"']//; s/["'"'"']$//')
-case "$kind" in check|slow) case "$pinned" in off|no|none) exit 0 ;; esac ;; esac
+case "$kind" in check|slow|format) case "$pinned" in off|no|none) exit 0 ;; esac ;; esac
 [ -n "$pinned" ] && [ "$pinned" != auto ] && { echo "$pinned"; exit 0; }
 [ "$kind" = slow ] && exit 0
 
@@ -30,13 +32,18 @@ if [ -f package.json ]; then
       checks=""
       for s in typecheck lint; do has_script "$s" && checks="${checks:+$checks && }$pm run $s"; done
       [ -n "$checks" ] && { echo "${pre}$checks"; exit 0; } ;;
+    format) has_script format && { echo "${pre}$pm run format"; exit 0; } ;;
   esac
 fi
 if [ -f go.mod ]; then
-  case "$kind" in test) echo "go test ./..." ;; lint|check) echo "go vet ./..." ;; build) echo "go build ./..." ;; esac; exit 0
+  case "$kind" in format) echo "gofmt -w ." ;; test) echo "go test ./..." ;; lint|check) echo "go vet ./..." ;; build) echo "go build ./..." ;; esac; exit 0
 fi
 if [ -f Cargo.toml ]; then
-  case "$kind" in test) echo "cargo test" ;; lint|check) echo "cargo clippy -- -D warnings" ;; build) echo "cargo build" ;; esac; exit 0
+  case "$kind" in
+    format) { [ -f rustfmt.toml ] || [ -f .rustfmt.toml ]; } && { echo "cargo fmt"; exit 0; } ;;
+    test) echo "cargo test" ;; lint|check) echo "cargo clippy -- -D warnings" ;; build) echo "cargo build" ;;
+  esac
+  [ "$kind" = format ] || exit 0
 fi
 if [ -f pyproject.toml ] || [ -f setup.py ] || [ -f pytest.ini ] || [ -f requirements.txt ]; then
   case "$kind" in
@@ -45,10 +52,18 @@ if [ -f pyproject.toml ] || [ -f setup.py ] || [ -f pytest.ini ] || [ -f require
   esac
 fi
 if [ -x gradlew ]; then
-  case "$kind" in test) echo "./gradlew test" ;; lint) echo "./gradlew check" ;; check) echo "./gradlew check -x test" ;; build) echo "./gradlew build -x test" ;; esac; exit 0
+  case "$kind" in
+    format) grep -qs spotless build.gradle build.gradle.kts && { echo "./gradlew spotlessApply"; exit 0; } ;;
+    test) echo "./gradlew test" ;; lint) echo "./gradlew check" ;; check) echo "./gradlew check -x test" ;; build) echo "./gradlew build -x test" ;;
+  esac
+  [ "$kind" = format ] || exit 0
 fi
 if [ -f pom.xml ]; then
-  case "$kind" in test) echo "mvn -q test" ;; lint|check) echo "mvn -q verify -DskipTests" ;; build) echo "mvn -q package -DskipTests" ;; esac; exit 0
+  case "$kind" in
+    format) grep -qs spotless-maven-plugin pom.xml && { echo "mvn -q spotless:apply"; exit 0; } ;;
+    test) echo "mvn -q test" ;; lint|check) echo "mvn -q verify -DskipTests" ;; build) echo "mvn -q package -DskipTests" ;;
+  esac
+  [ "$kind" = format ] || exit 0
 fi
 if [ -f Gemfile ] && [ -d spec ] && [ "$kind" = test ]; then echo "bundle exec rspec"; exit 0; fi
 # Not `make check`: it usually runs the tests.

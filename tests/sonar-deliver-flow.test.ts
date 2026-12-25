@@ -131,7 +131,7 @@ describe("the delivery of the kept SonarQube fixes", () => {
   it("delivers the fix as a merge commit on the remote develop, and the release is built from it", async () => {
     const s = await runFlow(flowFor(false), options());
     expect(s.status).toBe("succeeded");
-    expect(idsAfterFixEnd(s.history.map((h) => h.id))).toEqual(["sonar_fix_end", "sonar_deliver_merge", "sonar_deliver_risky", "sonar_deliver_tests", "sonar_deliver_push", "sonar_deliver_end", "verify", "sonar_scan", "sonar_fix_start", "contracts", "release_pr", "handoff", "final_ask"]);
+    expect(idsAfterFixEnd(s.history.map((h) => h.id))).toEqual(["sonar_fix_end", "sonar_deliver_merge", "sonar_deliver_risky", "sonar_deliver_scan", "sonar_deliver_tests", "sonar_deliver_push", "sonar_deliver_end", "verify", "sonar_scan", "sonar_fix_start", "contracts", "release_pr", "handoff", "final_ask"]);
     // the learning round ran after the loop, before its end, and its commit was delivered with the fix
     const ids = s.history.map((h) => h.id);
     expect(ids.slice(ids.indexOf("sonar_learn"), ids.indexOf("sonar_fix_end") + 1)).toEqual(["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit", "sonar_skill", "sonar_fix_end"]);

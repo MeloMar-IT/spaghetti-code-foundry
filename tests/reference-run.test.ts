@@ -185,4 +185,26 @@ describe("a run with reference repositories", { timeout: 60_000 }, () => {
     expect(loadRun(runs(), runId)!.referenceRepos).toEqual({ repos: ["acme/lib"], privateOk: true });
     expect(loadRun(runs(), runId)!.references!.map((r) => r.ok)).toEqual([true]);
   });
+
+  it("carries the watcher's connectors from its job through the scheduler to the saved run (#1739)", async () => {
+    const scheduler = new Scheduler({ runsDir: runs(), config: () => config, claudeBin });
+    scheduler.drain();
+    const cfg = WatcherSchema.parse({ id: "rel", github_repo: "acme/app", source: "schedule", flow: "release-daily", every: "1d", task: "tidy", connectors: ["jira"] });
+    const w = new Watcher(cfg, { scheduler, runsDir: runs(), repo: gh.tmp, log: () => undefined });
+    await (w as unknown as { tickChore(): Promise<void> }).tickChore();
+    const queued = scheduler.queue().pending.map((p) => scheduler.queuedJob(p.runId)!.job);
+    expect(queued[0]).toMatchObject({ kind: "run", connectors: ["jira"] });
+    // without the option the job has no connectors key
+    const plain = new Scheduler({ runsDir: join(gh.tmp, "runs2"), config: () => config });
+    plain.drain();
+    const w2 = new Watcher(WatcherSchema.parse({ ...cfg, connectors: undefined }), { scheduler: plain, runsDir: join(gh.tmp, "runs2"), repo: gh.tmp, log: () => undefined });
+    await (w2 as unknown as { tickChore(): Promise<void> }).tickChore();
+    expect("connectors" in plain.queuedJob(plain.queue().pending[0]!.runId)!.job).toBe(false);
+    // the scheduler passes the job's list to the run
+    const live = new Scheduler({ runsDir: runs(), config: () => config, claudeBin });
+    const runId = live.submit({ kind: "run", flow: flowOf("", "echo hi"), task: "t", repo: gh.tmp, vars: { github_repo: "acme/app" }, connectors: ["jira"] }, { source: "test", owner: admin.id });
+    const done = await live.wait(runId);
+    expect(done?.status).toBe("succeeded");
+    expect(loadRun(runs(), runId)!.watcherConnectors).toEqual(["jira"]);
+  });
 });

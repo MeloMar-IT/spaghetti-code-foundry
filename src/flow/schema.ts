@@ -3,6 +3,8 @@ import { FLOW_SKILL_MODES, SkillIdSchema, STEP_SKILL_MODES, STEP_SKILL_ROLES } f
 import { RESOLVE_RANGE } from "../skills/resolve-rules.js";
 import { placeholders, varEnvName } from "../engine/template.js";
 import { REPO_OPERATIONS, type RepoOperation } from "../engine/repo-request.js";
+import { ConnectorIdListSchema } from "../workspaces/list.js";
+import { FLOW_PLUGIN_NAME } from "../plugins/rules.js";
 
 /** Reserved transition targets. Anything else must be a step id. */
 /** next: following step · end: succeed · fail: fail · stop: halt as "stopped" (needs a human). */
@@ -215,6 +217,8 @@ export const ClaudeStepSchema = z
       .optional(),
     /** Only a shell step can sign (#1819): a claude step never gets the signing key. */
     sign: z.never({ error: "sign is only for a shell step; a claude step never gets the signing key" }).optional(),
+    /** Approved MCP connectors (#1739) this step may use. Granted only when the workspace or the watcher of the run also allows them. */
+    connectors: ConnectorIdListSchema.optional(),
   })
   .strict();
 
@@ -412,6 +416,11 @@ export const FlowSchema = z
     sandbox: SandboxSchema.default({}),
     /** How the flow gets its skills. Absent: planned. */
     skills: FlowSkillsSchema.optional(),
+    /**
+     * Plugins this flow needs, by the name `scf plugins` shows. A run container's proxy lets through the hosts those loaded plugins
+     * declared in `needs.hosts`, and no others. Sub-flows are not read. Absent: no plugin host is added.
+     */
+    plugins: z.array(z.string().regex(FLOW_PLUGIN_NAME, "a plugin name as scf plugins shows it")).max(20).optional(),
     vars: varsRecord.default({}),
     /** Optional description of the variables for forms; runs are not checked against it. */
     var_info: z.record(z.string(), VarInfoSchema).optional(),

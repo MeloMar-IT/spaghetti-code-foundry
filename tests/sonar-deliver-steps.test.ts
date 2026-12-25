@@ -9,7 +9,7 @@ import { runShellStepAlone } from "../src/flow/step-harness.js";
 
 // The delivery of the kept SonarQube fixes to develop (#1406): the shape of the shipped steps, and sonar_deliver_end run alone on a
 // small git checkout. The whole delivery through the engine needs a remote and is not repeated here.
-const DELIVER = ["sonar_deliver_merge", "sonar_deliver_risky", "sonar_deliver_tests", "sonar_deliver_push", "sonar_deliver_end"];
+const DELIVER = ["sonar_deliver_merge", "sonar_deliver_risky", "sonar_deliver_scan", "sonar_deliver_tests", "sonar_deliver_push", "sonar_deliver_end"];
 let root: string, release: Flow, story: Flow;
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "scf-sonar-deliver-"));
@@ -37,11 +37,11 @@ describe("the delivery steps in the flow", () => {
     expect(end.on_failure).toBeUndefined();
   });
 
-  it("five delivery steps sit before contracts, and every jump stays inside the flow", () => {
+  it("six delivery steps sit before contracts, and every jump stays inside the flow", () => {
     const ids = release.steps.map((s) => s.id);
     const first = ids.indexOf("sonar_deliver_merge");
-    expect(ids.slice(first, first + 5)).toEqual(DELIVER);
-    expect(ids[first + 5]).toBe("contracts");
+    expect(ids.slice(first, first + 6)).toEqual(DELIVER);
+    expect(ids[first + 6]).toBe("contracts");
     for (const id of DELIVER) {
       const s = stepOf(release, id);
       expect(s.jump_only).toBe(true);
@@ -57,13 +57,19 @@ describe("the delivery steps in the flow", () => {
     const untested = /echo "(Resume this run at merge_develop[^"]*)"/.exec(runOf(story, "test_develop"))?.[1] ?? "";
     expect(untested).not.toBe("");
     const back = (id: string) => runOf(release, id).replace(/The SonarQube fixes are not delivered[^"]*/, untested);
-    expect(back("sonar_deliver_tests")).toBe(runOf(story, "test_develop"));
+    // the one more change: the batch rescan (#1720) belongs to the story's gate steps, the delivery has its own sonar_deliver_scan
+    const storyTests = runOf(story, "test_develop");
+    const rescan = /\n# Isolating a failing batch moved HEAD[^\n]*\n(?:[^\n]*\n)*?[^\n]*MERGE_RESCAN[^\n]*/.exec(storyTests)?.[0] ?? "";
+    expect(rescan).not.toBe("");
+    expect(back("sonar_deliver_tests")).toBe(storyTests.replace(rescan, ""));
     const push = back("sonar_deliver_push");
     expect(push.startsWith("FACTORY_VAR_DELETE_MERGED_BRANCHES=no\n")).toBe(true);
     expect(push.slice("FACTORY_VAR_DELETE_MERGED_BRANCHES=no\n".length)).toBe(runOf(story, "push_develop"));
   });
 
   it("every way out of the delivery ends in sonar_deliver_end", () => {
+    expect(stepOf(release, "sonar_deliver_scan").on_failure).toBe("sonar_deliver_end");
+    expect(stepOf(release, "sonar_deliver_scan").on_success).toBe("sonar_deliver_tests");
     expect(stepOf(release, "sonar_deliver_tests").on_failure).toBe("sonar_deliver_end");
     expect(stepOf(release, "sonar_deliver_push").on_success).toBe("sonar_deliver_end");
     expect(stepOf(release, "sonar_deliver_push").on_failure).toBe("sonar_deliver_end");

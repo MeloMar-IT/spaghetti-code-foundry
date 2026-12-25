@@ -28,8 +28,8 @@ beforeAll(() => {
 // The steps of a plain story: the test tiers add none; the time budget of the test files is measured before the review.
 const TODAY_IDS = [
   "pull_ticket", "feature_branch", "baseline_tests", "plan", "plan_review", "size_gate", "risk_gate", "close_parts", "claim_areas",
-  "implement", "guard", "run_tests", "test_budget_1", "review_1", "security_gate", "security_settle", "risky_check", "risky_approve", "docs", "final_guard", "commit", "push_feature",
-  "pretest_merge", "pretest_tests", "merge_develop", "test_develop", "risky_gate_develop", "push_develop", "report",
+  "implement", "guard", "run_tests", "test_budget_1", "review_1", "security_gate", "security_settle", "risky_check", "risky_approve", "findings_list", "docs", "final_guard", "commit", "push_feature",
+  "merge_scan_gate", "pretest_merge", "pretest_tests", "merge_develop", "merged_scan_gate", "test_develop", "risky_gate_develop", "push_develop", "report",
 ];
 
 // test-budget: this file runs the whole story and release pipeline end to end with the fake gh and claude (about 9 s per run,
@@ -102,6 +102,21 @@ describe("gitflow pipeline", { timeout: 180_000 }, () => {
     expect(result.split("\n")[2]).toMatch(/^🤖 \*\*Spaghetti Code Foundry\*\* implemented this on `feature\/5-add-a-feature` and merged it into `develop` /);
     expect(closing(result)).toEqual(["_It goes to `main` with the daily release pull request._", `<!-- claude-factory run=${run.runId} -->`]);
     expect(log).toMatch(/gh issue edit 5 .*--add-label Factory_done/);
+  });
+
+  it("a security gate blocks a story that adds a finding, and develop is not changed (#1720)", async () => {
+    issues(5);
+    await watcher({ merge_gate_cmds: `FAKE_SARIF_MARKER="implemented #5" node ${resolve("tests/fixtures/fake-sarif-scanner.mjs")}` }).tick();
+    await settle();
+    const run = runOf("5")!;
+    expect(run.status).toBe("failed");
+    const ids = run.history.map((h) => h.id);
+    expect(ids.at(-1)).toBe("merge_scan_gate");
+    expect(ids).not.toContain("merge_develop");
+    const said = run.history.find((h) => h.id === "merge_scan_gate")!.output;
+    expect(said).toContain("fixture/unsafe-eval");
+    expect(said).toContain("feature.txt:1");
+    expect(gh.remoteGit("log", "--format=%s", "develop")).not.toContain("Merge #5");
   });
 
   it("codes two issues in parallel on different areas and merges both into develop, resolving conflicts", async () => {
@@ -224,8 +239,8 @@ describe("gitflow pipeline", { timeout: 180_000 }, () => {
     expect(r.history.filter((h) => h.id === "risk_gate").at(-1)!.output).toContain("— a person checks this"); // handed to the coder
   });
 
-  // The choice of a second round is tested alone in tests/review-gates.test.ts.
-  it("one review per code change, also after a [high] finding", async () => {
+  // The merge of the findings is tested alone in tests/findings-list.test.ts, the steps in tests/one-pass-steps.test.ts.
+  it("a [high] review finding: one fix step, then the confirm review (#1755)", async () => {
     process.env.FAKE_CODEX_CODE_VERDICT = "[high] crashes on empty input\nSEVERITY: high\nVERDICT: CHANGES";
     issues(5);
     await watcher().tick();
@@ -233,9 +248,13 @@ describe("gitflow pipeline", { timeout: 180_000 }, () => {
     const run = runOf("5")!;
     expect(run.status).toBe("succeeded");
     const ids = run.history.map((h) => h.id);
-    expect(ids).toContain("address_review_1"); // the finding is worked in
-    expect(ids).not.toContain("review_2");
-    expect(run.history.find((h) => h.id === "review_gate")!.output).toContain("one review per change");
+    expect(ids.filter((id) => id === "fix_findings"), `${ids.join(" ")}\n${run.history.find((h) => h.id === "findings_list")?.output}\n${run.history.find((h) => h.id === "review_1")?.output}`).toHaveLength(1); // the finding is worked in, once
+    expect(ids).toContain("review_2"); // the confirm pass
+    expect(ids).not.toContain("address_review_1");
+    expect(ids).not.toContain("review_gate");
+    expect(run.history.find((h) => h.id === "findings_list")!.output).toContain("NEXT: fix");
+    // a code-review finding never blocks: the confirm step lists it and the story goes on
+    expect(run.history.find((h) => h.id === "findings_confirm")!.ok).toBe(true);
   });
 
   it("steps aside (frees its slot) while another run holds its code area, and continues when it is free", async () => {
@@ -352,7 +371,7 @@ describe("gitflow pipeline", { timeout: 180_000 }, () => {
     expect(run.status, run.reason).toBe("succeeded");
     const out = (id: string) => run.history.find((h) => h.id === id)!.output;
     expect(out("baseline_tests")).toContain("not run again");
-    expect(run.history.filter((h) => h.id === "fix_tests")).toHaveLength(1);
+    expect(run.history.filter((h) => h.id === "fix_findings")).toHaveLength(1);
     expect(run.history.filter((h) => /^FULL-SUITE$/m.test(h.output)).map((h) => h.id)).toEqual(["test_develop"]);
     for (const id of ["run_tests", "pretest_tests"]) expect(out(id), id).toMatch(/^QUICK-ONLY$/m);
     expect(existsSync(record(gh.remoteGit("rev-parse", "develop^{tree}").trim()))).toBe(true);

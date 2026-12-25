@@ -7,7 +7,7 @@
 #   → review 1 → Claude fixes → tests ⟲ fix (max 3)
 #   → review 2 → Claude fixes → tests ⟲ fix (max 3)      (an APPROVE skips ahead)
 #   → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)
-#   → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most)
+#   → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most; a finding the coder disputes is asked on the issue → stop, continues when you reply)
 #   (Claude codes and Codex reviews unless roles.coder / roles.reviewer say otherwise)
 #   → docs → guard (+ docs updated) → commit "Resolve #N" → push → report on the issue
 # implement times out again after the retries → the planner splits it (split gate) or asks
@@ -245,11 +245,13 @@ steps:
       line of that comment is for the owner, not a step of the plan.
       Follow the repository's CLAUDE.md conventions.
       - If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
+      - If CLAUDE.md or AGENTS.md has a section "Review rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
       - Add or update tests for everything you change.
       - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       - Do not add new dependencies. Do not change: {{vars.forbidden_paths}}
       - Do not write documentation yet; that is a separate step.
       - Do not commit.
+      - Temporary files go in `$TMPDIR`, never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       Rules for tests (for every test runner):
@@ -1407,6 +1409,11 @@ steps:
         [high] [changed] finding.
       {{steps.address_reliability.output}}
 
+      The owner's answers to your questions about repeated findings (empty when nobody was asked). `A — fix it` means the finding is
+      real: repeat it until it is fixed, without [reason wrong] or [question]. `B — keep it` means the owner decided to keep the code
+      as it is: leave that finding out. `/defaults` means A. These answers hold in every later round:
+      {{steps.reliability_reread.output}}
+
       # Reliability review checks
 
       Answer each item for this change or plan:
@@ -1439,10 +1446,45 @@ steps:
       VERDICT: APPROVE   or   VERDICT: CHANGES
     routes:
       - if: ^\s*(?:[-*]\s+|\d+[.)]\s+)?(?:\*\*)?\[[Hh][Ii][Gg][Hh]\](?![^\n]*\[(?:untouched|not changed|unchanged)\])
-        goto: risky_round
+        goto: reliability_question
       - if: "^VERDICT: APPROVE\\s*$"
         goto: risky_approve
-    on_success: risky_round
+    on_success: reliability_question
+  - id: reliability_question
+    type: shell
+    repo_access: true
+    jump_only: true
+    max_visits: 6
+    description: "A blocking finding the coder disputed and the review repeated: ask the owner on the issue and stop (a reply or /defaults resumes at the reread); otherwise go on to the fix round"
+    resume_from: reliability_reread
+    run: |-
+      out=$(node "$FACTORY_TOOLS/risky-findings.mjs" gate "{{run.dir}}"); code=$?
+      if [ "$code" -ne 0 ]; then printf '%s\n' "$out"; echo "reliability question: the question could not be recorded — the run stops here"; exit 1; fi
+      if ! printf '%s\n' "$out" | grep -q '^QUESTION: ask '; then printf '%s\n' "$out"; echo "NEXT: risky_round"; exit 0; fi
+      view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }
+      printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" posted "{{run.dir}}"; pc=$?
+      body=$( { echo "$FACTORY_FIRST_QUESTIONS"; echo
+        node "$FACTORY_TOOLS/risky-findings.mjs" comment "{{run.dir}}"; } ) || { echo "reliability question: the comment could not be made"; exit 1; }
+      case "$pc" in
+        0) ;; # already on the issue: not posted again
+        1) printf '%s\n' "$body" | node "$FACTORY_TOOLS/story" comment >/dev/null || { echo "reliability question: the comment could not be posted"; exit 1; } ;;
+        *) echo "reliability question: it could not be checked whether the question is on the issue — nothing was posted"; exit 1 ;;
+      esac
+      node "$FACTORY_TOOLS/risky-findings.mjs" asked "{{run.dir}}" || { echo "reliability question: the question was posted but could not be recorded — the run stops here, a retry does not post it again"; exit 1; }
+      printf '%s\n' "$body"
+    routes:
+      - if: "^NEXT: risky_round\\s*$"
+        goto: risky_round
+    on_success: stop
+  - id: reliability_reread
+    type: shell
+    repo_access: true
+    jump_only: true
+    description: Read the owner's answer to the reliability question on the issue and keep it for the review and the coder
+    run: |-
+      view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — the question stays open"; exit 1; }
+      printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" reread "{{run.dir}}" || { echo "reliability question: the answer could not be recorded — the question stays open, the run stops here"; exit 1; }
+    on_success: reliability_review
   - id: fix_chain
     type: claude
     resume: implement
@@ -1490,12 +1532,13 @@ steps:
     jump_only: true
     max_visits: 2
     prompt: |-
-      A reliability review of your change found the problems below. Fix every [high] point of the changed behaviour (not the
-      ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. Each finding has an id
-      (F1, F2, …) in the list below. For a [high] point you do not fix because you disagree with it, write one line
-      `DISAGREE F<n>: <your reason>` (the id from the list, the reason on the same line). The next review round reads these lines;
-      a point you neither fix nor answer this way is reported again. Where a failure is covered only by fakes or not at all, add a test of the
-      real chain. Keep tests passing; don't write docs yet.
+      A reliability review of your change found the problems below. Work only on the findings of the newest round (the last
+      `Round N:` block) marked `<- blocks`. If the list is empty or has no such block, use the [high]
+      points of the review. A point the newest round does not repeat is settled: do not work on it again. Leave [medium], [low]
+      and [untouched] points alone. Make the smallest change that fixes each blocking point. If you do not fix one, write
+      `DISAGREE F<n>: <your reason>` (id from the list), or it is reported again.
+      For a blocking point you fix that has no real-chain test, add one (extend a chain test if one fits).
+      Add no tests for other points. Keep tests passing; no docs yet.
       Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
 
       Rules for tests (for every test runner):
@@ -1523,6 +1566,10 @@ steps:
 
       The review:
       {{steps.reliability_review.output}}
+
+      The owner's answers on findings you disputed (empty if none). `A — fix it` or `/defaults`: fix the finding, and do not write a
+      DISAGREE line for it again. `B — keep it`: the code stays; leave it alone.
+      {{steps.reliability_reread.output}}
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
     on_success: run_tests_3
@@ -1957,7 +2004,7 @@ steps:
     repo_access: true
     sign: true
     run: |-
-      git add -A
+      node "$FACTORY_TOOLS/commit-guard.mjs" || exit 1
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" tree); code=$?; printf '%s\n' "$out"
       case "$code" in
         0) ;;

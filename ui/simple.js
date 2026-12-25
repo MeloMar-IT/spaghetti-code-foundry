@@ -124,7 +124,10 @@ function decideCard(c, onDecide) {
     h("strong", {}, c.title),
     c.line ? h("p", { class: "muted" }, c.line) : null,
     c.items?.length ? h("div", {}, h("p", {}, FINAL.what), h("ul", {}, c.items.map((t) => h("li", {}, t)))) : null,
-    h("button", { type: "button", class: "btn primary simple-big", "data-focus": `simple-todo-${c.id}`, onClick: () => send(true, "") }, FINAL.yes),
+    // Four-eyes (#1703): no yes button for a version this person started; the reason takes its place ("Not yet" stays).
+    c.approveRefused
+      ? h("p", { class: "muted", "data-part": "approve-refused" }, c.approveRefused)
+      : h("button", { type: "button", class: "btn primary simple-big", "data-focus": `simple-todo-${c.id}`, onClick: () => send(true, "") }, FINAL.yes),
     h("details", { open: draft.open ? true : undefined, onToggle: (e) => { draft.open = e?.target?.open === true || e?.target?.hasAttribute?.("open") === true; } },
       h("summary", { "data-focus": `simple-notyet-${c.id}` }, FINAL.notYet),
       note,

@@ -1,3 +1,4 @@
+import type { Connector } from "../connectors/schema.js";
 import { sha256Hex } from "../evidence/identity.js";
 import type { Denial } from "../evidence/schema.js";
 import { canonicalJson, matchesPattern } from "../policy/evaluate.js";
@@ -228,6 +229,113 @@ export function checkToolCall(profile: ToolProfile, call: ToolCall): ToolCallDec
   if (!grant) return deny("operation-not-granted");
   if (!grant.targets.some((pattern) => targetCovers(kind, pattern, call.target))) return deny("target-not-granted", REPOSITORY_KINDS.includes(kind) ? "repository.not-allowed" : "tool.not-allowed");
   return grant.approval === "required" ? { outcome: "require_approval", reasonCode: "approval.required" } : { outcome: "allow" };
+}
+
+/** Who allows a connector (#1739): the workspace of the run, or the watcher that started it. Either one is enough. */
+export interface ConnectorAllowance {
+  workspace: readonly string[];
+  repository: readonly string[];
+}
+
+/** The connectors a step gets: their ids, the `mcp` targets `<connector>/<tool>` and the tools left out. */
+export interface StepConnectorGrant {
+  connectors: string[];
+  mcp: string[];
+  withheld: string[];
+}
+
+export interface ConnectorRefusal {
+  id: string;
+  code: "connector-unavailable";
+  why: "not-approved" | "not-allowed" | "invalid";
+}
+
+export type StepConnectorResult = { ok: true; grant: StepConnectorGrant } | { ok: false; refused: ConnectorRefusal[]; reason: string };
+
+export const CONNECTORS_PREFIX = "connectors: ";
+const CONNECTOR_SLUG = /^[a-z0-9][a-z0-9._-]{0,99}$/;
+const WHY_TEXT: Record<ConnectorRefusal["why"], string> = {
+  "not-approved": "not in the approved connectors of config.yaml",
+  "not-allowed": "not allowed for the workspace or the repository of this run",
+  invalid: "not a connector id",
+};
+const MAX_SHOWN = 10;
+
+/**
+ * The connectors one step gets (#1739). A step gets a connector only when it names it, the connector is approved and the
+ * workspace or the watcher allows it: none by default. Any refused id refuses the whole step. A `write` tool is granted
+ * only under a declared profile that allows `mcp call` on it; a read tool needs the profile not to deny it.
+ * Pure. `step` is the stored `connectors` value and is checked here: it may come from an old or edited run.
+ */
+export function resolveStepConnectors(o: {
+  step: unknown;
+  approved: readonly Connector[];
+  allowed: ConnectorAllowance;
+  profile?: ToolProfile | undefined;
+}): StepConnectorResult {
+  const empty: StepConnectorResult = { ok: true, grant: { connectors: [], mcp: [], withheld: [] } };
+  if (o.step === undefined) return empty;
+  const refused: ConnectorRefusal[] = [];
+  const named: string[] = [];
+  if (!Array.isArray(o.step)) {
+    refused.push({ id: "(not a connector id)", code: "connector-unavailable", why: "invalid" });
+  } else {
+    for (const v of o.step as unknown[]) {
+      if (typeof v !== "string" || !CONNECTOR_SLUG.test(v)) refused.push({ id: "(not a connector id)", code: "connector-unavailable", why: "invalid" });
+      else if (!named.includes(v)) named.push(v);
+    }
+  }
+  const allowed = new Set([...o.allowed.workspace, ...o.allowed.repository]);
+  const found = new Map(o.approved.map((c) => [c.id, c]));
+  for (const id of named) {
+    if (!found.has(id)) refused.push({ id, code: "connector-unavailable", why: "not-approved" });
+    else if (!allowed.has(id)) refused.push({ id, code: "connector-unavailable", why: "not-allowed" });
+  }
+  if (refused.length > 0) {
+    const shown = refused.slice(0, MAX_SHOWN).map((r) => `${r.id} [${r.code}]: ${WHY_TEXT[r.why]}`);
+    const more = refused.length > MAX_SHOWN ? ` · (+${refused.length - MAX_SHOWN} more)` : "";
+    return { ok: false, refused, reason: `${CONNECTORS_PREFIX}${refused.length} connector(s) cannot be used — ${shown.join(" · ")}${more}` };
+  }
+  const mcp = new Set<string>();
+  const withheld = new Set<string>();
+  const connectors: string[] = [];
+  for (const id of named) {
+    let any = false;
+    for (const tool of found.get(id)?.tools ?? []) {
+      const ok = o.profile ? checkToolCall(o.profile, { kind: "mcp", operation: "call", target: tool.name }).outcome !== "deny" : tool.access === "read";
+      if (ok) {
+        mcp.add(tool.name);
+        any = true;
+      } else withheld.add(tool.name);
+    }
+    if (any) connectors.push(id);
+  }
+  return { ok: true, grant: { connectors, mcp: [...mcp].sort(byText), withheld: [...withheld].sort(byText) } };
+}
+
+/** The ids a flow names in `claude` steps that are not among the approved connectors, with their place (`steps.<i>.connectors.<j>`). */
+export function unknownFlowConnectors(steps: readonly unknown[], approved: readonly Pick<Connector, "id">[]): { path: string; id: string }[] {
+  const known = new Set(approved.map((c) => c.id));
+  const out: { path: string; id: string }[] = [];
+  steps.forEach((s, i) => {
+    if (typeof s !== "object" || s === null) return;
+    const { type, connectors } = s as { type?: unknown; connectors?: unknown };
+    if (type !== "claude" || !Array.isArray(connectors)) return;
+    (connectors as unknown[]).forEach((id, j) => {
+      if (typeof id !== "string" || !known.has(id)) out.push({ path: `steps.${i}.connectors.${j}`, id: typeof id === "string" ? id : "" });
+    });
+  });
+  return out;
+}
+
+/** The load error of unknown connector ids. Only ids that are slugs are shown; anything else reads as `(not a connector id)`. */
+export function unknownConnectorsText(problems: readonly { path: string; id: string }[]): string {
+  const lines = problems.slice(0, MAX_SHOWN).map((p) => {
+    const shown = CONNECTOR_SLUG.test(p.id) ? `unknown connector "${p.id}"` : "unknown connector (not a connector id)";
+    return `\n  - ${p.path}: ${shown}: it is not in the connectors of config.yaml`;
+  });
+  const more = problems.length > MAX_SHOWN ? `\n  - (+${problems.length - MAX_SHOWN} more)` : "";
+  return `invalid flow${lines.join("")}${more}`;
 }
 
 /** The name evidence and policy facts use for an operation of a kind, e.g. "git.push". */

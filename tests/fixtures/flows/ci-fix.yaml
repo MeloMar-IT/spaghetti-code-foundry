@@ -53,10 +53,9 @@ steps:
     description: Failed job logs of CI run ci_run (set by the ci-failures watcher)
     run: |-
       case "$FACTORY_VAR_CI_RUN" in *[!0-9]*|"") echo "set var ci_run to a GitHub Actions run id"; exit 1;; esac
-      gh run view "$FACTORY_VAR_CI_RUN" --repo "$FACTORY_VAR_GITHUB_REPO" --json workflowName,headSha,headBranch,url \
-        --jq '"workflow: \(.workflowName)\ncommit: \(.headSha)\nbranch: \(.headBranch)\nurl: \(.url)"'
+      node "$FACTORY_TOOLS/story" ci-run "$FACTORY_VAR_CI_RUN"
       echo; echo "=== failed job logs (tail) ==="
-      gh run view "$FACTORY_VAR_CI_RUN" --repo "$FACTORY_VAR_GITHUB_REPO" --log-failed 2>&1 | tail -200
+      node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" 2>&1 | tail -200
   - id: implement
     type: claude
     permission_mode: acceptEdits
@@ -245,8 +244,8 @@ steps:
       if printf '%s' "$out" | grep -qi "no checks reported"; then echo "no CI checks configured"; exit 0; fi
       if [ "$code" -ne 0 ]; then
         echo; echo "=== failed job logs (tail) ==="
-        id=$(gh run list --repo "$FACTORY_VAR_GITHUB_REPO" --branch "$branch" --status failure --limit 1 --json databaseId -q '.[0].databaseId')
-        [ -n "$id" ] && gh run view "$id" --repo "$FACTORY_VAR_GITHUB_REPO" --log-failed 2>&1 | tail -150
+        id=$(node "$FACTORY_TOOLS/story" ci-failed-run --branch "$branch")
+        [ -n "$id" ] && node "$FACTORY_TOOLS/story" ci-failed-log "$id" 2>&1 | tail -150
       fi
       exit "$code"
     on_failure: fix_ci

@@ -243,7 +243,7 @@ function guardedLog(lines: LogLine[], guard: GuardOptions): string {
 }
 
 /** The code folder is removed from the texts, so a path in it stays readable. */
-function relative(a: AnswerTexts, codeDir: string): AnswerTexts {
+export function relativeTexts(a: AnswerTexts, codeDir: string): AnswerTexts {
   const cut = (t: string) => t.split(`${codeDir}/`).join("");
   const cuts = (l: string[] | undefined) => (l ? l.map((t) => cut(t)) : undefined);
   return {
@@ -266,12 +266,12 @@ function relative(a: AnswerTexts, codeDir: string): AnswerTexts {
  * Sets the money for one call aside. Undefined when a limit leaves too little. Throws when the spend cannot be read or
  * saved. Nothing here awaits, so two calls of one process cannot take the same money.
  */
-function reserve(i: InvestigateDeps, config: Config, now: Date): MonitorReservation | undefined {
+export function reserveInvestigation(runsDir: string, config: Config, now: Date): MonitorReservation | undefined {
   const own = config.monitor.investigate;
   const daily = config.cost_limits ? config.daily_budget_usd : undefined;
-  const want = Math.min(own.per_finding_usd, daily !== undefined ? daily - spentToday(i.runsDir, now) : Infinity);
+  const want = Math.min(own.per_finding_usd, daily !== undefined ? daily - spentToday(runsDir, now) : Infinity);
   if (want < MIN_CALL_USD) return undefined;
-  return reserveMonitorSpend(i.runsDir, want, own.per_day_usd, now, MIN_CALL_USD);
+  return reserveMonitorSpend(runsDir, want, own.per_day_usd, now, MIN_CALL_USD);
 }
 
 /**
@@ -309,7 +309,7 @@ export async function investigateFinding(f: Finding, target: string, now: Date, 
 
     let reservation: MonitorReservation | undefined;
     if (!model.free) {
-      reservation = reserve(i, config, now);
+      reservation = reserveInvestigation(i.runsDir, config, now);
       if (!reservation) return template("limit");
     }
     const vars = tokenVarNames(config);
@@ -350,7 +350,7 @@ export async function investigateFinding(f: Finding, target: string, now: Date, 
     if (!answer) return claimsBug(r.output) ? { ...base, verdict: "bug" } : template("unclear");
     let texts: AnswerTexts | undefined;
     try {
-      texts = await cleanAnswer(relative(answer, codeDir), i.names(target), i.clean, codeDir);
+      texts = await cleanAnswer(relativeTexts(answer, codeDir), i.names(target), i.clean, codeDir);
     } catch (e) {
       i.log?.(`the answer of an investigation was not cleaned: ${(e as Error).message.slice(0, 200)}`);
     }

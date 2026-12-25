@@ -318,6 +318,26 @@ export function bwrapArgs(paths: SandboxPaths, real: Real = realpathSync, fs: Li
     mounts.push(fs.isDir(p) ? { flag: "--tmpfs", dest: p } : { flag: "--ro-bind", src: "/dev/null", dest: p });
   };
   for (const p of new Set(hidden)) hide(p);
+  // a credentialed connector (#1741): the other steps' config folders are hidden, this step's own stays (read-only)
+  if (paths.connectorFolder) {
+    const all = namedReal(paths.connectorFolder.all, real);
+    // hidden even when it does not exist yet: a sibling step may make it after this profile is built
+    if ([...roots].some((r) => within(all, r))) {
+      mounts.push({ flag: "--tmpfs", dest: all });
+      const own = paths.connectorFolder.own ? namedReal(paths.connectorFolder.own, real) : undefined;
+      if (own && fs.exists(own)) mounts.push({ flag: "--ro-bind", src: own, dest: own });
+    }
+  }
+  // the request folders of the shell channels (#1876): the other steps' folders are hidden, this step's own stays writable
+  if (paths.platformRequests) {
+    const all = namedReal(paths.platformRequests.all, real);
+    if ([...roots].some((r) => within(all, r))) {
+      mounts.push({ flag: "--tmpfs", dest: all });
+      const own = paths.platformRequests.own ? namedReal(paths.platformRequests.own, real) : undefined;
+      // a mount point inside the sandbox: the step cannot rename or replace it
+      if (own && fs.exists(own)) mounts.push({ flag: "--bind", src: own, dest: own });
+    }
+  }
   // the run folder's files that exist only in a read-only workspace are covered by the read-only run folder itself
 
   const out = [...BASE_FLAGS];
@@ -342,6 +362,23 @@ export function linuxProfile(paths: SandboxPaths, real: Real = realpathSync, fs:
       }
     } catch {
       /* the mount is optional; the step then cannot write learnings */
+    }
+  }
+  // The connectors folder (#1741) is hidden by a tmpfs on it, which bwrap cannot make on a read-only run folder when the folder
+  // is missing: the server makes it before the step starts, as it makes the learnings file.
+  if (fs === realFs && paths.connectorFolder) {
+    try {
+      mkdirSync(namedReal(paths.connectorFolder.all, real), { recursive: true, mode: 0o700 });
+    } catch {
+      /* the mount then fails with bwrap's own message */
+    }
+  }
+  // the same for the request folders (#1876): a tmpfs hides them, so the folder is there before the step starts
+  if (fs === realFs && paths.platformRequests) {
+    try {
+      mkdirSync(namedReal(paths.platformRequests.all, real), { recursive: true, mode: 0o700 });
+    } catch {
+      /* the mount then fails with bwrap's own message */
     }
   }
   const bridge = paths.network?.bridge;
