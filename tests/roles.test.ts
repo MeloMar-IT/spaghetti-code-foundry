@@ -110,6 +110,8 @@ describe("the permissions of the rules", () => {
     }
     expect(permissionOf("POST", "runs/:id/approve")).toBe("approve");
     expect(permissionOf("POST", "runs")).toBe("start-work");
+    expect(permissionOf("POST", "runs/:id/security-gate/accept")).toBe("accept-security-findings");
+    expect(permissionOf("GET", "runs/:id/security-gate")).toBe("see-work");
     expect(permissionOf("GET", "watchers")).toBe("manage-watchers");
     expect(permissionOf("GET", "info")).toBe("see-costs");
     expect(permissionOf("POST", "repos/:id/publish-remote")).toBe("release");

@@ -35,7 +35,7 @@
 //   risky-findings.mjs pass-over <run-dir>  the owner chose B: files one follow-up issue per open finding of the question's snapshot (each
 //       once: found again by its marker, among open and closed issues, authored by the story tool's login; an incomplete list refuses) and
 //       posts one note naming them. Prints `FOLLOW_UP_ISSUE: F<n> <url>`. Any failure is exit 1; a retry does only what is missing.
-// The fix rounds (tools/reliability-rounds.mjs) are counted in `fixRounds` by `record`. With RF_OWNER_ASK=1 (set by the reliability_question
+// The fix rounds (tools/reliability-rounds.mjs) are counted in `fixRounds` by `record` (not with RF_NO_ROUND=1). With RF_OWNER_ASK=1 (set by the reliability_question
 // step of a flow saved after #1896) `gate` asks the owner a rounds question (kind "rounds": A one more round, B follow-up issues, C stop)
 // when the rounds are used up and the review still blocks; `reread` prints `NEXT: risky_round | reliability_pass_over | stop_story`.
 // Exit 2 for bad usage. For settle and made, a problem with the file is printed and never stops the run (exit 0). The commands
@@ -243,13 +243,17 @@ function parseDisagree(text, known) {
 
 /** Keeps the coder's answer to the newest review, once. Returns true when the state changed. */
 function answer(state, env) {
-  const n = Number(env.FACTORY_RAN_ADDRESS_RELIABILITY);
+  // The coder's answer is the one of address_reliability (a recheck loop) or of fix_findings (the one fix pass), whichever ran later.
+  const fromRecheck = Number(env.FACTORY_RAN_ADDRESS_RELIABILITY) || 0;
+  const fromList = Number(env.FACTORY_RAN_FIX_FINDINGS) || 0;
+  const n = Math.max(fromRecheck, fromList) || Number.NaN;
+  const said = fromList > fromRecheck ? env.FACTORY_OUT_FIX_FINDINGS : env.FACTORY_OUT_ADDRESS_RELIABILITY;
   const last = state.rounds.at(-1);
   if (!last || !Number.isInteger(n) || n <= Number(last.review) || last.answered !== undefined) return false;
   const known = new Set();
   for (const r of state.rounds) for (const f of Array.isArray(r.findings) ? r.findings : []) if (f?.id) known.add(f.id);
   last.answered = n;
-  last.disagree = parseDisagree(env.FACTORY_OUT_ADDRESS_RELIABILITY, known);
+  last.disagree = parseDisagree(said, known);
   return true;
 }
 
@@ -648,7 +652,7 @@ if (command === "pass-over") {
   // Counts the fix round and keeps the findings. The round count is control state: a file that cannot be read or written fails the step.
   try {
     const state = load(runDir, true);
-    const changed = [answer(state, process.env), add(state, process.env), countRound(state, process.env)].some(Boolean);
+    const changed = [answer(state, process.env), add(state, process.env), process.env.RF_NO_ROUND !== "1" && countRound(state, process.env)].some(Boolean);
     if (changed) save(runDir, state);
     const text = ledger(state);
     if (text) console.log(text);
@@ -691,4 +695,6 @@ if (command === "pass-over") {
   }
 } catch (e) {
   console.log(`reliability findings: not recorded (${e instanceof Error ? e.message : "error"})`);
+  // record stops the story's pass: the findings list must not go on without the ledger (#1755). settle keeps its old exit.
+  if (command === "record") process.exitCode = 1;
 }

@@ -120,7 +120,25 @@ export function parseAlert(repo: string, body: unknown): FaultAlert {
   return { repo: repo.toLowerCase(), title: title.trim(), frame: firstFrame(stack, text), text: parts.join("\n") };
 }
 
-const SIGNATURE_RE = /^sha256=([0-9a-fA-F]{64})$/;
+/** A health result the product's own monitoring posts to the signed route (#1806). */
+export interface HealthSignal {
+  ok: boolean;
+  /** At most 200 characters. Never logged or put in a comment. */
+  name?: string;
+}
+
+const MAX_HEALTH_NAME = 200;
+
+/** A health result `{"kind":"health","ok":boolean}`; undefined for any body of another kind (that is an alert). Throws AlertInputError for a bad health body. */
+export function parseHealth(body: unknown): HealthSignal | undefined {
+  if (!isPlainObject(body) || body.kind !== "health") return undefined;
+  const { ok, name } = body;
+  if (typeof ok !== "boolean") throw new AlertInputError("a health result needs ok as true or false");
+  if (name !== undefined && (typeof name !== "string" || name.length > MAX_HEALTH_NAME)) throw new AlertInputError("the name of a health result must be a string of at most 200 characters");
+  return { ok, ...(name !== undefined ? { name } : {}) };
+}
+
+const SIGNATURE_RE =/^sha256=([0-9a-fA-F]{64})$/;
 
 /** True when `header` is `sha256=<hex>` of the HMAC-SHA256 of `raw` with `secret`. Any bad header is false; never throws. */
 export function signatureOk(secret: string, raw: Buffer, header: unknown): boolean {

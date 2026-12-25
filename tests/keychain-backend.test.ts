@@ -2,9 +2,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KEYCHAIN_SERVICE, KeyError, KeyRemoveUnconfirmed, KeyWriteUnconfirmed, addItem, addItemAsync, addKey, deleteItem, deleteItemAsync, deleteKey, findItemAsync, findKey, setKeychainBackendForTests, setKeychainSpawnObserverForTests } from "../src/credentials/keychain.js";
-import { addCredential, checkKeychain, readSecret, removeCredential } from "../src/credentials/store.js";
+import { addCredential, checkKeychain, readSecret, removeCredential, warmCredentialKey, WARM_KEY_MS, withWarmKeyOnly } from "../src/credentials/store.js";
 import { fakeSecurity } from "./fixtures/fake-keychain-core.mjs";
 import { useDefaultKeychain } from "./helpers/default-keychain.js";
 import { fakeKeychain, fakeKeychainTool,fakeToken, type FakeKeychain } from "./helpers/keychain.js";
@@ -92,6 +92,54 @@ describe("the calls that do not block (#1623)", () => {
     kc.fail("delete");
     await expect(deleteItemAsync(...item)).rejects.toBeInstanceOf(KeyError);
     expect(stored()).toBe("example-value");
+  });
+
+  it("warm the credential key, so the read that follows makes no blocking call (#1711)", async () => {
+    kc = fakeKeychainTool();
+    const c = addCredential({ userId: OWNER, type: "token", name: "t", secret: fakeToken() }, { ownerOk: () => true });
+    takeToolSpawns(); // the blocking calls of the add are over
+    const before = kc.calls().length;
+    await warmCredentialKey(5_000);
+    expect(kc.calls().length).toBe(before + 1); // one read of the key through the tool ...
+    expect(takeToolSpawns()).toHaveLength(1);
+    expect(readSecret(OWNER, c.id)).toBe(fakeToken());
+    expect(kc.calls().length).toBe(before + 1); // the key was in memory: no further tool run
+    expect(takeToolSpawns()).toEqual([]);
+  });
+
+  it("fail the warm-up of a Keychain that cannot be read, and keep no key", async () => {
+    kc = fakeKeychainTool();
+    addCredential({ userId: OWNER, type: "token", name: "t", secret: fakeToken() }, { ownerOk: () => true });
+    kc.fail("find");
+    await expect(warmCredentialKey(5_000)).rejects.toBeInstanceOf(KeyError);
+  });
+
+  it("fail a read that needs a key which is no longer warm, with no blocking call (#1711)", async () => {
+    kc = fakeKeychainTool();
+    const c = addCredential({ userId: OWNER, type: "token", name: "t", secret: fakeToken() }, { ownerOk: () => true });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await warmCredentialKey(5_000);
+      expect(await withWarmKeyOnly(async () => readSecret(OWNER, c.id))).toBe(fakeToken());
+      vi.setSystemTime(Date.now() + WARM_KEY_MS + 1); // the warmed key ran out (or the key changed)
+      takeToolSpawns();
+      const calls = kc.calls().length;
+      await expect(withWarmKeyOnly(async () => readSecret(OWNER, c.id))).rejects.toBeInstanceOf(KeyError);
+      expect(kc.calls().length).toBe(calls);
+      expect(takeToolSpawns()).toEqual([]);
+      expect(readSecret(OWNER, c.id)).toBe(fakeToken()); // outside the guard the normal read still works
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fail the warm-up when the Keychain has no key, with no blocking call after it", async () => {
+    kc = fakeKeychainTool();
+    addCredential({ userId: OWNER, type: "token", name: "t", secret: fakeToken() }, { ownerOk: () => true });
+    writeFileSync(kc.file, "{}"); // the key is gone from the Keychain
+    takeToolSpawns();
+    await expect(warmCredentialKey(5_000)).rejects.toMatchObject({ code: "missing" });
+    expect(takeToolSpawns()).toHaveLength(1); // the one asynchronous read; nothing blocking
   });
 });
 

@@ -9,7 +9,7 @@ import { cleanValues, NO_NAMES, type Names } from "../src/monitor/clean.js";
 import type { IncidentSources } from "../src/monitor/incident-check.js";
 import { incidentLines, MAX_INCIDENTS, MAX_PENDING_POSTMORTEMS, mergeIncidents, readIncidents, saveIncidents, type Incident } from "../src/monitor/incidents.js";
 import { checkPostmortems } from "../src/monitor/postmortem-check.js";
-import { buildPostmortem, MAX_TIMELINE, postmortemDue, timelineOf, type PostmortemFacts } from "../src/monitor/postmortem.js";
+import { buildPostmortem, FRAME_LINE, isPostmortemFileName, MAX_TIMELINE, postmortemDue, postmortemFileName, timelineOf, withoutFrame, type PostmortemFacts } from "../src/monitor/postmortem.js";
 import { recordRepair } from "../src/monitor/repair-log.js";
 
 const NOW = new Date("2026-06-10T12:00:00.000Z");
@@ -194,6 +194,56 @@ describe("the record", () => {
     expect(kept.has("i0")).toBe(false);
     expect(kept.has("i19")).toBe(false);
     expect(kept.has(`i${MAX_INCIDENTS + 19}`)).toBe(true);
+  });
+
+  it("a product fault: due only ten minutes after its end, with its own file name", () => {
+    const i = incident({ kind: "product-fault", id: "0123456789ab", start: "2026-06-10T08:00:00.000Z" });
+    expect(postmortemDue(i, NOW)).toBe(false);
+    expect(postmortemDue({ ...i, end: ago(9) }, NOW)).toBe(false);
+    expect(postmortemDue({ ...i, end: ago(10) }, NOW)).toBe(true);
+    expect(postmortemFileName(i)).toBe("2026-06-10-product-fault-0123456789ab.md");
+    expect(isPostmortemFileName("2026-06-10-product-fault-0123456789ab.md")).toBe(true);
+  });
+
+  const fault = (over: Partial<NonNullable<PostmortemFacts["fault"]>> = {}): PostmortemFacts => facts({
+    summary: "A product fault was marked urgent.",
+    fault: {
+      id: "aaaaaaaaaaaa", title: "TypeError: x", frame: "at f (app.js:1:2)", cause: "The parser drops `the` last line.", tag: "release-2026-06-10", count: 3, story: 7,
+      events: [
+        { at: "2026-06-10T11:20:00.000Z", what: "gone" }, { at: "2026-06-10T09:00:00.000Z", what: "urgent" },
+        { at: "2026-06-10T10:00:00.000Z", what: "story" }, { at: "2026-06-10T11:00:00.000Z", what: "release" },
+      ],
+      ...over,
+    },
+  });
+  const pfIncident = incident({ kind: "product-fault", start: "2026-06-10T08:00:00.000Z", end: "2026-06-10T11:20:00.000Z", evidence: { fault: "a".repeat(64), story: 7 } });
+
+  it("a product fault postmortem: every value in a code span, a backtick becomes a quote, the timeline in time order", () => {
+    const doc = buildPostmortem(pfIncident, fault())!;
+    expect(doc.body).toContain("- Fault: `aaaaaaaaaaaa`");
+    expect(doc.body).toContain("- Title: `TypeError: x`");
+    expect(doc.body).toContain("- Cause found by the investigation: `The parser drops 'the' last line.`");
+    expect(doc.body).toContain(`${FRAME_LINE}\`at f (app.js:1:2)\``);
+    expect(doc.body).toContain("- Bug story: #7");
+    expect(doc.body).toContain("- Seen 3 times.");
+    const order = ["incident started", "marked urgent", "bug story #7 was made", "released in `release-2026-06-10`", "found the fault gone", "incident ended"].map((t) => doc.body.indexOf(t));
+    expect(order.every((n) => n > 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it("a value that could not be cleaned shows as left out; no cause or frame writes no line", () => {
+    const doc = buildPostmortem(pfIncident, fault({ title: undefined, frame: null, cause: null }))!;
+    expect(doc.body).toContain("- Title: (left out)");
+    expect(doc.body).not.toContain("First frame");
+    expect(doc.body).not.toContain("Cause found");
+  });
+
+  it("withoutFrame removes only the frame line", () => {
+    const text = buildPostmortem(pfIncident, fault())!.body;
+    const cut = withoutFrame(text);
+    expect(cut).not.toContain(FRAME_LINE);
+    expect(cut.split("\n")).toHaveLength(text.split("\n").length - 1);
+    expect(cut).toContain("- Title: `TypeError: x`");
   });
 
   it("drops invalid new fields and keeps the record", () => {

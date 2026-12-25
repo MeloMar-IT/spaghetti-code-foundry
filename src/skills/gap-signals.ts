@@ -94,10 +94,15 @@ export function repoTechnology(runs: readonly RunSummary[], repo: string): { nam
   return undefined;
 }
 
+/** The kind of a text: the first of `REVIEW_KINDS` that matches, with no check of a tag (#1756). */
+export function reviewKindOfText(text: string): string | undefined {
+  return REVIEW_KINDS.find(([, re]) => re.test(text))?.[0];
+}
+
 /** The kind of a review line that starts with [high] or [medium]; undefined for other lines. */
 export function reviewKindOf(line: string): string | undefined {
   if (!/^\s*(?:[-*]\s*|\d+[.)]\s*)?(?:\*\*)?\[(high|medium)\]/i.test(line)) return undefined;
-  return REVIEW_KINDS.find(([, re]) => re.test(line))?.[0];
+  return reviewKindOfText(line);
 }
 
 /** The review finding kinds a run's review steps raised. */

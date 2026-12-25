@@ -204,7 +204,7 @@ export function heldGapStories(watcher: string): TurnSource[] {
     const url = gap.url ?? `https://github.com/${gap.repo}/issues/${gap.issue}`;
     const data: NextData = {
       reason: gapTitle(incident.kind, gap.kind), stories: [{ issue: gap.issue!, url }],
-      monitor: { finding: gapHash(incident.kind, gap.kind), act: "gap" },
+      monitor: { finding: gapHash(incident.kind, gap.kind, incident.id), act: "gap" },
     };
     return { key: `monitor|gap|${incident.id}|${gap.kind}`, next: nextStep("monitor_needs_you", { title: "Monitor" }, data), since: ref.at, stamp: ref.at, dismissable: true, watcher };
   });

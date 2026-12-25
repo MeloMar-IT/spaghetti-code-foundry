@@ -49,18 +49,42 @@ describe("the test tiers", () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  it("a failed static check fails the step before any test runs; a passing one lets them run", async () => {
+  // The story's two passes (run_tests, run_tests_1) record a failed static check and still run the tests (#1755); the other test steps stop at it.
+  it("a failed static check fails a step that stops at it before any test runs; a passing one lets them run", async () => {
     writeFileSync(join(fake, "LINT"), "");
-    const bad = await step("run_tests", { static_check_cmd: "lint" });
+    const bad = await step("run_tests_3", { static_check_cmd: "lint" });
     expect(bad.status, bad.out).toBe(1);
     expect(bad.out).toContain("LINT-ERROR");
     expect(bad.out).toContain("static checks FAILED (exit 1)");
     expect(calls()).toEqual([]);
     rmSync(join(fake, "LINT"));
-    const good = await step("run_tests", { static_check_cmd: "lint" });
+    const good = await step("run_tests_3", { static_check_cmd: "lint" });
     expect(good.status, good.out).toBe(0);
     expect(good.out).toContain("static checks passed");
     expect(calls()).toEqual(["run"]);
+  });
+
+  it.each(["run_tests", "run_tests_1"])("%s: a failed static check is recorded for the list of findings and the tests still run (#1755)", async (id) => {
+    writeFileSync(join(fake, "LINT"), "");
+    const bad = await step(id, { static_check_cmd: "lint" });
+    expect(bad.status, bad.out).toBe(0);
+    expect(bad.out).toContain("static checks FAILED (exit 1) — recorded as a finding; the tests run next");
+    expect(calls()).toEqual(["run"]);
+    const marker = readFileSync(join(runDir, "static-failed"), "utf8");
+    expect(marker).toContain("exit 1");
+    expect(marker).toContain("LINT-ERROR");
+    // the tests that fail next are a second failure of the same step: the marker stays
+    writeFileSync(join(fake, "BUG"), "");
+    const both = await step(id, { static_check_cmd: "lint" });
+    expect(both.status, both.out).toBe(1);
+    expect(existsSync(join(runDir, "static-failed"))).toBe(true);
+    // a later pass with a passing check leaves no marker
+    rmSync(join(fake, "LINT"));
+    rmSync(join(fake, "BUG"));
+    const good = await step(id, { static_check_cmd: "lint" });
+    expect(good.status, good.out).toBe(0);
+    expect(good.out).toContain("static checks passed");
+    expect(existsSync(join(runDir, "static-failed"))).toBe(false);
   });
 
   it.each([
@@ -213,7 +237,8 @@ describe("the test tiers", () => {
     });
 
     it("is in every T0 step, not in test_develop; issue-code-daily says it does not run", () => {
-      for (const id of ["run_tests", "run_tests_1", "run_tests_2", "fixed_tests"]) {
+      // run_tests_2 is not in this flow any more (#1755)
+      for (const id of ["run_tests", "run_tests_1", "fixed_tests"]) {
         expect(script(id), id).toContain('"$FACTORY_TOOLS/flow-check"');
         expect(script(id), id).toContain('if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""');
       }

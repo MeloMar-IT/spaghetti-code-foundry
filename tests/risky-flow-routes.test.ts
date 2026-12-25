@@ -72,14 +72,18 @@ function segment(name: string, answers: { risky: string[]; review?: string[]; te
         flow.steps.find((s) => s.id === "wait_for_area")!,
       ]
     : [];
+  // issue-gitflow (#1755): the story's own passes go to the list; a recheck (the file risky-return, written by the steps that ask for
+  // one) keeps this loop, and that is what these cases drive. The real risky_collect decides there.
+  const collect = flow.steps.filter((s) => s.id === "risky_collect");
   const steps: Step[] = [
-    { id: "start", type: "shell", run: "echo start", on_success: "risky_check" } as Step,
+    { id: "start", type: "shell", run: collect.length ? 'echo start; echo final_guard > "{{run.dir}}/risky-return"' : "echo start", on_success: "risky_check" } as Step,
     stub("risky_check", queue("risky", answers.risky, true)),
     flow.steps.find((s) => s.id === "risky_round")!,
     stub("reliability_review", queue("review", answers.review ?? [])),
     flow.steps.find((s) => s.id === "reliability_question")!,
     flow.steps.find((s) => s.id === "reliability_reread")!,
     flow.steps.find((s) => s.id === "reliability_pass_over")!,
+    ...collect,
     stub("fix_chain", "echo fixed chain"),
     stub("address_reliability", answers.address ? queue("address", answers.address) : "echo addressed review"),
     stub("run_tests_3", queue("tests", answers.tests ?? Array(9).fill("0|tests pass"))),
@@ -101,7 +105,8 @@ function ownerReply(...replies: string[]) {
 
 const exec = (name: string, answers: Parameters<typeof segment>[1]) =>
   runFlow(segment(name, answers), { task: "t", repo: join(tmp, "repo"), runsDir: join(tmp, "runs"), claudeBin, vars: { github_repo: "o/r", issue: "6" } });
-const ids = (s: Awaited<ReturnType<typeof exec>>) => s.history.map((h) => h.id);
+// risky_collect (issue-gitflow only) sits between the review and its next step: it is not part of what these cases tell
+const ids = (s: Awaited<ReturnType<typeof exec>>) => s.history.map((h) => h.id).filter((id) => id !== "risky_collect");
 const NONE = "0|RISKY: none";
 const OK = "0|RISKY: ok";
 const APPROVE = "0|looks fine\nSEVERITY: none\nVERDICT: APPROVE";
@@ -110,7 +115,8 @@ const HIGH = "0|[high] [changed] src/a.ts:3 a hang\nSEVERITY: high\nVERDICT: CHA
 
 describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
   // `missing` prints a line with the exit 0 of the real wrapper: the stub says exit 0 and the RISKY line
-  const missing = "0|RISKY: missing";
+  // (issue-gitflow's real wrapper also prints NEXT: risky_round in a recheck: no review for a chain that has no proof)
+  const missing = name === "issue-gitflow" ? "0|RISKY: missing\nNEXT: risky_round" : "0|RISKY: missing";
 
   it("RISKY: none goes straight to docs", async () => {
     const s = await exec(name, { risky: [NONE] });

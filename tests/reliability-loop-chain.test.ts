@@ -54,6 +54,12 @@ const keep = (id: string): Step => StepSchema.parse(structuredClone(realStep(id)
 /** A shell step with the control fields of the real step. */
 const stub = (id: string, run: string): Step =>
   StepSchema.parse({ id, type: "shell", run, ...Object.fromEntries(Object.entries(realStep(id)).filter(([k]) => CONTROL.includes(k))) });
+/** A step of the real flow without repository access (the test has no GitHub sign-in to give). */
+const withoutRepo = (id: string): Step => {
+  const copy: Record<string, unknown> = structuredClone(realStep(id));
+  delete copy.repo_access;
+  return StepSchema.parse(copy);
+};
 const plain = (id: string, run: string, on_success?: string): Step => StepSchema.parse({ id, type: "shell", run, ...(on_success ? { on_success } : {}) });
 /** The routes of a claude step of the real flow. */
 function claudeRoutes(id: string): NonNullable<ClaudeStep["routes"]> {
@@ -113,8 +119,10 @@ describe("the reliability loop of issue-gitflow", () => {
     vi.stubEnv("FAKE_CODEX_RELIABILITY_CAPTURE", reviews);
     vi.stubEnv("FAKE_RELIABILITY_FIX_CAPTURE", fixes);
     const steps = [
-      StepSchema.parse({ id: "implement", type: "claude", prompt: "Implement GitHub issue below\n# #6: a story", on_success: "risky_check" }),
-      keep("risky_check"), keep("reliability_review"), keep("reliability_question"), keep("reliability_reread"), keep("reliability_pass_over"),
+      StepSchema.parse({ id: "implement", type: "claude", prompt: "Implement GitHub issue below\n# #6: a story", on_success: "recheck" }),
+      // a recheck (#1755): a step asked for it, so risky_collect sends a blocked review to reliability_question and the fix round, as the loop did before
+      plain("recheck", 'echo final_guard > "{{run.dir}}/risky-return"', "risky_check"),
+      keep("risky_check"), keep("reliability_review"), keep("risky_collect"), keep("reliability_question"), keep("reliability_reread"), keep("reliability_pass_over"),
       keep("risky_round"), keep("address_reliability"), keep("run_tests_3"),
       // the gitflow stop resumes at claim_areas first (a stub: the areas are free), then at the reread
       StepSchema.parse({ id: "claim_areas", type: "shell", run: "echo 'RESUME: reliability_reread'", routes: [{ if: "^RESUME: reliability_reread\\s*$", goto: "reliability_reread" }], on_success: "docs" }),
@@ -130,8 +138,8 @@ describe("the reliability loop of issue-gitflow", () => {
     expect(s.reason).toMatch(/^stopped at step "reliability_question"/);
     expect(s.status).toBe("stopped");
     expect(asksQuestions(s)).toBe(true);
-    const round = ["risky_check", "reliability_review", "reliability_question", "risky_round", "address_reliability", "run_tests_3"];
-    expect(s.history.map((h) => h.id)).toEqual(["implement", ...round, ...round, "risky_check", "reliability_review", "reliability_question"]);
+    const round = ["risky_check", "reliability_review", "risky_collect", "reliability_question", "risky_round", "address_reliability", "run_tests_3"];
+    expect(s.history.map((h) => h.id)).toEqual(["implement", "recheck", ...round, ...round, "risky_check", "reliability_review", "risky_collect", "reliability_question"]);
     const ghComments = (): string[] => [...readFileSync(ghLog, "utf8").matchAll(/^--- comment on #(\d+):\n([\s\S]*?)\n--- end comment$/gm)].map((m) => m[2] ?? "");
     expect(ghComments()).toHaveLength(1);
     for (const part of ["**Q1.", "- **A — one more fix round:**", "- **B — go on without the fix:**", "- **C — stop the story:**", "**Recommendation:** A", "- **F1** [high] `src/story.ts:3`"]) {
@@ -182,12 +190,20 @@ describe("the reliability loop of issue-gitflow", () => {
 });
 
 describe("the approval after the first fix round (no second end-to-end run)", () => {
-  it("the real review routes an approval to risky_approve, and a blocking finding to reliability_question (which goes on to risky_round)", () => {
-    const routes = claudeRoutes("reliability_review");
-    const goto = (text: string) => routes.find((r) => new RegExp(r.if, "m").test(text))?.goto;
-    expect(goto(CHANGES)).toBe("reliability_question");
-    expect(goto(APPROVE)).toBe("risky_approve");
-    expect(goto("[high] [untouched] x\nVERDICT: APPROVE")).toBe("risky_approve");
+  it("the real risky_collect of a recheck routes an approval to risky_approve, and a blocked or unclear review to reliability_question (which goes on to risky_round)", async () => {
+    expect(claudeRoutes("reliability_review")).toEqual([]);
+    const runDir = join(tmp, "run");
+    mkdirSync(runDir);
+    writeFileSync(join(runDir, "risky-return"), "final_guard\n");
+    const goto = async (review: string): Promise<string | undefined> => {
+      const r = await runShellStepAlone({ flow: real, stepId: "risky_collect", workspace: tmp, runDir, vars: VARS, outputs: [["risky_check", "RISKY: ok"], ["reliability_review", review]] });
+      expect(r.exitCode).toBe(0);
+      return realStep("risky_collect").routes?.find((x) => new RegExp(x.if, "m").test(r.output))?.goto;
+    };
+    expect(await goto(CHANGES)).toBe("reliability_question");
+    expect(await goto(APPROVE)).toBe("risky_approve");
+    expect(await goto("[high] [untouched] x\nVERDICT: APPROVE")).toBe("risky_approve");
+    expect(await goto("a review that never says its verdict")).toBe("reliability_question");
   });
 
   it("the real risky_approve, after the findings of the first fix round, records the approval and goes on to docs", async () => {
@@ -208,7 +224,19 @@ describe("the approval after the first fix round (no second end-to-end run)", ()
     });
     expect(approve.exitCode).toBe(0);
     expect(approve.output).toContain("RELIABILITY_FINDINGS: 1 fixed, 0 to a follow-up story, 2 review round(s)");
+    // reached from risky_check in the first pass of the story (no recheck): the list step of the pass comes next
+    expect(approve.output).toContain("NEXT: findings_list");
+  });
+
+  it("risky_approve after the list steps of the pass goes on to docs, and a recheck goes back to where it came from", async () => {
+    const st = story();
+    const outputs: Array<[string, string]> = [["risky_check", "RISKY: none"], ["findings_list", "FINDINGS: 0 (0 block)"]];
+    const approve = await runShellStepAlone({ flow: real, stepId: "risky_approve", workspace: st.dir, runDir: st.runDir, vars: VARS, outputs });
+    expect(approve.exitCode).toBe(0);
     expect(approve.output).toContain("NEXT: docs");
+    writeFileSync(join(st.runDir, "risky-return"), "final_guard\n");
+    const back = await runShellStepAlone({ flow: real, stepId: "risky_approve", workspace: st.dir, runDir: st.runDir, vars: VARS, outputs });
+    expect(back.output).toContain("NEXT: final_guard");
   });
 });
 
@@ -450,7 +478,7 @@ describe("reliability_question and reliability_reread alone", () => {
     const own = comments().map((body) => ({ body, viewerDidAuthor: true }));
     const same = (body: string) => ({ body, viewerDidAuthor: true });
     vi.stubEnv("FAKE_GH_COMMENTS", JSON.stringify({
-      comments: [...own, same("the report\n\n<!-- claude-factory run=r1 -->"), same("/defaults\n\n— taken by the Foundry itself. <!-- spaghetti-code-foundry auto-defaults -->"), same("B — keep it")],
+      comments: [...own, same("the report\n\n<!-- claude-factory run=r1 -->"), same("/defaults\n\n— taken by the Foundry itself. <!-- spaghetti-code-foundry auto-defaults -->"), { ...same("B — keep it"), author: { login: "owner" } }],
       labels: [],
     }));
     const read = await gate([REVIEW_1, REVIEW_2], [DISAGREE], "reliability_reread");
@@ -540,4 +568,96 @@ describe("reliability_question and reliability_reread alone", () => {
     expect(read.output).toContain("second answer: fix it");
     expect(state().answered).toHaveLength(2);
   });
+});
+
+describe("the one pass of issue-gitflow (#1755)", () => {
+  it("tests fail and the reviews find a [high] point: one fix step, every check again, and the run stops with the list when a blocker is left", async () => {
+    const p = project({
+      runner: ["vitest", `printf '%s' '{"testResults":[{"name":"a.test.js","status":"passed","assertionResults":[{"status":"passed"}]}]}' > "$FACTORY_TEST_REPORT_DIR/test-report.json"`],
+    });
+    vi.stubEnv("PATH", `${p.bin}${delimiter}${process.env.PATH ?? ""}`);
+    const reviews = join(tmp, "reviews.jsonl");
+    const fixes = join(tmp, "fixes.jsonl");
+    vi.stubEnv("FAKE_CODEX_RELIABILITY", CHANGES.replaceAll("\n", "\\n"));
+    vi.stubEnv("FAKE_CODEX_RELIABILITY_CAPTURE", reviews);
+    vi.stubEnv("FAKE_FIX_FINDINGS_CAPTURE", fixes);
+    const steps = [
+      StepSchema.parse({ id: "implement", type: "claude", prompt: "Implement GitHub issue below\n# #6: a story", on_success: "run_tests" }),
+      // the first pass: failing tests do not send the story back; the review says what is wrong (stubs keep the real control fields)
+      stub("run_tests", 'echo "result: FAILED (exit 1)"; exit 1'),
+      stub("test_budget_1", "echo ok"),
+      stub("review_1", "echo '[high] src/story.ts:9 the queue is not flushed'; echo 'VERDICT: CHANGES'"),
+      keep("risky_check"),
+      keep("reliability_review"), keep("risky_collect"), withoutRepo("findings_list"), withoutRepo("rule_fix"), keep("fix_findings"),
+      // the confirm pass: the tests pass now, the review is happy, the reliability blocker is still there
+      stub("run_tests_1", "echo 'result: PASSED'"), stub("test_budget_2", "echo ok"),
+      stub("review_2", "echo 'VERDICT: APPROVE'"), withoutRepo("findings_confirm"),
+      plain("docs", "echo docs"),
+    ];
+    // review_1 and review_2 would go to the security gate: the stub goes straight to the risky check
+    for (const id of ["review_1", "review_2"]) steps.find((x) => x.id === id)!.on_success = "risky_check";
+    const flow: Flow = { ...real, steps, workspace: "inplace" };
+    const s = await runFlow(flow, { task: "t", repo: p.dir, runsDir: join(tmp, "runs"), claudeBin, codexBin, vars: VARS, config });
+
+    expect(s.status).toBe("failed");
+    expect(s.history.map((h) => h.id), String(s.reason)).toEqual([
+      "implement", "run_tests", "test_budget_1", "review_1", "risky_check", "reliability_review", "risky_collect", "findings_list", "rule_fix", "fix_findings",
+      "run_tests_1", "test_budget_2", "review_2", "risky_check", "reliability_review", "risky_collect", "findings_confirm",
+    ]);
+    expect(s.history.filter((h) => h.id === "fix_findings")).toHaveLength(1);
+    const list = s.history.find((h) => h.id === "findings_list")!;
+    expect(list.output).toContain("FINDINGS: 3 (2 block)");
+    expect(list.output).toContain("ROUND_CAUSE: tests");
+    expect(list.output).toContain("NEXT: fix");
+    const confirm = s.history.find((h) => h.id === "findings_confirm")!;
+    expect(confirm.ok).toBe(false);
+    expect(confirm.output).toContain("FINDINGS_LEFT: 1 (1 block)");
+    expect(confirm.output).toContain("no second fix pass");
+    // the file of the run folder has both passes, and the coder was given the file and the list once
+    const saved = JSON.parse(readFileSync(join(s.runDir, "findings.json"), "utf8")) as { collect: { findings: unknown[] }; confirm: { findings: Array<{ ref?: string }> } };
+    expect(saved.collect.findings).toHaveLength(3);
+    expect(saved.confirm.findings.map((f) => f.ref)).toEqual(["F1"]);
+    const coder = readFileSync(fixes, "utf8").trim().split("\n").map((l) => String(JSON.parse(l).prompt));
+    expect(coder).toHaveLength(1);
+    expect(coder[0]).toContain(`${s.runDir}/findings.json`);
+    expect(coder[0]).toContain("BLOCKS");
+    // the reliability review of the confirm pass is told which findings came before, and the coder's answer
+    const prompts = readFileSync(reviews, "utf8").trim().split("\n").map((l) => String(JSON.parse(l).prompt));
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("Round 1:");
+    expect(prompts[1]).toContain("- fixed the findings of the list");
+  }, 90_000);
+
+  it("a long ledger: the engine keeps only the tail of what risky_collect prints, and the list still has every blocker (#1755)", async () => {
+    const p = project({
+      runner: ["vitest", `printf '%s' '{"testResults":[{"name":"a.test.js","status":"passed","assertionResults":[{"status":"passed"}]}]}' > "$FACTORY_TEST_REPORT_DIR/test-report.json"`],
+    });
+    vi.stubEnv("PATH", `${p.bin}${delimiter}${process.env.PATH ?? ""}`);
+    // 2 blockers first, then 54 points that do not block: the printed ledger is far over 20,000 characters, so its head is cut away
+    const point = (i: number, tag: string) => `[${tag}] [changed] src/p${i}.ts:1 problem ${i} ${"x".repeat(430)}`;
+    const long = [...[0, 1].map((i) => point(i, "high")), ...Array.from({ length: 54 }, (_, i) => point(i + 2, "medium")), "VERDICT: CHANGES"];
+    vi.stubEnv("FAKE_CODEX_RELIABILITY", long.join("\n").replaceAll("\n", "\\n"));
+    const steps = [
+      StepSchema.parse({ id: "implement", type: "claude", prompt: "Implement GitHub issue below\n# #6: a story", on_success: "run_tests" }),
+      stub("run_tests", "echo 'result: PASSED'"), stub("test_budget_1", "echo ok"), stub("review_1", "echo 'VERDICT: APPROVE'"),
+      keep("risky_check"), keep("reliability_review"), keep("risky_collect"), withoutRepo("findings_list"), withoutRepo("rule_fix"),
+      // the end of the run: what the list holds is the point of the case
+      plain("fix_findings", "echo fixed"),
+    ];
+    steps.find((x) => x.id === "review_1")!.on_success = "risky_check";
+    const flow: Flow = { ...real, steps, workspace: "inplace" };
+    const s = await runFlow(flow, { task: "t", repo: p.dir, runsDir: join(tmp, "runs"), claudeBin, codexBin, vars: VARS, config });
+
+    expect(s.history.map((h) => h.id), String(s.reason)).toEqual(["implement", "run_tests", "test_budget_1", "review_1", "risky_check", "reliability_review", "risky_collect", "findings_list", "rule_fix", "fix_findings"]);
+    const printed = s.history.find((h) => h.id === "risky_collect")!.output;
+    // the cut happened: the head of the ledger (its title, "Round 1:" and the blockers) is not in the stored output
+    expect(printed.length).toBeLessThanOrEqual(20_000);
+    expect(printed).not.toContain("Round 1:");
+    expect(printed).not.toContain("src/p0.ts");
+    const list = s.history.find((h) => h.id === "findings_list")!.output;
+    expect(list).toContain("FINDINGS: 56 (2 block)");
+    expect(list.split("\n").slice(1, 3).every((l) => l.startsWith("- BLOCKS"))).toBe(true);
+    const saved = JSON.parse(readFileSync(join(s.runDir, "findings.json"), "utf8")) as { collect: { findings: Array<{ ref?: string; blocking: boolean; file?: string }> } };
+    expect(saved.collect.findings.filter((f) => f.blocking).map((f) => f.file)).toEqual(["src/p0.ts", "src/p1.ts"]);
+  }, 90_000);
 });

@@ -510,3 +510,11 @@ describe("reliability_pass_over: the follow-up issues", () => {
     expect(approve.output).not.toContain("FOLLOW_UP_STORY");
   });
 });
+
+describe("the story's two passes of issue-gitflow (#1755)", () => {
+  it("risky_collect keeps the findings without counting a fix round", async () => {
+    const r = await run("risky_collect", [REVIEW]);
+    expect(r.exitCode).toBe(0);
+    expect(state().fixRounds?.used ?? 0).toBe(0);
+  });
+});

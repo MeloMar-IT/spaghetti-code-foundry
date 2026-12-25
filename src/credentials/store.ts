@@ -1,9 +1,10 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
 import { authLockHeld, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
 import { getUser } from "../auth/users.js";
-import { KEYCHAIN_SERVICE, KeyError, addKey, deleteKey, findKey, secretBackend } from "./keychain.js";
+import { KEYCHAIN_SERVICE, KeyError, addKey, deleteKey, findKey, findKeyAsync, secretBackend } from "./keychain.js";
 import { checkSecretFile } from "./secret-file.js";
 
 export { KEYCHAIN_SERVICE };
@@ -126,8 +127,39 @@ function open(key: Buffer, c: Stored): string {
 
 const newKey = () => randomBytes(32).toString("hex");
 
-/** The key of the file, from the Keychain. */
+/** How long a key read by `warmCredentialKey` is used instead of a call to the Keychain. */
+export const WARM_KEY_MS = 30_000;
+let warmed: { keyId: string; hex: string; until: number } | undefined;
+
+/**
+ * Reads the key of the credential file without blocking the event loop (#1711), so the next `readSecret` of the next
+ * seconds makes no blocking Keychain call. A locked or slow Keychain is cut off at `timeoutMs` and throws. Nothing is
+ * kept when the file has no key. The key stays in memory for `WARM_KEY_MS` only, and only for this key id.
+ */
+export async function warmCredentialKey(timeoutMs?: number): Promise<void> {
+  const keyId = read().keyId;
+  if (keyId === null) return;
+  const hex = await findKeyAsync(keyId, timeoutMs === undefined ? {} : { timeoutMs });
+  if (!hex) {
+    // a missing key is refused here, so the read that follows never falls through to the blocking Keychain call
+    warmed = undefined;
+    throw new KeyError("missing", "the credential key is not in the Keychain (was the data folder copied from another Mac?)");
+  }
+  warmed = { keyId, hex, until: Date.now() + WARM_KEY_MS };
+}
+
+const warmOnly = new AsyncLocalStorage<true>();
+
+/**
+ * Runs `fn` so that every credential read inside it (also after an await) uses only the key `warmCredentialKey` read, and never
+ * the blocking Keychain call. A key that changed or expired in between fails the read (closed) instead of blocking the server.
+ */
+export const withWarmKeyOnly = <T>(fn: () => Promise<T>): Promise<T> => warmOnly.run(true, fn);
+
+/** The key of the file, from the Keychain (or the one just warmed). */
 function keyOf(file: CredFile): Buffer {
+  if (warmed && warmed.keyId === file.keyId && warmed.until > Date.now()) return Buffer.from(warmed.hex, "hex");
+  if (warmOnly.getStore()) throw new KeyError("failed", "the credential key changed while it was read (try again)");
   const hex = findKey(file.keyId!);
   if (!hex) {
     throw new KeyError(

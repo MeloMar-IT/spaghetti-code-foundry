@@ -4,10 +4,10 @@ import { StoreError, withAuthLock } from "../auth/store.js";
 import { CredentialError, listCredentials, readSecret } from "../credentials/store.js";
 import { retiredState } from "../data/install.js";
 import { factoryHome, homeMoved } from "../home.js";
-import { AlertInputError, FaultsFullError, MAX_ALERT_BYTES, faultFingerprint, parseAlert, signatureOk, type FaultAlert } from "../product-faults/model.js";
+import { AlertInputError, FaultsFullError, MAX_ALERT_BYTES, faultFingerprint, parseAlert, parseHealth, signatureOk, type FaultAlert } from "../product-faults/model.js";
 import { alertSeverity, faultHotfixAction, faultHotfixPolicy, HOTFIX_REASONS, isUrgent, type FaultHotfixAction, type Severity } from "../product-faults/hotfix.js";
 import { faultFullText } from "../product-faults/stories.js";
-import { RedactionUnavailableError, recordAlert } from "../product-faults/store.js";
+import { RedactionUnavailableError, recordAlert, recordVerifyHealthFailure } from "../product-faults/store.js";
 import { applyIntake, dropIntake, hotfixStage, listProductFaults, readProductFault, recordIntake } from "../product-faults/story-files.js";
 import { cleanValues, collectNames } from "../monitor/clean.js";
 import { localGateway } from "./gateway.js";
@@ -229,13 +229,35 @@ async function handleAlert(ctx: ApiContext, req: IncomingMessage, res: ServerRes
 
   let alert;
   let severity: Severity | undefined;
+  let health;
   try {
     const body = JSON.parse(raw.toString("utf8")) as unknown;
-    alert = parseAlert(repo, body);
-    severity = alertSeverity(body);
+    health = parseHealth(body);
+    if (!health) {
+      alert = parseAlert(repo, body);
+      severity = alertSeverity(body);
+    }
   } catch (e) {
     throw new HttpError(400, e instanceof AlertInputError ? e.message : BAD_JSON);
   }
+
+  // A health result (#1806): a failed one is noted for the repository; a good one changes nothing.
+  if (health) {
+    if (health.ok) return send(res, 200, { ok: true, health: "ok" });
+    try {
+      const noted = withAuthLock(() => recordVerifyHealthFailure(repo, new Date(now)), LOCK_WAIT_MS);
+      log?.(`product-signals: a health check of ${repo} failed (count ${noted.count})`);
+      return send(res, 200, { ok: true, health: "failed", count: noted.count });
+    } catch (e) {
+      if (e instanceof StoreError) {
+        log?.(`product-signals: the health record of ${repo} is not available (${e.kind})`);
+        throw new HttpError(503, BUSY);
+      }
+      log?.(`product-signals: the health result of ${repo} could not be written (${errorName(e)})`);
+      throw new HttpError(500, FAILED);
+    }
+  }
+  if (!alert) throw new HttpError(500, FAILED);
 
   // A critical alert is recorded as an intake first, then its fault, then its urgent mark is applied (#1805). A restart or a failed write
   // in between leaves the intake: the next monitor check applies it before any story of the fault is made, so urgency is never lost.
@@ -252,6 +274,7 @@ async function handleAlert(ctx: ApiContext, req: IncomingMessage, res: ServerRes
       throw new HttpError(503, BUSY);
     }
   }
+
   let out;
   try {
     out = recordUnder(withAuthLock, alert, at, log);
@@ -329,7 +352,7 @@ async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: s
   }
   if (!found) throw new HttpError(404, NO_FAULT);
   const { fault, item } = found;
-  visibleOrThrow(user, fault.repo);
+  visibleOrThrow(user, fault.repo, "read");
   const config = ctx.config();
   // Where an urgent fault waits (#1805): why this account may not approve, and why only "build as a normal bug" is left.
   const waiting = hotfixStage(found.story) === "waiting";
@@ -360,11 +383,11 @@ async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: s
 }
 
 /** An admin sees every fault, a user only one of a repository of theirs; anything else is the same 404 as an unknown fault. */
-function visibleOrThrow(user: Parameters<Route>[5], repo: string): void {
+function visibleOrThrow(user: Parameters<Route>[5], repo: string, need: "read" | "write" = "write"): void {
   if (user.role === "admin") return;
   let mine: unknown;
   try {
-    mine = findScopedRepo(user, repo);
+    mine = findScopedRepo(user, repo, need);
   } catch {
     mine = undefined;
   }
@@ -435,7 +458,7 @@ export const productFaultRoutes: Route = async (ctx, req, res, seg, method, user
   if (user.role !== "admin") {
     let mine: unknown;
     try {
-      mine = findScopedRepo(user, repo);
+      mine = findScopedRepo(user, repo, "read");
     } catch {
       mine = undefined;
     }

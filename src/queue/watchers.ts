@@ -39,6 +39,10 @@ import { investigateOpenFaults } from "../product-faults/investigate.js";
 import { faultHotfixPolicy } from "../product-faults/hotfix.js";
 import { labelNames } from "./status-labels.js";
 import { fileFaultStories } from "../product-faults/stories.js";
+import { checkFaultFixes } from "../product-faults/verify.js";
+import { faultPostmortemFacts, readFaultIncidentInputs } from "../product-faults/incidents.js";
+import { redactText } from "../credentials/redact.js";
+import { scrub } from "../help/guard.js";
 
 /**
  * Is there a run on record for this story: a finished or parked one, one waiting in the queue or one running? A parked story has lost its
@@ -333,6 +337,11 @@ export class WatcherManager {
         releaseRepo: () => this.o.config().self_update.repo,
         names: (t) => collectNames(t, this.o.config()),
         gapPolicy: (t) => this.gapPolicy(t),
+        // Serious product faults (#1807): read from the fault files; the postmortem and its stories use the repository's own sign-in.
+        productFaults: () => readFaultIncidentInputs(this.watchedRepos()),
+        productFault: (id, until) => faultPostmortemFacts(id, (t) => redactText(scrub(t, { patterns: this.o.config().help.sensitive_patterns ?? [] }).text), undefined, until),
+        repoSignIn: (t, fn) => this.productSignIn(t, fn),
+        storyGuard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
         ...(this.o.onIncidents ? { fresh: this.o.onIncidents } : {}),
         ...(identity ? { signIn: signInWith(identity) } : {}),
       },
@@ -382,12 +391,37 @@ export class WatcherManager {
             guardOptions: { patterns: this.o.config().help.sensitive_patterns ?? [] },
           });
           if (r.made) monitor.act(`${r.made} bug stories made for product faults`);
+          // After the release (#1806): a fault is checked for a quiet window; its story is closed when it stays quiet, reopened when it comes back.
+          // The sign-in is strict: without the repository's own eligible identity nothing is written (no fallback to ambient credentials).
+          await checkFaultFixes(now, {
+            clock: () => new Date(),
+            config: this.o.config,
+            guard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
+            policy: (t) => this.gapPolicy(t),
+            signIn: async (t, fn) => {
+              const w = this.o.config().watchers.find((x) => x.enabled && x.source === "issues" && x.github_repo.toLowerCase() === t.toLowerCase());
+              const id = w ? this.identityOf(w) : undefined;
+              if (!id) throw new Error(`no eligible sign-in for ${t}`);
+              return withGhEnv(await id.prepare(), fn);
+            },
+            act: (m) => monitor.act(m),
+            log: (m) => this.o.log(`[${cfg.id}] ${m}`),
+            budget: { left: () => Math.max(0, calls), spend: (c) => { calls -= c; } },
+          });
         },
       }),
     });
     this.monitor = { monitor, key: key!, identity };
     monitor.start();
     this.o.log(`[${cfg.id}] monitoring the Foundry every ${cfg.every}`);
+  }
+
+  /** Runs `fn` with the sign-in of the repository's own issues watcher. Strict: without an eligible identity it throws, and nothing is written with ambient credentials. */
+  private async productSignIn<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+    const w = this.o.config().watchers.find((x) => x.enabled && x.source === "issues" && x.github_repo.toLowerCase() === repo.toLowerCase());
+    const id = w ? this.identityOf(w) : undefined;
+    if (!id) throw new Error(`no eligible sign-in for ${repo}`);
+    return withGhEnv(await id.prepare(), fn);
   }
 
   /** The build label of the repository, and whether its autonomy level lets a story be built (the level of the watcher's flow). */

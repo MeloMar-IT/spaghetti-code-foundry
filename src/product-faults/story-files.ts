@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { writeAtomic } from "../engine/policy-store.js";
 import { faultSummary, type FaultSummary, type ProductFault } from "./model.js";
-import { isObject, isTime, keepDamaged, productFaultsFile, readProductFaults } from "./store.js";
+import { isObject, isTime, keepDamaged, productFaultsFile, readFaultChecks, readProductFaults, type FaultCheck } from "./store.js";
 
 /** The bug story of one fault (#1804), kept in `<name>.stories.json`. `pending` is saved before the create call and kept until its effect is known. */
 export interface FaultStory {
@@ -302,7 +302,10 @@ export function applyIntake(now: Date, file: string = productFaultsFile()): { wa
 }
 
 /** A fault in the list: the summary, the verdict (never `template`), whether only a person can fix it, its story and why there is none. */
-export type FaultListItem = FaultSummary & {
+export type FaultListItem = Omit<FaultSummary, "state"> & {
+  /** `verifying`: the fix is released and the fault is watched (#1806). `gone`: it stayed quiet. Otherwise the state of the record, also after it came back. */
+  state: FaultSummary["state"] | "verifying" | "gone";
+  check?: { tag: string; until: string; state: FaultCheck["state"] };
   verdict?: "bug" | "one-off" | "person";
   forPerson?: true;
   story?: { issue: number; url?: string };
@@ -315,7 +318,7 @@ export type FaultListItem = FaultSummary & {
 
 export const LABELS_LATER = "The labels are added at the next check of the monitor.";
 
-function listItem(f: ProductFault, story: FaultStory | undefined): FaultListItem {
+function listItem(f: ProductFault, story: FaultStory | undefined, check?: FaultCheck): FaultListItem {
   const verdict = f.investigation && f.investigation.verdict !== "template" ? f.investigation.verdict : undefined;
   const stage = hotfixStage(story);
   const note = story?.urgent?.normal ?? (story?.hotfix && story.issue !== undefined && story.labelled === undefined ? LABELS_LATER : undefined);
@@ -324,6 +327,8 @@ function listItem(f: ProductFault, story: FaultStory | undefined): FaultListItem
     ...(stage !== "none" ? { hotfix: stage } : {}),
     ...(note !== undefined ? { hotfixNote: note } : {}),
     ...faultSummary(f),
+    state: check && check.state !== "back" ? check.state : f.state,
+    ...(check ? { check: { tag: check.tag, until: check.until, state: check.state } } : {}),
     ...(verdict ? { verdict } : {}),
     ...(verdict === "person" ? { forPerson: true as const } : {}),
     ...(story?.issue !== undefined ? { story: { issue: story.issue, ...(story.url !== undefined ? { url: story.url } : {}) } } : {}),
@@ -345,10 +350,11 @@ export function listProductFaults(repo: string, file: string = productFaultsFile
   const r = readProductFaults(file);
   const want = repo.toLowerCase();
   const stories = storiesOrNone(file);
+  const checks = readFaultChecks(file);
   const faults = r.file.faults
     .filter((f) => f.repo.toLowerCase() === want)
     .sort((a, b) => (a.lastSeen > b.lastSeen ? -1 : a.lastSeen < b.lastSeen ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map((f) => listItem(f, stories.get(f.id)));
+    .map((f) => listItem(f, stories.get(f.id), checks.get(f.id)));
   return { faults, partial: r.partial === true || r.broken };
 }
 
@@ -357,5 +363,5 @@ export function readProductFault(id: string, file: string = productFaultsFile())
   const fault = readProductFaults(file).file.faults.find((f) => f.id === id);
   if (!fault) return undefined;
   const story = storiesOrNone(file).get(id);
-  return { fault, item: listItem(fault, story), ...(story ? { story } : {}) };
+  return { fault, item: listItem(fault, story, readFaultChecks(file).get(id)), ...(story ? { story } : {}) };
 }

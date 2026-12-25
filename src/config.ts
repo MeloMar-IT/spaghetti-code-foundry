@@ -1258,6 +1258,11 @@ export const ConfigSchema = z
      * the groups decide the role, grants and workspaces; a person with no matching row gets no access. Empty: the answer's `roles` and `workspace` apply.
      */
     identity: z.object({ group_roles: GroupRoleListSchema.default([]) }).strict().prefault({}),
+    /**
+     * Platform access (#1711): when on, a person who is not an admin gets no more in the Foundry than their linked GitHub login has
+     * on GitHub (read to see a repository and its runs, write to start or change things). Off: nothing is checked.
+     */
+    platform_access: z.object({ enabled: z.boolean().default(false) }).strict().prefault({}),
     /** Plugins: code loaded once when the server starts, in this order. Set in config.yaml only; applies after a restart. */
     plugins: z
       .array(PluginEntrySchema)
@@ -1305,6 +1310,8 @@ export const ConfigSchema = z
                   .optional(),
                 /** Health addresses the Foundry calls itself (#1800): two failed checks in a row open a fault of kind `health`. */
                 health: HealthCheckListSchema.optional(),
+                /** Hours a fixed fault must stay quiet after its release before its story is closed (#1806). */
+                verify_hours: z.number().int().min(1).max(720).optional(),
               })
               .strict(),
           )

@@ -278,6 +278,21 @@ scheduler's account check does not cancel the queued work of an unknown account.
 - `src/server/workspace-scope.ts` gives a provider user its one workspace; `src/server/server.ts` checks
   authentication after the plugins register, so a provider-only install may listen on a non-local address.
 
+### GitHub access check (#1711)
+
+With `platform_access.enabled` on, `authorize()` decides from the cache alone. Before a request is
+authorized, `preparePlatformAccess(user)` starts the GitHub permission reads for the person's repositories
+and waits at most `prepareMs`; a read still pending counts as no access for that request, and its answer is
+stored when it arrives. Reads are fetched with `gh` through `execFile`, deduplicated per key (account, login,
+method and credential), capped at 4 at once with a waiting queue, and cached 5 min (good) or 60 s (failed).
+`src/server/platform-access.ts` holds the cache and the limits; `src/server/workspace-scope.ts` holds the
+checks (`checkPlatformScope`, `runInScope`, `queueInScope`, `briefInScope`, `sessionPlatformRefusal`).
+Logins are kept by `src/auth/platform-logins.ts`: an admin's link is set under the auth lock, the audit line
+is prepared first and an intent is kept until the line is written, so a replay at start-up writes a missing
+line once. The audit is therefore at least once, and a duplicate after a stop between the line and the intent
+removal is accepted. `close()` and the signal paths in `src/cli.ts` await `disposePlatformAccess()`, so a
+pending read and its waiters end before the process exits. Warm-up writes nothing.
+
 ### Workspaces (#816)
 
 A workspace is a team. Each repository record, each watcher's runs and each queue entry belongs to exactly one
@@ -3063,7 +3078,7 @@ Plain JavaScript modules, no build step, no framework.
 | **Runs** | — | Every run, live log, steps and transcripts, changes |
 | **Repositories** | — | Repositories and how the Foundry signs in |
 | **Flows** | Flows, Library | Edit and create flows; reusable blocks |
-| **Administration** | Overview, Problems, Trends, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | Findings of the monitor, automation from GitHub, routing, cost, accounts, all repositories and credentials, audit log, autonomy levels with their gate and history, settings, workspace clean-up |
+| **Administration** | Overview, Problems, Trends, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Access report, Autonomy, Settings, Maintenance | Findings of the monitor, automation from GitHub, routing, cost, accounts, all repositories and credentials, audit log, autonomy levels with their gate and history, settings, workspace clean-up |
 
 **User display:** destinations **Home**, **Epics**, **My runs**, **My repositories**, **Refinement**; **Start work** is the action page (`#/start`). The source is `ui/ia.js`. In the sidebar they appear as Today, Releases, Changes, My repositories and Ideas, and the action as + New change.
 

@@ -1,5 +1,5 @@
 // The server side of the steps in a run container (#1451): the step request, the lifecycle calls and their failure paths. Unit tests: no Docker, no process.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
@@ -256,6 +256,62 @@ describe("writeStepRequest", () => {
   it("names the relay: this node, the script, the folders and the id", () => {
     const { c } = makeRun();
     expect(relayTarget(c, "b".repeat(32))).toEqual({ cmd: process.execPath, args: [c.relayScript, "relay", c.requestsDir, c.resultsDir, "b".repeat(32)] });
+  });
+});
+
+describe("the accepted findings in a run container (#1721)", () => {
+  const ACCEPTED_IN_BOX = "/scf/requests/security/accepted.json";
+  const serverFile = (runDir: string) => join(runDir, "logs", "security-accepted.json");
+  const given = (c: StepContainer) => join(c.requestsDir, "security", "accepted.json");
+  const writeServer = (runDir: string, text: string) => {
+    mkdirSync(join(runDir, "logs"), { recursive: true });
+    writeFileSync(serverFile(runDir), text);
+  };
+
+  it("names the read-only copy in the step's environment, over a value the step brings", () => {
+    const { workspace, c } = makeRun();
+    const own = stepRequest(c, "a".repeat(32), input({ cwd: workspace }));
+    expect((own.env as Record<string, string>).FACTORY_SECURITY_ACCEPTED_FILE).toBe(ACCEPTED_IN_BOX);
+    const forged = stepRequest(c, "a".repeat(32), input({ cwd: workspace, env: { FACTORY_SECURITY_ACCEPTED_FILE: "/scf/files/logs/security-accepted.json" } }));
+    expect((forged.env as Record<string, string>).FACTORY_SECURITY_ACCEPTED_FILE).toBe(ACCEPTED_IN_BOX);
+  });
+
+  it("copies the server's file into the request folder before a step, and never the container's own file", () => {
+    const { runDir, workspace, c } = makeRun();
+    // what a step wrote into the files folder of the container: it is not the server's file and is never copied
+    mkdirSync(join(runDir, "files", "logs"), { recursive: true });
+    writeFileSync(join(runDir, "files", "logs", "security-accepted.json"), "forged");
+    writeStepRequest(c, input({ cwd: workspace }));
+    expect(existsSync(given(c))).toBe(false);
+    writeServer(runDir, "{\"version\":1,\"accepted\":[]}\n");
+    writeStepRequest(c, input({ cwd: workspace }));
+    expect(readFileSync(given(c), "utf8")).toBe("{\"version\":1,\"accepted\":[]}\n");
+    expect(statSync(given(c)).mode & 0o777).toBe(0o600);
+  });
+
+  it("replaces the copy with the server's newest file, and removes it when the server's file is gone", () => {
+    const { runDir, workspace, c } = makeRun();
+    writeServer(runDir, "one");
+    writeStepRequest(c, input({ cwd: workspace }));
+    writeServer(runDir, "two");
+    writeStepRequest(c, input({ cwd: workspace }));
+    expect(readFileSync(given(c), "utf8")).toBe("two");
+    rmSync(serverFile(runDir));
+    writeStepRequest(c, input({ cwd: workspace }));
+    expect(existsSync(given(c))).toBe(false);
+  });
+
+  it("gives no copy of a link or of a file larger than the limit", () => {
+    const { runDir, workspace, c } = makeRun();
+    mkdirSync(join(runDir, "logs"), { recursive: true });
+    writeFileSync(join(runDir, "elsewhere.json"), "x");
+    symlinkSync(join(runDir, "elsewhere.json"), serverFile(runDir));
+    writeStepRequest(c, input({ cwd: workspace }));
+    expect(existsSync(given(c))).toBe(false);
+    rmSync(serverFile(runDir));
+    writeFileSync(serverFile(runDir), Buffer.alloc(8_388_608 + 1));
+    writeStepRequest(c, input({ cwd: workspace }));
+    expect(existsSync(given(c))).toBe(false);
   });
 });
 
