@@ -81,6 +81,18 @@ describe("issuesParam", () => {
   });
 });
 
+describe("storyEnvironments: previews (#1791)", () => {
+  it("adds the preview of an issue with and without a commit, and none when the option is not given", async () => {
+    const { runs } = fake([{ issue: "7", out: `COMMIT: ${C2}` }]);
+    const view = { environment: "preview", state: "queued", branch: "feature/3", startedAt: "2030-01-01T00:00:00.000Z", runId: "r1" } as const;
+    const a = await run(runs, [3, 7], { previewOf: (n: number) => (n === 3 ? view : undefined) });
+    expect(a.stories[0]).toMatchObject({ issue: 3, commit: null, preview: view });
+    expect(a.stories[1]).toMatchObject({ issue: 7, commit: C2 });
+    expect(a.stories[1]).not.toHaveProperty("preview");
+    expect((await run(runs, [3])).stories[0]).not.toHaveProperty("preview");
+  });
+});
+
 describe("storyEnvironments: which commit", () => {
   it("uses the feature COMMIT, the hotfix MAIN and a null commit for a story without a merged run", async () => {
     const { runs } = fake([{ issue: "7", out: `COMMIT: ${C2}` }, { issue: "8", out: `MAIN: ${C3}`, stepId: "hotfix_done" }]);
