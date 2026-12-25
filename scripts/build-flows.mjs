@@ -5343,6 +5343,11 @@ const SONAR_DELIVER_STEPS = (() => {
 const VERSION_END = "version_end";
 const VERSION_NOT = "The version is not raised: develop stays as it was, and the release is held.";
 const VERSION_TOOL = 'node "$FACTORY_TOOLS/next-version.mjs"';
+// The version in the checkout, only in the form 1.2.3: it becomes part of a file name and is compared with the commit subject.
+const VERSION_OF_CHECKOUT = [
+  'v=$(node -p "JSON.parse(require(\'fs\').readFileSync(\'package.json\',\'utf8\')).version" 2>/dev/null)',
+  'case "$v" in ""|*[!0-9.]*) echo "VERSION FIXTURE: failed — the version could not be read"; exit 1 ;; esac',
+].join("\n");
 const VERSION_STEPS = (() => {
   const { testDevelop, pushDevelop, RISKY_GATE, UNTESTED } = STORY_DEVELOP;
   const tests = structuredClone(testDevelop);
@@ -5431,6 +5436,49 @@ const VERSION_STEPS = (() => {
         'git commit -q -m "Release $to: raise the version" -m "Automated by Spaghetti Code Foundry (run $FACTORY_RUN_ID)" || no "the commit failed"',
         'printf \'%s\\n\' "$r" | head -n 1',
       ].join("\n"),
+      on_success: "version_fixture",
+      on_failure: VERSION_END,
+    },
+    // A repository with scripts/make-bundle-fixture.ts (the Foundry's own) keeps one data fixture per version, and its tests
+    // fail without one. Making it runs repository code, so this step has no repository access and no signing key; version_commit,
+    // which signs, runs no repository code and takes only that one file.
+    {
+      id: "version_fixture",
+      type: "shell",
+      jump_only: true,
+      max_visits: 3,
+      timeout_sec: 1800,
+      description: "Make the data fixture of the new version, when the repository has scripts/make-bundle-fixture.ts",
+      run: [
+        'if [ ! -f scripts/make-bundle-fixture.ts ]; then echo "VERSION FIXTURE: none needed"; exit 0; fi',
+        VERSION_OF_CHECKOUT,
+        'if [ -f "tests/fixtures/bundles/$v-current.tar.enc" ]; then echo "VERSION FIXTURE: there already"; exit 0; fi',
+        'log="{{run.dir}}/version/fixture.log"',
+        '{ npm ci --no-audit --no-fund && npx --no-install tsx scripts/make-bundle-fixture.ts current --encrypt; } > "$log" 2>&1 || { tail -40 "$log"; echo "VERSION FIXTURE: failed — the fixture of $v could not be made"; exit 1; }',
+        '[ -f "tests/fixtures/bundles/$v-current.tar.enc" ] || { echo "VERSION FIXTURE: failed — the script made no fixture for $v"; exit 1; }',
+        '# Only the new fixture is kept: whatever else the install or the script changed is dropped.',
+        'git reset -q && git checkout -q -- . || { echo "VERSION FIXTURE: failed — the checkout could not be restored"; exit 1; }',
+        'echo "VERSION FIXTURE: made for $v"',
+      ].join("\n"),
+      on_success: "version_commit",
+      on_failure: VERSION_END,
+    },
+    {
+      id: "version_commit",
+      type: "shell",
+      sign: true,
+      jump_only: true,
+      max_visits: 3,
+      description: "Put the new data fixture into the version commit; nothing else, and no repository code runs",
+      run: [
+        VERSION_OF_CHECKOUT,
+        'f="tests/fixtures/bundles/$v-current.tar.enc"',
+        '[ -n "$(git status --porcelain -- "$f")" ] || { echo "VERSION FIXTURE: nothing to add"; exit 0; }',
+        '[ "$(git log -1 --format=%s)" = "Release $v: raise the version" ] || { echo "VERSION FIXTURE: failed — the last commit is not the version commit"; exit 1; }',
+        '[ -f "$f" ] && [ ! -L "$f" ] || { echo "VERSION FIXTURE: failed — the fixture is not a plain file"; exit 1; }',
+        'git add -- "$f" && git commit -q --amend --no-edit --no-verify || { echo "VERSION FIXTURE: failed — the commit failed"; exit 1; }',
+        'echo "VERSION FIXTURE: committed"',
+      ].join("\n"),
       on_success: "version_risky",
       on_failure: VERSION_END,
     },
@@ -5487,6 +5535,7 @@ const VERSION_STEPS = (() => {
         'msg=$(printf \'%s\\n\' "$msg" | head -n 1 | head -c 300)',
         'if [ -s "{{run.dir}}/develop-tested" ]; then hold "The tests passed, but the push to $dev did not deliver the new version."',
         'elif [ -n "$FACTORY_OUT_VERSION_TESTS" ]; then hold "The tests of $dev with the new version did not pass."',
+        'elif printf \'%s\\n\' "$FACTORY_OUT_VERSION_FIXTURE" "$FACTORY_OUT_VERSION_COMMIT" | grep -q "^VERSION FIXTURE: failed"; then hold "The data fixture of the new version could not be made (stages version_fixture and version_commit)."',
         'else hold "Stage version_raise: ${raise:-no answer}"; fi',
       ].join("\n"),
     },

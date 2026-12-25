@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1845): the automatic version raise also makes the data fixture of the new version (`scripts/make-bundle-fixture.ts`, where the repository has it), so the release tests no longer fail for a missing fixture. Flow steps `version_fixture` (no repository access, no signing key) and `version_commit`.
+
 ## 0.11.0 — 2026-12-25
 
 - Added (#1725, part 12 of 12 of #1632, security gates): each release built by `release-build` gets `security-report.json`: the stories in it, the security gates of each story with the commit each one scanned, the findings they printed, the accepted findings (who, when, why) and links to the SBOM and provenance. It is uploaded with the release, covered by the provenance, and shown on the run page. It is built from the run evidence only: what cannot be proved is listed as missing, never as passed. The security gate now prints the commit it scanned; a pass of an older run without that line is shown as unknown.
