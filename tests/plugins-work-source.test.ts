@@ -115,7 +115,7 @@ describe("api.workSource", () => {
         version = api.version;
       },
     ]);
-    expect(version).toBe("0.10");
+    expect(version).toBe("0.11");
   });
   it("leaves the full allowance of usage handlers, in either order", async () => {
     for (const sourceFirst of [true, false]) {

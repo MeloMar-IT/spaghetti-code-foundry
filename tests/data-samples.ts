@@ -111,6 +111,7 @@ function textOf(item: CatalogueItem, path: string, f: Folders): string {
     case "monitor-incidents.json":
       return json({ version: 1, incidents: records("start", (age) => ({ id: String(age).padStart(12, "0"), kind: "self-update", subject: "sample", key: `i${age}`, summary: "A made-up incident", seenAt: ago(age), evidence: {} })), droppedBefore: ago(400) });
     case "monitor-incidents.product-faults.json":
+      // a file of version 1 with a list of incidents (none), so today's reader does not call it broken
       return json({ version: 1, incidents: [] });
     case "help-stats.json":
       return json({ version: 1, days: records("day") });

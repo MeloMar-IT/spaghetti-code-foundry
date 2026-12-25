@@ -1,5 +1,5 @@
 {
-  "apiVersion": "0.10",
+  "apiVersion": "0.11",
   "exports": {
     "ApprovalStep": "type",
     "ChangeCheck": "type",
@@ -30,6 +30,11 @@
     "NoticeChannel": "type",
     "NoticeChannelContractSubject": "type",
     "OpenedChange": "type",
+    "OutsideCheckResult": "type",
+    "OutsideGate": "type",
+    "OutsideGateAnswer": "type",
+    "OutsideGateContractSubject": "type",
+    "OutsideGateRequest": "type",
     "PLUGIN_API_VERSION": "string",
     "ParallelStep": "type",
     "PlatformReview": "type",
@@ -54,6 +59,7 @@
     "loadConfig": "function/0",
     "loadFlow": "function/2",
     "noticeChannelContract": "function/2",
+    "outsideGateContract": "function/2",
     "parseConfigText": "function/1",
     "parseFlow": "function/1",
     "resumeRun": "function/1",

@@ -15,11 +15,12 @@ import { disposeWorkspaces, supplyWorkspaces, suppliedWorkspaces, type Workspace
 import { checkSecretName, pluginSecret } from "./secrets.js";
 import { apiVersionProblem, pluginKindProblem } from "./api-version.js";
 import { disposePluginHosts, pluginHostLookup, readPluginNeeds, supplyPluginHosts, type PluginNeeds } from "./needs.js";
+import { disposeOutsideGates, readOutsideGate, supplyOutsideGate, type OutsideGate } from "./outside-gates.js";
 import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type CheckPoint, type PluginCheck } from "./checks.js";
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.10";
+export const PLUGIN_API_VERSION = "0.11";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -86,6 +87,13 @@ export interface PluginApi {
    * `typeof api.noticeChannel === "function"`.
    */
   readonly noticeChannel: (channel: NoticeChannel) => void;
+  /**
+   * Supplies an outside gate (#1772): a named system (a scanner, a change board) that answers check results or an approval for an
+   * `approval` step with `outside:`. `gate.ask(request, signal)` answers pending, passed or refused. Once per plugin, and only while
+   * register(api) runs; an invalid gate stops the start. A second plugin with the same name is reported in the problem list. A
+   * gate fails closed: the run stops when it cannot be asked. Detect it with `typeof api.outsideGate === "function"`.
+   */
+  readonly outsideGate: (gate: OutsideGate) => void;
 }
 export interface Registration {
   point: string;
@@ -240,6 +248,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeCodePlatforms(owner);
     disposeNoticeChannels(owner);
     disposePluginHosts(owner);
+    disposeOutsideGates(owner);
     life.disposed = true;
     throw e;
   }
@@ -309,6 +318,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let suppliesWorkSource = false;
     let suppliesCodePlatform = false;
     let suppliesNoticeChannel = false;
+    let suppliesGate = false;
     let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
     const api: PluginApi = Object.freeze({
       version: PLUGIN_API_VERSION,
@@ -496,6 +506,24 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         usage.push({ point: "notice-channel", name });
       },
+      outsideGate: (gate: OutsideGate): void => {
+        if (!open) throw new Error("outsideGate(gate) can only be called while register(api) runs");
+        if (suppliesGate) throw new Error("outsideGate(gate) can only be called once");
+        const read = readOutsideGate(gate);
+        if ("problem" in read) throw new TypeError(`outsideGate(gate): ${read.problem}`);
+        suppliesGate = true;
+        const name = read.gate.name;
+        const report = (reason: string): void => {
+          problems.push({ plugin: label, reason });
+          deps.log?.(`plugin ${label}: ${reason}`);
+        };
+        const r = supplyOutsideGate({ owner, plugin: label, gate: read.gate, report });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `outsideGate(gate): plugin "${r.taken}" supplies the outside gate "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "outside-gate", name });
+      },
     });
     let failed: PluginLoadError | undefined;
     try {
@@ -545,6 +573,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeCodePlatforms(owner);
       disposeNoticeChannels(owner);
       disposePluginHosts(owner);
+      disposeOutsideGates(owner);
     },
   };
 }
