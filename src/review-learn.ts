@@ -218,6 +218,8 @@ export interface Drop {
   days: number;
   /** The day the line reached develop (YYYY-MM-DD). */
   since: string;
+  /** The text of the rule line that was judged: the commit removes only a rule that still has this text. */
+  text: string;
 }
 
 /**
@@ -236,7 +238,7 @@ export function notHelping(rules: readonly LearnedRule[], effective: ReadonlyMap
     const windowDays = (now - from) / DAY;
     const after = countKinds(entries, repo, from, now).get(rule.rule)?.stories.size ?? 0;
     if (after > 0 && after * WINDOW_DAYS >= rule.count * windowDays) {
-      out.push({ kind: rule.rule, before: rule.count, after, days: Math.trunc(windowDays), since: new Date(effMs).toISOString().slice(0, 10) });
+      out.push({ kind: rule.rule, before: rule.count, after, days: Math.trunc(windowDays), since: new Date(effMs).toISOString().slice(0, 10), text: rule.text });
     }
   }
   return out;
@@ -344,7 +346,8 @@ const dropOf = (v: unknown): Drop | undefined => {
   if (!isObj(v) || !isKind(v.kind) || typeof v.since !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v.since)) return undefined;
   const { before, after, days } = v;
   if (!isCount(before) || !isCount(after) || !isCount(days)) return undefined;
-  return { kind: v.kind, before, after, days, since: v.since };
+  if (typeof v.text !== "string" || v.text === "" || v.text.length > 300) return undefined;
+  return { kind: v.kind, before, after, days, since: v.since, text: v.text };
 };
 
 export function parseCandidates(text: string): Candidates | undefined {

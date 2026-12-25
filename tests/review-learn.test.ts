@@ -228,7 +228,7 @@ describe("notHelping", () => {
   });
   it("drops a rule 14 days past its date when the kind comes back at the same rate or higher", () => {
     // 3 stories in 30 days before; 2 stories in 14 days is a higher rate, 1 story in 14 days is a lower one
-    expect(run(14, 2)).toEqual([{ kind: "error-handling", before: 3, after: 2, days: 14, since: ago(14).slice(0, 10) }]);
+    expect(run(14, 2)).toEqual([{ kind: "error-handling", before: 3, after: 2, days: 14, since: ago(14).slice(0, 10), text: "Handle every error you catch." }]);
     expect(run(14, 1)).toEqual([]);
     expect(run(14, 0)).toEqual([]);
   });
@@ -250,7 +250,7 @@ describe("notHelping", () => {
     expect(notHelping(rules, effective(20), stories(5).map((e) => ({ ...e, repo: "github.com/acme/other" })), REPO, NOW)).toEqual([]);
   });
   it("writes the drop line", () => {
-    const d: Drop = { kind: "error-handling", before: 3, after: 4, days: 20, since: "2026-06-10" };
+    const d: Drop = { kind: "error-handling", before: 3, after: 4, days: 20, since: "2026-06-10", text: "Handle every error you catch." };
     expect(dropLine(d)).toBe("REVIEW DROP: error-handling — not helping: 4 stories in 20 days since 2026-06-10, 3 stories in the 30 days before");
   });
 });
@@ -280,7 +280,7 @@ describe("the pause", () => {
 
 describe("the lines and the work of a visit", () => {
   const due: DueKind[] = [{ kind: "error-handling", stories: 3, samples: ["the handler swallows an error"] }];
-  const drops: Drop[] = [{ kind: "concurrency", before: 3, after: 4, days: 20, since: "2026-06-10" }];
+  const drops: Drop[] = [{ kind: "concurrency", before: 3, after: 4, days: 20, since: "2026-06-10", text: "Take the locks in one order." }];
   it("checkReviewLine refuses (review finding text, a link, and a copy of six words of a sample", () => {
     expect(checkReviewLine("Handle every error you catch (review finding x, seen in 3 stories)", []).ok).toBe(false);
     expect(checkReviewLine("Read https://example.invalid/page before you catch an error", []).ok).toBe(false);
@@ -293,6 +293,7 @@ describe("the lines and the work of a visit", () => {
     expect(parseCandidates("{ nope")).toBeUndefined();
     expect(parseCandidates(JSON.stringify({ version: 1, ...c, since: "today" }))).toBeUndefined();
     expect(parseCandidates(JSON.stringify({ version: 1, ...c, due: [{ kind: "Bad Kind", stories: 3, samples: [] }] }))).toBeUndefined();
+    expect(parseCandidates(JSON.stringify({ version: 1, ...c, drops: [{ kind: "concurrency", before: 1, after: 1, days: 1, since: "2026-06-10" }] }))).toBeUndefined();
     expect(parseCandidates(JSON.stringify({ version: 1, ...c, drops: [{ kind: "concurrency", before: -1, after: 1, days: 1, since: "2026-06-10" }] }))).toBeUndefined();
   });
   it("shows the samples as quoted data, numbered", () => {

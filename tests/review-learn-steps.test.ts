@@ -409,6 +409,31 @@ describe("rules that did not help", () => {
     expect(r.output).not.toContain("REVIEW DROP");
     expect(r.output).toMatch(/^REVIEW LEARN: nothing/);
   });
+  it("starts the clock where the line's current presence began: removed and restored 5 days ago, it is not judged", async () => {
+    ruleOnDevelop(30);
+    const gone = new Date(Date.now() - 20 * DAY).toISOString();
+    writeFileSync(join(work, "CLAUDE.md"), "# Project\n");
+    git(work, "add", "-A");
+    execFileSync("git", [...IDENTITY, "commit", "-q", "-m", "remove"], { cwd: work, env: { ...process.env, GIT_COMMITTER_DATE: gone, GIT_AUTHOR_DATE: gone } });
+    ruleOnDevelop(5);
+    stories(3, ERRORS, 3);
+    const r = await step("review_learn");
+    expect(r.output).not.toContain("REVIEW DROP");
+  });
+  it("removes only the rule that was judged: a rule revised on develop while the agents ran stays", async () => {
+    ruleOnDevelop(20);
+    stories(3, ERRORS, 3);
+    expect((await step("review_learn")).output).toMatch(/^REVIEW LEARN: commit — 1 drops/);
+    // someone rewrites the rule on develop before the commit step
+    writeFileSync(join(work, "CLAUDE.md"), fileWithRule("error-handling", "Always handle the errors you catch."));
+    git(work, "add", "-A");
+    git(work, ...IDENTITY, "commit", "-q", "-m", "revise");
+    git(work, "push", "-q", "origin", "develop");
+    const pr = await step("review_learn_pr");
+    expect(pr.output).toMatch(/REVIEW LEARN: nothing/);
+    expect(remoteBranches()).not.toContain("review-rules/proposal-r1");
+    expect(git(remote, "show", "develop:CLAUDE.md")).toContain("Always handle the errors you catch.");
+  });
   it("does not judge a rule that is on develop with no history for its exact line", async () => {
     ruleOnDevelop(20);
     // the line is edited on develop: its history starts again today

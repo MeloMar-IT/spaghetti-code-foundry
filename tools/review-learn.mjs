@@ -139,8 +139,21 @@ function effectiveDates(rules, ref, name) {
   const out = new Map();
   for (const r of rules) {
     try {
-      const first = gitRaw("log", "--first-parent", "--reverse", `-S${rev.REVIEW_FORM.format(r)}`, "--format=%cI", ref, "--", name).split("\n")[0]?.trim();
-      if (first) out.set(r.text, first);
+      const line = rev.REVIEW_FORM.format(r);
+      // the commits that added or removed the line, oldest first; the clock starts where the current uninterrupted presence began
+      let since;
+      for (const entry of gitRaw("log", "--first-parent", "--reverse", `-S${line}`, "--format=%H %cI", ref, "--", name).split("\n").filter(Boolean)) {
+        const [sha, date] = entry.split(" ");
+        let present = false;
+        try {
+          present = gitRaw("show", `${sha}:${name}`).includes(line);
+        } catch {
+          // the file is not in that commit: the line is not there
+        }
+        if (!present) since = undefined;
+        else since ??= date;
+      }
+      if (since) out.set(r.text, since);
     } catch {
       // no history for this line: the rule is not judged
     }
@@ -297,7 +310,10 @@ function commit() {
   const section = file.why ? file : sectionOf(file.content);
   if (section.why) return learnSay(`nothing — ${section.why}`);
   const have = new Set(section.rules.map((r) => r.rule));
-  const removed = c.drops.map((d) => d.kind).filter((k) => have.has(k));
+  // a drop is applied only to the rule that was judged: same text on the fresh base, and still 14 days on develop
+  const same = section.rules.filter((r) => c.drops.some((d) => d.kind === r.rule && d.text === r.text));
+  const dates = effectiveDates(same, base, file.name);
+  const removed = same.filter((r) => Date.now() - Date.parse(dates.get(r.text) ?? "") >= rev.DROP_AFTER_DAYS * DAY).map((r) => r.rule);
   const fresh = a.accepted.filter((x) => !have.has(x.due.kind));
   const changes = fresh.map((x) => ({ rule: x.due.kind, add: x.due.stories, text: x.line, since: c.since }));
   const size = learn.learnSize(env.FACTORY_VAR_REVIEW_LEARN_SIZE);
