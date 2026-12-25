@@ -492,9 +492,17 @@ export class LocalStore implements StoryStore {
   async stepChangeText(): Promise<string> { return notYet("stepChangeText"); }
   async stepReviewComments(): Promise<string> { return notYet("stepReviewComments"); }
   async stepReviews(): Promise<string> { return notYet("stepReviews"); }
-  async stepOpenStories(o: { limit: number; comments: boolean; state?: "open" | "all" }): Promise<number> {
+  async stepOpenStories(o: { limit?: number; comments: boolean; state?: "open" | "all" }): Promise<number> {
     // `state: "all"` (#1758): the closed stories too, with their `state`, as the GitHub store lists them.
     const fields = o.comments ? "number,title,body,labels,comments" : o.state === "all" ? "number,title,body,labels,state" : "number,title,body,labels";
+    if (o.state === "all" && o.limit === undefined) {
+      const all = `${fields},url`;
+      checkFields(all);
+      // Every story, no limit (a local folder is read whole). A story file records no author: every story is the store's own.
+      const list = this.all().sort(desc).map((e) => ({ ...pickFields(toView(e, this.author), all), author: { login: this.author } }));
+      process.stdout.write(jsonText(list));
+      return 0;
+    }
     process.stdout.write(this.openJson(listSize(o.limit), fields, o.state === "all"));
     return 0;
   }
