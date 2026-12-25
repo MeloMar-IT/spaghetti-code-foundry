@@ -86,7 +86,7 @@ describe("the load check of a test step", () => {
     expect(stop()).toMatch(/^the machine was too busy: /);
   });
 
-  it("a timeout that fails alone too goes to the fix step, with the output of the run alone last", () => {
+  it("a timeout that fails alone too is a failing test of the pass (the one fix step gets it), with the output of the run alone last", () => {
     set("TIMEOUT_1", "ALONE_FAILS");
     const r = step("run_tests");
     expect(r.status, r.out).toBe(1);
@@ -95,7 +95,8 @@ describe("the load check of a test step", () => {
     expect(r.out.slice(r.out.indexOf("they fail alone too"))).toContain("output of the run alone");
     expect(lastLine(r.out)).toBe("Error: Test timed out in 5000ms.");
     expect(stop()).toBeUndefined();
-    expect(flow.steps.find((s) => s.id === "run_tests")).toMatchObject({ on_failure: "fix_tests" });
+    // a failing run_tests no longer sends the story back (#1755): the pass goes on and the failure is a blocking finding of the one list
+    expect(flow.steps.find((s) => s.id === "run_tests")).toMatchObject({ on_failure: "test_budget_1" });
   });
 
   it("a mix of a timeout and an assertion goes to the fix step with no run alone", () => {
@@ -221,7 +222,9 @@ describe("the load check of a test step", () => {
   it("baseline_tests has the load check only for quarantined tests", () => {
     expect(script("baseline_tests").match(/^\s*if .*load_check "\$cmd".*$/gm)).toEqual([expect.stringContaining('load_check "$cmd" quarantine')]);
     for (const id of ["baseline_main", "pretest_tests", "test_main"]) expect(script(id), id).not.toContain("load-check.mjs");
-    for (const id of ["run_tests", "run_tests_1", "run_tests_2", "fixed_tests", "test_develop", "test_back"]) expect(script(id), id).toContain("load-check.mjs");
+    // run_tests_2 is not in this flow any more (#1755)
+    expect(flow.steps.some((s) => s.id === "run_tests_2")).toBe(false);
+    for (const id of ["run_tests", "run_tests_1", "fixed_tests", "test_develop", "test_back"]) expect(script(id), id).toContain("load-check.mjs");
   });
 
   /** The real tools, but a baseline-tests that does nothing and an area-lock that can be replaced. */

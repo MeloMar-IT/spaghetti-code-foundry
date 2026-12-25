@@ -5683,6 +5683,22 @@ scf resume <run-id> --from merge_develop
 baseline on `main` for a release is not changed. You cannot switch the baseline check off for a
 repository with this.
 
+#### One fix pass for all findings
+
+In `issue-gitflow` a story is sent back at most once for all of its checks and reviews. The tests,
+the static checks, the test budget, the security review and the reliability reviews run first. Their
+findings are merged into one list, `findings.json` in the run folder, with the source, severity and
+file of each finding. A finding that two checks report is listed once. If the list is empty, no fix
+step runs.
+
+If there are findings, one fix step (`fix_findings`) gets the whole list. Then the same checks run
+again to confirm. A blocking finding that is still there stops the story, and the run log shows the
+list. The story does not go through a second fix pass. A failed static check is recorded as a
+finding, and the tests still run. The round counts as one send-back in the Outcomes measures.
+
+`issue-code-daily` keeps its earlier steps (`fix_tests`, `address_review_1`, `address_review_2`
+and the others). A run started before this change keeps its own steps when it is resumed.
+
 #### Test rules for fix agents
 
 The fix steps of a story (`fix_tests`, `fix_tests_1`) and the `address_review` steps that act on
@@ -5744,6 +5760,16 @@ therefore holds the other stories of the repository and makes one fix story.
 
 - **What makes it red.** Two runs that stop before any change, on the same commit, with the same
   failing tests make the branch red. One clean stop also does. A stop on an older commit is ignored.
+  A failing base check (see below) is a clean stop, so it makes the branch red at once.
+- **The base check.** Before the first story of a repository starts on a commit of the base branch
+  that has no test result yet, the Foundry runs the tests of that commit once, in a test slot (a
+  `base-check` run; the story shows **checking — the tests of develop run once before stories start**).
+  A green result is recorded, and stories on that commit do not repeat the check. A red result holds
+  the other stories at once and makes the fix story, as below, without waiting for a second run. A
+  commit that is already known green or red is not checked again. When the check cannot run, cannot
+  read the branch head, or ends with no result, the stories go on as before. Hotfix stories are not
+  checked and do not wait for it. To turn the check off for one repository, set the watcher variable
+  `base_check` to `no`; then stories start at once and the rules above apply without the check.
 - **What waits.** Each other story of the repository shows **waiting — the base branch has failing
   tests**. Nothing to do; it starts by itself when a new commit lands on the branch. A story that
   names every failing test under `## Failing tests to fix` is not held, and neither is a hotfix story
@@ -5815,6 +5841,8 @@ processes](#helper-processes), which restarts a server that stands still.
 
 A line can say "waiting — the base branch has failing tests": the tests on the base branch fail, and
 the story starts by itself when a new commit lands. See [A red base branch](#a-red-base-branch).
+A line can also say "checking — the tests of develop run once before stories start": the Foundry is
+testing the base branch once, before its first story. See [A red base branch](#a-red-base-branch).
 
 Look at the **Dashboard** (Admin view: **Administration**, then **Dashboard** under **Operations**):
 the card **Waiting — what happens next** lists every labelled issue that isn't being
@@ -8563,6 +8591,10 @@ The fix loop itself pushes nothing: it works on the local branch, and only the d
 **Learned skill rules (#1484).** On the Foundry's own repository only, a learned rule that also fits other projects can go into the shipped `typescript` or `nodejs` skill. After the learn commit, Claude decides for each new rule whether it fits and which skill it belongs to (or none); Codex checks that decision. An approved rule becomes one line under `## Learned from SonarQube` in that skill's `SKILL.md`, and the skill's minor version in `skill.yaml` goes up once. A rule already in the skill is not added again, and a rule that would take the skill over its token budget is left out; the output names it. With no fitting rule, no branch and no pull request are made. The change goes on the branch `sonar-skill/<run id>`, built on the newest `develop` on the remote, and is opened as a pull request to `develop`; nothing is pushed to `develop` itself. If the pull request fails for a short GitHub failure, the step tries again after the waits of `release_pr_waits` (2 and 3 minutes by default), within a time limit of 10 minutes, and each GitHub call has its own limit of 1 minute. A pull request is opened only after GitHub says the branch has none, so a failed lookup never opens a second one. If the branch is still without a pull request after that, the release goes on and the next daily run looks at it again: a step at the start of `release-daily`, before the release check, opens the pull request for each `sonar-skill/` branch of an earlier run that still has none. It checks the content of the branch (the learned-rule lines, the version bump, the token budget, and that the branch starts on `develop`), not the run record. At most 5 pull requests are opened per run. A run starts with the first branch after the one the previous run checked last (names in code order) and wraps to the oldest, so a closed or refused branch cannot keep newer ones from being reached. If the time budget runs out while GitHub is failing for a branch, the next run starts with that branch. The place is kept in `.sonar-skill/cursor.json` in the repository's lock folder. The list of branches may be of any length: it is read in parts, and a run takes at most 5000 names of it, so a long list of retained branches does not stop the cursor from moving on. The step's output says how many branches are not checked in the run. A branch that already has a pull request in any state, closed ones included, never gets a second one. A branch that GitHub refuses is left for the next run's check, and a closed or refused branch costs one check per run. Other repositories never get a skill change, and a failing skill step does not stop the release.
 
 **Security rules from the fast scanners (#1719).** When a fast scanner (`scan_cmds`) keeps finding the same rule, the daily release turns it into a rule for the agents. Each story's scan counts the rules it found in the files the story changed. A rule seen in `security_learn_stories` different stories of one repository gets one line in the section `## Security rules (kept by the Foundry)` of the repository's `CLAUDE.md` (or `AGENTS.md`), between the markers `<!-- spaghetti-code-foundry:security-rules:begin -->` and `<!-- spaghetti-code-foundry:security-rules:end -->`. Claude writes the line, Codex checks it, and a pull request `security-rules/<run>` to `develop` adds it. This is a release flow variable: `security_learn_stories` is 3 by default, `0` turns the learning off, and 50 is the most allowed. Each rule is proposed once: a rule already in the section, or already proposed, is not proposed again. The section holds at most 50 lines. Text outside the markers is never changed, and a broken marker leaves the file alone. A failure to write a story's findings file does not change that story's result.
+
+**Review rules from repeated review findings (#1756).** When the same kind of review finding keeps coming back, the daily release turns it into a rule the planner and the coder read before they start. Each story leaves its review findings in its run folder (the first review pass); the daily release counts the kinds per repository, once per distinct story. The kinds are: security, error handling, test coverage, concurrency, input validation, resource cleanup and compatibility. A kind seen in `review_learn_stories` different stories within 30 days (3 by default; `0` turns the learning off, and 50 is the most allowed) gets one line in the section `## Review rules (kept by the Foundry)` of the repository's `CLAUDE.md` (or `AGENTS.md`), between the markers `<!-- spaghetti-code-foundry:review-rules:begin -->` and `<!-- spaghetti-code-foundry:review-rules:end -->`. Claude writes the line, the code checks it and Codex checks it, and a pull request `review-rules/proposal-<run>` to `develop` adds it. The section holds `review_learn_size` lines (30 by default; 1 to 100); when it is full, the rules seen in the most stories stay. Text outside the markers is never changed, and a broken marker leaves the file alone. The planner and the `implement` prompts include the section.
+
+A rule that does not help is taken out. When a rule's kind still comes back at the same rate or higher 14 days after the rule reached `develop`, the next proposal removes the line, and the run logs `REVIEW DROP:` with the kind, the stories before and after, and the date the rule was added. A dropped kind is not proposed again for 90 days. A kind that Claude or Codex could not write a good line for is not tried again for 30 days. A proposal branch that is not yet in `develop` holds new proposals back, and a pushed branch that has no pull request gets one. The pull request names kinds and counts only, never the text of a finding.
 
 ### Risky paths and chain tests
 

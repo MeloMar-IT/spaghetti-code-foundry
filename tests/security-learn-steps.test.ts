@@ -116,7 +116,7 @@ async function round(o: { write?: string; check?: string; env?: Record<string, s
 describe("wiring of release-daily", () => {
   const byId = (id: string) => flow.steps.find((s) => s.id === id);
   it("settles earlier proposals after the skill pull requests and before the changes, and never stops the release", () => {
-    expect(byId("sonar_skill_pending")).toMatchObject({ on_success: "security_learn_reconcile", on_failure: "security_learn_reconcile" });
+    expect(byId("sonar_skill_pending")).toMatchObject({ on_success: "review_learn", on_failure: "review_learn" });
     expect(byId("security_learn_reconcile")).toMatchObject({ type: "shell", repo_access: true, on_success: "security_learn", on_failure: "changes" });
     expect(byId("security_learn_reconcile")?.routes).toEqual([{ if: "^SECURITY LEARN: skip", goto: "changes" }]);
     expect(byId("security_learn")).toMatchObject({ type: "shell", jump_only: true, max_visits: 2, on_success: "security_learn_write", on_failure: "changes" });

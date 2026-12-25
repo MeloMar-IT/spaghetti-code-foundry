@@ -80,7 +80,8 @@ describe("the red branch chain with real runs, from this repository's own vitest
       // 3 per check: after the merge the two stopped stories and the held one are queued by the same check.
       id: "go", github_repo: REPO, label: "Factory_go", flow: "issue-gitflow", max_per_tick: 3,
       status_labels: LABELS, remove_on_done: ["Factory_go"], dependency_done_labels: ["Factory_done"],
-      vars: { test_cmd: command, docs_required: "docs/CHANGELOG.md", union_merge_files: "docs/CHANGELOG.md" },
+      // base_check: no — this test is about the red base itself; the base check (#1759) has its own tests
+      vars: { test_cmd: command, docs_required: "docs/CHANGELOG.md", union_merge_files: "docs/CHANGELOG.md", base_check: "no" },
     }), { scheduler, runsDir: runsDir(), repo: gh.tmp, log: () => {} });
   });
 
