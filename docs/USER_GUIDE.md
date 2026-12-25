@@ -6164,7 +6164,9 @@ flowchart LR
     its evidence is added to the run's evidence at the next shell step. Resume the run to run the gate
     again. A scanner that fails or gives an unusable result can never be accepted. The list shows at
     most 100 findings at a time (**Show all** for the rest); the gate lists at most 5,000. Each accept
-    writes an audit line (`security-accept`). Service accounts cannot accept.
+    writes an audit line (`security-accept`). Service accounts cannot accept. On the command line:
+    `scf runs security-gate <id>` lists the findings, and `scf runs accept-finding <id> <fingerprint>
+    "<reason>" --commit <commit>` accepts one (it asks "yes" first; `--yes` skips that).
 - **Stories tested together before the merge (`merge_batch_size`, #1001).** When more than one story
   waits for its turn to merge into `develop`, the story that has the turn merges the others on top of
   its own merge, one after the other, and runs the full tests once on the result. `develop` gets
