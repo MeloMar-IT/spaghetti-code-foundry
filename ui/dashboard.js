@@ -183,7 +183,7 @@ function proposalResult(p) {
   if (p.result === "not_helped") return "did not help";
   if (p.result === "no_data") return "no data";
   if (p.result === "not_built") return "not built";
-  if (!p.effectiveAt) return p.kind === "rule" ? "waiting for the learned rule" : "waiting for the story";
+  if (!p.effectiveAt) return p.kind === "rule" ? "waiting for the learned rule" : "waiting for the change";
   const until = new Date(Date.parse(p.effectiveAt) + 14 * 86_400_000).toISOString();
   return `measuring until ${dayOf(until)}`;
 }
@@ -200,14 +200,14 @@ export function roundsCard(data) {
   const proposals = data?.proposals ?? [];
   return h("div", { class: "card" }, h("h3", {}, "Send-back rounds"),
     data?.status === "unavailable" ? h("p", { class: "muted" }, "Proposals unavailable (the data file cannot be read).") : null,
-    table(["When", "Rounds per story run", "Rework after delivery", "Runs counted", ""], [
+    table(["When", "Rounds per change", "Rework after delivery", "Runs counted", ""], [
       row(start ? `At the start (${dayOf(start.from)} – ${dayOf(start.to)})` : "At the start", start, ""),
       row("Now (last 14 days)", data?.now ?? null, data?.now?.incomplete || data?.now?.partial ? "not all runs are known" : ""),
     ], { caption: "Send-back rounds", class: "compact" }),
     h("p", { class: "muted" }, "Target: half the rounds of the start, and Rework after delivery not higher. A person checks this."),
     proposals.length ? table(["Cause", "Proposal", "Made", "Before", "After", "Result"], proposals.map((p) => h("tr", {},
       h("td", {}, p.label ?? p.cause),
-      h("td", {}, p.kind === "rule" ? "Rule (learned review rules)" : p.story ? h("a", { href: p.story.url }, `Check story #${p.story.issue}`) : "Check story (not filed yet)"),
+      h("td", {}, p.kind === "rule" ? "Rule (learned review rules)" : p.story ? h("a", { href: p.story.url }, `Check change #${p.story.issue}`) : "Check change (not filed yet)"),
       h("td", { class: "mono" }, dayOf(p.at)),
       h("td", { class: "mono" }, numText(p.before?.perStory)),
       h("td", { class: "mono" }, p.after ? numText(p.after.perStory) : "—"),

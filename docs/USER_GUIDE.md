@@ -11542,7 +11542,7 @@ Once a week (Monday, after 06:00) the server takes the cause with the most send-
 
 14 days later the rounds per story run of the cause are compared with those before: **helped** or **did not help**. **Not built** means the story was closed as not planned, or the rule was still not installed 60 days after the proposal. **No data** means the runs or the records could not be read whole. A rule line that was edited before the merge cannot be recognised, and ends as no data.
 
-The **Send-back rounds** card on the Dashboard (admins only) shows the rounds per story run and Rework after delivery at the start and now, and the proposals.
+The **Send-back rounds** card on the Dashboard (admins only) shows the rounds per change (story run) and Rework after delivery at the start and now, and the proposals.
 
 ### The weekly reliability report and urgent alerts
 

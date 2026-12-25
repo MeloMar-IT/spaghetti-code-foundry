@@ -304,7 +304,7 @@ describe("roundsCard", () => {
     }) as FakeElement;
     const rows = card.all("tr").slice(4).map((r) => r.all("td").map((x) => x.textContent));
     expect(rows[0]).toEqual(["Review findings", "Rule (learned review rules)", "2026-12-15", "0.8", "—", "measuring until 2026-12-29"]);
-    expect(rows[1]).toEqual(["Failing tests", "Check story #4", "2026-12-08", "0.8", "0.9", "did not help"]);
-    expect(card.all("a").find((a) => a.textContent === "Check story #4")!.attrs.href).toBe("https://example.invalid/4");
+    expect(rows[1]).toEqual(["Failing tests", "Check change #4", "2026-12-08", "0.8", "0.9", "did not help"]);
+    expect(card.all("a").find((a) => a.textContent === "Check change #4")!.attrs.href).toBe("https://example.invalid/4");
   });
 });
