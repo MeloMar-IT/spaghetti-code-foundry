@@ -32,7 +32,28 @@ export interface IdentityAnswer {
 /** What a plugin gives `api.identityProvider`. `resolve` may be synchronous or return a promise. */
 export interface IdentityProvider {
   resolve(request: Readonly<IdentityRequest>, signal: AbortSignal): IdentityAnswer | null | PromiseLike<IdentityAnswer | null>;
+  /**
+   * Optional (#1706): answers a redirect for a provider that signs in at another site. `start` and `callback` are the routes
+   * GET /api/identity/start and /callback; `logout` is DELETE /api/session (end the provider's session, and name the cookies to clear
+   * with `maxAgeSeconds: 0`; a failure makes the sign-out answer 503, with the local session ended).
+   */
+  redirect?(step: RedirectStep, request: Readonly<IdentityRequest>, signal: AbortSignal): IdentityRedirect | PromiseLike<IdentityRedirect>;
 }
+export type RedirectStep = "start" | "callback" | "logout";
+export interface IdentityCookie {
+  name: string;
+  value: string;
+  maxAgeSeconds: number;
+}
+export interface IdentityRedirect {
+  location: string;
+  cookies?: IdentityCookie[];
+}
+/** The only cookie names a provider may set. The session cookie (`scf_session_<port>`) can never match. */
+export const IDENTITY_COOKIE_RE = /^scf_idp_[a-z0-9_]{1,32}$/;
+export const MAX_REDIRECTING = 8;
+/** Extra places only `logout` may use, so that waiting start and callback calls can never stop a sign-out from ending a session. */
+export const LOGOUT_RESERVE = 4;
 export type Resolution =
   | { kind: "user"; id: string; name: string; role: "admin" | "user"; workspace?: string; groups?: string[]; platformLogin?: string }
   | { kind: "none" }
@@ -45,6 +66,11 @@ export const REASON_BUSY = "identityProvider resolve() has 8 calls waiting; nobo
 export const REASON_TAKEN = "identityProvider resolve() named a local account; nobody is signed in";
 export const REASON_GROUPS = "identityProvider groups give more than 20 roles; nobody is signed in";
 
+export const REASON_REDIRECT_THREW = "identityProvider redirect() failed; nobody is signed in";
+export const REASON_REDIRECT_TIMEOUT = "identityProvider redirect() did not answer within 5 s; nobody is signed in";
+export const REASON_REDIRECT_BAD = "identityProvider redirect() gave an answer that is not valid; nobody is signed in";
+export const REASON_REDIRECT_BUSY = "identityProvider redirect() has 8 calls waiting; nobody is signed in";
+
 interface Supplier {
   owner: string;
   plugin: string;
@@ -54,6 +80,7 @@ interface Supplier {
 interface Slot extends Supplier {
   reported: Set<string>;
   pending: number;
+  redirecting: number;
 }
 let slot: Slot | undefined;
 
@@ -79,7 +106,7 @@ function rememberLogin(id: string, login: string | undefined): void {
 /** Takes the one supplier slot. */
 export function supplyIdentity(s: Supplier): "ok" | { taken: string } {
   if (slot) return { taken: slot.plugin };
-  slot = { ...s, reported: new Set(), pending: 0 };
+  slot = { ...s, reported: new Set(), pending: 0, redirecting: 0 };
   return "ok";
 }
 
@@ -91,6 +118,8 @@ export function disposeIdentity(owner: string): void {
 }
 
 export const hasIdentityProvider = (): boolean => slot !== undefined;
+/** True when the provider has a `redirect()` function (#1706). */
+export const hasIdentityRedirect = (): boolean => typeof slot?.provider.redirect === "function";
 
 function problem(s: Slot, reason: string): void {
   if (s.reported.has(reason)) return;
@@ -201,14 +230,34 @@ export function frozenIdentityRequest(request: IdentityRequest): IdentityRequest
 export async function resolveIdentity(request: IdentityRequest, o: { timeoutMs?: number } = {}): Promise<Resolution> {
   const s = slot;
   if (!s) return { kind: "error" };
-  if (s.pending >= MAX_RESOLVING) {
-    problem(s, REASON_BUSY);
-    return { kind: "error" };
-  }
-  const timeoutMs = o.timeoutMs ?? IDENTITY_TIMEOUT_MS;
-  const copy = frozenIdentityRequest(request);
+  const done = await callWithDeadline(s, "pending", MAX_RESOLVING, (signal) => s.provider.resolve(frozenIdentityRequest(request), signal), o.timeoutMs ?? IDENTITY_TIMEOUT_MS);
+  if (done.kind === "busy") problem(s, REASON_BUSY);
+  else if (done.kind === "timeout") problem(s, REASON_TIMEOUT);
+  else if (done.kind === "threw") problem(s, REASON_THREW);
+  if (done.kind !== "ok") return { kind: "error" };
+  const a = readIdentityAnswer(done.value);
+  // an answer that arrives after the supplier was disposed or replaced stores nothing
+  if (slot === s && a.kind === "user") rememberLogin(a.id, a.platformLogin);
+  if (a.kind === "error") problem(s, REASON_BAD);
+  return a;
+}
+
+type Deadline = { kind: "ok"; value: unknown } | { kind: "busy" } | { kind: "timeout" } | { kind: "threw" };
+
+/**
+ * Runs one provider call with the shared rules: at most `max` calls waiting (counted in `counter` until each settles, also after the
+ * deadline), a deadline that starts before the call (a synchronous answer that took longer is refused too), and an abort signal.
+ */
+async function callWithDeadline(
+  s: Slot,
+  counter: "pending" | "redirecting",
+  max: number,
+  fn: (signal: AbortSignal) => unknown,
+  timeoutMs: number,
+): Promise<Deadline> {
+  if (s[counter] >= max) return { kind: "busy" };
   const controller = new AbortController();
-  s.pending++;
+  s[counter]++;
   let timer: NodeJS.Timeout | undefined;
   const started = performance.now();
   const limit = new Promise<"timeout">((resolve) => {
@@ -220,30 +269,100 @@ export async function resolveIdentity(request: IdentityRequest, o: { timeoutMs?:
   });
   let call: Promise<unknown>;
   try {
-    call = Promise.resolve(s.provider.resolve(copy, controller.signal));
+    call = Promise.resolve(fn(controller.signal));
   } catch (e) {
     call = Promise.reject(e);
   }
-  // the call keeps counting as pending until it settles, even after the deadline; the handlers also mark a late rejection as handled
+  // the call keeps counting until it settles, even after the deadline; the handlers also mark a late rejection as handled
   void call.then(
-    () => void s.pending--,
-    () => void s.pending--,
+    () => void s[counter]--,
+    () => void s[counter]--,
   );
   try {
     const r = await Promise.race([call.then((v) => ({ v })), limit]);
-    if (r === "timeout" || performance.now() - started > timeoutMs) {
-      problem(s, REASON_TIMEOUT);
-      return { kind: "error" };
-    }
-    const a = readIdentityAnswer(r.v);
-    // an answer that arrives after the supplier was disposed or replaced stores nothing
-    if (slot === s && a.kind === "user") rememberLogin(a.id, a.platformLogin);
-    if (a.kind === "error") problem(s, REASON_BAD);
-    return a;
+    if (r === "timeout" || performance.now() - started > timeoutMs) return { kind: "timeout" };
+    return { kind: "ok", value: r.v };
   } catch {
-    problem(s, REASON_THREW);
-    return { kind: "error" };
+    return { kind: "threw" };
   } finally {
     clearTimeout(timer);
   }
+}
+
+const COOKIE_VALUE_RE = /^[A-Za-z0-9_-]{0,512}$/;
+const MAX_LOCATION = 2_048;
+const MAX_COOKIES = 4;
+const MAX_COOKIE_AGE = 86_400;
+// eslint-disable-next-line no-control-regex
+const LOCATION_BAD = /[\s\u0000-\u001f\u007f-\u009f]/;
+
+function locationOk(v: unknown): v is string {
+  if (typeof v !== "string" || v.length === 0 || v.length > MAX_LOCATION || LOCATION_BAD.test(v)) return false;
+  if (v.startsWith("/")) return v[1] !== "/" && v[1] !== "\\";
+  let u: URL;
+  try {
+    u = new URL(v);
+  } catch {
+    return false;
+  }
+  if (u.username !== "" || u.password !== "") return false;
+  if (u.protocol === "https:") return true;
+  return u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "[::1]" || u.hostname === "localhost");
+}
+
+const RedirectSchema = z
+  .object({
+    location: z.string().refine(locationOk, { message: "is not a valid location" }),
+    cookies: z
+      .array(
+        z
+          .object({
+            name: z.string().regex(IDENTITY_COOKIE_RE),
+            value: z.string().regex(COOKIE_VALUE_RE),
+            maxAgeSeconds: z.number().int().min(0).max(MAX_COOKIE_AGE),
+          })
+          .strict(),
+      )
+      .max(MAX_COOKIES)
+      .refine((l) => new Set(l.map((c) => c.name)).size === l.length, { message: "names a cookie twice" })
+      .optional(),
+  })
+  .strict();
+
+/** A valid redirect answer, or undefined. Never throws. */
+export function readIdentityRedirect(value: unknown): IdentityRedirect | undefined {
+  try {
+    const p = RedirectSchema.safeParse(value);
+    if (!p.success) return undefined;
+    const d = p.data;
+    return { location: d.location, ...(d.cookies !== undefined ? { cookies: d.cookies.map((c) => ({ name: c.name, value: c.value, maxAgeSeconds: c.maxAgeSeconds })) } : {}) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Asks the provider for a redirect (#1706). Never throws or rejects. No provider, or one without `redirect`, gives an error.
+ * Same deadline and counting rules as resolveIdentity, with its own counter.
+ */
+export async function redirectIdentity(
+  step: RedirectStep,
+  request: IdentityRequest,
+  o: { timeoutMs?: number } = {},
+): Promise<{ kind: "ok"; redirect: IdentityRedirect } | { kind: "error" }> {
+  const s = slot;
+  const redirect = s?.provider.redirect;
+  if (!s || typeof redirect !== "function") return { kind: "error" };
+  const copy = frozenIdentityRequest(request);
+  const done = await callWithDeadline(s, "redirecting", step === "logout" ? MAX_REDIRECTING + LOGOUT_RESERVE : MAX_REDIRECTING, (signal) => redirect.call(s.provider, step, copy, signal), o.timeoutMs ?? IDENTITY_TIMEOUT_MS);
+  if (done.kind === "busy") problem(s, REASON_REDIRECT_BUSY);
+  else if (done.kind === "timeout") problem(s, REASON_REDIRECT_TIMEOUT);
+  else if (done.kind === "threw") problem(s, REASON_REDIRECT_THREW);
+  if (done.kind !== "ok") return { kind: "error" };
+  const r = readIdentityRedirect(done.value);
+  if (!r) {
+    problem(s, REASON_REDIRECT_BAD);
+    return { kind: "error" };
+  }
+  return { kind: "ok", redirect: r };
 }
