@@ -21,6 +21,7 @@ const DELIBERATE_STOPS: Record<string, Record<string, string>> = {
     risk_gate: "an invalid skill request stops it",
     feature_branch: "may push develop, then stops on a conflict",
     hotfix_branch: "stops on a merge conflict with main",
+    commit_back_fix: "the commit guard refuses a nested repository or a login file",
     baseline_failed: "stop step: the tests fail before any change",
     risky_check: NO_VERDICT,
     risky_approve: "creates the follow-up story, then may stop",

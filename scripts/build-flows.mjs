@@ -15,7 +15,9 @@ const patch = (list, id, fields) => Object.assign(list.find((s) => s.id === id),
 const FOLLOW_PLAN = "Follow the plan in the latest \"Spaghetti Code Foundry plan\" comment (older ones are headed\n\"claude-factory plan\"), including any later comments from people, which override it. The bold first\nline of that comment is for the owner, not a step of the plan.";
 // The closing sentence of the result comment: issue-deliver swaps the first for the second, issue-gitflow the second for its own.
 // "Codex", or "Codex and Claude" when the two review rounds ran on different agents: from the steps' records.
-const REVIEWERS = 'rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"';
+// Stages the work for a commit in place of `git add -A` (#1890): leaves temporary folders out, stops on a nested repository or a login file.
+const STAGE_WORK = 'node "$FACTORY_TOOLS/commit-guard.mjs" || exit 1';
+const REVIEWERS ='rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"';
 const SHIPS_DAILY ="_This goes to main with the release pull request._";
 const SHIPS_DELIVER = "_It is in the release pull request: $FACTORY_OUT_OPEN_PR — merge it whenever you like._";
 // Like String.replace, but a text that is gone is an error (a silent no-op would ship the old wording).
@@ -514,6 +516,7 @@ const TEST_RULES = [
   "- Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.",
   "- The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.",
   "- A test that checks timing uses a generous limit or a fake clock.",
+  "- Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.",
   "- Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,",
   "  `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).",
   "  If it passes alone, it is load, not code: say so and don't change the timeout.",
@@ -2070,7 +2073,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       type: "shell",
       repo_access: true,
       run: [
-        "git add -A",
+        STAGE_WORK,
         // Code that changed after the reliability approval (a fix of the failing tests, for one) is checked again first.
         ...RISKY_GATE("final_guard", "tree"),
         'title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)',
@@ -2720,7 +2723,10 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'git merge --abort >/dev/null 2>&1 || true',
       'if [ "$(git rev-parse --abbrev-ref HEAD)" = "$h" ] && [ -n "$(git status --porcelain)" ]; then',
       '  # A commit made here is code the security gate did not scan (#1720): scan again, which comes back here.',
-      '  git add -A && git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && git push -q origin "$h" && echo "committed and pushed changes left on $h" && { echo "MERGE_CHANGED"; exit 0; }',
+      '  ' + STAGE_WORK,
+      '  if ! git diff --cached --quiet; then',
+      '    git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && git push -q origin "$h" && echo "committed and pushed changes left on $h" && { echo "MERGE_CHANGED"; exit 0; }',
+      '  fi',
       'fi',
       'git fetch -q origin || { echo "cannot fetch from GitHub"; exit 2; }',
       'git rev-parse "origin/$main" > "{{run.dir}}/main-before"',
@@ -3180,11 +3186,14 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'git merge --abort >/dev/null 2>&1 || true',
       '# Work left uncommitted on the feature branch (e.g. after an interruption) is committed, never dropped.',
       'if [ "$(git rev-parse --abbrev-ref HEAD)" = "$f" ] && [ -n "$(git status --porcelain)" ]; then',
-      '  if [ "$loc" = yes ]; then git add -A && git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && echo "committed changes left on $f"',
-      '  else git add -A && git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && git push -q origin "$f" && echo "committed and pushed changes left on $f"; fi',
-      '  # A commit made here is code the security gate did not scan (#1720): give the turn back and scan again.',
-      '  "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || { echo "could not give up develop (the area-lock release failed)"; exit 1; }',
-      '  echo "MERGE_CHANGED"; exit 0',
+      '  node "$FACTORY_TOOLS/commit-guard.mjs" || { "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1; exit 1; }',
+      '  if ! git diff --cached --quiet; then',
+      '    if [ "$loc" = yes ]; then git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && echo "committed changes left on $f"',
+      '    else git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && git push -q origin "$f" && echo "committed and pushed changes left on $f"; fi',
+      '    # A commit made here is code the security gate did not scan (#1720): give the turn back and scan again.',
+      '    "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || { echo "could not give up develop (the area-lock release failed)"; exit 1; }',
+      '    echo "MERGE_CHANGED"; exit 0',
+      '  fi',
       'fi',
       'git fetch -q origin "$dev" || { echo "cannot fetch $dev"; exit 2; }',
       'git checkout -q -B "$dev" "origin/$dev" || { echo "cannot switch to $dev (see above)"; exit 2; }',
@@ -3564,7 +3573,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null)',
       '[ -n "$f" ] && [ "$(git rev-parse --abbrev-ref HEAD)" = "$f" ] || { echo "not on the feature branch ($f)"; exit 1; }',
       'case "$f" in "$FACTORY_VAR_FEATURE_PREFIX"*) ;; *) echo "refusing to push $f: not a feature branch"; exit 1;; esac',
-      'git add -A',
+      STAGE_WORK,
       // The fix is code the reliability approval did not see: noted before the commit; risky_gate_develop stops it before develop.
       RISKY_STALE("staged", '{ echo "cannot note the fix for the reliability check"; exit 1; }'),
       SET_STATIC_DUE,
@@ -3611,7 +3620,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     type: "shell",
     jump_only: true,
     // The fix is code the reliability approval did not see: noted before the commit; risky_gate_back stops it before develop is pushed.
-    run: SET_STATIC_DUE + '\ngit add -A\n' + RISKY_STALE("staged", '{ echo "cannot note the fix for the reliability check"; exit 1; }') +
+    on_failure: "fail",
+    run: SET_STATIC_DUE + '\n' + STAGE_WORK + '\n' + RISKY_STALE("staged", '{ echo "cannot note the fix for the reliability check"; exit 1; }') +
       '\nif git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi',
     // the repair is code the security gate did not scan (#1720)
     on_success: "merged_back_scan_gate",
@@ -7022,7 +7032,7 @@ write("skill-write", {
       ],
       run: [
         SKILL_VARS_SH,
-        'git add -A -- "skills/$name" || { echo "could not stage the skill"; exit 1; }',
+        'node "$FACTORY_TOOLS/commit-guard.mjs" "skills/$name" || { echo "could not stage the skill"; exit 1; }',
         'tree=$(git write-tree --prefix="skills/$name/") || { echo "could not record the skill"; exit 1; }',
         'if [ -n "$FACTORY_CLI_BIN" ]; then out=$("$FACTORY_CLI_BIN" skills effect "skills/$name" 2>&1); code=$?',
         'else out=$(node "$FACTORY_TOOLS/../dist/cli.js" skills effect "skills/$name" 2>&1); code=$?; fi',
@@ -7123,7 +7133,7 @@ write("skill-write", {
         'if [ "$(git rev-parse HEAD)" = "$base" ]; then',
         '  chk=$(node "$FACTORY_TOOLS/skill-check" "$name" "$base") || { printf \'%s\\n\' "$chk"; echo "the check crashed"; exit 1; }',
         '  printf \'%s\\n\' "$chk" | grep -q \'^CHECK: ok\' || { printf \'%s\\n\' "$chk"; echo "the skill no longer passes the check"; exit 1; }',
-        '  git add -A -- "skills/$name" || exit 1',
+        '  node "$FACTORY_TOOLS/commit-guard.mjs" "skills/$name" || exit 1',
         '  for c in $changelogs; do git add -- "$c" || exit 1; done',
         '  [ "$(git write-tree --prefix="skills/$name/")" = "$tree" ] || { echo "the skill is not the one that was measured"; exit 1; }',
         '  git commit -q -m "$subject" -m "Foundry run $FACTORY_RUN_ID" || { echo "could not commit"; exit 1; }',
