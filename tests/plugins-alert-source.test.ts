@@ -92,9 +92,9 @@ describe("api.alertSource", () => {
     expect((await h!.poll())[0]!.key).toBe("plugin|stateful|n2");
     reg.dispose!();
   });
-  it("reports the api version 0.7", async () => {
+  it("reports the api version 0.11", async () => {
     let version = "";
     await load([(api) => { version = api.version; }]);
-    expect(version).toBe("0.7");
+    expect(version).toBe("0.11");
   });
 });
