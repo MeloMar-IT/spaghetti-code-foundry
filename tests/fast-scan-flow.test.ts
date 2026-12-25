@@ -8,8 +8,9 @@ import { runFlow } from "../src/engine/runner.js";
 import { loadRun, type RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 
-// The fast scanners in the real loop (#1717): the shipped run_tests and fix_tests steps, run by the engine with the fake claude and
-// a fake SARIF scanner. A fixture vulnerability is reported, given to the coder, and fixed before the run ends.
+// The fast scanners in the real loop (#1717, #1755): the shipped run_tests, fix_findings and run_tests_1 steps, run by the engine with the
+// fake claude and a fake SARIF scanner. A fixture vulnerability is reported in the first pass, given to the one fix step (with the list),
+// and fixed before the confirm pass; a finding that stays is listed as left. The steps between (budget, list) are stubs.
 const shipped = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
 const step = (id: string) => shipped.steps.find((s) => s.id === id);
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
@@ -25,8 +26,13 @@ describe("fast scanners in the test-and-fix loop", () => {
     steps: [
       { id: "implement", type: "claude", prompt: "WRITE feature.txt implemented UNSAFE_EVAL_FIXTURE" },
       step("run_tests"),
+      { id: "test_budget_1", type: "shell", run: "echo ok", on_success: "findings_list" },
+      // the list of the first pass, with one blocking point (what findings_list prints for a failing run_tests)
+      { id: "findings_list", type: "shell", run: 'echo "FINDINGS: 1 (1 block)"; echo "- BLOCKS T1 [tests] high: the tests fail"; echo "NEXT: fix"', on_success: "fix_findings" },
+      step("fix_findings"),
+      step("run_tests_1"),
+      { id: "test_budget_2", type: "shell", run: "echo ok", on_success: "done" },
       { id: "done", type: "shell", run: "echo done" },
-      step("fix_tests"),
     ],
   }));
 
@@ -76,17 +82,24 @@ describe("fast scanners in the test-and-fix loop", () => {
 
   it("gives the finding to the fix step, which removes it, and the run succeeds", () => {
     expect(fixed.status).toBe("succeeded");
-    expect(ids(fixed)).toEqual([["implement", true], ["run_tests", false], ["fix_tests", true], ["run_tests", true], ["done", true]]);
+    expect(ids(fixed)).toEqual([
+      ["implement", true], ["run_tests", false], ["test_budget_1", true], ["findings_list", true], ["fix_findings", true], ["run_tests_1", true], ["test_budget_2", true], ["done", true],
+    ]);
     const first = fixed.history[1]?.output ?? "";
     expect(first).toContain("fixture/unsafe-eval");
     expect(first).toContain("feature.txt:1");
-    expect(fixed.history[3]?.output).toContain("no findings in the files this story changed");
+    expect(fixed.history[5]?.output).toContain("no findings in the files this story changed");
     expect(fixedFile).toBe("fixed\n");
   });
 
   it("lists a finding the fix did not remove as left, and the run still succeeds", () => {
     expect(noop.status).toBe("succeeded");
-    expect(ids(noop)).toEqual([["implement", true], ["run_tests", false], ["fix_tests", true], ["run_tests", true], ["done", true]]);
-    expect(noop.history[3]?.output).toContain("left after the fix round");
+    expect(ids(noop)).toEqual([
+      ["implement", true], ["run_tests", false], ["test_budget_1", true], ["findings_list", true], ["fix_findings", true], ["run_tests_1", true], ["test_budget_2", true], ["done", true],
+    ]);
+    // the one fix step has one visit: after it no round is left, so the finding stays in the output and does not stop the story
+    const left = noop.history[5]?.output ?? "";
+    expect(left).toContain("fixture/unsafe-eval");
+    expect(left).toContain("the fix step has no round left — they do not stop the story");
   });
 });

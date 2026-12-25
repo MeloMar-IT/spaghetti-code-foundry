@@ -188,6 +188,8 @@ export const HELP_PAGES: readonly HelpPage[] = [
   { id: "board-repo", path: "#/board/:id", title: "Board of one repository", roles: A },
   { id: "epics", path: "#/epics", title: "Epics", roles: AU },
   { id: "epic", path: "#/epics/:id", title: "Epic", roles: AU },
+  { id: "campaigns", path: "#/campaigns", title: "Campaigns", roles: AU },
+  { id: "campaign", path: "#/campaigns/:id", title: "Campaign", roles: AU },
   { id: "refinement", path: "#/refinement", title: "Refinement", roles: AU },
   { id: "refinement-backlog", path: "#/refinement/backlog", title: "Backlog readiness", roles: AU },
   { id: "refinement-session", path: "#/refinement/:id", title: "Refinement session", roles: AU, entity: "refinement" },

@@ -80,6 +80,16 @@ describe("the navigation lists", () => {
       expect(ia.resolve(role, "#/epics/12?repo=all").back).toBe("#/epics");
     }
     for (const role of ["admin", "user"]) {
+      expect(ia.resolve(role, "#/campaigns")).toMatchObject({ redirected: false, page: { id: "campaigns" } });
+      const c = ia.resolve(role, "#/campaigns/abc");
+      expect(c).toMatchObject({ redirected: false, page: { id: "campaign" }, arg: "abc", back: "#/campaigns" });
+      expect(c.crumbs.map((x: any) => x.label)).toEqual(["Epics", "Campaigns", "Campaign"]);
+    }
+    expect(auth.isUserHash("#/campaigns")).toBe(true);
+    expect(auth.isUserHash("#/campaigns/0b1c2d3e-0000-4000-8000-000000000000")).toBe(true);
+    expect(auth.isUserHash("#/campaigns/a/b")).toBe(false);
+    expect(auth.isUserHash("#/campaigns?x=1")).toBe(false);
+    for (const role of ["admin", "user"]) {
       expect(ia.primaryFor(role).length).toBeLessThanOrEqual(ia.MAX_PRIMARY);
       expect(ia.actionsFor(role).map((a: any) => a.href)).toEqual(["#/start"]);
     }
@@ -383,7 +393,7 @@ describe("commandsFor", () => {
 
   it("gives a user four pages and two actions, without board, flows or users", () => {
     const { goTo, actions } = ia.commandsFor("user");
-    expect(goTo.map((c: any) => c.label)).toEqual(["Home", "Setup check", "Claude and Codex", "Get started", "Help", "Epics", "Refinement", "My runs", "My repositories"]);
+    expect(goTo.map((c: any) => c.label)).toEqual(["Home", "Setup check", "Claude and Codex", "Get started", "Help", "Epics", "Campaigns", "Refinement", "My runs", "My repositories"]);
     expect(actions.map((a: any) => a.label)).toEqual(["Start work", "New refinement session"]);
     expect(actions[1]).toMatchObject({ href: "#/refinement", intent: "refinement", key: null });
   });

@@ -180,7 +180,7 @@ describe("release-daily with a red develop (the engine's part)", () => {
     const go = () => runFlow(loadFlow("release-daily", gh.tmp).flow, { task: "", repo: gh.tmp, runsDir, claudeBin, config, vars: { github_repo: REPO, test_cmd: "true", trigger_label: LABEL } });
     const a = await go();
     expect(a.status, a.reason).toBe("succeeded");
-    expect(a.history.map((h) => h.id)).toEqual(["clone", "sonar_skill_pending", "security_learn_reconcile", "security_learn", "changes", "release_gate", "release_held"]);
+    expect(a.history.map((h) => h.id)).toEqual(["clone", "sonar_skill_pending", "review_learn", "security_learn_reconcile", "security_learn", "changes", "release_gate", "release_held"]);
     expect(a.history.at(-1)!.output).toContain("HELD: release held — no release pull request was opened");
     expect(gh.ghLog()).not.toContain("gh pr create");
     expect(gh.createdBodies()).toHaveLength(1);

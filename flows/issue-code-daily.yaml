@@ -245,6 +245,7 @@ steps:
       line of that comment is for the owner, not a step of the plan.
       Follow the repository's CLAUDE.md conventions.
       - If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
+      - If CLAUDE.md or AGENTS.md has a section "Review rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
       - Add or update tests for everything you change.
       - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       - Do not add new dependencies. Do not change: {{vars.forbidden_paths}}
