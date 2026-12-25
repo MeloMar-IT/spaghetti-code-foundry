@@ -1,3 +1,4 @@
+// test-budget: the file predates this change; alone it takes about 60 s here, 95% of it transforming the dashboard modules; the four new cases take milliseconds.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { OUTCOME_DEFINITIONS } from "../src/outcomes.js";
 import { FakeElement, installFakeDom } from "./helpers/fake-dom.js";
@@ -149,6 +150,7 @@ describe("states", () => {
         "/api/stats": stats, "/api/info": info, "/api/evals": evals,
         "/api/watchers": [{ id: "w1", source: "issues", github_repo: "o/a", label: "go", enabled: true, state: { name: "running" }, status: { id: "w1", lastActions: [] } }],
         "/api/runs": [], "/api/clarity": null, "/api/outcomes": outcomes, "/api/test-times": testTimes,
+        "/api/reliability/rounds": { status: "ok", start: null, now: { from: "a", to: "b", counted: 0, perStory: null, rework: null }, proposals: [] },
       };
       return reply(body[path]);
     };
@@ -262,5 +264,47 @@ describe("states", () => {
     expect(hits.filter((u) => u === "/api/evals")).toHaveLength(1);
     expect(errors(main)).toHaveLength(0);
     expect(main.textContent).toContain("suite-a");
+  });
+});
+
+describe("roundsCard", () => {
+  const w = (perStory: number | null, rework: number | null, counted: number, extra = {}) => ({ from: "2026-12-01T00:00:00.000Z", to: "2026-12-15T00:00:00.000Z", perStory, rework, counted, ...extra });
+  const before = { from: "2026-12-01T00:00:00.000Z", to: "2026-12-15T00:00:00.000Z", counted: 10, rounds: 8, perStory: 0.8 };
+  const text = (card: FakeElement) => card.textContent;
+
+  it("shows the start and now rows, and the target line for a person", () => {
+    const card = ui.roundsCard({ status: "ok", start: w(1.2, 3, 10), now: w(0.6, 2, 8), proposals: [] }) as FakeElement;
+    expect(card.all("h3")[0]!.textContent).toBe("Send-back rounds");
+    const rows = card.all("tr").slice(1).map((r) => r.all("td").map((x) => x.textContent));
+    expect(rows[0]).toEqual(["At the start (2026-12-01 – 2026-12-15)", "1.2", "3", "10", ""]);
+    expect(rows[1]).toEqual(["Now (last 14 days)", "0.6", "2", "8", ""]);
+    expect(text(card)).toContain("A person checks this.");
+  });
+
+  it("says not measured yet for no start", () => {
+    expect(text(ui.roundsCard({ status: "ok", start: null, now: w(null, null, 0), proposals: [] }))).toContain("not measured yet");
+  });
+
+  it("says a rule waits for the learned rule while it has no effect time", () => {
+    const card = ui.roundsCard({ status: "ok", start: null, now: w(1, 0, 1), proposals: [{ id: "r", label: "Review findings", cause: "review", kind: "rule", at: "2026-12-15T06:00:00.000Z", before }] }) as FakeElement;
+    expect(text(card)).toContain("waiting for the learned rule");
+  });
+
+  it("says when the proposals are unavailable", () => {
+    expect(text(ui.roundsCard({ status: "unavailable", start: null, now: w(null, null, 0), proposals: [] }))).toContain("Proposals unavailable");
+  });
+
+  it("shows a rule, a linked check story and a proposal that did not help", () => {
+    const card = ui.roundsCard({
+      status: "ok", start: null, now: w(1, 0, 1),
+      proposals: [
+        { id: "r", label: "Review findings", cause: "review", kind: "rule", at: "2026-12-15T06:00:00.000Z", before, effectiveAt: "2026-12-15T06:00:00.000Z" },
+        { id: "t", label: "Failing tests", cause: "tests", kind: "check", at: "2026-12-08T06:00:00.000Z", before, story: { repo: "a/b", issue: 4, url: "https://example.invalid/4" }, after: { ...before, perStory: 0.9 }, result: "not_helped" },
+      ],
+    }) as FakeElement;
+    const rows = card.all("tr").slice(4).map((r) => r.all("td").map((x) => x.textContent));
+    expect(rows[0]).toEqual(["Review findings", "Rule (learned review rules)", "2026-12-15", "0.8", "—", "measuring until 2026-12-29"]);
+    expect(rows[1]).toEqual(["Failing tests", "Check story #4", "2026-12-08", "0.8", "0.9", "did not help"]);
+    expect(card.all("a").find((a) => a.textContent === "Check story #4")!.attrs.href).toBe("https://example.invalid/4");
   });
 });

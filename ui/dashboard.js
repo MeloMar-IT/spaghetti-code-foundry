@@ -174,6 +174,47 @@ export function testTimesCard(data) {
     unreadable > 0 ? h("p", { class: "muted" }, unreadable === 1 ? "1 report could not be read." : `${unreadable} reports could not be read.`) : null);
 }
 
+const dayOf = (iso) => String(iso ?? "").slice(0, 10);
+const numText = (n) => (n === null || n === undefined ? "—" : String(n));
+
+/** The result column of one proposal. */
+function proposalResult(p) {
+  if (p.result === "helped") return "helped";
+  if (p.result === "not_helped") return "did not help";
+  if (p.result === "no_data") return "no data";
+  if (p.result === "not_built") return "not built";
+  if (!p.effectiveAt) return p.kind === "rule" ? "waiting for the learned rule" : "waiting for the story";
+  const until = new Date(Date.parse(p.effectiveAt) + 14 * 86_400_000).toISOString();
+  return `measuring until ${dayOf(until)}`;
+}
+
+/** The send-back rounds (#1760): rounds per story run and Rework after delivery at the start and now, and the proposals for the top cause. */
+export function roundsCard(data) {
+  const row = (label, w, note) => h("tr", {},
+    h("td", {}, label),
+    h("td", { class: "mono" }, w ? numText(w.perStory) : "not measured yet"),
+    h("td", { class: "mono" }, w ? numText(w.rework) : "—"),
+    h("td", { class: "mono" }, w ? String(w.counted ?? 0) : "—"),
+    h("td", { class: "muted" }, note ?? ""));
+  const start = data?.start ?? null;
+  const proposals = data?.proposals ?? [];
+  return h("div", { class: "card" }, h("h3", {}, "Send-back rounds"),
+    data?.status === "unavailable" ? h("p", { class: "muted" }, "Proposals unavailable (the data file cannot be read).") : null,
+    table(["When", "Rounds per story run", "Rework after delivery", "Runs counted", ""], [
+      row(start ? `At the start (${dayOf(start.from)} – ${dayOf(start.to)})` : "At the start", start, ""),
+      row("Now (last 14 days)", data?.now ?? null, data?.now?.incomplete || data?.now?.partial ? "not all runs are known" : ""),
+    ], { caption: "Send-back rounds", class: "compact" }),
+    h("p", { class: "muted" }, "Target: half the rounds of the start, and Rework after delivery not higher. A person checks this."),
+    proposals.length ? table(["Cause", "Proposal", "Made", "Before", "After", "Result"], proposals.map((p) => h("tr", {},
+      h("td", {}, p.label ?? p.cause),
+      h("td", {}, p.kind === "rule" ? "Rule (learned review rules)" : p.story ? h("a", { href: p.story.url }, `Check story #${p.story.issue}`) : "Check story (not filed yet)"),
+      h("td", { class: "mono" }, dayOf(p.at)),
+      h("td", { class: "mono" }, numText(p.before?.perStory)),
+      h("td", { class: "mono" }, p.after ? numText(p.after.perStory) : "—"),
+      h("td", {}, proposalResult(p)))), { caption: "Proposals", class: "compact" })
+      : h("p", { class: "muted" }, "No proposal yet. Each week the top cause of send-back rounds gets one."));
+}
+
 const part = (p) => p.then((value) => ({ value }), (error) => ({ error }));
 
 /** The note in place of a part of the dashboard that could not be loaded. `what` is e.g. "evals". */
@@ -183,8 +224,8 @@ export const partNote = (what, error, onRetry) =>
 export async function renderDashboard(main) {
   mount(main, overviewPage({ title: "Dashboard", sections: loadingState("Loading the dashboard…", { rows: 6, shape: "cards" }) }));
   const outcomes = outcomesSection({ load: api.outcomes, note: partNote });
-  const parts = await Promise.all([api.stats(), api.info(), api.evals(), api.watchers(), api.runs(), api.clarity(), api.testTimes()].map(part));
-  const [ps, pinfo, pevals, pwatchers, pruns, pclarity, ptimes] = parts;
+  const parts = await Promise.all([api.stats(), api.info(), api.evals(), api.watchers(), api.runs(), api.clarity(), api.testTimes(), api.reliabilityRounds()].map(part));
+  const [ps, pinfo, pevals, pwatchers, pruns, pclarity, ptimes, prounds] = parts;
   const retry = () => renderDashboard(main);
   const note = (p, what) => (p.error ? partNote(what, p.error, retry) : null);
   const s = ps.value;
@@ -218,6 +259,8 @@ export async function renderDashboard(main) {
     s ? unreportedNote(s.unreported) : null,
     s ? h("div", { class: "card" }, h("h3", {}, "Cost per day"), costChart(s.byDay), costTable(s.byDay)) : statsNote,
     outcomes.el,
+    // only an admin may see it: for anybody else the call answers 403 and the card is left out
+    prounds.error ? (prounds.error.status === 403 ? null : partNote("the send-back rounds", prounds.error, retry)) : roundsCard(prounds.value),
     h("div", { class: "dash-grid" },
       s ? h("div", { class: "card" }, h("h3", {}, "By flow"),
         s.byFlow.length ? table(["Flow", "Runs", "Success", "Avg time", "Cost"], s.byFlow.map((f) => h("tr", {},
