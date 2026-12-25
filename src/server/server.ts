@@ -87,7 +87,7 @@ import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
 import { agentRoleRoutes } from "./api-agent-roles.js";
-import { environmentRoutes } from "./api-environments.js";
+import { environmentRoutes, previewServiceOf } from "./api-environments.js";
 import { deployRoutes, deploysOf } from "./api-deploy.js";
 import { onboardingRoutes } from "./api-onboarding.js";
 import { stopSignIns } from "../onboarding.js";
@@ -790,6 +790,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     stopDeployRecovery = startDeployTokenRecovery({ log: ctx.diagLog, off: retired });
     // deploys of environments (#1790): a start that was cut off is finished, open runs are followed again
     if (!retired()) deploysOf(ctx, retired).resume();
+    // previews of waiting stories (#1791): started and followed by one sweep; a start waits while the install is import-paused
+    if (!retired()) previewServiceOf(ctx, retired).start();
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     replayRoleAudits(ctx.diagLog);
@@ -1275,6 +1277,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopCopilotRecovery();
       stopDeployRecovery();
       deploysOf(ctx).stop();
+      void previewServiceOf(ctx).stop();
       clearInterval(helpTimer);
       runWatches?.stop();
       selfHeal?.stop();

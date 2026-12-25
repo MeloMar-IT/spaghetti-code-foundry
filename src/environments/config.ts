@@ -116,8 +116,9 @@ export function checkEnvironments(raw: unknown): Environment[] | null {
 /** The body of `PUT admin/repos/:id/environments`: `{ environments: list | text | null }`. */
 export function checkEnvironmentsInput(body: unknown): Environment[] | null {
   if (typeof body !== "object" || body === null || Array.isArray(body)) throw bad('environments: the body is { "environments": a list, YAML or JSON text, or null }');
-  const keys = Object.keys(body);
-  if (keys.length !== 1 || keys[0] !== "environments") throw bad('environments: the body is { "environments": a list, YAML or JSON text, or null }');
+  // `preview_environment` (#1791) is read by checkPreviewEnvironment (preview-store.ts); it is the only other key
+  const keys = Object.keys(body).filter((k) => k !== "preview_environment");
+  if (keys.length !== 1 || keys[0] !== "environments") throw bad('environments: the body is { "environments": a list, YAML or JSON text, or null, "preview_environment": a name or null }');
   return checkEnvironments((body as { environments?: unknown }).environments);
 }
 

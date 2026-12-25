@@ -36,10 +36,13 @@ export function environmentsPart(id, opts) {
     const saved = Array.isArray(v?.list) ? v.list : [];
     const area = h("textarea", { id: textId, rows: 10, cols: 60 });
     area.value = typed ?? (saved.length > 0 ? JSON.stringify(saved, null, 2) : "");
+    const previewId = `preview-env-${id}`;
+    const previewInput = h("input", { id: previewId, type: "text", maxlength: 40, size: 24, value: typeof v?.preview_environment === "string" ? v.preview_environment : "" });
     const save = () => {
       const my = ++loads;
       const text = area.value;
-      Promise.resolve().then(() => api.setRepoEnvironments(id, text)).then(
+      const preview = previewInput.value.trim();
+      Promise.resolve().then(() => api.setRepoEnvironments(id, text, preview)).then(
         () => { if (my === loads) reload(); },
         (e) => { if (my === loads) draw(v, explainError(e, { what: "Could not save the environments." }).what, text); });
     };
@@ -55,9 +58,12 @@ export function environmentsPart(id, opts) {
       v?.readAt ? h("p", { class: "muted" }, `Read from GitHub ${timeAgo(v.readAt)}`) : null,
       problem ? h("div", { class: "status bad" }, problem) : null,
       h("div", { class: "row" }, h("button", { type: "button", onClick: reload }, "Read again")),
+      !admin && typeof v?.preview_environment === "string" ? h("p", { class: "muted" }, `Preview environment: ${v.preview_environment}`) : null,
       admin ? h("div", { class: "field" },
         h("label", { for: textId }, "Environments (YAML or JSON)"),
         area,
+        h("label", { for: previewId }, "Preview environment (name of an environment with a workflow; empty for none)"),
+        previewInput,
         h("div", { class: "row" }, h("button", { type: "button", onClick: save }, "Save"))) : null);
   };
   function reload() {

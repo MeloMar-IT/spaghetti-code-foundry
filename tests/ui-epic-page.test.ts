@@ -298,6 +298,20 @@ describe("renderEpic", () => {
       expect(li(b, 21).textContent).not.toContain("Deployed");
     });
 
+    it("shows the preview of a story as a link only for https://, with rel noopener noreferrer (#1791)", async () => {
+      const b = box();
+      const preview = (url: string) => ({ environment: "preview", state: "ready", branch: "feature/20", startedAt: "2030-01-01T00:00:00.000Z", runId: "r1", url });
+      const repoEnvironments = vi.fn(async () => ({
+        stories: [{ issue: 20, commit: null, environments: [], preview: preview("https://pr-20.example.invalid") }, { issue: 21, commit: null, environments: [], preview: preview("http://pr-21.example.invalid") }],
+      }));
+      await render(b, api({ repoEnvironments }));
+      const link = li(b, 20).all("a").find((x) => x.textContent === "Preview")!;
+      expect(link.attrs?.href ?? link.getAttribute?.("href")).toBe("https://pr-20.example.invalid");
+      expect(link.attrs?.rel ?? link.getAttribute?.("rel")).toBe("noopener noreferrer");
+      expect(li(b, 21).all("a").some((x) => x.textContent === "Preview")).toBe(false);
+      expect(li(b, 21).textContent).toContain("Preview ready (no https:// link)");
+    });
+
     it("sends 51 stories in two calls, one after the other, and shows the lines of both", async () => {
       const b = box();
       const repoEnvironments = vi.fn(async (_id: string, issues: number[]) => ({ stories: issues.map((n) => deployedEntry(n, ["staging", n === 100 ? true : false])) }));
