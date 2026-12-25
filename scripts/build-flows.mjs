@@ -4009,6 +4009,26 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         "fi",
       ].join("\n"),
       routes: [{ if: "^NEXT: none\\s*$", goto: "docs" }],
+      on_success: "rule_fix",
+    };
+    // Fixes by fixed rules, without a model (#1757): the repository's formatter for a failed static check, a simple version bump.
+    // No repo_access (no repository credential for the formatter), and no approval: in a risky-collect run the tool changes nothing.
+    // Only the last line of the tool's output routes; every other line it prints has a prefix (tools/rule-fix.mjs).
+    const ruleFix = {
+      id: "rule_fix",
+      type: "shell",
+      ...FINDINGS_STEP,
+      repo_access: false,
+      // the formatter (10 min), the static check (20 min) and the test command after a bump (15 min) can all run
+      timeout_sec: 3600,
+      description: "Fixed rules, no model: the repository's own formatter for a failed static check, a simple version bump a review asks for (checked by the test command); each fix is checked again. An empty list goes on to docs",
+      run: [
+        'out=$(node "$FACTORY_TOOLS/rule-fix.mjs" "{{run.dir}}"); code=$?',
+        "# the tool's own last line is the only NEXT: line",
+        "printf '%s\\n' \"$out\" | sed '$!{/^NEXT:/d;}'",
+        '[ "$code" -eq 0 ] || exit 1',
+      ].join("\n"),
+      routes: [{ if: "^NEXT: none$", goto: "docs" }],
       on_success: "fix_findings",
     };
     const fixFindings = {
@@ -4037,6 +4057,11 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         "",
         "The list, blocking points first (the file has all of it):",
         "{{steps.findings_list.output}}",
+        "",
+        "A fixed rule (the repository's formatter, a simple version bump) may already have fixed some points: they are under `collect.fixedByRule`",
+        "in the file and named below; do not fix them again. A point marked `appliedByRule` is a version bump that a rule already applied to the",
+        "file: do not apply it again, and leave it be (the review of the confirm pass checks it).",
+        "{{steps.rule_fix.output}}",
         "",
         "The tests of the first pass:",
         "{{steps.run_tests.output}}",
@@ -4067,12 +4092,12 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     const review2 = find("review_2");
     delete review2.routes;
     review2.on_success = "security_gate";
-    review2.prompt = swap(review2.prompt, "Code review, round 2 of 2.", "Code review, confirm pass after the one fix step. The list of findings that was fixed is the file {{run.dir}}/findings.json (read it): check that its points are fixed and that the fixes broke nothing. Report every point that is still open and every new problem.");
+    review2.prompt = swap(review2.prompt, "Code review, round 2 of 2.", "Code review, confirm pass after the one fix step. The list of findings that was fixed is the file {{run.dir}}/findings.json (read it): check that its points are fixed and that the fixes broke nothing. A point marked `appliedByRule` was applied by a rule, not by an agent (a version bump): check the file for it like any other point. Report every point that is still open and every new problem.");
     const out = [];
     for (const x of keep.filter((y) => !confirm.includes(y))) {
       out.push(x);
       if (x.id === "reliability_review") out.push(collect);
-      if (x.id === "risky_approve") out.push(findingsList, fixFindings, ...confirm, findingsConfirm);
+      if (x.id === "risky_approve") out.push(findingsList, ruleFix, fixFindings, ...confirm, findingsConfirm);
     }
     return out;
   };
@@ -4259,7 +4284,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       "  → lock the plan's code areas (runs on other areas code at the same time)",
       "  → Sonnet codes → one pass of every check and review: tests → review → security review (when a risk is named)",
       "      → chain tests (risky areas) → reliability review; all findings go into one list (findings.json)",
-      "  → an empty list goes on; else ONE fix step gets the whole list, then every check and review runs again (confirm):",
+      "  → fixed rules first, no model (the repository's formatter, a simple version bump); an empty list goes on",
+      "  → else ONE fix step gets what is left, then every check and review runs again (confirm):",
       "      a blocking finding that is left stops the story with the list (no second fix pass)",
       "  → docs → commit → push the feature branch",
       "  → merge into develop (one at a time; changelog merges keep both sides; conflicts → agent resolves)",
