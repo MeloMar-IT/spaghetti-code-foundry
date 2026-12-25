@@ -5,6 +5,7 @@ import { changeDetail, watcherChanges } from "../auth/audit-changes.js";
 import { spentTodayByProject, type ProjectRef } from "../engine/state.js";
 import { REPO_METHODS, type RepoRecord, RepoError, addRepo, allowRemotePush, checkNewRepo, checkRepoAuth, checkRepoBudget, getRepo, projectDailyBudget, setRepoBudget, setRepoWorkspace, listAllRepos, listRepos, ownsRepo, readRepoSecret, removeGithubRepo, removeRepo, setRepoAuth, setRepoReady, setRepoConnection, setRepoSettings, transferRepo, watchersRemovedDetail } from "../auth/repos.js";
 import { checkRepoSettings } from "../auth/repo-settings.js";
+import { checkStandingInput, readStandingDecisions, standingAuditDetail, standingKeyOf, standingView, writeStandingDecisions } from "../repos/standing-decisions.js";
 import { localHasRemote, localRepoName } from "../auth/local-repo.js";
 import { RecipeError, parseRecipe } from "../release/recipe.js";
 import { readyView } from "../refinement/ready-list.js";
@@ -375,6 +376,22 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
       }
     }
     return send(res, 200, budgetView(ctx, rec)), true;
+  }
+  if (seg.length === 4 && seg[3] === "standing-decisions" && (method === "GET" || method === "PUT")) {
+    const rec = guardedRepos(ctx, () => getRepo(seg[2]!));
+    if (!rec) throw new HttpError(404, "no such repository");
+    const key = standingKeyOf(rec);
+    if (!key) throw new HttpError(409, "this repository has no name its runs use");
+    const now = new Date();
+    if (method === "GET") return send(res, 200, standingView(key, guardedRepos(ctx, () => readStandingDecisions(key)), now)), true;
+    const body = await readJson(req);
+    const list = guardedRepos(ctx, () => {
+      const next = checkStandingInput(body, readStandingDecisions(key), now);
+      writeStandingDecisions(key, next);
+      return next;
+    });
+    auditAction(ctx.diagLog, by, "repo-change", rec.id, standingAuditDetail(list));
+    return send(res, 200, standingView(key, list, now)), true;
   }
   if (seg.length === 4 && seg[3] === "workspace" && method === "PUT") {
     const body = await readJson(req);

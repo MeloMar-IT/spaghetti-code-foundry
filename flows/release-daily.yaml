@@ -1161,7 +1161,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -1799,6 +1799,8 @@ steps:
       if printf '%s\n' "$FACTORY_OUT_FINAL_FILES" | grep -q "^NO_FILES"; then echo "Release files: no release files"
       else printf '%s\n' "$FACTORY_OUT_FINAL_FILES" | sed -n "s/^KEPT[^:]*: [0-9]* files in /Release files: /p"; fi
       if [ -s "{{run.dir}}/final-remote" ]; then echo "Remote: $(head -n 1 "{{run.dir}}/final-remote")"; fi
+      FACTORY_STANDING_QUEUE="{{run.dir}}/../../standing-followups" node "$FACTORY_TOOLS/standing-decisions.mjs" followups "{{run.dir}}" || { echo "standing decisions: the accepted findings could not be saved in the queue of follow-up stories (see the line above) — this step fails; resume the run to try again"; exit 1; }
+      [ -s "{{run.dir}}/standing-accepted.md" ] && { echo; cat "{{run.dir}}/standing-accepted.md"; }
       if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; fi
     on_success: end
   - id: final_rejected

@@ -94,6 +94,7 @@ const ACCOUNTS: CatalogueItem[] = [
   // kept as opaque evidence: a record that did not parse may have any version field, so it is copied as it is (#1663)
   item("state", "sonar-hold.unresolved.json", "an unfinished change of the release hold that did not match the files, as an older version kept it"),
   item("state", "sonar-hold.unresolved.*.json", "an unfinished change of the release hold that did not match the files, kept to be looked at (one file each)"),
+  item("essential", "standing-decisions.json", "the style rules each repository accepts without a fix for a limited time (rule ids and dates; no secret)", VERSIONED),
   item("essential", "repo-signing.json", "the signing key, required signatures and allowed signers of each repository", { ...PERSONAL, ...VERSIONED }),
   // essential: it belongs to repo-signing.json and repos.json, so it never stays behind when they are copied
   item("essential", "repo-signing.pending.json", "an unfinished change of the signing settings, put right at the next read", { ...PERSONAL, ...VERSIONED }),
