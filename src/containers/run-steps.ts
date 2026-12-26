@@ -573,9 +573,20 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
 export const giveStepFiles = (c: StepContainer): void => {
   if (c.files) giveRunFiles(c.runDir, c.files);
 };
+/** Both takes run, also when the first fails; the first error is thrown (#1897). */
 export const takeStepFiles = (c: StepContainer): void => {
-  if (c.files) takeRunFiles(c.runDir, c.files);
-  takeGateFiles(c.runDir);
+  let failure: { error: unknown } | undefined;
+  try {
+    if (c.files) takeRunFiles(c.runDir, c.files);
+  } catch (e) {
+    failure = { error: e };
+  }
+  try {
+    takeGateFiles(c.runDir);
+  } catch (e) {
+    failure ??= { error: e };
+  }
+  if (failure) throw failure.error;
 };
 
 /** Writes the request (mode 0600, temp file then rename) and returns its id. The relay removes it when the step has started. */

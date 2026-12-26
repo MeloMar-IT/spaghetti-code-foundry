@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { nextStep, type NextStep } from "../next-step.js";
 import { issueUrl } from "../refinement/publish.js";
-import { storeFor } from "../stories/store.js";
+import { storeFor, type StoryState } from "../stories/store.js";
 import { bodyOf, findMarkedIssue, reasonOf, triggerLabelOf, type FilingDeps } from "./filing.js";
 import {
   APPROVE_LIMITS,
@@ -129,6 +129,10 @@ export interface CampaignSweepDeps {
   token?: string;
   /** Cleans up a `stopped` or `taken_back` campaign that still has a filing not settled, or a filed story whose cleanup has not gone through (#1766). Called every pass until none is left. */
   cleanup?: (c: Campaign) => Promise<void>;
+  /** The live state of a story's issue, with the owner's sign-in (#1848). May throw: no verdict. Without it (and `storyHasRuns`) no closure is checked. */
+  issueState?: (c: Campaign, r: CampaignRepo, issue: number) => Promise<StoryState>;
+  /** Does the scheduler know a run or a queued job of the story? True also when it cannot tell; a throw counts as true. */
+  storyHasRuns?: (name: string, issue: number) => boolean;
 }
 
 /** What one attempt gave. Only `filed` and `terminal` (a verdict reached before an attempt, or by proof) and `released` change a record. */
@@ -268,6 +272,86 @@ function saveOutcomes(c: Campaign, progress: SweepProgress, x: Pass): Campaign {
   return (any && readCampaign(c.id)) || c;
 }
 
+/** A filed story with no outcome, no run record and no run or queued job whose issue is closed can never end by a run (#1848). */
+export const CLOSED_BEFORE_RUN = "the issue was closed before a run started";
+/** How long the sweep waits before it asks again whether the issue of the same story is closed. */
+export const CLOSED_CHECK_MS = 10 * 60_000;
+
+/**
+ * The filed stories that might have been closed before a run: no outcome, nothing in the progress, and `hasRuns` says no. A `hasRuns` that
+ * throws counts as "has runs": no verdict.
+ */
+export function closureCandidates(c: Campaign, progress: SweepProgress, hasRuns: (name: string, issue: number) => boolean): (CampaignRepo & { issue: number })[] {
+  const out: (CampaignRepo & { issue: number })[] = [];
+  for (const r of c.repos) {
+    if (r.filing !== "filed" || r.issue === undefined || r.outcome !== undefined || progress.has(r.repoId)) continue;
+    let has = true;
+    try {
+      has = hasRuns(r.name, r.issue);
+    } catch {
+      // the scheduler cannot be read: no verdict
+    }
+    if (!has) out.push({ ...r, issue: r.issue });
+  }
+  return out;
+}
+
+/** Per sweep instance: when each story was asked about last, and whether a failed lookup was told. */
+const closedAsked = new WeakMap<CampaignSweepDeps, Map<string, number>>();
+const closedTold = new WeakMap<CampaignSweepDeps, boolean>();
+
+/**
+ * Ends the filed stories whose issue was closed before any run (#1848) as `failed`. The lookup runs with the owner's sign-in, at most
+ * once per story every CLOSED_CHECK_MS. Every failure, an open issue or a run that appeared meanwhile gives no verdict.
+ */
+export async function settleClosed(c: Campaign, progress: SweepProgress, x: Pass): Promise<Campaign> {
+  const { issueState, storyHasRuns } = x.d;
+  if (!issueState || !storyHasRuns) return c;
+  let asked = closedAsked.get(x.d);
+  if (!asked) {
+    asked = new Map();
+    closedAsked.set(x.d, asked);
+  }
+  let saved = false;
+  for (const r of closureCandidates(c, progress, storyHasRuns)) {
+    if (x.off()) break;
+    const key = `${c.id}/${r.repoId}`;
+    const at = x.now().getTime();
+    const last = asked.get(key);
+    if (last !== undefined && at - last >= 0 && at - last < CLOSED_CHECK_MS) continue;
+    asked.set(key, at);
+    let state: string;
+    try {
+      if (!x.d.filing().stillOwned(c.owner, r)) continue;
+      state = await issueState(c, r, r.issue);
+    } catch {
+      if (!closedTold.get(x.d)) {
+        closedTold.set(x.d, true);
+        x.d.log("! campaigns: the state of a story's issue could not be read");
+      }
+      continue;
+    }
+    if (closedTold.get(x.d)) {
+      closedTold.set(x.d, false);
+      x.d.log("campaigns: the state of a story's issue can be read again");
+    }
+    if (state !== "closed" || x.off()) continue;
+    // The lookup took time: a run, a job or an outcome may have appeared. Read everything again; a run that started wins.
+    const cur = readCampaign(c.id);
+    if (!cur || (cur.state !== DRY_RUN && cur.state !== RUNNING && cur.state !== CAP_REACHED)) continue;
+    let again: SweepProgress;
+    try {
+      again = x.d.progress(cur);
+    } catch {
+      continue;
+    }
+    if (!closureCandidates(cur, again, storyHasRuns).some((f) => f.repoId === r.repoId && f.issue === r.issue)) continue;
+    recordOutcome(c.id, r.repoId, "failed", { reason: CLOSED_BEFORE_RUN });
+    saved = true;
+  }
+  return (saved && readCampaign(c.id)) || c;
+}
+
 /** Log state of the spend reads, per sweep instance: one line for a run of failed reads, and one again after a good read. */
 const spendTold = new WeakMap<CampaignSweepDeps, boolean>();
 
@@ -352,7 +436,8 @@ async function sweepOne(c0: Campaign, x: Pass): Promise<{ moved: number; filed: 
     const fresh = readCampaign(c0.id) ?? c0;
     if (fresh.state !== DRY_RUN) return out;
     const progress = x.d.progress(fresh);
-    const c = saveOutcomes(fresh, progress, x);
+    let c = saveOutcomes(fresh, progress, x);
+    c = await settleClosed(c, progress, x);
     const d = decideCampaign(c, progress, undefined);
     if (d.state !== c.state && moveCampaign(c.id, c.state, d.state, { now: x.now() })) out.moved++;
     return out;
@@ -365,6 +450,8 @@ async function sweepOne(c0: Campaign, x: Pass): Promise<{ moved: number; filed: 
   if (!claimLease(c0.id, x.token, x.now())) return out;
   let c = saveOutcomes(c0, x.d.progress(c0), x);
   if (!(await reconcile(c, x))) return out;
+  const afterReconcile = readCampaign(c.id) ?? c;
+  c = await settleClosed(afterReconcile, x.d.progress(afterReconcile), x);
   // each round files one story, or ends the pass: at most one round per repository, and one more to see the end
   for (let round = 0; round <= c0.repos.length; round++) {
     const cur = readCampaign(c.id);

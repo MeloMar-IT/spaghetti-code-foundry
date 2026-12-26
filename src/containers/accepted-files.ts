@@ -123,11 +123,35 @@ function writeWhole(to: string, text: string): void {
   }
 }
 
-/** The entries of the server's own acceptance file; none when it is missing or cannot be read. */
-function serverAccepted(runDir: string): unknown[] {
-  const text = readPlain(join(runDir, ACCEPTED_PATH), GATE_FILE_MAX);
+/** Error codes that tell a file is not there to hand over: a confirmed removal (a missing path, or a link, which is never followed). */
+const GONE = new Set(["ENOENT", "ENOTDIR", "ELOOP", "EMLINK"]);
+
+/**
+ * The text of a plain file of at most `max` bytes, without following a link (#1897). Undefined when the file is confirmed gone: none, a link,
+ * not a plain file or too large. Any other error (EACCES, EIO, EMFILE, ...) is thrown: an unreadable file is not a removed one.
+ */
+function readFromBox(path: string, max: number): string | undefined {
+  let fd: number;
   try {
-    const doc: unknown = text === undefined ? undefined : JSON.parse(text);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (e) {
+    if (GONE.has((e as NodeJS.ErrnoException).code ?? "")) return undefined;
+    throw e;
+  }
+  try {
+    const s = fstatSync(fd);
+    return s.isFile() && s.size <= max ? readFileSync(fd, "utf8") : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The entries of the server's own acceptance file: none when it is missing or has no usable content; any other read error is thrown (#1897). */
+function readServerList(path: string): unknown[] {
+  const text = readFromBox(path, GATE_FILE_MAX);
+  if (text === undefined) return [];
+  try {
+    const doc: unknown = JSON.parse(text);
     return isRecord(doc) && Array.isArray(doc.accepted) ? doc.accepted : [];
   } catch {
     return [];
@@ -147,33 +171,107 @@ function backedByServer(text: string, server: readonly unknown[]): boolean {
   }
 }
 
+/** The folder in the run folder that keeps the gate's files a failed take could not hand over (#1897). */
+export const PENDING_GATE_DIR = "pending-gate";
+const byName = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
 /**
  * After a step of a run container (#1721): what the security gate left in the container's `merge-gate` folder goes to the run folder, where the
  * server reads it. The list of blocking findings is copied as it is (the reader of the API checks it), and removed when the step removed it. A
  * record of applied acceptances is copied only when its name is the hash of its content and every entry in it is one the server stored itself,
- * so a step cannot put an acceptance into the evidence. Plain files only; never follows a link; never throws.
+ * so a step cannot put an acceptance into the evidence. Plain files only; never follows a link.
+ *
+ * Throws (#1897) after it has tried every file, with the first error. A file that cannot be read is not a removed one: the server's copy of the
+ * list stays (the copy of the approval goes, fail closed). The server's list is removed only when the step passed (an approval in the
+ * container); a step with no list and no pass keeps the server's list. The list and the records that were not taken are copied to
+ * `pending-gate` for the next take, which uses the list only when the container has neither a list nor an approval; an approval is never
+ * taken from pending. The folder is removed after a complete take. What the container holds now always wins.
  */
 export function takeGateFiles(runDir: string): void {
-  try {
-    const from = join(runDir, RUN_FILES, GATE_DIR);
-    const to = join(runDir, GATE_DIR);
-    const folder = lstatSync(from, { throwIfNoEntry: false })?.isDirectory() === true;
-    const list = folder ? readPlain(join(from, BLOCKING_FILE), GATE_FILE_MAX) : undefined;
-    if (list === undefined) rmSync(join(to, BLOCKING_FILE), { force: true });
-    else writeWhole(join(to, BLOCKING_FILE), list);
-    // the commit the gate approved (#1861): kept in the server's own run folder, from where giveGateApproval hands it to the next step
-    const approved = folder ? readPlain(join(from, APPROVED_FILE), 200) : undefined;
-    if (approved !== undefined && COMMIT_LINE.test(approved)) writeWhole(join(to, APPROVED_FILE), approved);
-    else rmSync(join(to, APPROVED_FILE), { force: true });
-    if (!folder) return;
-    const server = serverAccepted(runDir);
-    for (const name of readdirSync(from)) {
-      if (!ACCEPTANCE_RECORD_RE.test(name) || existsSync(join(to, name))) continue;
-      const text = readPlain(join(from, name), GATE_FILE_MAX);
-      if (text === undefined || name !== `acceptance-${createHash("sha256").update(text).digest("hex").slice(0, 16)}.json` || !backedByServer(text, server)) continue;
-      writeWhole(join(to, name), text);
+  const from = join(runDir, RUN_FILES, GATE_DIR);
+  const to = join(runDir, GATE_DIR);
+  const pending = join(runDir, PENDING_GATE_DIR);
+  const folder = lstatSync(from, { throwIfNoEntry: false })?.isDirectory() === true;
+  const state: { failure?: { error: unknown } } = {}; // an object: the closures below set it
+  const handled = new Set<string>();
+  const attempt = (name: string, fn: () => void): void => {
+    try {
+      fn();
+      handled.add(name);
+    } catch (e) {
+      state.failure ??= { error: e };
     }
-  } catch {
-    // the next step tries again
+  };
+  const fromBox = (name: string, max: number): string | undefined => (folder ? readFromBox(join(from, name), max) : undefined);
+  // a file of the container that this take did not hand over is kept in pending, for the next take (#1897)
+  const keepPending = (name: string): void => {
+    try {
+      const text = fromBox(name, GATE_FILE_MAX);
+      if (text !== undefined) writeWhole(join(pending, name), text);
+    } catch {
+      // best effort: the container keeps the file, and the error of the take is the one that counts
+    }
+  };
+  const readDir = (dir: string): string[] => {
+    try {
+      return readdirSync(dir);
+    } catch (e) {
+      if (GONE.has((e as NodeJS.ErrnoException).code ?? "")) return [];
+      throw e;
+    }
+  };
+  // the commit the gate approved (#1861): kept in the server's own run folder, from where giveGateApproval hands it to the next step.
+  // The gate removes its approval on every pass that is not clean, so an approval in the container means the last pass passed (#1897).
+  // An approval is never taken from pending: an old one must not count after a rerun.
+  let passed = false;
+  attempt(APPROVED_FILE, () => {
+    let approved: string | undefined;
+    try {
+      approved = fromBox(APPROVED_FILE, 200);
+    } catch (e) {
+      rmSync(join(to, APPROVED_FILE), { force: true }); // in doubt, no approval counts
+      throw e;
+    }
+    if (approved !== undefined && COMMIT_LINE.test(approved)) {
+      writeWhole(join(to, APPROVED_FILE), approved);
+      passed = true;
+    } else rmSync(join(to, APPROVED_FILE), { force: true });
+  });
+  attempt(BLOCKING_FILE, () => {
+    const list = fromBox(BLOCKING_FILE, GATE_FILE_MAX);
+    if (list !== undefined) writeWhole(join(to, BLOCKING_FILE), list);
+    else if (passed) rmSync(join(to, BLOCKING_FILE), { force: true }); // a pass removed the list on purpose
+    else {
+      // no list and no pass: the gate's start removed it, or the step failed before it wrote. The list of an earlier take is kept,
+      // and otherwise the server's own list stays: a stale block, never a lost one (#1897)
+      const kept = readFromBox(join(pending, BLOCKING_FILE), GATE_FILE_MAX);
+      if (kept !== undefined) writeWhole(join(to, BLOCKING_FILE), kept);
+    }
+  });
+  let inBox: string[] = [];
+  let names: string[] = [];
+  attempt("(names)", () => {
+    inBox = folder ? readDir(from).filter((n) => ACCEPTANCE_RECORD_RE.test(n)) : [];
+    names = [...new Set([...inBox, ...readDir(pending).filter((n) => ACCEPTANCE_RECORD_RE.test(n))])].sort(byName);
+  });
+  let server: unknown[] | undefined;
+  for (const name of names) {
+    attempt(name, () => {
+      if (existsSync(join(to, name))) return;
+      server ??= readServerList(join(runDir, ACCEPTED_PATH));
+      const text = fromBox(name, GATE_FILE_MAX) ?? readFromBox(join(pending, name), GATE_FILE_MAX);
+      if (text === undefined || name !== `acceptance-${createHash("sha256").update(text).digest("hex").slice(0, 16)}.json` || !backedByServer(text, server)) return;
+      writeWhole(join(to, name), text);
+    });
   }
+  if (state.failure) {
+    // the list and the records that were not handed over wait in pending; the approval does not (it stays in the container, and an
+    // approval that is gone from there counts for nothing). A failed copy here is no worse than the take's own error (#1897)
+    if (folder) {
+      if (!handled.has(BLOCKING_FILE)) keepPending(BLOCKING_FILE);
+      for (const name of inBox) if (!handled.has(name)) keepPending(name);
+    }
+    throw state.failure.error;
+  }
+  rmSync(pending, { recursive: true, force: true });
 }

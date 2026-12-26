@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
-import { switchStories } from "../src/monitor/guard.js";
+import { openBreaker, switchStories } from "../src/monitor/guard.js";
 import type { Monitor } from "../src/monitor/monitor.js";
 import { mergeAlert } from "../src/product-faults/model.js";
 import { FAULT_PROBLEM_CREATE } from "../src/product-faults/stories.js";
@@ -109,7 +109,11 @@ describe("a monitor check makes the bug story of a fault", () => {
     expect(listProductFaults(REPO, faultFile()).faults[0]!.problem).toContain("switched off");
   });
 
-  it("recovers after a create the answer of which got lost: the next check takes the story up and makes no second one", async () => {
+  const posts = () => gh.createdBodies().filter((b) => b.title.startsWith("Product fault")).length;
+  const counted = () => (JSON.parse(readFileSync(join(home, "monitor-stories.json"), "utf8")) as { entries: { detector: string }[] }).entries.filter((e) => e.detector === "product-fault");
+  const madeLines = () => readFileSync(join(home, "monitor-log.jsonl"), "utf8").split("\n").filter((l) => l.includes('"story-made"') && l.includes('"product-fault"'));
+
+  it("a create that GitHub refused leaves the fault pending, and the next check makes the story", async () => {
     process.env.FAKE_GH_REPO_VISIBILITY = "private";
     process.env.FAKE_GH_FAIL_API = "create";
     const f = plant();
@@ -119,8 +123,62 @@ describe("a monitor check makes the bug story of a fault", () => {
     expect(existsSync(join(home, "monitor-log.jsonl")) ? readFileSync(join(home, "monitor-log.jsonl"), "utf8") : "").not.toContain("product-fault");
     delete process.env.FAKE_GH_FAIL_API;
     await check();
-    expect(gh.createdBodies().filter((b) => b.title.startsWith("Product fault"))).toHaveLength(1);
+    expect(posts()).toBe(1);
     expect(readFaultStories(faultFile()).map.get(f.id)?.issue).toBeGreaterThan(0);
+  });
+
+  it("recovers after a create whose answer got lost although GitHub kept the issue: no second POST, one count entry", async () => {
+    process.env.FAKE_GH_REPO_VISIBILITY = "private";
+    process.env.FAKE_GH_LOSE_RESPONSE = "create";
+    const f = plant();
+    try {
+      await check();
+    } finally {
+      delete process.env.FAKE_GH_LOSE_RESPONSE;
+    }
+    expect(posts()).toBe(1);
+    expect(counted()).toHaveLength(1);
+    await check();
+    expect(posts()).toBe(1);
+    const s = readFaultStories(faultFile()).map.get(f.id);
+    expect(s?.issue).toBeGreaterThan(0);
+    expect(s?.pending).toBeUndefined();
+    expect(counted()).toHaveLength(1);
+    expect(madeLines()).toHaveLength(1);
+  });
+
+  it("recovers after a create whose local save failed: no second POST, the count stays at one", async () => {
+    process.env.FAKE_GH_REPO_VISIBILITY = "private";
+    const blocked = join(home, "product-faults.stories.json");
+    process.env.FAKE_GH_AFTER_CREATE_BLOCK = blocked;
+    const f = plant();
+    saveFaultStory(f.id, () => ({ at: new Date().toISOString(), problem: "waiting" }), new Date(), faultFile()); // the file exists, so the fake can move it aside
+    try {
+      await check();
+    } finally {
+      delete process.env.FAKE_GH_AFTER_CREATE_BLOCK;
+    }
+    expect(posts()).toBe(1);
+    expect(counted()).toHaveLength(1);
+    rmSync(blocked, { recursive: true, force: true });
+    renameSync(`${blocked}.aside`, blocked);
+    await check();
+    expect(posts()).toBe(1);
+    const s = readFaultStories(faultFile()).map.get(f.id);
+    expect(s?.issue).toBeGreaterThan(0);
+    expect(s?.pending).toBeUndefined();
+    expect(counted()).toHaveLength(1);
+    expect(madeLines()).toHaveLength(1);
+  });
+
+  it("makes no call about issues while the circuit breaker is really open, and shows the reason", async () => {
+    process.env.FAKE_GH_REPO_VISIBILITY = "private";
+    plant();
+    expect(openBreaker({ reason: "failed_fixes", count: 3 }, undefined)).toBeDefined();
+    await check();
+    expect(posts()).toBe(0);
+    expect(gh.ghLog()).not.toContain("repos/acme/shop");
+    expect(listProductFaults(REPO, faultFile()).faults[0]!.problem).toContain("circuit breaker is open");
   });
 
   describe("the labels of a decision on an urgent fault (#1805)", () => {
