@@ -213,6 +213,13 @@ describe("productFaultsPart", () => {
     expect(el.textContent).toContain("Some records could not be read.");
   });
 
+  it("names the damage when the record was lost lately, instead of the plain note", async () => {
+    const { el } = pf.productFaultsPart("acme/shop", { a: mk([item({ state: "gone" })], { partial: true, lostAt: "2026-03-01T10:00:00.000Z" }) });
+    await settled(el, "No open faults.");
+    expect(el.textContent).toContain("Damage to the fault record was found on");
+    expect(el.textContent).not.toContain("Some records could not be read.");
+  });
+
   it("says a 404 or 403 is not allowed, and shows another failure with Retry, or through the given note", async () => {
     for (const code of [404, 403]) {
       const { el } = pf.productFaultsPart("acme/shop", { a: { productFaults: vi.fn(async () => { throw status(code); }) } });

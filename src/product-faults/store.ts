@@ -2,7 +2,7 @@
 // version 1 is kept as `.broken`, a bad record is left out (and the damaged original is kept as `.broken` before the next write).
 // The stories and the urgent state of the faults are in story-files.ts.
 import { randomBytes } from "node:crypto";
-import { copyFileSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { dataHome } from "../auth/store.js";
 import { BLOCKED, liveRedactor } from "../credentials/redact.js";
@@ -151,10 +151,33 @@ const backupName = (file: string, now: Date): string => `${file.replace(/\.json$
  * and then renamed to one, before it is written over. An earlier copy is never replaced; when the copy fails, this throws and
  * the damaged original stays where it is.
  */
-function loadProductFaults(file: string, now: Date): { file: ProductFaultFile; partial: boolean } {
+function loadProductFaults(file: string, now: Date): { file: ProductFaultFile; partial: boolean; broken: boolean } {
   const r = readProductFaults(file);
+  // The mark comes first: a restart after the move and before the new write still leaves a trace of the loss. When it cannot be written, nothing is moved.
+  if (r.broken || r.partial === true) noteLost(file, now);
   keepDamaged(file, r.broken, r.partial === true, now);
-  return { file: r.file, partial: r.partial === true };
+  return { file: r.file, partial: r.partial === true, broken: r.broken };
+}
+
+/** The empty mark beside a record whose history was lost; its modification time is the time of the loss. */
+export const lostFile = (file: string): string => `${file}.lost`;
+/** How long the lists report a loss. */
+export const LOST_NOTE_MS = 7 * 86_400_000;
+
+function noteLost(file: string, now: Date): void {
+  writeFileSync(lostFile(file), "", { mode: 0o600 });
+  utimesSync(lostFile(file), now, now);
+}
+
+/** The time of a loss less than LOST_NOTE_MS old. `unsure` is set when the mark cannot be read (not just missing): the list then says `partial`. */
+export function recentLoss(file: string, now: Date): { at?: string; unsure: boolean } {
+  let t: number;
+  try {
+    t = statSync(lostFile(file)).mtimeMs;
+  } catch (e) {
+    return { unsure: (e as NodeJS.ErrnoException).code !== "ENOENT" };
+  }
+  return now.getTime() - t < LOST_NOTE_MS ? { at: new Date(t).toISOString(), unsure: false } : { unsure: false };
 }
 
 /** Before a damaged file is written over: a broken one is moved to a new `.broken-…` name, a partly damaged one is copied to one. Throws when that fails. */
@@ -175,7 +198,7 @@ export function keepDamaged(file: string, broken: boolean, partial: boolean, now
  * Adds one alert to the record: load, merge, save, with no await between. The caller holds withAuthLock, so no other write
  * (in this process or another) comes in between. The text is redacted before it is stored. `partial` is set when damaged records were dropped.
  */
-export function recordAlert(alert: FaultAlert, now: Date, file: string = productFaultsFile()): { fault: ProductFault; created: boolean; partial: boolean } {
+export function recordAlert(alert: FaultAlert, now: Date, file: string = productFaultsFile()): { fault: ProductFault; created: boolean; partial: boolean; reset: boolean } {
   // A working redactor first: without one the redaction answers a placeholder, and the merge would write it over the stored details.
   const redactor = liveRedactor();
   if (redactor === BLOCKED) throw new RedactionUnavailableError("the stored credentials cannot be read");
@@ -183,7 +206,7 @@ export function recordAlert(alert: FaultAlert, now: Date, file: string = product
   const loaded = loadProductFaults(file, now);
   const merged = mergeAlert(loaded.file.faults, alert, now, (t) => redactor.redact(t));
   writeAtomic(file, JSON.stringify({ version: 1, faults: merged.faults }, null, 2) + "\n");
-  return { fault: merged.fault, created: merged.created, partial: loaded.partial };
+  return { fault: merged.fault, created: merged.created, partial: loaded.partial || loaded.broken, reset: loaded.broken };
 }
 
 /**
@@ -223,8 +246,8 @@ export function recordHealthFailure(f: HealthFailure, now: Date, file: string = 
   if (!seen.broken && !seen.partial && have?.state === "open" && !needsAck(have, f.at)) return { fault: have, changed: false, created: false, partial: false };
   const loaded = loadProductFaults(file, now);
   const merged = mergeHealthFailure(loaded.file.faults, f, now, (t) => redactor.redact(t));
-  if (merged.changed || loaded.partial) writeAtomic(file, JSON.stringify({ version: 1, faults: merged.faults }, null, 2) + "\n");
-  return { fault: merged.fault, changed: merged.changed, created: merged.created, partial: loaded.partial };
+  if (merged.changed || loaded.partial || loaded.broken) writeAtomic(file, JSON.stringify({ version: 1, faults: merged.faults }, null, 2) + "\n");
+  return { fault: merged.fault, changed: merged.changed, created: merged.created, partial: loaded.partial || loaded.broken };
 }
 
 /** Marks the open health fault of a check `recovered`. With no open fault it writes nothing (not even a file). */
@@ -449,7 +472,7 @@ export const readFaultChecks = (file: string = productFaultsFile()): Map<string,
  * The faults of one repository (alerts and health faults), newest `lastSeen` first (ties by id), without their text.
  * `partial` says that records of a file were lost. `healthFile` is beside `file` unless given.
  */
-export function listProductFaults(repo: string, file: string = productFaultsFile(), healthFile: string = join(dirname(file), "product-health.json")): { faults: FaultSummary[]; partial: boolean } {
+export function listProductFaults(repo: string, file: string = productFaultsFile(), healthFile: string = join(dirname(file), "product-health.json"), now: Date = new Date()): { faults: FaultSummary[]; partial: boolean; lostAt?: string } {
   const r = readProductFaults(file);
   const h = readProductFaults(healthFile);
   const want = repo.toLowerCase();
@@ -457,5 +480,8 @@ export function listProductFaults(repo: string, file: string = productFaultsFile
     .filter((f) => f.repo.toLowerCase() === want)
     .sort((a, b) => (a.lastSeen > b.lastSeen ? -1 : a.lastSeen < b.lastSeen ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
     .map(faultSummary);
-  return { faults, partial: r.partial === true || r.broken || h.partial === true || h.broken };
+  const lost = [recentLoss(file, now), recentLoss(healthFile, now)];
+  const lostAt = lost.flatMap((l) => (l.at ? [l.at] : [])).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0))[0];
+  const partial = r.partial === true || r.broken || h.partial === true || h.broken || lostAt !== undefined || lost.some((l) => l.unsure);
+  return { faults, partial, ...(lostAt ? { lostAt } : {}) };
 }
