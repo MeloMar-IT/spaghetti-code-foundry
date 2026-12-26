@@ -7324,7 +7324,7 @@ stops as soon as the disk has room again. A run stopped at `reliability_question
 `monitor.disk_low.percent` (default 10, 0 turns it off) it reports `disk-low`, with the free space, the size of
 the data folder, the space used outside it (an estimate), `runs/` with its workspace, home and temp folders, the number of run
 folders that still have a workspace, `runs-archive/` and the biggest folders (only names and sizes). When a size cannot be read the
-finding says so (`sizes_unknown`) and gives no number for it. The workspace clean-up does not touch `runs-archive/` or space outside the data folder. Under `limits.min_free_gb` (default 3, 0 turns it off) no
+finding says so (`sizes_unknown`) and gives no number for it. The size of the data folder counts only its own disk: a disk mounted inside the data folder is not counted, so the space used outside it is not understated. `runs-archive/` that cannot be looked at (for example a permission error) is reported as unknown, never as empty. The workspace clean-up does not touch `runs-archive/` or space outside the data folder. Under `limits.min_free_gb` (default 3, 0 turns it off) no
 new run starts: it waits in the queue with "waiting — the disk is nearly full" and a line in the server log; runs
 that already work, and resumes, go on. The queue looks again every minute, so the run starts by itself when space is
 free again.
