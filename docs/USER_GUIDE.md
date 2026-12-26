@@ -8979,6 +8979,8 @@ the code reviews and before `docs`. Where it goes next:
 - The run records this in `reliability-findings.json` in its folder, and the step `risky_approve` prints a line such as
   `RELIABILITY_FINDINGS: 1 fixed, 2 to a follow-up story, 2 review round(s), the review loop cost $0.45` and
   `FOLLOW_UP_STORY: <address>`. The cost is left out when the run has not recorded one.
+- Each finding is judged by its newest review round. A `[high]` finding that a later round repeats as `[medium]` goes to the
+  follow-up story, not to the fixed list. If the findings cannot be recorded, no follow-up story is made in that run (#1830).
 
 The hotfix recheck (`reliability_review_back`) keeps its stricter rule: there a `[medium]` finding also blocks.
 
