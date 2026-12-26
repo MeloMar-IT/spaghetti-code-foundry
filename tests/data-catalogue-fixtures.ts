@@ -16,6 +16,9 @@ const wrongKind: Record<string, string[]> = {
   "deploy-token": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "deploy-token-recovery": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "environments-config": ["audit.jsonl"],
+  // a folder in the place of deploys.json, so the stored deploys cannot be read (#1895)
+  "environments-deploy-find": ["deploys.json"],
+  "deploy-api": ["deploys.json"],
   "feed-api": ["feed.json"],
   "issue-list": ["issue-lists"],
   // A file where the campaigns folder belongs, to make the store fail.

@@ -11,6 +11,9 @@ export const DEPLOY_CALL_MS = 10_000;
 const API_VERSION = "X-GitHub-Api-Version: 2022-11-28";
 const MAX_URL = 500;
 const WORKFLOW_RE = /^[A-Za-z0-9_][\w.-]*$/;
+export const FIND_PAGE = 20;
+/** How far before the start of a deploy a run may be created (the clock of GitHub against this server). */
+export const FIND_SKEW_MS = 30_000;
 
 /** The environment of a deploy call: the token as `GH_TOKEN`, and no other sign-in of this host. An `undefined` value removes a variable. */
 export function deployEnv(token: string): NodeJS.ProcessEnv {
@@ -37,6 +40,8 @@ export interface DeployGitHub {
   contains(repo: string, branch: string, sha: string): Promise<boolean | "gone">;
   dispatch(repo: string, workflow: string, body: DispatchBody): Promise<{ runId?: number; url?: string }>;
   run(repo: string, runId: number): Promise<unknown>;
+  /** The newest `FIND_PAGE` workflow_dispatch runs of a workflow on a branch */
+  listRuns(repo: string, workflow: string, branch: string): Promise<unknown>;
 }
 
 export type DeployGitHubFactory = (token: string) => DeployGitHub;
@@ -116,6 +121,12 @@ export const ghDeployGitHub: DeployGitHubFactory = (token) => {
       if (!Number.isSafeInteger(runId) || runId < 1) throw new GitHubFailed("failed");
       return parse(await call(["api", `repos/${repo}/actions/runs/${runId}`, "--method", "GET"]));
     },
+    async listRuns(repo, workflow, branch) {
+      checkNames(repo, branch);
+      if (!WORKFLOW_RE.test(workflow) || workflow.length > 100) throw new GitHubFailed("failed");
+      const query = `event=workflow_dispatch&branch=${encodeURIComponent(branch)}&per_page=${FIND_PAGE}`;
+      return parse(await call(["api", `repos/${repo}/actions/workflows/${workflow}/runs?${query}`, "--method", "GET"]));
+    },
   };
 };
 
@@ -143,6 +154,35 @@ export function runState(json: unknown, o: { repo: string; runId: number }): Run
   if (status === "in_progress") return { state: "running", runId: o.runId, url };
   if (status === "completed") return { state: conclusion === "success" ? "succeeded" : "failed", runId: o.runId, url };
   return undefined;
+}
+
+/**
+ * The run of a deploy whose dispatch gave no run id, from a listing of the workflow's runs. `taken` are the ids other environments hold;
+ * `from` and `to` (ms) bound `created_at`. One candidate gives its state, none `undefined`, several (or a full page that may hide older
+ * ones) "many".
+ */
+export function pickRun(
+  json: unknown,
+  o: { repo: string; branch: string; from: number; to: number; taken: ReadonlySet<number>; head: string | undefined },
+): RunState | "many" | undefined {
+  if (!isObject(json) || !Array.isArray(json.workflow_runs)) return undefined;
+  const runs: unknown[] = json.workflow_runs;
+  const last = runs[runs.length - 1];
+  if (runs.length >= FIND_PAGE && !(isObject(last) && typeof last.created_at === "string" && Date.parse(last.created_at) < o.from)) return "many";
+  const found: Array<Record<string, unknown> & { id: number }> = [];
+  for (const r of runs) {
+    if (!isObject(r) || r.event !== "workflow_dispatch" || r.head_branch !== o.branch) continue;
+    // a branch deploy is the run at the commit it resolved (`head`); a run of the same branch at another commit is not this deploy
+    if (o.head !== undefined && r.head_sha !== o.head) continue;
+    const id = r.id;
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || o.taken.has(id)) continue;
+    const at = typeof r.created_at === "string" ? Date.parse(r.created_at) : Number.NaN;
+    if (!Number.isFinite(at) || at < o.from || at > o.to) continue;
+    found.push({ ...r, id });
+  }
+  const one = found[0];
+  if (found.length > 1) return "many";
+  return one ? runState(one, { repo: o.repo, runId: one.id }) : undefined;
 }
 
 /** The run id and link of a dispatch answer (`return_run_details`). `undefined` when it has no run id. */

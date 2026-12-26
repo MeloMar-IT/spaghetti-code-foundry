@@ -70,6 +70,46 @@ export function recordOf(repos: Repos, githubRepo: string, env: string): DeployR
   return r.success ? r.data : undefined;
 }
 
+/** The readable records of the other environments of a GitHub repository. */
+function othersOf(repos: Repos, githubRepo: string, env: string): DeployRecord[] {
+  const out: DeployRecord[] = [];
+  for (const name of Object.keys(repos[githubRepo] ?? {})) {
+    const r = name === env ? undefined : recordOf(repos, githubRepo, name);
+    if (r) out.push(r);
+  }
+  return out;
+}
+
+/** The run ids that no deploy of this environment may take: those held by the other environments, and `prior` (this environment's earlier runs). */
+export function takenRuns(repos: Repos, githubRepo: string, env: string, prior?: ReadonlySet<number>): Set<number> {
+  const out = new Set<number>(prior);
+  for (const r of othersOf(repos, githubRepo, env)) if (r.runId !== undefined) out.add(r.runId);
+  return out;
+}
+
+/**
+ * Does another environment's deploy of the same workflow and branch overlap this one, so that both could own the same run? Each deploy
+ * looks for its run from `startedAt - skew` to `startedAt + findMs`; two such windows that overlap cannot be told apart. A record with a
+ * run id of its own, or a failed one, takes no run and is left out.
+ */
+export function siblingOverlaps(
+  repos: Repos,
+  githubRepo: string,
+  env: string,
+  workflow: string,
+  branch: string,
+  startedAt: number,
+  o: { skew: number; findMs: number },
+): boolean {
+  const from = startedAt - o.skew;
+  const to = startedAt + o.findMs;
+  return othersOf(repos, githubRepo, env).some((r) => {
+    if (r.runId !== undefined || r.state === "failed" || r.workflow !== workflow || r.workflowRef !== branch) return false;
+    const at = Date.parse(r.startedAt);
+    return at - o.skew <= to && from <= at + o.findMs;
+  });
+}
+
 /** Inside withAuthLock: saves one record of the file. */
 export function saveRecord(repos: Repos, githubRepo: string, rec: DeployRecord): void {
   repos[githubRepo] = { ...(repos[githubRepo] ?? {}), [rec.environment]: rec };

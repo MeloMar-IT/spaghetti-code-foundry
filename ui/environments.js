@@ -30,7 +30,7 @@ export function environmentsPart(id, opts) {
   const el = h("div", {});
   let loads = 0;
   const textId = `environments-${id}`;
-  let deploys = [];
+  let deploys = []; // null when the stored deploys could not be read
   const draw = (v, problem, typed) => {
     const list =Array.isArray(v?.environments) ? v.environments : [];
     const saved = Array.isArray(v?.list) ? v.list : [];
@@ -53,7 +53,8 @@ export function environmentsPart(id, opts) {
         h("strong", {}, e.production ? `${e.name} (production)` : String(e.name)),
         h("div", {}, deployedText(e.deployed)),
         e.deployed?.state === "deployed" ? addressOf(e.deployed.url) : null,
-        deployControls(id, String(e.name), { deploy: deploys.find((d) => d.environment === e.name), readOnly: opts?.readOnly === true }))),
+        deployControls(id, String(e.name), { deploy: (deploys ?? []).find((d) => d.environment === e.name), readOnly: opts?.readOnly === true }))),
+      deploys === null ? h("p", { class: "muted" }, "Could not read the stored deploys.") : null,
       list.length > 0 && !list.some((e) => e.production === true) ? h("p", { class: "muted" }, `Production: ${NO_PRODUCTION}.`) : null,
       v?.readAt ? h("p", { class: "muted" }, `Read from GitHub ${timeAgo(v.readAt)}`) : null,
       problem ? h("div", { class: "status bad" }, problem) : null,
@@ -69,8 +70,8 @@ export function environmentsPart(id, opts) {
   function reload() {
     const my = ++loads;
     mount(el, loadingState("Loading the environments…", { rows: 2 }));
-    // the deploy lines are an extra: a failure only hides them
-    const stored = Promise.resolve().then(() => api.repoDeploys(id)).then((d) => (Array.isArray(d?.deploys) ? d.deploys : []), () => []);
+    // the deploy lines are an extra: a failure does not stop the page, but it is said
+    const stored = Promise.resolve().then(() => api.repoDeploys(id)).then((d) => (Array.isArray(d?.deploys) ? d.deploys : []), () => null);
     Promise.resolve().then(() => api.repoEnvironments(id)).then(
       async (v) => { const d = await stored; if (my === loads) { deploys = d; draw(v); } },
       (e) => {

@@ -48,8 +48,8 @@ export function deployControls(repoId, env, { deploy, readOnly = false, a = api,
   function poll() {
     if (el.isConnected === false) return;
     Promise.resolve().then(() => a.repoDeploys(repoId)).then(
-      (v) => show(Array.isArray(v?.deploys) ? v.deploys.find((d) => d.environment === env) : undefined),
-      () => { timer = setTimeout(poll, pollMs); });
+      (v) => { say(""); show(Array.isArray(v?.deploys) ? v.deploys.find((d) => d.environment === env) : undefined); },
+      () => { say("Could not read the stored deploys."); timer = setTimeout(poll, pollMs); });
   }
 
   const press = async () => {

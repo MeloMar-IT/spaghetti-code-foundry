@@ -51,6 +51,18 @@ describe("the preview environment field", () => {
     expect(api.setRepoEnvironments).toHaveBeenCalledWith("r1", "", "");
   });
 
+  it("says so when the stored deploys could not be read, and still shows the environments (#1895)", async () => {
+    api.repoEnvironments.mockResolvedValue({ environments: [{ name: "staging" }], list: [] });
+    const ok = mod.environmentsPart("r1");
+    await flush();
+    expect(ok.el.textContent).not.toContain("Could not read the stored deploys.");
+    api.repoDeploys.mockRejectedValue(new Error("x"));
+    const { el } = mod.environmentsPart("r1");
+    await flush();
+    expect(el.textContent).toContain("Could not read the stored deploys.");
+    expect(el.textContent).toContain("staging");
+  });
+
   it("shows a user who is not an admin a line, and no field", async () => {
     const { el } = mod.environmentsPart("r1", { admin: false });
     await flush();

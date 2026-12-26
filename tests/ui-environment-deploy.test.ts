@@ -1,5 +1,5 @@
 // The Deploy control of the Environments section (#1790). The module is plain JavaScript; the API and the dialog are injected. Unit tests.
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type FakeElement, installFakeDom } from "./helpers/fake-dom.js";
 
 interface Call {
@@ -53,6 +53,34 @@ beforeEach(() => {
   asked = [];
   answer = true;
   dry = async () => ({ dryRun: true, environment: "staging", ref: "develop", commit: COMMIT, workflow: "deploy.yml", workflowRef: "develop" });
+});
+
+describe("the poll of an open deploy (#1895)", () => {
+  it("says the stored deploys could not be read, keeps the last state, and clears the line after the next good answer", async () => {
+    // a fake clock: each poll interval is advanced explicitly, and the real clock comes back in `finally`
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending: Array<{ ok: (v: unknown) => void; fail: (e: Error) => void }> = [];
+      const polling = { ...api, repoDeploys: () => new Promise<unknown>((ok, fail) => pending.push({ ok, fail })) };
+      const el = build({ a: polling, pollMs: 10_000, deploy: { environment: "staging", state: "queued", ref: "develop", commit: COMMIT } });
+      const problem = el.all("div").find((d) => d.attrs.role === "alert")!;
+      const line = el.all("div").find((d) => d.attrs.role === "status")!;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pending).toHaveLength(1);
+      pending[0]!.fail(new Error("503"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(problem.textContent).toBe("Could not read the stored deploys.");
+      expect(line.textContent).toContain("Deploy: queued");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pending).toHaveLength(2);
+      pending[1]!.ok({ deploys: [{ environment: "staging", state: "succeeded", ref: "develop", commit: COMMIT }] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(problem.textContent).toBe("");
+      expect(line.textContent).toContain("Deploy: succeeded");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("the Deploy control", () => {

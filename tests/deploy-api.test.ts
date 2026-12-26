@@ -1,6 +1,6 @@
 // test-budget: one real server started once for the file (a few seconds); the chain is the real route, the real gh call and the fake gh.
 // Deploying an environment (#1790): POST repos/:id/environments/:env/deploy and GET repos/:id/deploys through the whole chain.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -76,6 +76,7 @@ beforeAll(async () => {
     { name: "staging", github_environment: "Staging", workflow: "deploy.yml" },
     { name: "qa", github_environment: "QA", workflow: "deploy.yml" },
     { name: "bare", github_environment: "Bare" },
+    { name: "uat", github_environment: "UAT", workflow: "deploy.yml" },
   ], ann.user.id);
   // the fake remote has main; develop is one commit ahead of it
   main = gh.remoteGit("rev-parse", "main").trim();
@@ -200,5 +201,48 @@ describe("the deploy routes", () => {
   it("answers 400 for a body that is not { ref }", async () => {
     expect((await call(ann, "POST", `/api/repos/${annRepo.id}/environments/staging/deploy`, { branch: "develop" })).status).toBe(400);
     expect((await call(ann, "POST", `/api/repos/${annRepo.id}/environments/bad%20name/deploy`, { ref: "develop" })).status).toBe(404);
+  });
+
+  it("a dispatch without a run id: the run is looked for by workflow and branch, an empty listing stays queued, one match is followed", async () => {
+    process.env.FAKE_GH_DISPATCH_NO_RUN = "1";
+    const r = await deploy(ann, "uat", "develop");
+    expect(r.status).toBe(202);
+    expect(r.json().deploy).toMatchObject({ environment: "uat", state: "queued", reason: expect.stringMatching(/did not say which run/) });
+    const service = new DeployService({});
+    auth.clear();
+    await service.refresh("acme/app", "uat");
+    const listing = auth.rows().filter((x) => x.args.includes("actions/workflows/deploy.yml/runs?event=workflow_dispatch&branch=develop"));
+    expect(listing).toHaveLength(1);
+    expect(listing[0]?.token).toBe(TOKEN);
+    const uat = async () => (await call(ann, "GET", `/api/repos/${annRepo.id}/deploys`)).json().deploys.find((d: { environment: string }) => d.environment === "uat");
+    expect(await uat()).toMatchObject({ state: "queued" });
+    expect((await uat()).url).toBeUndefined();
+    const run = { id: 5151, event: "workflow_dispatch", head_branch: "develop", head_sha: dev, status: "in_progress", conclusion: null, created_at: new Date().toISOString() };
+    process.env.FAKE_GH_WORKFLOW_RUNS = JSON.stringify({ "deploy.yml": [run] });
+    await service.refresh("acme/app", "uat");
+    expect(await uat()).toMatchObject({ state: "running", url: "https://github.com/acme/app/actions/runs/5151" });
+  });
+
+  it("answers 503 with a fixed sentence when deploys.json is malformed or unreadable, and [] when it is missing", async () => {
+    const file = deploysPath();
+    const text = readFileSync(file, "utf8");
+    const url = `/api/repos/${annRepo.id}/deploys`;
+    try {
+      writeFileSync(file, "{oops");
+      const bad = await call(ann, "GET", url);
+      expect(bad.status).toBe(503);
+      expect(bad.text).toMatch(/could not be read or written/);
+      rmSync(file, { force: true });
+      mkdirSync(file);
+      expect((await call(ann, "GET", url)).status).toBe(503);
+      rmSync(file, { recursive: true, force: true });
+      const none = await call(ann, "GET", url);
+      expect(none.status).toBe(200);
+      expect(none.json()).toEqual({ deploys: [] });
+    } finally {
+      rmSync(file, { recursive: true, force: true });
+      writeFileSync(file, text);
+    }
+    expect((await call(ann, "GET", url)).status).toBe(200);
   });
 });
