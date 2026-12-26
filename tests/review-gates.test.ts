@@ -1,7 +1,7 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { join, resolve } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { flowPath } from "./helpers/fake-github.js";
@@ -10,6 +10,16 @@ import { flowPath } from "./helpers/fake-github.js";
 // step alone with the harness (no pipeline, no fake claude): about 0.1 s instead of a story run of 9 s or more.
 // tests/gitflow.test.ts keeps one end-to-end case for the wiring of each gate.
 let home: string;
+let tools: string;
+let toolsRoot: string;
+beforeAll(() => {
+  toolsRoot = mkdtempSync(join(tmpdir(), "review-gates-tools-"));
+  tools = join(toolsRoot, "tools");
+  mkdirSync(tools);
+  for (const e of readdirSync(resolve("tools"))) if (e !== "story") symlinkSync(resolve("tools", e), join(tools, e));
+  writeFileSync(join(tools, "story"), 'process.stdin.resume();\nprocess.stdin.on("end", () => console.log("https://example.invalid/acme/app/issues/5#issuecomment-1"));\n');
+});
+afterAll(() => rmSync(toolsRoot, { recursive: true, force: true }));
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "review-gates-"));
 });
@@ -20,7 +30,12 @@ const flow = () => parseFlow(readFileSync(flowPath("issue-gitflow"), "utf8"), fl
 /** Runs the step alone; `goto` is where its routes would send the run (the engine takes the first route whose `if` matches). */
 async function gate(stepId: string, outputs: Array<[string, string]>, vars: Record<string, string> = {}) {
   const f = flow();
-  const r = await runShellStepAlone({ flow: f, stepId, workspace: home, runDir: home, runId: "r-1", outputs, vars });
+  // risk_gate posts the plan with the story tool, and a post that fails now fails the step: it gets a quick stand-in for
+  // that tool (tests/plan-security.test.ts drives the real tool against the fake gh).
+  const r = await runShellStepAlone({
+    flow: f, stepId, workspace: home, runDir: home, runId: "r-1", outputs,
+    vars: { github_repo: "acme/app", issue: "5", ...vars }, env: { FACTORY_TOOLS: tools },
+  });
   const step = f.steps.find((s) => s.id === stepId)!;
   const goto = r.ok ? step.routes?.find((x) => new RegExp(x.if, "m").test(r.output))?.goto : undefined;
   return { ok: r.ok, output: r.output, goto, next: step.on_success };
