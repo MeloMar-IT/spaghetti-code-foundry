@@ -4,8 +4,9 @@
 //   findings-list.mjs collect <run-dir>
 //       After the first pass of the checks and reviews: merges what they found into <run-dir>/findings.json and prints it
 //       (blocking findings first). The last lines are `ROUND_CAUSE: tests|review` and `NEXT: fix` or `NEXT: none`.
-//   findings-list.mjs confirm <run-dir>
-//       After the fix pass and the second pass of the checks: lists what is left. Exit 1 when a blocking finding is left.
+//   findings-list.mjs confirm <run-dir> [--second-round]
+//       After a fix pass and the pass of the checks that follows it: lists what is left. A blocking finding ends the output with
+//       `NEXT: fix` (exit 0) after the first fix round when --second-round is given, and exits 1 otherwise.
 //   findings-list.mjs verdict
 //       Reads FACTORY_OUT_RELIABILITY_REVIEW and prints `RELIABILITY_VERDICT: blocked|approved|unclear`.
 // All text comes from FACTORY_OUT_* variables and files of the run folder; it is untrusted: control characters go, lines are cut,
@@ -376,14 +377,18 @@ export function collectFindings(env, runDir) {
 }
 
 /** The confirm pass: adds what is left to findings.json. ok is false when a blocking finding is left. Throws on an invalid file. */
-export function confirmFindings(env, runDir) {
+export function confirmFindings(env, runDir, secondRound = false) {
   const snapshot = readSnapshot(runDir);
   const findings = gather(env, runDir, "confirm");
   writeSnapshot(runDir, { ...snapshot, version: 1, confirm: { findings } });
   const left = findings.filter((f) => f.blocking).length;
   const text = [render(findings, "FINDINGS_LEFT")];
-  if (left) text.push(`stopped: ${left} blocking finding(s) are left after the one fix pass; there is no second fix pass. The whole list is in ${FILE}.`);
-  return { findings, text: text.join("\n"), ok: left === 0 };
+  // A second fix round, once: an earlier confirm step after the newest findings_list means both rounds are used.
+  // Only a step that asks for it (`--second-round`) has a route for it: a run saved with older steps must fail here, as before.
+  const again = secondRound && left > 0 && num(env.FACTORY_RAN_FINDINGS_CONFIRM) <= num(env.FACTORY_RAN_FINDINGS_LIST);
+  if (again) text.push(`${left} blocking finding(s) are left after the first fix round; there is one more.`, "NEXT: fix");
+  else if (left) text.push(`stopped: ${left} blocking finding(s) are left after the last fix round. The whole list is in ${FILE}.`);
+  return { findings, text: text.join("\n"), ok: left === 0 || again, again };
 }
 
 function main() {
@@ -395,13 +400,14 @@ function main() {
     console.log(`RELIABILITY_VERDICT: ${verdict}`);
     return;
   }
-  if (!["collect", "confirm"].includes(command) || !runDir || rest.length) {
-    process.stderr.write("usage: findings-list.mjs collect <run-dir> | confirm <run-dir> | verdict\n");
+  const secondRound = command === "confirm" && rest.length === 1 && rest[0] === "--second-round";
+  if (!["collect", "confirm"].includes(command) || !runDir || (rest.length && !secondRound)) {
+    process.stderr.write("usage: findings-list.mjs collect <run-dir> | confirm <run-dir> [--second-round] | verdict\n");
     process.exitCode = 2;
     return;
   }
   try {
-    const r = command === "collect" ? collectFindings(process.env, runDir) : confirmFindings(process.env, runDir);
+    const r = command === "collect" ? collectFindings(process.env, runDir) : confirmFindings(process.env, runDir, secondRound);
     console.log(r.text);
     if (!r.ok) process.exitCode = 1;
   } catch (e) {
