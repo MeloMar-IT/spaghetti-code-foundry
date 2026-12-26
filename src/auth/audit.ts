@@ -170,8 +170,8 @@ export interface PreparedAudit {
  * Checks the entry and opens the log, so a log that cannot be written stops the action before it changes anything.
  * Only inside withAuthLock. Nothing is written until `write()`.
  */
-export function prepareAuditLocked(by: string, event: AuditEvent): PreparedAudit {
-  const entry = entryOf(by, event, new Date().toISOString());
+export function prepareAuditLocked(by: string, event: AuditEvent, time = new Date().toISOString()): PreparedAudit {
+  const entry = entryOf(by, event, time);
   const file = openAppendLocked(auditPath());
   return {
     write() {

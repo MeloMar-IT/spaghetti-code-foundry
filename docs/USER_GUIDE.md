@@ -11330,7 +11330,9 @@ plugins:
   A restart loads the plugin.
 - **Checking.** `scf plugins check` loads the plugins without starting the server and prints the same
   table as `scf plugins`; it exits 1 when there is a problem. `--json` prints the result as JSON. It
-  works on the files of this computer, with no server needed.
+  works on the files of this computer, with no server needed. The plugins load in a separate process
+  with a time limit: a plugin that does not finish in time stops the check with an error (exit 1). What
+  plugins print goes to stderr, so stdout holds only the table or the JSON.
 - **Listing.** `scf plugins` lists the loaded plugins in order, with their version, kind, the API version
   they declared, their module and what each registered. It needs a running, signed-in server (admin);
   `GET /api/plugins` is the same list. The health line shows a plugin problem when `config.yaml` lists

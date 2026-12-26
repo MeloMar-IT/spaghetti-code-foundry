@@ -3,7 +3,7 @@ import { dirname, join, resolve as resolvePath } from "node:path";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import type { UserIo } from "../auth/cli.js";
-import { auditPath, prepareAuditLocked, type PreparedAudit } from "../auth/audit.js";
+import { auditPath, prepareAuditLocked, scanAuditLocked, type PreparedAudit } from "../auth/audit.js";
 import { dataHome, jsonFileText, readJsonFile, withAuthLock } from "../auth/store.js";
 import { YAMLParseError } from "yaml";
 import { CONFIG_NOT_DURABLE, CONFIG_PATH, ConfigIssuesError, loadConfig, parseConfigText, readConfigText, syncFolder, writeConfigFile, type Config } from "../config.js";
@@ -11,9 +11,13 @@ import { appendYamlListItem } from "../config-edit.js";
 import { factoryHome } from "../flow/load.js";
 import { pluginsText } from "../remote/areas/system.js";
 import { storedConfigProblem } from "../server/config-view.js";
-import { MAX_PLUGINS, emptyRegistry, insideFolder, loadPlugins, pluginBlockedDirs, pluginLabel, pluginModuleProblem, pluginsView, resolvePluginModule, type PluginRegistry } from "./load.js";
+import { MAX_PLUGINS, emptyRegistry, insideFolder, pluginBlockedDirs, pluginLabel, pluginModuleProblem, pluginsView, resolvePluginModule } from "./load.js";
+import { checkDeadlineMs, runCheckChild } from "./check-run.js";
 
 export interface PluginsCliOptions {
+  /** For tests: the script that runs the check, and how long the CLI waits for it (ms). */
+  checkScript?: string;
+  checkDeadlineMs?: number;
   yes?: boolean;
   json?: boolean;
   /** The runs folder and the repository a plugin must not live in (as `scf serve` takes them). */
@@ -23,7 +27,7 @@ export interface PluginsCliOptions {
   configPath?: string;
   resolve?: (spec: string) => string;
   home?: string;
-  prepareAudit?: (by: string, event: { action: "settings-change"; result: "ok"; target: string; detail: string }) => PreparedAudit;
+  prepareAudit?: (by: string, event: { action: "settings-change"; result: "ok"; target: string; detail: string }, time?: string) => PreparedAudit;
   writeConfig?: (path: string, text: string) => boolean;
 }
 
@@ -116,14 +120,52 @@ function writeNoteDurably(path: string, data: unknown): void {
   syncFolder(dirname(path));
 }
 
+// The time of the audit line an install prepared is its identity: it is chosen under the lock so that no line of the log has
+// it, and kept in a file of its own next to the note. The note keeps its old shape, so an older CLI still reads it (it only
+// does not know the identity, and records the line again, as before).
+const IdSchema = z.object({ module: z.string(), time: z.string() }).strict().nullable();
+const idPath = (): string => join(dataHome(), "plugin-install-pending-id.json");
+
+/** A time (ISO, in ms) that no line of the audit log has. Only inside withAuthLock. */
+function freshTimeLocked(): string {
+  for (let ms = Date.now(); ; ms++) {
+    const time = new Date(ms).toISOString();
+    let used = false;
+    scanAuditLocked(
+      (r) => {
+        if (r.time === time) used = true;
+      },
+      undefined,
+      `"time":"${time}"`,
+    );
+    if (!used) return time;
+  }
+}
+
+/** Whether the audit log has the line of the install with this time. Only inside withAuthLock. */
+function installRecordedLocked(time: string): boolean {
+  let found = false;
+  scanAuditLocked(
+    (r) => {
+      if (r.time === time && r.by === "cli" && r.action === "settings-change" && r.target === "config.yaml") found = true;
+    },
+    undefined,
+    `"time":"${time}"`,
+  );
+  return found;
+}
+
 /** Removes the note and flushes its folder. A failed flush is left: the worst case is that a later install records the line once more. */
 function dropNote(): void {
+  // the note goes first, and is flushed, before its identity: a stop in between leaves an identity without a note (ignored,
+  // and replaced by the next install), never a note without its identity
   rmSync(pendingPath(), { force: true });
   try {
     syncFolder(dirname(pendingPath()));
   } catch {
     /* see above: a repeated audit line is the lesser harm than a lost one */
   }
+  rmSync(idPath(), { force: true });
 }
 
 /**
@@ -140,17 +182,30 @@ function recoverInstallLocked(o: PluginsCliOptions, path: string): string | unde
   } catch {
     return undefined; // the file cannot be read now: the note stays for a later try
   }
+  let appended = false;
   if (listed) {
-    const audit = (o.prepareAudit ?? prepareAuditLocked)("cli", { action: "settings-change", result: "ok", target: "config.yaml", detail: `plugins: added ${pluginLabel(note.module)}` });
-    try {
-      audit.write();
-      flushFile(auditPath());
-    } finally {
-      audit.close();
+    const id = readJsonFile(idPath(), IdSchema, null);
+    let time = id && id.module === note.module ? id.time : undefined;
+    if (!time) {
+      // a note of an older CLI has no identity: it gets one now, on disk, before anything is appended
+      time = freshTimeLocked();
+      writeNoteDurably(idPath(), { module: note.module, time });
     }
+    // appended only when the line is missing; either way it is flushed before the note goes (a line that is there may
+    // never have reached the disk, and the note is the only proof it is still owed)
+    if (!installRecordedLocked(time)) {
+      appended = true;
+      const audit = (o.prepareAudit ?? prepareAuditLocked)("cli", { action: "settings-change", result: "ok", target: "config.yaml", detail: `plugins: added ${pluginLabel(note.module)}` }, time);
+      try {
+        audit.write();
+      } finally {
+        audit.close();
+      }
+    }
+    flushFile(auditPath());
   }
   dropNote();
-  return listed ? `recorded the earlier install of ${pluginLabel(note.module)} in the audit log` : undefined;
+  return appended ? `recorded the earlier install of ${pluginLabel(note.module)} in the audit log` : undefined;
 }
 
 async function install(args: string[], o: PluginsCliOptions, io: UserIo): Promise<number> {
@@ -230,8 +285,10 @@ async function install(args: string[], o: PluginsCliOptions, io: UserIo): Promis
       return 1;
     }
     let audit: PreparedAudit;
+    let time: string;
     try {
-      audit = (o.prepareAudit ?? prepareAuditLocked)("cli", { action: "settings-change", result: "ok", target: "config.yaml", detail: `plugins: added ${pluginLabel(module)}` });
+      time = freshTimeLocked();
+      audit = (o.prepareAudit ?? prepareAuditLocked)("cli", { action: "settings-change", result: "ok", target: "config.yaml", detail: `plugins: added ${pluginLabel(module)}` }, time);
     } catch {
       err("error: the audit log cannot be written, so nothing was changed");
       return 1;
@@ -239,6 +296,7 @@ async function install(args: string[], o: PluginsCliOptions, io: UserIo): Promis
     try {
       // the intent is on disk before config.yaml changes: a stop between the two writes is made good by the next install
       try {
+        writeNoteDurably(idPath(), { module, time }); // first: a note without it is an old-format note
         writeNoteDurably(pendingPath(), { module });
       } catch {
         dropNote();
@@ -286,21 +344,29 @@ async function check(o: PluginsCliOptions, io: UserIo): Promise<number> {
     return 0;
   }
   const home = o.home ?? process.env.FACTORY_HOME ?? factoryHome();
-  let reg: PluginRegistry | undefined;
-  try {
-    reg = await loadPlugins(config.plugins, {
-      blockedDirs: pluginBlockedDirs(o.runsDir, home, o.repo),
-      ...(o.resolve ? { resolve: o.resolve } : {}),
-      pluginSettings: () => config.plugin_settings,
-    });
-    const view = pluginsView(reg, reg.entries);
-    out(o.json ? JSON.stringify(view, null, 2) : pluginsText(view));
-    return view.problems.length ? 1 : 0;
-  } catch (e) {
-    err(`error: ${String((e as Error)?.message ?? e).split("\n")[0]}`);
-    return 1;
-  } finally {
-    reg?.dispose?.();
+  // The plugins load in a child process: one that blocks its loop or ends the process cannot hang or end this command, and
+  // what plugins print goes to stderr, so stdout holds only the table or the JSON.
+  const deadlineMs = o.checkDeadlineMs ?? checkDeadlineMs(config.plugins.length);
+  const result = await runCheckChild(
+    { entries: config.plugins, blockedDirs: pluginBlockedDirs(o.runsDir, home, o.repo), pluginSettings: config.plugin_settings },
+    { ...(o.checkScript ? { script: o.checkScript } : {}), deadlineMs, output: err },
+  );
+  switch (result.kind) {
+    case "view":
+      out(o.json ? JSON.stringify(result.view, null, 2) : pluginsText(result.view));
+      return result.view.problems.length ? 1 : 0;
+    case "error":
+      err(`error: ${result.reason}`);
+      return 1;
+    case "late":
+      err(`error: the plugins did not finish loading within ${result.ms < 10_000 ? (result.ms / 1000).toFixed(1) : Math.round(result.ms / 1000)} s; a plugin may be stuck, so the check was stopped`);
+      return 1;
+    case "stopped":
+      err(`error: the plugin check stopped before it finished (${result.signal ? `signal ${result.signal}` : `exit code ${result.code ?? "unknown"}`})`);
+      return 1;
+    case "missing":
+      err("error: the plugin check needs the built Foundry (npm run build)");
+      return 1;
   }
 }
 
