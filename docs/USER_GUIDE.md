@@ -6372,7 +6372,10 @@ flowchart LR
     made during the merge; only the commit the gate approved is pushed. For a hotfix back-merge that
     the gate blocks, `develop` stays without the fix, and the run says so. The SonarQube delivery of
     `release-daily` has the same gate with the same two settings. The gate reads the scanners' output
-    only; it runs no agent and gives the scanners no repository sign-in.
+    only; it runs no agent and gives the scanners no repository sign-in. The reusable merge block of a
+    flow (`blocks/merge.yaml`, "Merge PR (when approved)") applies the same gate, with the same two
+    settings, before it merges a pull request. It merges only when a reviewer approved the head commit
+    it checked, and GitHub refuses the merge if the head has moved since (#1861).
   - **Accepting a blocking finding (#1721).** A finding that blocks the gate can be accepted, so a story
     is not stuck for good. The **Security gate** section at the top of a run's Details → Evidence lists
     the findings the gate blocks now (fingerprint, tool, rule, file, line, level and message; never

@@ -63,6 +63,38 @@ export function giveAcceptedFindings(c: { readonly runDir: string; readonly requ
   }
 }
 
+/** The commit the merge gate approved (#1861): the name of the file the gate writes, the variable that names the server's copy, and where the copy is. */
+const APPROVED_FILE = "approved";
+const COMMIT_LINE = /^[0-9a-f]{40,64}\n?$/;
+export const APPROVED_ENV = "FACTORY_MERGE_APPROVED_FILE";
+export const APPROVED_IN_CONTAINER = posix.join(MOUNTS.requests.target, IN_REQUESTS, "merge-approved");
+
+/**
+ * Makes the commit the merge gate approved readable in the run container, from the server's copy (see takeGateFiles). No copy removes
+ * the file, so an approval of an earlier step never counts (fail closed). Never throws.
+ */
+export function giveGateApproval(c: { readonly runDir: string; readonly requestsDir: string }): void {
+  const dir = join(c.requestsDir, IN_REQUESTS);
+  const to = join(dir, "merge-approved");
+  try {
+    const there = lstatSync(dir, { throwIfNoEntry: false });
+    if (there && !there.isDirectory()) rmSync(dir, { force: true });
+    const text = readPlain(join(c.runDir, GATE_DIR, APPROVED_FILE), 200);
+    if (text === undefined || !COMMIT_LINE.test(text)) {
+      rmSync(to, { force: true });
+      return;
+    }
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeWhole(to, text);
+  } catch {
+    try {
+      rmSync(to, { force: true });
+    } catch {
+      // nothing more can be done: the step finds no copy, so no approval counts
+    }
+  }
+}
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** The text of a plain file of at most `max` bytes, without following a link; undefined otherwise. */
@@ -129,6 +161,10 @@ export function takeGateFiles(runDir: string): void {
     const list = folder ? readPlain(join(from, BLOCKING_FILE), GATE_FILE_MAX) : undefined;
     if (list === undefined) rmSync(join(to, BLOCKING_FILE), { force: true });
     else writeWhole(join(to, BLOCKING_FILE), list);
+    // the commit the gate approved (#1861): kept in the server's own run folder, from where giveGateApproval hands it to the next step
+    const approved = folder ? readPlain(join(from, APPROVED_FILE), 200) : undefined;
+    if (approved !== undefined && COMMIT_LINE.test(approved)) writeWhole(join(to, APPROVED_FILE), approved);
+    else rmSync(join(to, APPROVED_FILE), { force: true });
     if (!folder) return;
     const server = serverAccepted(runDir);
     for (const name of readdirSync(from)) {

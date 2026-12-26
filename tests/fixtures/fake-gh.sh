@@ -15,6 +15,8 @@
 # pad it). Without them nothing changes.
 # $FAKE_GH_LIST_LIMIT=<n>: "issue list" (not --search, not --state closed) returns at most the first n issues.
 # "host" when GH_CONFIG_DIR is unset (else the number of entries in that folder), and the arguments.
+# $FAKE_GH_PR_MERGE_STATE (JSON): the answer of "pr view <branch> --json state,headRefOid,baseRefName,reviewDecision,reviews" (story pr-merge-state); unset: no pull
+# request is found. $FAKE_GH_HANG=1: that call never answers (a timeout test).
 # $FAKE_GH_CONTRACT=1 (the store contract, tests/store-contract.ts; with FAKE_GH_STORIES): a story that does not exist is not found ("issue
 # view|comment|edit|close", and the graphql state is null with NOT_FOUND), "api …/pulls/<n>" falls back to the pull requests of "pr create" in
 # $FAKE_GH_LOG.prs.json (OPEN, CLOSED or MERGED), and "pr merge <n>" marks that one MERGED. Without it nothing here changes.
@@ -742,6 +744,11 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
                  if [ -n "$FAKE_GH_CREATE_THEN_FAIL" ]; then printf '%s\n' "${FAKE_GH_FAIL_TEXT:-boom}" >&2; exit 1; fi ;;
   "pr view")
     case "$*" in
+      *"--json state,headRefOid,baseRefName,reviewDecision,reviews"*)
+        # the merge state (story pr-merge-state): $FAKE_GH_PR_MERGE_STATE (JSON), else "no pull requests found"; $FAKE_GH_HANG=1: the call never answers
+        [ -n "$FAKE_GH_HANG" ] && exec sleep 600
+        if [ -z "$FAKE_GH_PR_MERGE_STATE" ]; then echo "no pull requests found for branch \"$3\"" >&2; exit 1; fi
+        printf '%s\n' "$FAKE_GH_PR_MERGE_STATE" ;;
       *reviewRequests,reviews*) [ -n "$FAKE_GH_REVIEWERS_FAIL" ] && { echo boom >&2; exit 1; }
         node -e 'const f=process.argv[1],fs=require("fs");const m=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):{};console.log(JSON.stringify({reviewRequests:(m[process.argv[2]]||[]).map(login=>({__typename:"User",login})),reviews:[]}))' "$FAKE_GH_LOG.reviewers.json" "$3" ;;
       *"--json title,body"*) node -e 'const f=process.argv[1],fs=require("fs");const m=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):{};const v=m[process.argv[2]];if(!v)process.exit(1);console.log(JSON.stringify(v))' "$FAKE_GH_LOG.bodies.json" "$3" || exit 1 ;;

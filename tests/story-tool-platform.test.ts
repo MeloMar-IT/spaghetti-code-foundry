@@ -138,11 +138,20 @@ describe("story pr-open and pr-merge on a plugin platform", () => {
   });
 
   it("refuses every other pr- and ci- command before any gh call", async () => {
-    for (const args of [["pr-find", "feat/x"], ["pr-review-decision", "feat/x"], ["pr-checks", "feat/x"], ["ci-last", "--branch", "main"], ["pr-list", "--head", "a", "--base", "b"], ["pr-text", "3"]]) {
+    for (const args of [["pr-find", "feat/x"], ["pr-review-decision", "feat/x"], ["pr-checks", "feat/x"], ["ci-last", "--branch", "main"], ["pr-list", "--head", "a", "--base", "b"], ["pr-text", "3"], ["pr-merge-state", "feat/x"]]) {
       const res = await story(args, { dir: folder() }).done;
       expect(res.code, args[0]).toBe(1);
       expect(res.stderr, args[0]).toContain(`story ${args[0]} is not available on code platform fake yet`);
     }
+    expect(ghCalls()).toBe("");
+  });
+
+  it("refuses pr-merge --match-head, writing no request and calling no gh (#1861)", async () => {
+    const dir = folder();
+    const res = await story(["pr-merge", "feat/x", "--match-head", "a".repeat(40)], { dir }).done;
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("story pr-merge --match-head is not available on code platform fake yet");
+    expect(readdirSync(dir)).toEqual([]);
     expect(ghCalls()).toBe("");
   });
 
