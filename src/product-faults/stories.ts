@@ -60,8 +60,10 @@ export const FAULT_PROBLEM_PENDING = "An earlier try to make a story of this fau
 
 /** Calls kept back for one candidate after its listing: the visibility, the marker search and the create. */
 const RESERVED_CALLS = 3;
-/** The fewest calls a candidate can start with: one listing page and the reserve. */
-const MIN_CALLS = RESERVED_CALLS + 1;
+/** The listing reads one page past the last one when every page is full, to learn whether there are more: that call is paid for too. */
+const SENTINEL_CALLS = 1;
+/** The fewest calls a candidate can start with: one listing page, its extra page and the reserve. */
+const MIN_CALLS = RESERVED_CALLS + 1 + SENTINEL_CALLS;
 const MAX_TITLE = 120;
 const MAX_FULL_LINES = 60;
 const MAX_FULL_CHARS = 4_000;
@@ -430,9 +432,9 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
       ...(fresh && carried !== undefined && cur?.hotfix?.at === carried ? { labelled: now.toISOString() } : cur?.labelled !== undefined ? { labelled: cur.labelled } : {}),
     }), now, c.file));
   };
-  // The pages are paid for before the call; the calls kept back are for the visibility, the marker search and the create.
-  const pages = Math.min(LIST_PAGES, d.budget.left() - RESERVED_CALLS);
-  d.budget.spend(pages);
+  // The pages and the listing's extra page are paid for before the call; the calls kept back are for the visibility, the marker search and the create.
+  const pages = Math.min(LIST_PAGES, d.budget.left() - RESERVED_CALLS - SENTINEL_CALLS);
+  d.budget.spend(pages + SENTINEL_CALLS);
   let found: { issues: RestIssue[]; cut: boolean };
   try {
     found = await store.listAll({ pages, timeoutMs: c.timeoutMs });

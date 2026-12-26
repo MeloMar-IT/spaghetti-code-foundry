@@ -199,7 +199,7 @@ describe("a story for a bug in a private repository", () => {
     const store = () => ({
       listAll: async (o: { pages: number }) => {
         listed.push(o.pages);
-        return { issues: [], cut: o.pages === 3 };
+        return { issues: [], cut: o.pages === 2 };
       },
       create: async () => ({ number: 9, html_url: "https://github.com/acme/shop/issues/9" }) as never,
       setLabels: async () => undefined,
@@ -211,7 +211,7 @@ describe("a story for a bug in a private repository", () => {
       budget: { left: () => calls, spend: (n) => { spent.push(n); calls -= n; } },
     });
     expect(r).toEqual({ made: 1, taken: 0 });
-    expect(listed).toEqual([3]); // six calls: three pages, the visibility, the search (the listing was cut) and the create
+    expect(listed).toEqual([2]); // six calls: two pages, the extra page, the visibility, the search (the listing was cut) and the create
     expect(spent.reduce((a, b) => a + b, 0)).toBe(6);
     expect(calls).toBe(0);
   });
@@ -305,6 +305,17 @@ describe("a story for a bug in a private repository", () => {
     expect(gh.createdBodies()).toHaveLength(0);
     expect(problemOf(b)).toBe(faultLimitNote(1, 3));
     expect(countMade(day, { file: ledger, logFiles: [log], now: NOW })).toBe(1);
+  });
+
+});
+
+describe("the call budget, the turn of a fault and the accounting of its story (#1844)", () => {
+  it("makes a story with at most 6 gh calls when every listing page is full, the extra page included, and spends the whole budget", async () => {
+    process.env.FAKE_GH_PAGES_FULL = "1";
+    write(fault(1));
+    expect(await run()).toEqual({ made: 1, taken: 0 });
+    expect(gh.ghLog().match(/^gh /gm)).toHaveLength(6); // two pages, the extra page, the search, the visibility and the create
+    expect(left).toBe(0);
   });
 
 });

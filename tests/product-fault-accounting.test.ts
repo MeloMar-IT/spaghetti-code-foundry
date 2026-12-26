@@ -57,9 +57,11 @@ const cfg = (limits: { per_day?: number; per_check?: number } = {}): Config =>
 function memStore(o: { failLists?: number; failCreate?: boolean } = {}) {
   const issues: RestIssue[] = [];
   const created: { title: string; body: string }[] = [];
+  const pagesAsked: number[] = [];
   let lists = 0;
   const store: Pick<StoryStore, "listAll" | "create" | "setLabels" | "stateAndLabels"> = {
-    listAll: async () => {
+    listAll: async (q) => {
+      pagesAsked.push(q?.pages ?? 0);
       if (lists++ < (o.failLists ?? 0)) throw new Error("the listing failed");
       return { issues: [...issues], cut: false };
     },
@@ -77,7 +79,7 @@ function memStore(o: { failLists?: number; failCreate?: boolean } = {}) {
     setLabels: async () => undefined,
     stateAndLabels: async () => ({ state: "OPEN", labels: [] }),
   };
-  return { store, created, issues };
+  return { store, created, issues, pagesAsked };
 }
 
 /** A story of a fault that is already on GitHub (with its marker), as a listing shows it. */
@@ -212,5 +214,26 @@ describe("turn-taking", () => {
     expect(storyMadeId("acme/shop", 101)).toBe(storyMadeId("Acme/Shop.git", 101));
     expect(storyMadeId("acme/other", 101)).not.toBe(storyMadeId("acme/shop", 101));
     expect(storyMadeId("acme/shop", 9_007_199_254_740_991).length).toBeLessThanOrEqual(40);
+  });
+});
+
+describe("the call budget counts the listing's extra page (#1844)", () => {
+  it("charges the pages, the extra page, the visibility and the create: a story of six calls uses all but one", async () => {
+    write(fault(1));
+    const s = memStore();
+    await run({}, s);
+    // 6 left: 3 are kept back, 1 for the extra page, so 2 pages are read; 2 + 1 + visibility + create = 5 calls
+    expect(s.pagesAsked).toEqual([2]);
+    expect(s.created).toHaveLength(1);
+    expect(left).toBe(1);
+  });
+
+  it("starts no candidate with fewer than 5 calls left", async () => {
+    write(fault(1));
+    const s = memStore();
+    left = 4;
+    expect(await run({}, s)).toEqual({ made: 0, taken: 0 });
+    expect(s.pagesAsked).toEqual([]);
+    expect(left).toBe(4);
   });
 });
