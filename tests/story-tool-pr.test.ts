@@ -176,6 +176,8 @@ describe("bad input is refused before gh runs", () => {
     [["pr-review-decision", "a", "b"], {}],
     [["pr-comment", "abc"], {}],
     [["pr-comment", "012"], {}],
+    [["pr-comment", "5", "--marker", "<!-- x -->"], {}],
+    [["pr-comment", "5", "--marker", ""], {}],
     [["pr-ready", "0"], {}],
     [["pr-checkout", "--force"], {}],
     [["pr-text"], {}],

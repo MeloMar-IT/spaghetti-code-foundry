@@ -6315,6 +6315,15 @@ write("release-daily", {
         'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi',
         'held=no; if printf \'%s\\n\' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi',
         'created=""; draft=""; if [ "$ok" = no ] || [ "$held" = yes ]; then draft=--draft; fi',
+        // #1701: the parts of the checks comment after its heading go to a temporary file first, checked like the text above.
+        // checks.md is a must; the optional reports are skipped when missing or empty, but an unreadable one stops the step.
+        '( set -e; [ -s "{{run.dir}}/checks.md" ]; cat "{{run.dir}}/checks.md"; echo',
+        SONAR_INSERT,
+        '  if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->" ) > "{{run.dir}}/checks-comment.md.tmp"; comment_rc=$?',
+        '[ "$comment_rc" -eq 0 ] \\',
+        '  && [ "$(tail -n 1 "{{run.dir}}/checks-comment.md.tmp")" = "<!-- claude-factory run=$FACTORY_RUN_ID daily -->" ] \\',
+        '  && mv -f "{{run.dir}}/checks-comment.md.tmp" "{{run.dir}}/checks-comment.md" \\',
+        '  || { rm -f "{{run.dir}}/checks-comment.md.tmp" 2>/dev/null; echo "the checks comment of the release pull request could not be written completely: checks.md or another report of this run is missing, empty or cannot be read, or the disk is full. Nothing was changed on GitHub. Resume the run from verify to make the checks again, or free some space, then resume from release_pr."; exit 1; }',
         RELEASE_PR_AUTHOR,
         'release_pr_find',
         RELEASE_PR_TAKE_OVER,
@@ -6327,10 +6336,9 @@ write("release-daily", {
         'case "$pr" in \'\'|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac',
         'node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true',
         '{ echo "$first"; echo',
-        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo',
-        SONAR_INSERT,
-        '  if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
-        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null \\',
+        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks-comment.md"; } \\',
+        // #1701: one comment per run: a resume updates the comment GitHub already took
+        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" --marker "<!-- claude-factory run=$FACTORY_RUN_ID daily -->" >/dev/null \\',
         '  || { echo "the checks comment on the release pull request #$pr could not be posted, so the step stops before it hands the pull request on. Resume the run from release_pr."; exit 1; }',
         // ready or draft is decided by the handoff step, after the delivery contract is checked
         'echo "PR: $pr"; echo "TITLE: $title"',

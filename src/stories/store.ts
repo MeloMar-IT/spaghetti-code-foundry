@@ -153,6 +153,8 @@ export interface StoryStore {
   stepReviewDecision(branch: string, timeoutMs?: number): Promise<string>;
   stepListChanges(o: { head: string; base: string }, timeoutMs?: number): Promise<string>;
   stepCommentOnChange(pr: ChangeId, body: string, timeoutMs?: number): Promise<string>;
+  /** Keeps one comment per marker on a pull request (story pr-comment --marker). GitHub only. */
+  stepKeepCommentOnChange?(pr: number, body: string, marker: string, timeoutMs?: number): Promise<string>;
   stepSetReady(pr: ChangeId, ready: boolean, timeoutMs?: number): Promise<string>;
   stepChangeText(pr: number, timeoutMs?: number): Promise<string>;
   stepReviewComments(pr: number, timeoutMs?: number): Promise<string>;
