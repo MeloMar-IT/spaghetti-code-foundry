@@ -103,11 +103,11 @@ interface WatcherLike {
 export function repoChecksPaused(
   repo: string,
   watchers: readonly WatcherLike[],
-  blocked: readonly { github_repo: string; paused?: true | undefined; source?: string | undefined }[],
+  blocked: readonly { github_repo: string; enabled?: boolean | undefined; paused?: true | undefined; source?: string | undefined }[],
 ): boolean {
   const want = repo.toLowerCase();
   const mine = (w: { github_repo: string; source?: string | undefined }) => w.source !== "monitor" && w.github_repo.toLowerCase() === want;
-  const states = [...watchers.filter(mine).map((w) => w.enabled === false), ...blocked.filter(mine).map((w) => w.paused === true)];
+  const states = [...watchers.filter(mine).map((w) => w.enabled === false), ...blocked.filter(mine).map((w) => w.enabled === false || w.paused === true)];
   return states.length > 0 && states.every((s) => s);
 }
 

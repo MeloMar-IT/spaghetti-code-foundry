@@ -1545,7 +1545,8 @@ A product can tell the Foundry about a fault in the running product, so the faul
 
 - **When a fault opens:** two failed checks in a row open a fault of kind `health`. A failure is a different status than expected, no answer within the timeout, a connection error, a redirect to another host, or too many redirects. One pass after that marks the fault `recovered`. A check that passes while no fault is open writes nothing.
 - **Redirects:** a redirect is followed only to the same host and port (and not from https to http), at most 3 times. Any other redirect counts as a failure. The body of the answer is never read.
-- **Pauses:** no check runs while the repository's watchers are all switched off or waiting because their owner is blocked, and none runs during an export hold. Intervals are a minimum: with many checks, some run later than their interval.
+- **Pauses:** no check runs while the repository's watchers are all switched off or waiting because their owner is blocked, and none runs during an export hold. A watcher that is switched off counts as off even when its owner is also blocked. Intervals are a minimum: with many checks, some run later than their interval.
+- **A pause during a write:** if the repository pauses, or an export hold starts, while a health fault waits for the store's lock, nothing is written and nothing is reported as a failure. An outage stays owed and is written after the pause; a recovery leaves the fault `open` until it is recovered after the pause.
 - **Where it is kept:** health faults are in `product-health.json`, apart from the alert faults in `product-faults.json`. `GET /api/product-faults?repo=owner/name` lists both kinds, with `kind` and `state`. A health fault that could not be written yet is kept in `product-health-pending.json` and written again first.
 
 The rules are in the permission table of section 7 (`/api/product-signals` and `/api/product-faults`).
