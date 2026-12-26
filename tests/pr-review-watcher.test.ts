@@ -1,3 +1,5 @@
+// test-budget: about 60 s alone, on purpose: it is the one end-to-end run of the pr-review watcher (real watcher, scheduler and flow, with
+// the fake gh and claude), and each case waits for the run to finish. The decisions are unit-tested in pr-review-watch.test.ts.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -74,14 +76,16 @@ afterAll(async () => {
 describe("pr-review watcher", { timeout: 120_000 }, () => {
   it("reviews the eligible fork pull request once, and nothing else", async () => {
     listing(head);
-    const w = watcher();
+    const w = watcher({ vars: { review_status: "high" } });
     const posted = gh.postedReviews().length;
     await w.tick();
     await scheduler.idle();
     expect(w.status.lastError).toBeUndefined();
     const runs = reviewRuns();
     expect(runs).toHaveLength(1);
-    expect(runs[0]!.vars).toMatchObject({ github_repo: "acme/app", pr: "7", pr_head: head });
+    expect(runs[0]!.vars).toMatchObject({ github_repo: "acme/app", pr: "7", pr_head: head, review_status: "high" });
+    // the merge check set by the watcher's vars reaches the run: pending, then the final status (the fake reviews have no findings)
+    expect(gh.commitStatuses().filter((s) => s.sha === head).map((s) => s.state)).toEqual(["pending", "success"]);
     expect(runs[0]!.status).toBe("succeeded");
     expect(gh.postedReviews().length - posted).toBe(1);
     // every page is read: the eligible pull request is on the second one
