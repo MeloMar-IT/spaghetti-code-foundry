@@ -7578,8 +7578,18 @@ write("pr-review", {
       id: "read_pr", on_failure: "status_error",
       type: "shell",
       repo_access: true,
-      description: "Read the pull request (it must be open) and stop when its head commit has a review of the Foundry already",
-      run: 'node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"',
+      description: "Read the pull request (it must be open) and stop when its head commit has a review of the Foundry already; with review_status on, sets the commit status under the lock @pr-review",
+      // The status is set under the lock the post uses, after a second look for a review of the head: a run that posted while this one
+      // waited keeps its final status (never overwritten by pending). FACTORY_PR_REVIEW_STATUS_START tells `info` not to write it.
+      run: [
+        'FACTORY_PR_REVIEW_STATUS_START=1 node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}" || exit 1',
+        'case "${FACTORY_VAR_REVIEW_STATUS:-off}" in off) exit 0 ;; esac',
+        '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" "@pr-review" --wait-sec "${FACTORY_PR_REVIEW_LOCK_SEC:-600}" >/dev/null || { echo "could not get the lock @pr-review: no commit status was set"; exit 1; }',
+        'node "$FACTORY_TOOLS/pr-review" status start "{{run.dir}}"; code=$?',
+        '"$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" "@pr-review" >/dev/null 2>&1; rel=$?',
+        '[ "$code" -eq 0 ] || exit "$code"',
+        '[ "$rel" -eq 0 ] || { echo "could not release the lock @pr-review"; exit 1; }',
+      ].join("\n"),
       routes: [{ if: "^ALREADY_REVIEWED: yes$", goto: "end" }],
     },
     { ...PR_CLONE, on_failure: "status_error" },

@@ -26,10 +26,10 @@ afterEach(() => rmSync(home, { recursive: true, force: true }));
 let parsed: ReturnType<typeof parseFlow> | undefined;
 const flow = () => (parsed ??= parseFlow(readFileSync(flowPath("pr-review"), "utf8"), flowPath("pr-review")));
 
-async function step(id: string, o: { outputs?: Array<[string, string]>; vars?: Record<string, string>; dir?: string; runId?: string; env?: Record<string, string>; lockDir?: string } = {}) {
+async function step(id: string, o: { outputs?: Array<[string, string]>; vars?: Record<string, string>; dir?: string; runId?: string; env?: Record<string, string>; lockDir?: string; signal?: AbortSignal; flowDef?: ReturnType<typeof flow> } = {}) {
   const dir = o.dir ?? home;
   return runShellStepAlone({
-    flow: flow(), stepId: id, workspace: dir, runDir: dir, runId: o.runId ?? "r-1", outputs: o.outputs ?? [], vars: { ...VARS, ...o.vars },
+    flow: o.flowDef ?? flow(), ...(o.signal ? { signal: o.signal } : {}), stepId: id, workspace: dir, runDir: dir, runId: o.runId ?? "r-1", outputs: o.outputs ?? [], vars: { ...VARS, ...o.vars },
     ...(o.env ? { env: o.env } : {}), ...(o.lockDir ? { lockDir: o.lockDir } : {}),
   });
 }
@@ -706,6 +706,91 @@ describe("with the fake gh", () => {
       const r = await step("read_pr", { vars: ON });
       expect(r.output).toContain("ALREADY_REVIEWED: yes");
       expect(r.output).toContain("no finding counts");
+      expect(statuses()).toEqual([]);
+    });
+    it("read_pr sets no status and no receipt when the earlier reviews cannot be read", async () => {
+      view();
+      process.env.FAKE_GH_NO_USER = "1";
+      process.env.FAKE_GH_FAIL_API = "own-reviews";
+      const r = await step("read_pr", { vars: ON });
+      expect(r.ok, r.stderr).toBe(true);
+      expect(r.output).toContain("no commit status is set");
+      expect(statuses()).toEqual([]);
+      expect(existsSync(join(home, "status.json"))).toBe(false);
+    });
+    it("a saved run of the older flow (only `info`) still sets pending in info", async () => {
+      view();
+      const old = structuredClone(flow());
+      const s = old.steps.find((x) => x.id === "read_pr")!;
+      (s as { run: string }).run = 'node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"';
+      const r = await step("read_pr", { vars: ON, flowDef: old });
+      expect(r.ok, r.stderr).toBe(true);
+      expect(statuses().map((x) => x.state)).toEqual(["pending"]);
+    });
+    it("read_pr fails without a status when the lock is held by another run, and takes no lock with the check off", async () => {
+      view();
+      const lockDir = mkdtempSync(join(tmpdir(), "pr-review-locks-"));
+      const other = mkdtempSync(join(tmpdir(), "pr-review-other-"));
+      try {
+        put("run.json", { status: "running" }, other);
+        execFileSync(resolve("tools/area-lock"), ["acquire", "r-other", other, "@pr-review", "--wait-sec", "0"], { env: { ...process.env, FACTORY_LOCK_DIR: lockDir, FACTORY_VAR_GITHUB_REPO: "acme/app" } });
+        const r = await step("read_pr", { vars: ON, lockDir, env: { FACTORY_PR_REVIEW_LOCK_SEC: "0" } });
+        expect(r.exitCode).toBe(1);
+        expect(r.output).toContain("could not get the lock");
+        expect(statuses()).toEqual([]);
+        expect((await step("read_pr", { lockDir, env: { FACTORY_PR_REVIEW_LOCK_SEC: "0" } })).ok).toBe(true);
+      } finally {
+        rmSync(lockDir, { recursive: true, force: true });
+        rmSync(other, { recursive: true, force: true });
+      }
+    });
+    // Another run holds @pr-review; this read_pr waits; that run's review is posted meanwhile; then the lock is released.
+    const postWhileWaiting = async (flowDef?: ReturnType<typeof flow>) => {
+      view();
+      gh.setPrReviews([]);
+      const lockDir = mkdtempSync(join(tmpdir(), "pr-review-locks-"));
+      const other = mkdtempSync(join(tmpdir(), "pr-review-other-"));
+      const stop = new AbortController();
+      let running: Promise<unknown> | undefined;
+      try {
+        put("run.json", { status: "running" }, other);
+        put("run.json", { status: "running" });
+        const lockEnv = { ...process.env, FACTORY_LOCK_DIR: lockDir, FACTORY_VAR_GITHUB_REPO: "acme/app" };
+        execFileSync(resolve("tools/area-lock"), ["acquire", "r-other", other, "@pr-review", "--wait-sec", "0"], { env: lockEnv });
+        const p = step("read_pr", { vars: ON, lockDir, signal: stop.signal, flowDef, env: { FACTORY_PR_REVIEW_LOCK_SEC: "60", AREA_LOCK_POLL_MS: "50" } });
+        running = p;
+        const end = Date.now() + 10_000;
+        while (!existsSync(join(home, "area-wait.json"))) {
+          if (Date.now() > end) throw new Error("the step never waited");
+          await new Promise((res) => setTimeout(res, 10));
+        }
+        gh.setPrReviews([counted(1, 0)]);
+        execFileSync(resolve("tools/area-lock"), ["release", "r-other", "@pr-review"], { env: lockEnv });
+        const r = await p;
+        expect(r.ok, r.stderr).toBe(true);
+        expect(r.output).toContain("ALREADY_REVIEWED: yes");
+        expect(statuses().map((x) => x.state)).toEqual(["failure"]);
+      } finally {
+        stop.abort();
+        await Promise.allSettled([running]);
+        rmSync(lockDir, { recursive: true, force: true });
+        rmSync(other, { recursive: true, force: true });
+      }
+    };
+    it("read_pr waits for the lock, then sees the review another run posted: the final status, never pending", () => postWhileWaiting());
+    it("a saved run of the older flow (only `info`) waits for the lock too, and never writes pending over the final status", () => {
+      const old = structuredClone(flow());
+      (old.steps.find((x) => x.id === "read_pr")! as { run: string }).run = 'node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"';
+      return postWhileWaiting(old);
+    });
+    it("info alone does not print ALREADY_REVIEWED with the status set later: only the locked step does", async () => {
+      view();
+      gh.setPrReviews([counted(1, 0)]);
+      const old = structuredClone(flow());
+      (old.steps.find((x) => x.id === "read_pr")! as { run: string }).run = 'FACTORY_PR_REVIEW_STATUS_START=1 node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"';
+      const r = await step("read_pr", { vars: ON, flowDef: old });
+      expect(r.ok, r.stderr).toBe(true);
+      expect(r.output).not.toContain("ALREADY_REVIEWED");
       expect(statuses()).toEqual([]);
     });
     it("read_pr fails when the final status of an already reviewed head cannot be set", async () => {

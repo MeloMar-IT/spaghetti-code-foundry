@@ -4548,7 +4548,7 @@ A **Pull request review** watcher (source `pr-review`) reviews every pull reques
 - **Off switch.** A disabled watcher (`enabled: false`) starts nothing. A label in `exclude_labels` skips one pull request.
 - **Spending limit.** The repository's daily budget and the owner's daily budget apply, as for any run. **Reviews per day (at most)** (`max_reviews_per_day`, a whole number from 1 to 1,000; empty means no limit) caps the reviews this watcher starts on one calendar day, counting queued reviews too. When a limit is reached, the watcher starts no new review and its activity says why, once: for example "no new reviews: the limit of 20 reviews a day (max_reviews_per_day) is reached".
 - **Per check.** No more than **Max new runs per check** reviews start at one check.
-- **Merge check (optional).** Off by default. Set `review_status` (`critical`, `high`, `medium` or `low`) under the watcher's `vars` in `config.yaml`, and each review also sets the commit status `foundry/pr-review` on its head commit:
+- **Merge check (optional).** Off by default. Set `review_status` (`critical`, `high`, `medium` or `low`; `off` is the default) under the watcher's `vars` in `config.yaml`. Any other value is refused when the watcher is saved. Each review also sets the commit status `foundry/pr-review` on its head commit:
   - **pending** when the review starts;
   - **failure** when the posted review has a confirmed finding of that severity or worse; the status links to the review;
   - **success** when it has no such finding;
@@ -4568,6 +4568,7 @@ A status blocks a merge only when GitHub requires it. Once per repository, add t
 - **A stuck `pending`.** A run that stops without ending (cancelled, out of budget, machine stopped) leaves `pending`, which keeps the merge blocked. Push a new commit, or start the review again by hand.
 - **Older heads.** A head reviewed before the option was turned on has no finding counts, so the review does not set a status for it. The next push is reviewed with the option on.
 - **Retries.** A failed run is tried again on the next check, up to the same limit as any failed review. After that, push a new commit or start the review by hand.
+- **Other reviews of the repository.** The `pending` status is set while the run holds the repository's `@pr-review` lock, the same lock that posts a review. If the lock is not free in time (10 minutes by default), the run fails with `error` and sets no `pending`, so a finished review's status is never overwritten.
 
 ### Fix a review comment with /fix
 
