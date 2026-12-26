@@ -208,6 +208,7 @@ const SERVER: CatalogueItem[] = [
   tree("cache", "issue-lists", "issue lists read from GitHub", PERSONAL),
   tree("cache", "issue-states", "issue states read from GitHub"),
   tree("state", "jira-posts", "which comments and status changes of each Jira watcher run were delivered to Jira (run ids and post keys, no ticket text)"),
+  tree("state", "pr-fix", "the /fix commands of each pr-review watcher that wait for a later check, and where its sweep over the open pull requests is (comment and pull request numbers, times; no comment text)"),
   tree("cache", "epic-forecasts", "epic forecasts"),
   tree("cache", "previews", "previews of repositories"),
   tree("cache", "generate", "logs of flow generation"),

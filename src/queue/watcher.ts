@@ -64,6 +64,7 @@ import { releasedLater, retainedSuccesses, SUPERSEDED_BY } from "../release/supe
 import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { checkFixCommands } from "./pr-fix-watch.js";
+import { FixBacklogFile, prFixBacklogFile, type FixBacklog } from "./pr-fix-backlog.js";
 import { JIRA_SOURCE_NAME, JiraPostLog, checkJira, jiraLockKey, jiraPostsFile, jiraRunSource, jiraRuns, jiraTrigger } from "./jira-watch.js";
 import { suppliedWorkSource } from "../work-sources/contract.js";
 import { fixSource } from "../review/pr-fix.js";
@@ -3557,22 +3558,35 @@ export class Watcher {
       this.act(`PR #${pr.number}${pr.fork ? " (from a fork)" : ""} head ${pr.headRefOid.slice(0, 12)} → review run ${runId}`);
       started++;
     }
-    await this.tickFixCommands(token, prs);
+    await this.tickFixCommands(token, prs, !listed.more);
   }
 
   /** Replies `/fix` to the Foundry's line comments (see pr-fix-watch.ts). A problem here never stops the reviews. */
   private fixIgnored = new Set<number>();
   private fixReported = new Set<string>();
-  private async tickFixCommands(token: number, prs: Parameters<typeof checkFixCommands>[0]["openPrs"]) {
-    const { recentReviewComments, reviewComment, changeReviewById, replyToReviewComment, stepLogin } = this.store;
-    if (!recentReviewComments || !reviewComment || !changeReviewById || !replyToReviewComment || !stepLogin) return;
+  private fixBacklogFile?: FixBacklogFile;
+  private fixBacklog?: FixBacklog;
+  private async tickFixCommands(token: number, prs: Parameters<typeof checkFixCommands>[0]["openPrs"], complete: boolean) {
+    const { recentReviewComments, reviewComment, changeReviewById, replyToReviewComment, stepLogin, changeReviewComments, changeForFix } = this.store;
+    if (!recentReviewComments || !reviewComment || !changeReviewById || !replyToReviewComment || !stepLogin || !changeReviewComments || !changeForFix) return;
     const store = this.store;
     const once = (msg: string) => {
       if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
     };
+    if (!this.fixBacklogFile || !this.fixBacklog) {
+      this.fixBacklogFile = new FixBacklogFile(prFixBacklogFile(this.cfg.id));
+      this.fixBacklog = this.fixBacklogFile.load();
+      if (this.fixBacklogFile.problem) once(this.fixBacklogFile.problem);
+    }
+    const file = this.fixBacklogFile;
+    const backlog = this.fixBacklog;
     try {
       await checkFixCommands({
-        repo: this.repo, maxPerTick: this.cfg.max_per_tick, now: Date.now(), openPrs: prs,
+        repo: this.repo, maxPerTick: this.cfg.max_per_tick, now: Date.now(), openPrs: prs, openPrsComplete: complete, backlog,
+        saveBacklog: () => {
+          file.save(backlog);
+          if (file.problem) once(file.problem);
+        },
         // every watcher of the repository: the source names the comment, and comment ids are unique on GitHub
         history: () => this.runHistory("watcher "),
         store: {
@@ -3581,6 +3595,8 @@ export class Watcher {
           changeReviewById: (pr, id, t) => changeReviewById.call(store, pr, id, t),
           replyToReviewComment: (pr, id, body, t) => replyToReviewComment.call(store, pr, id, body, t),
           stepLogin: (t) => stepLogin.call(store, t),
+          changeReviewComments: (pr, pages, t, from) => changeReviewComments.call(store, pr, pages, t, from),
+          changeForFix: (pr, t) => changeForFix.call(store, pr, t),
         },
         writer: (login, t) => this.access.writer(login, t),
         limitReason: () => reviewLimitReason({ today: 0, repoLeft: this.projectLeftNow(), ownerLeft: this.ownerBudgetLeft(), budgetLeft: this.budgetLeft() }),

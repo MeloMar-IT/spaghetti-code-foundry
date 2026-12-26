@@ -589,11 +589,13 @@ export class GitHubStore implements StoryStore {
     }
     return { entries, more: true };
   }
-  async changeReviewComments(pr: number, pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }> {
+  /** `fromPage`: the first page to read (default 1), so a long thread is read in steps. */
+  async changeReviewComments(pr: number, pages: number, timeoutMs?: number, fromPage = 1): Promise<{ entries: unknown[]; more: boolean }> {
     number(pr, "a pull request number");
     if (!whole(pages, 20)) throw new Error("not a page count");
+    if (!whole(fromPage, 100_000)) throw new Error("not a page number");
     const entries: unknown[] = [];
-    for (let page = 1; page <= pages; page++) {
+    for (let page = fromPage; page < fromPage + pages; page++) {
       const list = await ghJson<unknown>(["api", `repos/${this.repo}/pulls/${pr}/comments?per_page=100&page=${page}`], undefined, timeoutMs);
       if (!Array.isArray(list)) throw new Error("gh gave no list of review comments");
       entries.push(...(list as unknown[]));
