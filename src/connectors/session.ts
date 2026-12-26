@@ -6,7 +6,7 @@ import type { Connector } from "./schema.js";
 
 /**
  * How an agent session loads the connectors a step was granted (#1740). Pure, apart from the small file writer.
- * Only `http` connectors are mapped here; the caller refuses `stdio` and `plugin` ones before it gets this far.
+ * `http` and `plugin` connectors are mapped here (a plugin one is reached through the run's plugin endpoint, #1942); the caller refuses `stdio` ones before it gets this far.
  */
 
 export const CONNECTORS_DIR = "connectors";
@@ -22,16 +22,17 @@ export interface ConnectorServer {
 
 const toolPart = (name: string): string => name.slice(name.indexOf("/") + 1);
 
-/** One entry per granted connector id, in grant order. A connector that is not approved or not http is left out. */
+/** One entry per granted connector id, in grant order. A connector that is not approved, or is stdio, is left out. */
 export function grantedServers(grant: StepConnectorGrant, approved: readonly Connector[]): ConnectorServer[] {
   const granted = new Set(grant.mcp);
   const out: ConnectorServer[] = [];
   for (const id of grant.connectors) {
     const c = approved.find((a) => a.id === id);
-    if (!c || c.transport.type !== "http") continue;
+    if (!c || (c.transport.type !== "http" && c.transport.type !== "plugin")) continue;
     out.push({
       id,
-      url: c.transport.url,
+      // a plugin connector has no address of its own: the run's broker gives one
+      url: c.transport.type === "http" ? c.transport.url : "",
       tools: c.tools.filter((t) => granted.has(t.name)).map((t) => toolPart(t.name)),
       all: c.tools.every((t) => granted.has(t.name)),
     });

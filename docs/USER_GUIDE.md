@@ -9091,7 +9091,46 @@ connectors:
 
 - A plugin connector has no `credential` and no `hosts`: either one is a config error. Its tools are read-only; a tool listed as `write` is a health problem.
 - `GET /api/health` and the health page list a problem for each plugin connector whose plugin is not loaded, whose plugin supplies another name, or which does not offer one of its tools. They are shown with the other plugin problems.
-- **A step cannot use it yet.** Calls are not made yet, so a step that names a plugin connector is refused before any agent starts, with `[connector-plugin]` and the reason in the log. It is not retried.
+- **A step uses it like any other connector** (#1942), through the run's broker: the grants, refusals, run log and evidence are the same. A step whose plugin is not loaded, or which the plugin gives no read tool, is refused before any agent starts, with `[connector-plugin]`. A Codex step is refused with `[connector-plugin-codex]`; run it on Claude Code.
+
+#### Read a documentation site (docs-site, #1942)
+
+The built-in `docs-site` plugin lets a step search one documentation site and read its pages. It has two read-only tools, `docs-site/search` and `docs-site/read_page`. Its code is `plugins/docs-site/docs-site-plugin.mjs`.
+
+1. **Approve the plugin** in `config.yaml`. Give the path to the file (the plugin is not in the npm package) and the site:
+
+   ```yaml
+   plugins:
+     - module: /absolute/path/to/plugins/docs-site/docs-site-plugin.mjs
+       options:
+         site: https://docs.example.com/guide/    # https to a public host, or http://localhost for a site on this computer
+   ```
+
+   `scf plugins` shows the label of the loaded plugin, which the next step needs.
+
+2. **Store a token**, only if the site needs one. Add it on the Credentials page as a token, or with `POST /api/credentials` (`{"type": "token", "name": "docs-token", "secret": "<token>"}`), then name it in the options with `token_secret: docs-token`. The plugin sends it as a bearer token. The agent never sees it, and it never appears in logs or answers.
+
+3. **Add the connector** to `connectors:`, with the plugin's label and the two read tools. The `id` must be `docs-site`, because the plugin names its connector that way:
+
+   ```yaml
+   connectors:
+     - id: docs-site
+       title: Docs site
+       transport: { type: plugin, plugin: <label from scf plugins> }
+       tools:
+         - name: docs-site/search
+           access: read
+         - name: docs-site/read_page
+           access: read
+   ```
+
+4. **Allow it and name it in a step.** List `docs-site` under `connectors:` of the workspace (or of the watcher that starts the run), and in the `claude` step of the flow: `connectors: [docs-site]`. Start a run and look for `connector call: docs-site/read_page (read, broker) ok` in the run log.
+
+What the plugin does to protect the run:
+
+- A `read_page` address must be inside the site. Anything else, an error status, a redirect, a body that is not text, or a body cut short is an error for the agent, and no fact is returned.
+- The plugin does not follow redirects and does not accept compressed pages. It checks the address a connection goes to, so a name that resolves to a private address is refused.
+- Answers are stripped of markup, cut, redacted and marked as untrusted data. A `search` or `read_page` answer never runs as a command.
 
 A granted connector is loaded into the step's agent session, and no other MCP server is (#1740):
 
@@ -9153,8 +9192,7 @@ Every tool call of a connector a step makes is recorded, so an auditor can see w
 - **Never the answer.** Neither the log nor the evidence holds what the connector answered. Only its size and
   its SHA-256 are kept, so you can check later that a copy matches. A call with no answer at all has no
   SHA-256 and 0 bytes.
-- **Where a call is seen.** A call to an `http` connector is seen by the broker. A call to any other
-  connector is seen in the agent's own stream of tool calls, so each call is counted once. If the
+- **Where a call is seen.** A call to an `http` connector, or to a plugin connector (#1942), is seen by the broker. A call to a `stdio` connector is seen in the agent's own stream of tool calls, so each call is counted once. If the
   stream holds a line too long to read, the log says `connector observation incomplete`.
 - **Answers are data.** The Foundry never runs an answer as a command or puts it in a shell command, and
   the system prompt of every step that loads connectors tells the agent that answers are untrusted data,
