@@ -46,7 +46,10 @@ export interface ReleaseCalls {
   removeAsset(id: number): Promise<string>;
   /** Replaces the notes (the body) of a draft release. */
   updateNotes(id: number, body: string): Promise<string>;
-  upload(uploadUrl: string, name: string, file: string): Promise<string>;
+  /** Renames one asset of a release and clears its label (a finished file is no longer a temporary one); the answer is the asset's JSON. */
+  renameAsset(id: number, name: string): Promise<string>;
+  /** Uploads a file as an asset; `label` is stored with the asset (the upload code marks its temporary files with it). */
+  upload(uploadUrl: string, name: string, file: string, label?: string): Promise<string>;
   tagObject(sha: string): Promise<string>;
   /** "<ref> <type> <sha>" lines. */
   tagRefs(prefix: string): Promise<string>;
@@ -239,7 +242,7 @@ export interface StoryStore {
   ciJobLog(jobId: number, timeoutMs?: number): Promise<string>;
   /** The fields of one workflow run. */
   ciRun(runId: number, timeoutMs?: number): Promise<string>;
-  /** The log of a whole workflow run (all its jobs). */
+  /** The log of a whole workflow run (all its jobs) as plain text, as `gh run view --log` prints it: one line per log line, after the job and step names. */
   ciRunLog(runId: number, timeoutMs?: number): Promise<string>;
   /** The newest completed run of a branch that failed (the caller still checks which one counts). */
   ciLatestFailed(branch: string, timeoutMs?: number): Promise<string>;
