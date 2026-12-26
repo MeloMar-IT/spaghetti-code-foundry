@@ -147,6 +147,7 @@ import { AUDIT_SWEEP_MS, auditSweeper, type AuditRecord } from "../auth/audit.js
 import { copilotPurgeKeeperLocked } from "../auth/copilot-token-pending.js";
 import { resolveMailIntents } from "../mail/intents.js";
 import { replayRoleAudits } from "../auth/roles.js";
+import { replayDowngradeAudits } from "../auth/users-downgrade.js";
 import { userRoutes } from "./api-users.js";
 import { roleRoutes } from "./api-roles.js";
 import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.js";
@@ -813,6 +814,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     replayRoleAudits(ctx.diagLog);
+    replayDowngradeAudits(ctx.diagLog);
     replayPlatformLoginAudits(ctx.diagLog);
     void resumeResetMails(ctx, { off: retired });
   };

@@ -8785,7 +8785,13 @@ How a grant applies:
 - Starting a run (`POST runs`) needs `start-work` on the repository the run works on, and `release` too for a release build.
 - A failed read of the roles, or a `roles.json` that cannot be used, gives an account with grants a plain 500 (`the role list is not working; see the server log`). It never gives a wider answer. Accounts without grants do not read `roles.json`.
 
-**Going back to an older version.** An older version cannot read `users.json` once an account has a grant. Before you go back, take every grant away (`scf users grants <id> --grants '[]'` for each such account). Custom roles in `roles.json` are then ignored by the older version.
+**Going back to an older version.** An older version (before named permissions) rejects the whole `users.json` when an account has a grant, a group access or a hand grant, so nobody could sign in. Before you go back, run `scf user downgrade` on this version, then stop the server and start the older one:
+
+1. `scf user downgrade` takes `grants`, `groupAccess` and `handGrants` out of every account. Each active person account that had one is **blocked** and its sessions end, because a block is the only way to narrow access on the older version, which does not know the grants. The removed fields are kept in `users-downgrade.json` in the data folder. That file holds no password hash and no token. The command prints the blocked e-mail addresses. An account that was not active keeps its status.
+2. Do not unblock the blocked accounts on the older version: it does not know their grants and would give them the full role.
+3. Once you are back on this version, run `scf user downgrade-undo`. It puts the fields back on the accounts that are still person accounts and have none of them. It never changes a status, so each account that is still blocked is listed: check it, then unblock it with `scf user unblock <e-mail>`. An entry it cannot restore (the account is gone, is now an admin or a service account, or has grants again) is skipped and stays in `users-downgrade.json`; the command exits 1. Fix the account by hand, or give the entry up with `scf user downgrade-undo --discard <id>` (the id is printed).
+
+`scf user downgrade` refuses to run again while `users-downgrade.json` exists, while a role or grant change still waits for its audit line, and when `config.yaml` has an `identity` section (the older version rejects that section too: copy it aside, remove it, and put it back after `downgrade-undo`). While `users-downgrade.json` exists, this version refuses to write a grant to `users.json`, and `scf serve` and `scf ui` print a reminder to run `downgrade-undo`. Custom roles in `roles.json` are ignored by the older version.
 
 
 ### SonarQube
@@ -12489,6 +12495,8 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf user password <e-mail>` | Set a new password and sign the account out; also for an account without a password (its link ends) |
 | `scf user block <e-mail> [--stop-work]` / `scf user unblock <e-mail>` | Block (and sign out) or unblock an account (not the last admin). Queued jobs are cancelled; `--stop-work` also cancels running and waiting runs |
 | `scf user delete <e-mail>` | Delete an account, its sessions, its stored credentials and its shared AI account choice (not the last admin) |
+| `scf user downgrade` | Take the grants, group access and hand grants out of `users.json` so the version before grants can read it, and block the active person accounts that had them (see "Going back to an older version" in chapter 7). Writes nothing when no account has them |
+| `scf user downgrade-undo [--discard <id>]` | Put the saved fields back after a downgrade. Never changes a status. Exits 1 when an entry was skipped or an account is still blocked. `--discard <id>` gives up one entry that cannot be restored |
 | `scf admin ai-accounts` | List the shared AI accounts with their kind, fingerprint, state and users; never a secret (admin); see "Shared AI accounts" in chapter 7 |
 | `scf admin ai-account-add <name> --kind <kind>` | Store a shared AI account; the secret is asked for with hidden input and never shown again (admin) |
 | `scf admin ai-account-remove <id or name>` | Remove a shared AI account and its secret; refused while someone is assigned to it (admin). A name that looks like an id: `name:<name>`. If an old key stays in the Keychain the answer is 500 and names the account's id: retry with `scf admin ai-account-remove <id>` (the record is already gone, so the name no longer finds it) |
