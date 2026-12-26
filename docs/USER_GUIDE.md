@@ -6405,6 +6405,14 @@ flowchart LR
     writes an audit line (`security-accept`). Service accounts cannot accept. On the command line:
     `scf runs security-gate <id>` lists the findings, and `scf runs accept-finding <id> <fingerprint>
     "<reason>" --commit <commit>` accepts one (it asks "yes" first; `--yes` skips that).
+    If the answer to **Accept** is late, missing or a server error, the accept may still have been
+    stored: the row says so, **Accept** stays off, and the section loads the list again. If that load
+    fails, **Retry loading** tries again. The acceptance counts only once it is in
+    `logs/security-accepted.json`; the evidence lists its `logs/acceptance-…` record only then. If the
+    Foundry cannot read the gate's files back after a step (a full disk or a permission error), the step
+    fails with "the files of the step could not be read back (<code>)"; the blocking findings stay in
+    the run folder, the gate stays blocked, and the files the step could not hand over are kept for the
+    next hand-over to read.
 - **Stories tested together before the merge (`merge_batch_size`, #1001).** When more than one story
   waits for its turn to merge into `develop`, the story that has the turn merges the others on top of
   its own merge, one after the other, and runs the full tests once on the result. `develop` gets

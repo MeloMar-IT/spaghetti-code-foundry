@@ -10,7 +10,7 @@ import { CONTEXT_OMISSION_REASONS, type ContextBundle, type ContextOmissionReaso
 import type { RunContextCode } from "../engine/run-context.js";
 import type { RunSummary, StepRecord } from "../engine/state.js";
 import type { Step } from "../flow/schema.js";
-import { ACCEPT_RECORD_DIR, ACCEPTANCE_RECORD_RE, GATE_DIR } from "../merge-scan-gate.js";
+import { ACCEPT_RECORD_DIR, ACCEPTANCE_RECORD_RE, ACCEPTED_PATH, GATE_DIR, GATE_FILE_MAX, isCommittedEntryRecord, parseAcceptedFile, type GateAcceptance } from "../merge-scan-gate.js";
 import type { RunAutonomy } from "../governance/autonomy.js";
 import {
   CommitSchema, GitIdentitySchema, isSafeRelativePath, modelIdentityOf, PullRequestIdentitySchema, RepositorySchema, StepIdSchema, ToolIdentitySchema,
@@ -20,7 +20,7 @@ import { StepReliabilitySchema, type Denial, type StepReliability } from "./sche
 import { HOME_REPORT_FILE } from "../test-home.js";
 import { emitTelemetry,telemetryEnabled } from "../telemetry/telemetry.js";
 import { telemetryFromEvidence } from "../telemetry/envelope.js";
-import { closeEvidenceStream, evidenceStream, hashPlainFile, type EvidenceEventBody, type EvidenceStream } from "./stream.js";
+import { closeEvidenceStream, evidenceStream, hashPlainFile, readPlainBytes, type EvidenceEventBody, type EvidenceStream } from "./stream.js";
 
 /** Written by tools/affected-tests.mjs. */
 const AFFECTED_TESTS_FILE = "affected-tests.json";
@@ -357,14 +357,36 @@ export class RunRecorder {
       }
     }).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const out: ArtifactRef[] = [];
+    let list: readonly GateAcceptance[] | undefined; // read once per call, only when a server record needs it
     for (const path of names) {
       if (this.named.has(path)) continue;
+      if (path.startsWith(`${ACCEPT_RECORD_DIR}/`)) {
+        // a server record counts only when the list holds the same acceptance (#1897): an accept that stopped between its two writes is never named
+        list ??= this.acceptedList();
+        let text: string | undefined;
+        try {
+          text = readPlainBytes(join(this.runDir, path), GATE_FILE_MAX)?.toString("utf8");
+        } catch {
+          text = undefined;
+        }
+        if (text === undefined || !isCommittedEntryRecord(text, list)) continue;
+      }
       const file = hashPlainFile(join(this.runDir, path));
       if (!file) continue;
       this.named.set(path, file.sha256);
       out.push({ kind: "other", path, ...file, required: true });
     }
     return out;
+  }
+
+  /** The acceptances the server stored; none when the list is missing or cannot be read. */
+  private acceptedList(): readonly GateAcceptance[] {
+    try {
+      const bytes = readPlainBytes(join(this.runDir, ACCEPTED_PATH), GATE_FILE_MAX);
+      return bytes === undefined ? [] : (parseAcceptedFile(bytes.toString("utf8")) ?? []);
+    } catch {
+      return [];
+    }
   }
 
   /** The log of a step as a reference: the transcript of an agent step, the output of a shell step. Named, never copied. */

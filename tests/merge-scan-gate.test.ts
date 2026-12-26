@@ -5,7 +5,7 @@ vi.mock("../src/fast-scan.js", async (importOriginal) => {
   const m = await importOriginal<typeof import("../src/fast-scan.js")>();
   return { ...m, hideTokens: (s: string) => (s.includes("FAKE-SECRET-PLACEHOLDER") ? "[redacted]" : m.hideTokens(s)) };
 });
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,7 @@ import {
   ACCEPTANCE_RECORD_RE, acceptanceEntryRecord, acceptanceReason, acceptanceRecord, acceptedFileContent, atOrAbove, blockingFileContent, fitsGateFile, gateCommands,
   gateDecision, gateFingerprint, gateLevel, newFindings, normaliseSnippet, parseAcceptedFile, parseBlockingFile, type GateAcceptance, type GateFinding, type GateLevel,
 } from "../src/merge-scan-gate.js";
+import { storeAcceptance } from "../src/server/api-security-gate.js";
 import { SETTING_TIERS } from "../src/repos/setting-tiers.js";
 
 // The security gate before the merge (#1720): the decisions (units), the generated flow, and the step run alone (step harness) in a
@@ -522,9 +523,9 @@ describe("the step run alone", () => {
     mkdirSync(box, { recursive: true });
     const requestsDir = join(runDir, "container", "requests");
     mkdirSync(requestsDir, { recursive: true });
-    const inBox = (env: Record<string, string>) => runShellStepAlone({
+    const inBox = (env: Record<string, string>, cmds = fakeScanner) => runShellStepAlone({
       flow, stepId: "merge_scan_gate", workspace: work, runDir: box, runId: "r1", fakeTools: join(fake, "bin"), timeoutMs: 60_000, env,
-      vars: { develop_branch: "develop", main_branch: "main", merge_gate_level: "error", merge_gate_cmds: fakeScanner },
+      vars: { develop_branch: "develop", main_branch: "main", merge_gate_level: "error", merge_gate_cmds: cmds },
     });
     const copy = join(requestsDir, "security", "accepted.json");
 
@@ -532,19 +533,31 @@ describe("the step run alone", () => {
     expect((await inBox({ FACTORY_SECURITY_ACCEPTED_FILE: copy })).exitCode).toBe(1);
     expect(existsSync(join(runDir, "merge-gate", "blocking.json"))).toBe(false);
     takeGateFiles(runDir);
-    const listed = parseBlockingFile(readFileSync(join(runDir, "merge-gate", "blocking.json"), "utf8"));
+    const blocked = readFileSync(join(runDir, "merge-gate", "blocking.json"), "utf8");
+    const listed = parseBlockingFile(blocked);
     expect(listed?.findings).toHaveLength(1);
 
-    // 2. the server stores an acceptance and gives its copy to the next step
-    const entry = { fingerprint: listed!.findings[0]!.fingerprint, commit: listed!.head, by: "11111111-2222-4333-8444-555555555555", at: "2026-01-02T03:04:05.000Z", reason: "checked by hand" };
-    mkdirSync(join(runDir, "logs"), { recursive: true });
-    writeFileSync(join(runDir, "logs", "security-accepted.json"), acceptedFileContent([entry]));
+    // 2. the API stores an acceptance (its own function, as the route calls it) and the server gives its copy to the next step
+    const entry = storeAcceptance(runDir, { fingerprint: listed!.findings[0]!.fingerprint, commit: listed!.head, reason: "checked by hand" }, "11111111-2222-4333-8444-555555555555");
+    const serverRecord = acceptanceEntryRecord(entry);
+    expect(existsSync(join(runDir, "logs", serverRecord.name))).toBe(true);
     giveAcceptedFindings({ runDir, requestsDir });
     expect(readFileSync(copy, "utf8")).toBe(acceptedFileContent([entry]));
 
-    // 3. the resumed gate passes; taking the step removes the list and brings the record
+    // 3. the resumed gate passes. The server's folder cannot be written when the step is taken: the take fails, the container keeps its
+    // files and the untaken ones are kept on the server; when the folder works again the take brings them and removes the list
     expect((await inBox({ FACTORY_SECURITY_ACCEPTED_FILE: copy })).exitCode).toBe(0);
+    const aside = join(runDir, "merge-gate-aside");
+    renameSync(join(runDir, "merge-gate"), aside);
+    writeFileSync(join(runDir, "merge-gate"), "in the way");
+    expect(() => takeGateFiles(runDir)).toThrow();
+    expect(existsSync(join(box, "merge-gate", "approved"))).toBe(true);
+    // the approval is never kept in pending; the record of the step is
+    expect(readdirSync(join(runDir, "pending-gate"))).toEqual([expect.stringMatching(ACCEPTANCE_RECORD_RE)]);
+    rmSync(join(runDir, "merge-gate"));
+    renameSync(aside, join(runDir, "merge-gate"));
     takeGateFiles(runDir);
+    expect(existsSync(join(runDir, "pending-gate"))).toBe(false);
     expect(existsSync(join(runDir, "merge-gate", "blocking.json"))).toBe(false);
     const records = readdirSync(join(runDir, "merge-gate")).filter((n) => ACCEPTANCE_RECORD_RE.test(n));
     expect(records).toHaveLength(1);
@@ -555,10 +568,31 @@ describe("the step run alone", () => {
     takeGateFiles(runDir);
     expect(readdirSync(join(runDir, "merge-gate")).filter((n) => ACCEPTANCE_RECORD_RE.test(n))).toEqual(records);
 
-    // 5. the evidence of the gate step names the record that was brought
+    // 5. the evidence of the gate step names the record that was brought and the record of the API; a record of an accept whose list
+    // write never happened (no entry in the list) is not named
+    const orphan = acceptanceEntryRecord({ ...entry, fingerprint: "9".repeat(64), at: "2026-01-02T03:04:06.000Z" });
+    writeFileSync(join(runDir, "logs", orphan.name), orphan.text);
     const recorder = new RunRecorder(new EvidenceStream(runDir, "r1", () => {}), runDir);
     recorder.stepEnded({ id: "merge_scan_gate", type: "shell", visit: 1, ok: true, output: "", startedAt: "2026-01-31T12:00:00.000Z", durationMs: 5, logFile: join(runDir, "logs", "001-gate.log") });
-    expect(readFileSync(join(runDir, "evidence.jsonl"), "utf8")).toContain(`merge-gate/${records[0]}`);
+    const evidence = readFileSync(join(runDir, "evidence.jsonl"), "utf8");
+    expect(evidence).toContain(`merge-gate/${records[0]}`);
+    expect(evidence).toContain(`logs/${serverRecord.name}`);
+    expect(evidence).not.toContain(orphan.name);
+
+    // 6. the gate blocks again and the take fails; a rerun whose scan fails before it writes its list cannot erase the pending one
+    // the container holds the list the gate wrote in step 1 (the same run as above, so it is not run again here)
+    const blockingText = blocked;
+    writeFileSync(join(box, "merge-gate", "blocking.json"), blockingText);
+    renameSync(join(runDir, "merge-gate"), aside);
+    writeFileSync(join(runDir, "merge-gate"), "in the way");
+    expect(() => takeGateFiles(runDir)).toThrow();
+    expect((await inBox({ FACTORY_SECURITY_ACCEPTED_FILE: copy }, "scan-empty")).exitCode).toBe(1);
+    expect(existsSync(join(box, "merge-gate", "blocking.json"))).toBe(false);
+    rmSync(join(runDir, "merge-gate"));
+    renameSync(aside, join(runDir, "merge-gate"));
+    takeGateFiles(runDir);
+    expect(readFileSync(join(runDir, "merge-gate", "blocking.json"), "utf8")).toBe(blockingText);
+    expect(existsSync(join(runDir, "pending-gate"))).toBe(false);
   });
 
   it("blocks both copies of a new finding", async () => {

@@ -17,11 +17,15 @@ export const SECURITY_GATE_WORDS = {
   needReason: "Write why this finding is accepted.",
   more: "The gate lists only the first findings; the rest must be fixed, they cannot be accepted here.",
   showAll: "Show all",
+  retry: "Retry loading",
 };
 export const SHOWN = 100;
 
 const isFinding = (f) => typeof f?.fingerprint === "string" && typeof f.rule === "string" && typeof f.message === "string";
 const failText = (e) => (e instanceof TypeError ? "Could not reach the server." : e?.message || "Something went wrong.");
+
+/** True when an accept that failed may have been stored: its answer was late, there was no answer, or the server answered with a 5xx (#1897). */
+const mayHaveStored = (e) => e?.late === true || e instanceof TypeError || (Number.isInteger(e?.status) && e.status >= 500);
 
 function acceptedText(a) {
   if (typeof a?.reason !== "string") return "";
@@ -80,6 +84,9 @@ export function securityGateSection({ load, accept }) {
   let all = false;
   let lastView;
   const drafts = new Map();
+  // the findings whose accept may have been stored, and the reason, until a load confirms the state (#1897). It lives here, not in
+  // the buttons, so a redraw (Show all) keeps it. While any is listed, no row offers Accept.
+  const uncertain = new Map();
 
   function rowNode(r, m, i) {
     const lines = [
@@ -87,7 +94,11 @@ export function securityGateSection({ load, accept }) {
       h("p", { class: "muted wrap-anywhere" }, r.message),
     ];
     if (r.accepted) return h("li", {}, lines, h("p", { class: "pill ok" }, r.accepted));
-    if (!m.canAccept) return h("li", {}, lines);
+    const unsure = uncertain.get(r.fingerprint);
+    if (unsure !== undefined) {
+      return h("li", {}, lines, h("p", { class: "muted", role: "alert" }, unsure), h("button", { type: "button", class: "small", onClick: () => { reconcile(r.fingerprint).catch(() => {}); } }, SECURITY_GATE_WORDS.retry));
+    }
+    if (!m.canAccept || uncertain.size > 0) return h("li", {}, lines);
     const id = `${uid}-r${i}`;
     const input = h("textarea", { id, rows: 2, maxlength: 500, class: "wrap-anywhere", "data-focus": `${id}-reason` });
     input.value = drafts.get(r.fingerprint) ?? "";
@@ -109,16 +120,37 @@ export function securityGateSection({ load, accept }) {
       await accept(r.fingerprint, securityGateModel(lastView).head, reason);
       drafts.delete(r.fingerprint);
     } catch (e) {
-      error.textContent = failText(e);
-      button.disabled = false;
+      // a clear refusal: nothing was stored, the person can try again
+      if (!mayHaveStored(e)) {
+        error.textContent = failText(e);
+        button.disabled = false;
+        return;
+      }
+      // the accept may have been stored: no Accept until a load shows the state again (#1897)
+      uncertain.set(r.fingerprint, failText(e));
+      draw(securityGateModel(lastView, all));
+      await reconcile(r.fingerprint);
       return;
     }
     await reload();
   }
 
+  /** Loads the list again for a finding whose accept may have been stored. Its Accept comes back only when that load works. */
+  async function reconcile(fingerprint) {
+    try {
+      await reload(true);
+    } catch (e) {
+      uncertain.set(fingerprint, failText(e));
+      draw(securityGateModel(lastView, all));
+      return;
+    }
+    uncertain.delete(fingerprint);
+    draw(securityGateModel(lastView, all));
+  }
+
   function draw(m) {
     section.hidden = !m.show;
-    const key = JSON.stringify([m, all]);
+    const key = JSON.stringify([m, all, [...uncertain]]);
     if (key === drawn) return;
     drawn = key;
     if (!m.show) {
@@ -140,12 +172,14 @@ export function securityGateSection({ load, accept }) {
     }
   }
 
-  async function reload() {
+  // keep: a failed load throws and leaves what is drawn, so the caller knows the state is unknown (#1897)
+  async function reload(keep = false) {
     const mine = ++seq;
     let view;
     try {
       view = await load();
-    } catch {
+    } catch (e) {
+      if (keep) throw e;
       view = undefined;
     }
     if (mine !== seq) return;
