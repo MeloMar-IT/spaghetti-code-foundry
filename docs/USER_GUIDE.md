@@ -5118,8 +5118,8 @@ monitor:
   Each investigation's spending is counted in today's spend.
 - **What.** Labels `bug` and the build label of the repository's issue watcher (with several
   watchers: the `issue-gitflow` one). With no watcher the story only gets `bug`, and the card says
-  so. The exception is a `slow-test-file` story: it gets only the `enhancement` label, never the
-  build label, so nothing builds it until you add that label yourself. Without a bug investigation, the
+  so. A `slow-test-file` story gets the `enhancement` label instead of `bug`, with the same build
+  label, so it is built like any story. Without a bug investigation, the
   text comes from a fixed template (no AI): what happened, since when, effect, evidence,
   what should happen, how to see it again, where to look, acceptance criteria. A `slow-test-file`
   story names the test file and gives its share and time per day.
@@ -6553,6 +6553,7 @@ flowchart LR
     anything other than a timeout, still blocks.
     - **The develop gate does not change.** The tests on the merge with `develop` (and, for a hotfix,
       on `main`) count quarantined tests, so nothing is pushed without a full pass.
+    - **The repair story** gets the watcher's build label, not `bug`, so it is built like any story.
     - **End.** When the repair story is closed or its run pushed to `develop`, or after 14 days.
     - **Settings.** `quarantine_max` ("Quarantined tests at most", default 5 per repository, `0` is
       off) and `quarantine_protected` ("Never quarantine"): a test whose path, class or package holds
@@ -13417,7 +13418,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `monitor-blind` | fixes alone | a measure that should always move (runs started while work is ready, watcher checks, server log lines) stood still for `monitor_blind.minutes` and no detector that covers it reports anything. The monitor writes the state of every detector to the server log and runs them again; after a second failure in a row, `repair-failed` asks you (major) |
 | `develop-red` | fixes alone | the tests after merges into `develop` fail for several different stories in a row, with the same failing test file or with failing tests that cannot be named. Stories that fail on different, named tests do not raise it (critical) |
 | `slow-step` | fixes alone | a step took much longer than usual (not counting waits for a test slot, waits for a lock of another run such as `merge_develop` waiting for the develop merge turn, and overload pauses), and did so clearly more often than its usual times show: at least `times` more slow visits than expected and more than twice the expected number. A per-file visit (the time budget step) is compared per test file, with other per-file visits only. Needs at least 10 usual times for the step, or for an agent visit the flow's agent visits instead (#1692) (minor) |
-| `slow-test-file` | fixes alone | one test file of the `report_to` repository took more than 10% of the test suite's time on each of the last 3 days (major). Its story gets only the `enhancement` label, so it is built only after you add your build label |
+| `slow-test-file` | fixes alone | one test file of the `report_to` repository took more than 10% of the test suite's time on each of the last 3 days (major). Its story gets the `enhancement` label and your build label, so it is built at once |
 | `test-leftovers` | asks you first | the tests of a repository left processes running in 3 runs in a row; fix the tests so they end what they start (minor) |
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
