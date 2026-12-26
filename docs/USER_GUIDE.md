@@ -5944,7 +5944,8 @@ before it hands over. Each check that the coder can run has a command, so a chec
 work back is seen first and the gates only confirm:
 
 - `factory-check guard`: the change rules (something changed, no forbidden path, no skipped, disabled
-  or removed test).
+  or removed test). If git cannot show the whole change (for example a locked index or a full disk),
+  the check says **not run** and never passes; the gate runs it again after the coder.
 - `factory-check static`: the static checks of the test steps, when the repository sets them.
 - The test command of the repository. A test run waits for a test slot, like the other test runs.
 - `factory-check budget`: the time budget of the new and changed test files (see above).

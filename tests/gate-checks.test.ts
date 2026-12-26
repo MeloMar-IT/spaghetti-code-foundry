@@ -69,6 +69,7 @@ describe("factory-check and its gates", () => {
     git("update-ref", "refs/remotes/origin/develop", "HEAD");
   });
   beforeEach(() => {
+    rmSync(join(work, ".git", "index.lock"), { force: true });
     git("reset", "-q", "--hard");
     git("clean", "-qfd");
     rmSync(join(runDir, "static-check-off"), { force: true });
@@ -141,6 +142,59 @@ describe("factory-check and its gates", () => {
       expect(mine.code, mine.out).toBe(expected);
       expect(gate.exitCode).toBe(expected);
       expect(mine.out.trimEnd()).toBe(gate.output.trimEnd());
+    });
+
+    /** A git that fails with 128 when one argument is $BREAK, and is the real git otherwise. */
+    const brokenGit = () => {
+      const dir = join(tmp, "broken-git");
+      mkdirSync(dir, { recursive: true });
+      const real = realGit(process.env.PATH, join(tmp, "nowhere"));
+      writeFileSync(join(dir, "git"), `#!/bin/sh\nfor a in "$@"; do [ "$a" = "$BREAK" ] && exit 128; done\nexec "${real}" "$@"\n`, { mode: 0o755 });
+      chmodSync(join(dir, "git"), 0o755);
+      return join(dir, "git");
+    };
+
+    it.each([
+      ["add", "add -N"],
+      ["--name-only", "diff --name-only"],
+      ["-U0", "diff -U0"],
+    ])("refuses to pass when git %s fails", (op, label) => {
+      put("src/a.ts", "export const a = 2;\n");
+      put("secret/key.txt", "x\n");
+      const r = spawnSync("sh", [resolve("tools/change-guard.sh")], {
+        cwd: work, encoding: "utf8", timeout: 30_000,
+        env: { ...process.env, FACTORY_GIT: brokenGit(), BREAK: op, FACTORY_VAR_FORBIDDEN_PATHS: "" },
+      });
+      expect(r.status, r.stdout).toBe(2);
+      expect(r.stdout).toContain(`guard: not checked — git ${label} failed (exit 128)`);
+      expect(r.stdout).not.toContain("guard ok");
+    });
+
+    it("factory-check and the guard step agree when git cannot show the change", async () => {
+      put("src/a.ts", "export const a = 2;\n");
+      const broken = brokenGit();
+      const mine = fc("guard", { BREAK: "add" }, [join(tmp, "broken-git"), join(fake, "bin"), AGENT_BIN, process.env.PATH ?? ""].join(delimiter));
+      const gate = await alone("guard", {}, { FACTORY_GIT: broken, BREAK: "add" });
+      expect(gate.exitCode, gate.output).toBe(2);
+      expect(gate.output).toContain("not checked");
+      expect(mine.code, mine.out).toBe(3);
+      expect(mine.out.trimEnd()).toBe(gate.output.trimEnd());
+    });
+
+    it("a locked index stops the guard step, not factory-check's own copy", async () => {
+      put("src/a.ts", "export const a = 2;\n");
+      const lock = join(work, ".git", "index.lock");
+      writeFileSync(lock, "");
+      try {
+        const gate = await alone("guard");
+        expect(gate.exitCode, gate.output).toBe(2);
+        expect(gate.output).toContain("git add -N failed");
+        const mine = fc("guard");
+        expect(mine.code, mine.out).toBe(0);
+        expect(mine.out).toContain("guard ok: 1 files changed");
+      } finally {
+        rmSync(lock, { force: true });
+      }
     });
 
     it("also gives it past a read-only git wrapper that refuses add and ls-files, and calls a refused static check not run", () => {
