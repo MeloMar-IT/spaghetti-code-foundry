@@ -25,7 +25,7 @@ const COMMAND_RE = new RegExp(
 const PARTLY_REMOTE: Record<string, string[]> = { "repo-review": ["file"], "pr-review": ["info", "post", "status"], "pr-fix": ["info", "reply"], "contracts-nightly": ["file", "release-file"], "deps-weekly": ["actions", "file"], "secret-scan": ["--fix-tests"], "sonar-fix": ["deliver-end"] };
 
 /** A subcommand of a node tool that reaches gh through the story tool: the text of the tool itself does not name gh. */
-const STORY_CALLERS = /(?:FACTORY|SCF)_TOOLS\}?"?\/risky-findings\.mjs"?[ \t]+pass-over\b/;
+const STORY_CALLERS = /(?:FACTORY|SCF)_TOOLS\}?"?\/risky-findings\.mjs"?[ \t]+(?:pass-over|follow-up)\b/;
 
 /** Names of the files in tools/ that call gh or the remote, sorted. */
 export function remoteTools(root = "."): string[] {
