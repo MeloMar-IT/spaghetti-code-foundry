@@ -52,6 +52,7 @@ The public names are (plugin API `0.13`):
 | `identityProviderContract(make, options?)` | function | The contract tests of an identity provider (the access-system contract), as cases for your test runner (see [Identity provider](#identity-provider)) |
 | `IdentityProvider`, `IdentityRequest`, `IdentityAnswer` | types | The `resolve` a plugin supplies, the request it gets and the answer it returns |
 | `IdentityProviderContractSubject` | type | What `make()` returns for the identity contract tests |
+| `Directory`, `DirectoryAnswer`, `DirectoryCredentials` | types | The directory a plugin supplies with `api.directory`, the answer it returns and the credentials it gets (see [Directory](#directory)) |
 | `CodePlatform`, `NewChange`, `OpenedChange`, `ChangeEdit`, `MergeOptions`, `MergeOutcome`, `ChangeCheck`, `PlatformReview` | types | The code platform a plugin supplies, and the values its functions take and return (see [Code platforms](#code-platforms)) |
 | `codePlatformContract(make, options?)` | function | The contract tests of a code platform, as cases for your test runner (see [Contract tests](#code-platform-contract-tests)) |
 | `CodePlatformContractSubject` | type | What `make()` returns for the code platform contract tests |
@@ -77,7 +78,9 @@ gate an `approval` step with `outside:` waits for (see [Outside gates](#outside-
 alerts that fire now; the Foundry sends each new key once through the channels of its own alerts) with
 the `alertSourceContract` test suite. Version `0.12` added the optional `redirect` of `api.identityProvider`
 for sign-in at another site (see [Redirect sign-in](#redirect-sign-in)); the built-in OIDC plugin
-(`plugins/oidc`, #1706) uses it. Version `0.13` added `api.connector(server)`, a read-only connector a
+(`plugins/oidc`, #1706) uses it. Version `0.12` also added `api.directory(directory)`, a directory that checks
+a user name and password for sign-in and says which groups the person is in (see [Directory](#directory)).
+Version `0.13` added `api.connector(server)`, a read-only connector a
 plugin supplies (see [Connectors](#connectors)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
@@ -116,6 +119,7 @@ export function register(api) {
 - `api.workspaces(store)` supplies the list of workspaces. See [Workspaces](#workspaces).
 - `api.check(point, fn)` adds a check before a run or a step. See [Checks before a run or a step](#checks-before-a-run-or-a-step).
 - `api.identityProvider({ resolve })` supplies the identity provider: who signs in, with their role and workspace. See [Identity provider](#identity-provider).
+- `api.directory(directory)` supplies a directory (LDAP, Active Directory) that checks a password for sign-in. See [Directory](#directory).
 - `api.workSource(source)` supplies a named source of work items. See [Work sources](#work-sources).
 - `api.outsideGate(gate)` supplies a named gate that answers an `approval` step with `outside:`. See [Outside gates](#outside-gates).
 - `api.noticeChannel(channel)` supplies a channel that gets the notices, next to desktop and Slack. See [Notice channels](#notice-channels).
@@ -463,6 +467,42 @@ describe("accounts identity provider", () => {
 
 The Foundry's own tests run these cases against an in-file fake provider, so a provider that passes
 them meets the same rules as the runtime check.
+
+## Directory
+
+`api.directory(directory)` supplies a directory (LDAP, Active Directory; #1708): it checks a user name and a
+password for sign-in, and reads a person again later. It may be called once, and only while `register(api)`
+runs. Detect it with `typeof api.directory === "function"`. The directory is a plugin's job: the Foundry ships
+one in `plugins/ldap/`, and the hand-written LDAP client there is an example of a directory that works.
+
+- **`signIn({ username, password }, signal)`** gets the user name as typed (trimmed, case kept, 1 to 256
+  characters, no control characters) and the password (1 to 200 characters). It answers `null` when the person
+  is unknown or the password is wrong, or an answer. It may throw when the directory cannot say.
+- **`lookup(id, signal)`** reads a person again by the `id` that `signIn` gave. It answers `null` when the
+  person is gone or disabled.
+- **The answer** is `null` or an object with exactly these keys: `id` (a UUID; it is lower-cased), `name`
+  (1 to 100 characters), and `groups` (the groups of the person, as the directory names them; for LDAP the full
+  DNs, at most 1000 groups, each 1 to 1024 characters, no control characters). Any other shape is refused.
+  The role is always `user`: the roles come only from the `identity.group_roles` rows (see
+  [Identity provider](#identity-provider) for the rows). No matching row means no access.
+- **`signal`** is an `AbortSignal` aborted at the deadline of 10 seconds. Stop your work when it fires.
+- **Limits.** At most 8 calls can be waiting at once; a call beyond that is refused without asking. A sign-in
+  with an empty or over-long name or password is refused without reaching the plugin.
+- **Failure.** A throw, a rejection, a timeout, an invalid answer or a person matched more than once signs
+  nobody in. The problem is listed once, in fixed words (`scf plugins`, `GET /api/plugins`). No text from the
+  directory, and no password, reaches logs, problems or responses.
+- **Order.** The directory is asked only after the Foundry's own password check of a local account failed, so
+  a local account always wins with its own password. It is not asked while an identity provider is active.
+- **Rechecks.** A directory session is asked again at most every 5 minutes. A person who is gone, has no
+  matching group, or has a different id ends the session. A directory that does not answer gives 503 and keeps
+  the session; the next call asks again.
+- **Wrong use stops the start.** A second `directory` call (in this plugin or another), or a call after
+  `register(api)` has ended, gives a `PluginLoadError` that names the plugin, as for the identity provider. A
+  plugin that does not support API `0.12` can check `api.version` and throw, like any other plugin.
+
+Groups and roles are read the same way for an identity provider and a directory: see the rows of
+`identity.group_roles` in [Identity provider](#identity-provider). The directory is not a source of
+`platformLogin`: the answer has no such key, so a directory account gets no GitHub login from the directory.
 
 ## Work sources
 

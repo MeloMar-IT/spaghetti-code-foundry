@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { factoryHome } from "../flow/load.js";
 import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/identity.js";
+import { disposeDirectory, supplyDirectory, type Directory } from "../auth/directory.js";
 import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform, type CodePlatform } from "../code-platforms/contract.js";
 import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource } from "../work-sources/contract.js";
 import { disposeNoticeChannels, readNoticeChannel, supplyNoticeChannel, type NoticeChannel } from "../notice-channels/contract.js";
@@ -64,6 +65,13 @@ export interface PluginApi {
    * `{ location, cookies? }`; the cookies are named `scf_idp_<name>`, and the core sets them HttpOnly, SameSite=Lax. A throw gives a fixed 503.
    */
   readonly identityProvider: (provider: IdentityProvider) => void;
+  /**
+   * Supplies the directory (#1708): `signIn({ username, password }, signal)` checks a password and gives the groups of the person,
+   * `lookup(id, signal)` reads them again. Once per install, and only while register(api) runs. The directory is tried after a
+   * failed local password check; groups decide the access only through `identity.group_roles` rows (no rows, no access). It is not
+   * used while an identity provider is active. Detect it with `typeof api.directory === "function"`.
+   */
+  readonly directory: (directory: Directory) => void;
   /**
    * Supplies a work source (#1767): a named source of work items with seven functions (listOpen, read, postComment, editComment,
    * addStatus, removeStatus, isClosed). Once per plugin, and only while register(api) runs; an invalid source stops the start. A
@@ -263,6 +271,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeWorkspaces(owner);
     disposeChecks(owner);
     disposeIdentity(owner);
+    disposeDirectory(owner);
     disposeWorkSources(owner);
     disposeCodePlatforms(owner);
     disposeNoticeChannels(owner);
@@ -336,6 +345,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let suppliesWorkspaces = false;
     let checkCount = 0;
     let suppliesIdentity = false;
+    let suppliesDirectory = false;
     let suppliesWorkSource = false;
     let suppliesCodePlatform = false;
     let suppliesNoticeChannel = false;
@@ -439,6 +449,28 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         if (r !== "ok") throw new Error(failStart(spec, `identityProvider(provider): plugin "${r.taken}" is the identity provider already`));
         suppliesIdentity = true;
         usage.push({ point: "identity", name: "identityProvider" });
+      },
+      directory: (directory: Directory): void => {
+        if (!open) throw new Error("directory(directory) can only be called while register(api) runs");
+        if (!directory || typeof directory !== "object" || typeof directory.signIn !== "function" || typeof directory.lookup !== "function") {
+          throw new TypeError("directory(directory): the directory needs signIn() and lookup() functions");
+        }
+        if (suppliesDirectory) throw new Error("directory(directory) can only be called once");
+        const r = supplyDirectory({
+          owner,
+          plugin: label,
+          directory: Object.freeze({ signIn: directory.signIn.bind(directory), lookup: directory.lookup.bind(directory) }),
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `directory(directory): plugin "${r.taken}" is the directory already; this one is not used` });
+          return;
+        }
+        suppliesDirectory = true;
+        usage.push({ point: "directory", name: "directory" });
       },
       workSource: (source: WorkSource): void => {
         if (!open) throw new Error("workSource(source) can only be called while register(api) runs");
@@ -644,6 +676,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeWorkspaces(owner);
       disposeChecks(owner);
       disposeIdentity(owner);
+      disposeDirectory(owner);
       disposeWorkSources(owner);
       disposeCodePlatforms(owner);
       disposeNoticeChannels(owner);

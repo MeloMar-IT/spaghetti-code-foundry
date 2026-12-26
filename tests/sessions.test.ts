@@ -125,7 +125,7 @@ describe("sign-in", () => {
   it("checks the password and runs for unknown e-mails too", async () => {
     const u = await createUser(ann());
     expect((await checkSignIn("ANN@example.com", PW))?.id).toBe(u.id);
-    expect(await checkSignIn("ann@example.com", "wrong-password-1")).toBeUndefined();
+    expect(await checkSignIn("ann@example.com", "fake-test-value")).toBeUndefined();
     expect(await checkSignIn("nobody@example.com", PW)).toBeUndefined();
     expect(await checkSignIn("ann@example.com", "x".repeat(201))).toBeUndefined();
   });

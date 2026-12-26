@@ -404,6 +404,29 @@ describe("malformed successful answers are refused, never turned into empty or f
   });
 });
 
+describe("assignee status (#1745)", () => {
+  const withAssignee = [issue(1, { assignee: "acct-x" }), issue(2, { labels: [], assignee: "acct-y" }), issue(3, { labels: ["factory"] })];
+  it("lists the issues assigned to an account by JQL and shows the assignee as a status", async () => {
+    const { fake, src } = setup({ issues: withAssignee });
+    const items = await src.listOpen("assignee:acct-x", 10, signal());
+    expect(items.map((i) => i.id)).toEqual([1]);
+    expect(items[0]!.statuses[0]).toBe("assignee:acct-x");
+    expect(fake.searches.at(-1)).toContain('assignee = "acct-x"');
+  });
+  it("gives an issue with no assignee no such status, and still lists it by label", async () => {
+    const { src } = setup({ issues: withAssignee });
+    const items = await src.listOpen("factory", 10, signal());
+    expect(items.find((i) => i.id === 3)!.statuses.some((s) => s.startsWith("assignee:"))).toBe(false);
+  });
+  it("never adds or removes an assignee", async () => {
+    const { fake, src } = setup({ issues: withAssignee });
+    const before = fake.requests.length;
+    await expect(src.addStatus(1, "assignee:acct-x", signal())).rejects.toThrow("assignee");
+    await expect(src.removeStatus(1, "assignee:acct-x", signal())).rejects.toThrow("assignee");
+    expect(fake.requests.length).toBe(before);
+  });
+});
+
 describe("package and boundary", () => {
   const pkg = JSON.parse(readFileSync("plugins/jira/package.json", "utf8")) as Record<string, unknown>;
   it("is its own private ESM package with no dependencies, outside the core build and package", () => {
@@ -414,9 +437,10 @@ describe("package and boundary", () => {
     const ts = JSON.parse(readFileSync("tsconfig.build.json", "utf8")) as { include: string[] };
     expect(ts.include).toEqual(["src"]);
   });
-  it("leaves no Jira code in src/", () => {
+  it("leaves no Jira plugin code in src/ (the Jira watcher of #1745 only talks to the work source contract)", () => {
     const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((d) => (d.isDirectory() ? walk(join(dir, d.name)) : [join(dir, d.name)]));
-    const hits = walk("src").filter((f) => /jira/i.test(readFileSync(f, "utf8")) || /jira/i.test(f));
+    const plugin = /createJiraSource|rest\/api\/[23]|atlassian|JIRA_API_TOKEN|jira-plugin|jira-source/i;
+    const hits = walk("src").filter((f) => plugin.test(readFileSync(f, "utf8")) || /jira-(plugin|source)/i.test(f));
     expect(hits).toEqual([]);
   });
 });

@@ -95,6 +95,17 @@ groups decide your rights, on every visit and every action: a group you leave ta
 and a person with no matching group gets no access. Hand-set grants of such an account are kept aside and come
 back when the groups stop deciding. Without rows, the provider's `roles` and `workspace` are used as before.
 
+**With a directory (LDAP or Active Directory).** If an administrator installed the LDAP plugin (see
+[Directory sign-in](#directory-sign-in-ldap-and-active-directory)), you can sign in with your directory
+account: type your directory user name in the first field of the sign-in form (its label then reads
+**E-mail or directory user name**) and your directory password. Local accounts are checked first with
+their own password. Your roles and workspaces come only from the rows of **Identity provider groups**
+(`identity.group_roles`) that match your full group names; with no matching row you are refused with
+"your directory groups give no access here". While the directory does not answer, a directory sign-in
+is refused for a moment (503), and local accounts and the emergency local admin still sign in. A
+directory session is checked again every 5 minutes: a person who is removed or disabled, or who loses
+every matching group, is signed out at the next check.
+
 **Emergency sign-in.** One local admin can still sign in with a password while a provider is active,
 for when the account system is down. The sign-in page then says "Emergency sign-in (local admin)" and
 has no "Forgot password" text. An administrator marks that account on the machine with
@@ -4495,6 +4506,7 @@ then the repository) has a **Watchers** section too.
 | *Review comments* | someone comments on a Foundry PR (branch `factory/*`) | none shipped — name your own flow |
 | *CI failures* | the latest CI run of a workflow on the default branch failed | none shipped — name your own flow |
 | **Pull request review** | an open pull request that a person opened has a head commit that has no review run yet | `pr-review` (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)) |
+| **Jira** | an open Jira ticket has the watcher's label, or is assigned to the watcher's Jira account | `jira-story` (see [Jira watcher](#jira-watcher)) |
 
 ![The form of + Add watcher: repository, flow, label and the option groups](images/watcher-form.png)
 
@@ -4567,6 +4579,58 @@ On a pull request that a watcher of source `pr-review` reviewed, you can ask the
 - **Local projects** cannot use this: a local project has no pull requests.
 
 Nothing is pushed to a fork.
+
+### Jira watcher
+
+A **Jira** watcher (source `jira`) starts a story for each open Jira ticket that has its label, or that
+is assigned to its Jira account. What the run does goes back to the ticket as comments. It needs the Jira
+plugin and its work source, set up as in [Jira Cloud work source](#jira-cloud-work-source). A Jira watcher
+is written in `config.yaml` by hand; the repository store does not take it.
+
+```yaml
+watchers:
+  - id: jira-stories
+    source: jira
+    github_repo: owner/app          # the repository the pull requests are opened in
+    flow: default                   # jira-story
+    every: 5m
+    label: claude-factory           # the Jira label to watch (the default)
+    max_per_tick: 1                 # new runs per check (the default)
+    jira_transitions:               # optional: workflow statuses to move the ticket to
+      started: In Progress
+      done: Done
+```
+
+- **Which tickets.** `label` names a Jira label; it has no spaces. Or set `jira_assignee` to a Jira account
+  id instead of `label`: the watcher then reads the tickets assigned to that account. The Foundry never
+  adds or removes an assignee. A check reads at most 100 open tickets, oldest first; when all of them already
+  have a run, it reads more, up to 800.
+- **Each check.** First the watcher posts what its runs still owe the tickets (see below). Then it starts
+  one run for each ticket that has no run yet, up to `max_per_tick`.
+- **One run per ticket.** A ticket gets no second run while a run for it is queued, running, or finished
+  and not archived. The runs are read again after every restart, so a restart starts no second run. If a
+  run record cannot be read, no new run starts until it can. Archiving a finished run means that ticket can
+  start a new run.
+- **What the run reads.** The ticket's title, its description and its comments, except the Foundry's own.
+  The text is kept to 90,000 bytes; a longer text is cut, and the run says so. The text reaches the steps
+  only as the run's task (`$FACTORY_TASK`), never inside a shell command.
+- **What goes back to the ticket.** Each message is a comment, posted once:
+  - **started**, when the run starts, with a link to the run;
+  - **the plan**, once per planning round (its `PLAN_STATUS` and `ROUTE` lines are left out);
+  - **needs more information**, with the questions. Answer them on the run page, then resume the run;
+  - **finished**, with the pull request link and the summary of the work;
+  - **could not finish**, with the reason of the failure.
+
+  A cancelled run posts nothing. Each comment ends with a marker, `<!-- claude-factory run=… jira=… post=… -->`.
+  Before it posts, the watcher looks for that marker in the ticket's comments, so a repeat after a restart
+  posts nothing twice. A comment that fails is tried again at a later check, with a longer wait each time,
+  up to an hour.
+- **Status changes.** With `jira_transitions`, the ticket moves to `started` after the started comment, and
+  to `done` after the finished comment. The names are the status names of your Jira workflow. If Jira has no
+  such status, the ticket does not move: the watcher says so in the log and tries again at later checks.
+- **After a restart.** The comments already posted are kept in `jira-posts/` in the data folder, one file
+  for each watcher, written through a temporary file and a rename. If that file is missing or cannot be
+  read, the markers on the tickets still prevent a second comment.
 
 ### Reference repositories
 
@@ -4742,7 +4806,7 @@ log; none calls an AI or GitHub.
 | Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded, counted per full test run for a shell step, and over the whole working time for an agent step, which is also slow only when its time per model turn or per tool call is that much longer (the times kept for estimates; needs 3 earlier runs and more than 2 minutes; the turn and tool rule needs 10 usual visits with timing figures) | minor | more than 3 times, 3 times in 24 hours |
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
-| Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. A visit that ran the full test suite several times is counted per full test run. A failed visit is counted too, unless its test run was stopped (hung and cut by the watchdog, or at a time limit); a failed visit with no stop and no test counts gives no time. Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
+| Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. A visit that ran the full test suite several times is counted per full test run. A failed visit is counted too, unless its test run was stopped (hung and cut by the watchdog, or at a time limit); a failed visit with no stop and no test counts gives no time. A visit stopped at its step's own time limit is left out when that limit is not above the limit here, unless it ran more than 5 minutes past its limit (such visits are shown as `time_limit_visits` in the evidence). Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
 | Repeated tool denial | the same tool was refused again and again in one repository, in at least 2 runs (a refused `Bash` command counts only in some cases, see the notes below) | minor | 3 times in at least 2 runs, in the last 24 hours (with `times: 1`, one run is enough) |
 | Abnormal output | at least 2 visits of a step in one repository have output tokens above 5 times the median of that flow and step on the same model and effort, and above 20000 tokens (the median needs 5 visits of that model and effort). Visits on different models or efforts are not compared with each other. One visit with far more output is not reported, because it is often a large task and not a loop. When the model turns of the visits are known, the finding also shows the turns and the output per model turn of the largest visit, to tell a long task from a runaway one; the alert itself does not change | minor | in the last 24 hours |
 | Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed try of one commit, one finding per commit (major). When the last try failed in the tests, the self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it. A set-up, install or build failure files no story by itself | major / critical | always (only when a self-update was tried) |
@@ -6607,7 +6671,7 @@ request to `main` at 17:00, and no new coding starts while it is open.
 
 Two delivery pipelines, what supports them, and the standalone refinement flow: `epic-questions`,
 `issue-gitflow` and `release-daily` (gitflow), `issue-plan`, `issue-code-daily` and `daily-pr`
-(human in the loop), and `refine-brief` (the architect's context brief, see
+(human in the loop), `jira-story` (started by a Jira watcher, see [Jira watcher](#jira-watcher)), and `refine-brief` (the architect's context brief, see
 [Refinement](#12-ideas-refinement); it can't be deleted, because Refinement uses it) and `refine-round`
 (the architect's question round, same section). There are also flows for single jobs: `release-build`,
 `repo-review`, `nightly-slow-tests`, `deps-weekly`, `contracts-nightly` (see [Check the fakes every
@@ -11303,8 +11367,8 @@ The Jira plugin lets the Foundry use a Jira Cloud site as a source of work items
 at `plugins/jira/`, and it is not published to a package registry yet, so you load it by its path.
 
 **What it does in this release.** It checks its settings, signs in with your email and an API token, and
-supplies a work source named `jira`. **No watcher reads a Jira site yet**, so a Jira ticket does not start
-a run in this release. Watchers that read a plugin source come in a later part of the epic.
+supplies a work source named `jira`. A Jira watcher reads that source and starts a run for each ticket with
+its label or assignee; see [Jira watcher](#jira-watcher).
 
 1. **Create an API token** in your Atlassian account (its security settings). Note the email address of
    that account; the token belongs to it.
@@ -11352,6 +11416,44 @@ you repeat the step. An answer larger than 10 MB, or one of the wrong shape, is 
 
 **Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
 `work source "jira": read() failed`. Nothing from Jira's answer or from the token is shown.
+
+### Directory sign-in (LDAP and Active Directory)
+
+The LDAP plugin (`plugins/ldap/`, #1708) checks passwords against an LDAP or Active Directory server and
+reads the groups of the person for the rows of `identity.group_roles`. It is installed like the Jira plugin
+above: copy `plugins/ldap/` to a folder outside the repository and list `ldap-plugin.js` in `config.yaml`:
+
+```yaml
+plugins:
+  - module: /opt/scf/plugins/ldap/ldap-plugin.js
+    options:
+      url: ldaps://ldap.example.invalid          # ldaps:// (TLS from the start) or ldap:// (StartTLS first)
+      bind_dn: "CN=scf,OU=Services,DC=example,DC=invalid"   # the service account that searches
+      base_dn: "DC=example,DC=invalid"           # where people are searched
+      bind_password_secret: ldap-bind-password   # the name of a stored token, not the password
+      user_attribute: sAMAccountName             # the user name people type (default uid)
+      id_attribute: objectGUID                   # entryUUID (default) or objectGUID for Active Directory
+      name_attribute: displayName                # default displayName
+      group_attribute: memberOf                  # default memberOf
+```
+
+- **The password.** Save the service account's password on the Credentials page as a token, and name that token in
+  `bind_password_secret`. The password is never an option in `config.yaml`, and it never appears on the Plugins
+  page, in a response or in a log. Until the token is saved, every directory sign-in fails.
+- **Certificates** are always checked; a plain `ldap://` address is upgraded with StartTLS, and a connection that
+  is not encrypted is refused. A company certificate authority must be trusted by the Node.js of the server (for
+  example through `NODE_EXTRA_CA_CERTS` in the environment of the server, or the container).
+- **Groups.** Write the full group name in the rows of **Identity provider groups**, as the directory gives it:
+  for example `CN=Foundry Admins,OU=Groups,DC=example,DC=invalid`. A short name such as `Foundry Admins` matches
+  nothing. An empty list of rows gives a directory person no access (unlike a provider, which keeps its own roles).
+- **Ambiguous names.** If a user name matches two or more entries, the sign-in fails (503), so a name never picks
+  one person by chance.
+- **Limits.** A directory call that takes longer than 10 seconds is stopped and the sign-in fails. A directory
+  reply with too much data (more than 2 entries for one search, or a reply over 256 KiB) is refused.
+- **Outage.** A directory that cannot be reached gives 503 on sign-in, and the sign-in form says the directory is
+  not answering. Local accounts and the emergency local admin keep working. A directory account gets no GitHub
+  login from the directory, so with `platform_access` it reaches repositories only through the administrator
+  exemption.
 
 ### Managed services
 
@@ -13266,7 +13368,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `test-leftovers` | asks you first | the tests of a repository left processes running in 3 runs in a row; fix the tests so they end what they start (minor) |
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
-| `step-latency-p95` | fixes alone | the p95 of a step's working time (without the wait for a test slot, waits for a lock of another run and overload pauses, per full test run) is above the limit, and at least 2 visits are above it (1 when the least visits is 1) (minor) |
+| `step-latency-p95` | fixes alone | the p95 of a step's working time (without the wait for a test slot, waits for a lock of another run and overload pauses, per full test run, and without a visit stopped at its step's own time limit when that limit is not above this one, unless it ran more than 5 minutes past it) is above the limit, and at least 2 visits are above it (1 when the least visits is 1) (minor) |
 | `repeated-tool-denial` | asks you first | the same tool was refused again and again (refused `Bash` commands do not count, see the notes under the detector table in [The monitor](#the-monitor-the-foundry-checks-itself)); the fix is a change to `allowed_tools`, or allowing only the one command (minor) |
 | `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step on the same model and effort, in at least 2 visits in one repository (minor). A single large visit is not reported |
 | `error-budget-low` | fixes alone | a reliability target of a watched repository used at least 75% of its 7-day error budget (minor), or all of it (major); it names the target, its bad events and what is allowed. The finding ends only when the target was read again, in full, and is below 75% (see "The error budget changes what is built first") |
@@ -14977,7 +15079,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `monitor.policy_service_failure.within_hours` | **Policy service failure window (hours):** The time in which policy decisions that failed are counted. | `1` | whole number from 1 to 720 | at once | Problems |
 | `monitor.evidence_finalization.runs` | **Evidence not finalized: runs:** A report is made when this many ended runs have no evidence manifest or an incomplete evidence stream. | `1` | whole number from 1 to 1000 | at once | Problems |
 | `monitor.evidence_finalization.within_hours` | **Evidence not finalized window (hours):** How far back ended runs are checked for a missing evidence manifest. | `24` | whole number from 1 to 720 | at once | Problems |
-| `monitor.step_latency_p95.minutes` | **Step latency p95 (minutes):** A report is made when the p95 of a step's working time, counted per full test run, is above this many minutes and at least 2 visits (1 when least visits is 1) are above it (waits for a test slot and overload pauses do not count). | `60` | number from 1 to 10080 | at once | Problems |
+| `monitor.step_latency_p95.minutes` | **Step latency p95 (minutes):** A report is made when the p95 of a step's working time, counted per full test run, is above this many minutes and at least 2 visits (1 when least visits is 1) are above it (waits for a test slot and overload pauses do not count, and neither does a visit stopped at its step's own time limit when that limit is not above this one, unless it ran more than 5 minutes past the limit). | `60` | number from 1 to 10080 | at once | Problems |
 | `monitor.step_latency_p95.min_visits` | **Step latency: least visits:** The fewest visits of a step needed before its p95 is judged. | `5` | whole number from 1 to 1000 | at once | Problems |
 | `monitor.step_latency_p95.within_hours` | **Step latency window (hours):** The time in which step visits are counted. | `24` | whole number from 1 to 720 | at once | Problems |
 | `monitor.repeated_tool_denial.times` | **Repeated tool denial: times:** A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported); a refused shell command counts only in a step that failed or whose outcome is unknown, in a read-only step (such as a reviewer) with no Bash rule a command that only reads or searches does not count either, and git push and Keychain reads and deletes never count. | `3` | whole number from 1 to 1000 | at once | Problems |
@@ -15111,7 +15213,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 
 | Setting | What it does | Default | Values | Takes effect | Where |
 | --- | --- | --- | --- | --- | --- |
-| `identity.group_roles` | **Identity provider groups:** Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives. | none | list of `group`, `role`, `workspace`, `repo`, at most 200 | at once | Settings |
+| `identity.group_roles` | **Identity provider groups:** Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives; for directory accounts (LDAP/AD) an empty list or no matching row gives no access. | none | list of `group`, `role`, `workspace`, `repo`, at most 200 | at once | Settings |
 
 ### Lists of records
 
@@ -15196,6 +15298,9 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `workspaces.*.limits.monthly_budget_usd` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.connectors` | Connectors reach company systems: an admin allows them in config.yaml or the repository-watcher API only (#1739). |
 | `watchers.*.connectors` | Connectors reach company systems: an admin allows them in config.yaml or the repository-watcher API only (#1739). |
+| `watchers.*.jira_assignee` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
+| `watchers.*.jira_transitions.started` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
+| `watchers.*.jira_transitions.done` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
 | `plugin_settings` | The settings of a plugin are drawn from the fields the plugin registers (#787), so there is no fixed control for them. |
 | `usage.prices.*.input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
 | `usage.prices.*.cached_input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |

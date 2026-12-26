@@ -538,7 +538,7 @@ describe("POST /api/set-password", () => {
   let s: Srv;
   beforeEach(async () => {
     recorded = [];
-    secrets = [PW, PW2, "wrong-password-123", "scrypt$"];
+    secrets = [PW, PW2, "fake-test-value23", "scrypt$"];
     s = await boot();
   });
   afterEach(() => {
@@ -594,15 +594,15 @@ describe("POST /api/set-password", () => {
     await mk(newcomer());
     await createUser({ name: "Bob", email: "bob@example.com", password: PW });
     const a = await shape(await signIn(s, "new@example.com", PW));
-    const b = await shape(await signIn(s, "bob@example.com", "wrong-password-123"));
+    const b = await shape(await signIn(s, "bob@example.com", "fake-test-value23"));
     expect(a).toEqual(b);
     expect(a).toEqual({ status: 401, body: BAD_LOGIN, cookies: [] });
   });
 
   it("clears the wrong tries of the e-mail when the link is used", async () => {
     const r = await mk(newcomer());
-    for (let i = 0; i < 5; i++) expect((await signIn(s, "new@example.com", "wrong-password-123", from(1))).status).toBe(401);
-    expect(await shape(await signIn(s, "new@example.com", "wrong-password-123", from(2)))).toEqual({
+    for (let i = 0; i < 5; i++) expect((await signIn(s, "new@example.com", "fake-test-value23", from(1))).status).toBe(401);
+    expect(await shape(await signIn(s, "new@example.com", "fake-test-value23", from(2)))).toEqual({
       status: 429,
       body: { error: "too many tries; try again in 1 second" },
       cookies: [],
