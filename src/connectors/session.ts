@@ -6,7 +6,7 @@ import type { Connector } from "./schema.js";
 
 /**
  * How an agent session loads the connectors a step was granted (#1740). Pure, apart from the small file writer.
- * Only `http` connectors are mapped here; the caller refuses `stdio` ones before it gets this far.
+ * Only `http` connectors are mapped here; the caller refuses `stdio` and `plugin` ones before it gets this far.
  */
 
 export const CONNECTORS_DIR = "connectors";

@@ -9,6 +9,7 @@ import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/
 import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform, type CodePlatform } from "../code-platforms/contract.js";
 import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource } from "../work-sources/contract.js";
 import { disposeNoticeChannels, readNoticeChannel, supplyNoticeChannel, type NoticeChannel } from "../notice-channels/contract.js";
+import { disposePluginConnectors, readPluginConnector, supplyPluginConnector, type PluginConnector } from "../connectors/plugin-contract.js";
 import { disposeAlertSources, readAlertSource, supplyAlertSource, type AlertSource } from "../alert-sources/contract.js";
 import { disposeUsage, subscribeUsage } from "../usage/hub.js";
 import type { UsageHandler } from "../usage/schema.js";
@@ -21,7 +22,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.12";
+export const PLUGIN_API_VERSION = "0.13";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -105,6 +106,13 @@ export interface PluginApi {
    * in the problem list. Detect it with `typeof api.alertSource === "function"`.
    */
   readonly alertSource: (source: AlertSource) => void;
+  /**
+   * Supplies a read-only connector (#1941): `server.name` must equal the `id` of a connector in config.yaml whose transport is
+   * `{ type: plugin, plugin: <label> }`, and every tool has `access: "read"`. Once per plugin, and only while register(api) runs;
+   * a second call, a late call, an invalid connector or a tool that is not read-only stops the start. A second plugin with the same
+   * name is reported in the problem list. Steps cannot reach it yet. Detect it with `typeof api.connector === "function"`.
+   */
+  readonly connector: (server: PluginConnector) => void;
 }
 export interface Registration {
   point: string;
@@ -259,6 +267,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeCodePlatforms(owner);
     disposeNoticeChannels(owner);
     disposeAlertSources(owner);
+    disposePluginConnectors(owner);
     disposePluginHosts(owner);
     disposeOutsideGates(owner);
     life.disposed = true;
@@ -273,10 +282,10 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
   const blocked = deps.blockedDirs.map(real);
   const plugins: LoadedPlugin[] = [];
   const uiEntries: PluginUiEntry[] = [];
-  // A wrong identityProvider() call is recorded here and stops the start, also when the plugin catches the error it got.
+  // A wrong identityProvider() or connector() call is recorded here and stops the start, also when the plugin catches the error it got.
   let fatal: { spec: string; reason: string } | undefined;
   let finished = false;
-  const failIdentity = (spec: string, reason: string): string => {
+  const failStart = (spec: string, reason: string): string => {
     fatal ??= { spec, reason };
     return reason;
   };
@@ -332,6 +341,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let suppliesNoticeChannel = false;
     let suppliesGate = false;
     let suppliesAlertSource = false;
+    let suppliesConnector = false;
     let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
     const api: PluginApi = Object.freeze({
       version: PLUGIN_API_VERSION,
@@ -406,17 +416,17 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
             problems.push({ plugin: label, reason });
             deps.log?.(`plugin ${label}: ${reason}`);
           } else {
-            failIdentity(spec, "called identityProvider(provider) after register(api) ended");
+            failStart(spec, "called identityProvider(provider) after register(api) ended");
           }
           return; // no throw: the error must not land in another plugin's register() or a timer
         }
         if (!provider || typeof provider !== "object" || typeof provider.resolve !== "function") {
-          throw new TypeError(failIdentity(spec, "identityProvider(provider): the provider needs a resolve() function"));
+          throw new TypeError(failStart(spec, "identityProvider(provider): the provider needs a resolve() function"));
         }
         if (provider.redirect !== undefined && typeof provider.redirect !== "function") {
-          throw new TypeError(failIdentity(spec, "identityProvider(provider): redirect must be a function"));
+          throw new TypeError(failStart(spec, "identityProvider(provider): redirect must be a function"));
         }
-        if (suppliesIdentity) throw new Error(failIdentity(spec, "identityProvider(provider) can only be called once"));
+        if (suppliesIdentity) throw new Error(failStart(spec, "identityProvider(provider) can only be called once"));
         const r = supplyIdentity({
           owner,
           plugin: label,
@@ -426,7 +436,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
             deps.log?.(`plugin ${label}: ${reason}`);
           },
         });
-        if (r !== "ok") throw new Error(failIdentity(spec, `identityProvider(provider): plugin "${r.taken}" is the identity provider already`));
+        if (r !== "ok") throw new Error(failStart(spec, `identityProvider(provider): plugin "${r.taken}" is the identity provider already`));
         suppliesIdentity = true;
         usage.push({ point: "identity", name: "identityProvider" });
       },
@@ -564,6 +574,31 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         usage.push({ point: "alert-source", name });
       },
+      connector: (server: PluginConnector): void => {
+        if (!open) {
+          if (finished) {
+            const reason = "connector(server) was called after register(api) ended; it is not used";
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          } else {
+            failStart(spec, "called connector(server) after register(api) ended");
+          }
+          return; // no throw: the error must not land in another plugin's register() or a timer
+        }
+        // marked before anything of the plugin is read: a getter that calls connector() again is a second call
+        if (suppliesConnector) throw new Error(failStart(spec, "connector(server) can only be called once"));
+        suppliesConnector = true;
+        // one copy: each part is read once, and the copy is what is checked, named and supplied
+        const read = readPluginConnector(server);
+        if ("problem" in read) throw new TypeError(failStart(spec, `connector(server): ${read.problem}`));
+        const name = read.connector.name;
+        const r = supplyPluginConnector({ owner, plugin: label, connector: read.connector });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `connector(server): plugin "${r.taken}" supplies the connector "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "connector", name });
+      },
     });
     let failed: PluginLoadError | undefined;
     try {
@@ -613,6 +648,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeCodePlatforms(owner);
       disposeNoticeChannels(owner);
       disposeAlertSources(owner);
+      disposePluginConnectors(owner);
       disposePluginHosts(owner);
       disposeOutsideGates(owner);
     },

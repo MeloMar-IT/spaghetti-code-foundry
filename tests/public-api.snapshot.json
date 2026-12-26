@@ -1,5 +1,5 @@
 {
-  "apiVersion": "0.12",
+  "apiVersion": "0.13",
   "exports": {
     "AlertSource": "type",
     "AlertSourceContractSubject": "type",
@@ -44,6 +44,8 @@
     "PlatformReview": "type",
     "PluginAlert": "type",
     "PluginApi": "type",
+    "PluginConnector": "type",
+    "PluginConnectorTool": "type",
     "RedirectStep": "type",
     "ResumeOptions": "type",
     "RunOptions": "type",

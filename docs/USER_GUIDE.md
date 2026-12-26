@@ -8350,7 +8350,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 |---|---|---|---|---|
 | `GET /api/info` | yes | no | admin | server settings and today's cost |
 | `GET /api/config` | yes | no | secret | read the settings from `config.yaml`; the `X-Config-Version` header names this version of the file. The Slack webhook is not returned: `notify.slack_webhook_set` says whether one is set. `plugins`, `services` and `connectors` are not returned |
-| `GET /api/connectors` | yes | no | secret | the approved MCP connectors from `config.yaml` (#1738): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; nothing is connected yet |
+| `GET /api/connectors` | yes | no | secret | the approved MCP connectors from `config.yaml` (#1738): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path; `plugin`: the plugin's label), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; nothing is connected yet |
 | `GET /api/plugins` | yes | no | secret | the plugins loaded at server start, in order (label, module, version, kind, the plugin API version it declared and what each registered, and the settings, secret names and hosts it declared), and plugin problems; never their options or a secret value |
 | `GET /api/plugins/ui` | yes | yes | secret | the pages and menu items that plugins added and your role may see (`pages`: plugin, id, title, module address, roles; `menu`: plugin, page, label); never a folder, a file path or a plugin option. With `?as=` the role of the viewed user |
 | `PUT /api/config` | yes | no | secret | change the settings (not `plugins`, `services` or `connectors`: a body with one of these keys is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
@@ -8987,7 +8987,7 @@ connectors:
   - id: jira                       # a slug: lower case letters, digits, . _ -
     title: Jira
     transport:
-      type: http                   # or: type: stdio, command: npx, args: [-y, "@example/jira-mcp"]
+      type: http                   # or: type: stdio, command: npx, args: [-y, "@example/jira-mcp"]; or type: plugin, plugin: <label> (#1941)
       url: https://jira.example.com/mcp
     hosts: [jira.example.com]      # the hosts it reaches
     tools:
@@ -9008,7 +9008,25 @@ Rules, checked when the file loads:
 
 A config without `connectors` loads as before: the list is empty.
 
-To see the list, use `scf connectors` (or `scf connectors list`). It prints each connector with its transport, tools, hosts and credential name. For a `stdio` connector it shows the command and the number of arguments, never the arguments. `GET /api/connectors` (admin only) gives the same data. No secret value is ever shown.
+To see the list, use `scf connectors` (or `scf connectors list`). It prints each connector with its transport, tools, hosts and credential name. For a `stdio` connector it shows the command and the number of arguments, never the arguments. A `plugin` connector shows `plugin <label>`. `GET /api/connectors` (admin only) gives the same data. No secret value is ever shown.
+
+#### Plugin connectors (#1941)
+
+A plugin can supply a read-only connector: it calls `api.connector(server)` in its `register` (plugin API `0.13`, see [PLUGIN_API.md](PLUGIN_API.md#connectors)). The config names it with the `plugin` transport, and the `name` the plugin gives must equal the `id`:
+
+```yaml
+connectors:
+  - id: docs-site
+    title: Docs site
+    transport: { type: plugin, plugin: "@your-org/scf-plugin-docs" }   # the plugin's label, as scf plugins shows it
+    tools:
+      - name: docs-site/search
+        access: read
+```
+
+- A plugin connector has no `credential` and no `hosts`: either one is a config error. Its tools are read-only; a tool listed as `write` is a health problem.
+- `GET /api/health` and the health page list a problem for each plugin connector whose plugin is not loaded, whose plugin supplies another name, or which does not offer one of its tools. They are shown with the other plugin problems.
+- **A step cannot use it yet.** Calls are not made yet, so a step that names a plugin connector is refused before any agent starts, with `[connector-plugin]` and the reason in the log. It is not retried.
 
 A granted connector is loaded into the step's agent session, and no other MCP server is (#1740):
 
@@ -11221,7 +11239,7 @@ plugins:
   finish `register` within 30 seconds stops the start. The message names the plugin. Nothing runs
   half-started. A change needs a restart.
 - **What `register` gets.** `register(api)` (sync or async) receives `api.version` (the plugin API
-  version, `0.12`) and `api.options`. A plugin can also get the usage events with `api.onUsage`. A plugin that does not support this version can throw with a
+  version, `0.13`) and `api.options`. A plugin can also get the usage events with `api.onUsage`. A plugin that does not support this version can throw with a
   message; that stops the start like any other failure. See [PLUGIN_API.md](PLUGIN_API.md).
 - **What is refused.** A relative path, a URL, a built-in Node module, and a module inside a runs
   folder or a repository the Foundry works on. At most 20 plugins; no name twice.
