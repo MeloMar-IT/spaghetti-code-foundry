@@ -84,7 +84,11 @@ export function moveConfigWatchers(o: { log: (msg: string) => void; path?: strin
     } catch {
       return result;
     }
-    const candidates = config.watchers.filter((w) => w.source !== "monitor");
+    // A Jira watcher reads the Foundry's own Jira site: it stays in config.yaml (admin only), before any side effect (#1745).
+    for (const w of config.watchers) {
+      if (w.source === "jira") result.left.push({ id: w.id, reason: "Jira watchers stay in config.yaml (#1745)" });
+    }
+    const candidates = config.watchers.filter((w) => w.source !== "monitor" && w.source !== "jira");
     if (!candidates.length) return result;
     const admin = firstAdmin();
     if (!admin) {

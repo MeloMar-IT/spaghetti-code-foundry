@@ -4482,6 +4482,7 @@ then the repository) has a **Watchers** section too.
 | *Review comments* | someone comments on a Foundry PR (branch `factory/*`) | none shipped — name your own flow |
 | *CI failures* | the latest CI run of a workflow on the default branch failed | none shipped — name your own flow |
 | **Pull request review** | an open pull request that a person opened has a head commit that has no review run yet | `pr-review` (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)) |
+| **Jira** | an open Jira ticket has the watcher's label, or is assigned to the watcher's Jira account | `jira-story` (see [Jira watcher](#jira-watcher)) |
 
 ![The form of + Add watcher: repository, flow, label and the option groups](images/watcher-form.png)
 
@@ -4554,6 +4555,58 @@ On a pull request that a watcher of source `pr-review` reviewed, you can ask the
 - **Local projects** cannot use this: a local project has no pull requests.
 
 Nothing is pushed to a fork.
+
+### Jira watcher
+
+A **Jira** watcher (source `jira`) starts a story for each open Jira ticket that has its label, or that
+is assigned to its Jira account. What the run does goes back to the ticket as comments. It needs the Jira
+plugin and its work source, set up as in [Jira Cloud work source](#jira-cloud-work-source). A Jira watcher
+is written in `config.yaml` by hand; the repository store does not take it.
+
+```yaml
+watchers:
+  - id: jira-stories
+    source: jira
+    github_repo: owner/app          # the repository the pull requests are opened in
+    flow: default                   # jira-story
+    every: 5m
+    label: claude-factory           # the Jira label to watch (the default)
+    max_per_tick: 1                 # new runs per check (the default)
+    jira_transitions:               # optional: workflow statuses to move the ticket to
+      started: In Progress
+      done: Done
+```
+
+- **Which tickets.** `label` names a Jira label; it has no spaces. Or set `jira_assignee` to a Jira account
+  id instead of `label`: the watcher then reads the tickets assigned to that account. The Foundry never
+  adds or removes an assignee. A check reads at most 100 open tickets, oldest first; when all of them already
+  have a run, it reads more, up to 800.
+- **Each check.** First the watcher posts what its runs still owe the tickets (see below). Then it starts
+  one run for each ticket that has no run yet, up to `max_per_tick`.
+- **One run per ticket.** A ticket gets no second run while a run for it is queued, running, or finished
+  and not archived. The runs are read again after every restart, so a restart starts no second run. If a
+  run record cannot be read, no new run starts until it can. Archiving a finished run means that ticket can
+  start a new run.
+- **What the run reads.** The ticket's title, its description and its comments, except the Foundry's own.
+  The text is kept to 90,000 bytes; a longer text is cut, and the run says so. The text reaches the steps
+  only as the run's task (`$FACTORY_TASK`), never inside a shell command.
+- **What goes back to the ticket.** Each message is a comment, posted once:
+  - **started**, when the run starts, with a link to the run;
+  - **the plan**, once per planning round (its `PLAN_STATUS` and `ROUTE` lines are left out);
+  - **needs more information**, with the questions. Answer them on the run page, then resume the run;
+  - **finished**, with the pull request link and the summary of the work;
+  - **could not finish**, with the reason of the failure.
+
+  A cancelled run posts nothing. Each comment ends with a marker, `<!-- claude-factory run=… jira=… post=… -->`.
+  Before it posts, the watcher looks for that marker in the ticket's comments, so a repeat after a restart
+  posts nothing twice. A comment that fails is tried again at a later check, with a longer wait each time,
+  up to an hour.
+- **Status changes.** With `jira_transitions`, the ticket moves to `started` after the started comment, and
+  to `done` after the finished comment. The names are the status names of your Jira workflow. If Jira has no
+  such status, the ticket does not move: the watcher says so in the log and tries again at later checks.
+- **After a restart.** The comments already posted are kept in `jira-posts/` in the data folder, one file
+  for each watcher, written through a temporary file and a rename. If that file is missing or cannot be
+  read, the markers on the tickets still prevent a second comment.
 
 ### Reference repositories
 
@@ -6594,7 +6647,7 @@ request to `main` at 17:00, and no new coding starts while it is open.
 
 Two delivery pipelines, what supports them, and the standalone refinement flow: `epic-questions`,
 `issue-gitflow` and `release-daily` (gitflow), `issue-plan`, `issue-code-daily` and `daily-pr`
-(human in the loop), and `refine-brief` (the architect's context brief, see
+(human in the loop), `jira-story` (started by a Jira watcher, see [Jira watcher](#jira-watcher)), and `refine-brief` (the architect's context brief, see
 [Refinement](#12-ideas-refinement); it can't be deleted, because Refinement uses it) and `refine-round`
 (the architect's question round, same section). There are also flows for single jobs: `release-build`,
 `repo-review`, `nightly-slow-tests`, `deps-weekly`, `contracts-nightly` (see [Check the fakes every
@@ -11270,8 +11323,8 @@ The Jira plugin lets the Foundry use a Jira Cloud site as a source of work items
 at `plugins/jira/`, and it is not published to a package registry yet, so you load it by its path.
 
 **What it does in this release.** It checks its settings, signs in with your email and an API token, and
-supplies a work source named `jira`. **No watcher reads a Jira site yet**, so a Jira ticket does not start
-a run in this release. Watchers that read a plugin source come in a later part of the epic.
+supplies a work source named `jira`. A Jira watcher reads that source and starts a run for each ticket with
+its label or assignee; see [Jira watcher](#jira-watcher).
 
 1. **Create an API token** in your Atlassian account (its security settings). Note the email address of
    that account; the token belongs to it.

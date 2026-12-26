@@ -333,6 +333,57 @@ for (const [tool, label] of [["jira", "Jira"], ["linear", "Linear"]]) {
   });
 }
 
+// ── jira-story (#1745): a Jira ticket the Jira watcher found → pull request on a GitHub repository ──
+// The watcher reads and writes Jira through the Jira plugin; the run never sees a Jira token. The ticket text is the run's task and reaches
+// steps as $FACTORY_TASK or as prompt text only, never inside a shell command.
+{
+  const s = [
+    { id: "pull_ticket", type: "shell", on_failure: "fail", description: "The Jira ticket the watcher read (the task of the run)", run: "printf '%s\\n' \"$FACTORY_TASK\"\n" },
+    ...steps("pull-repo", "plan", "code", "run-tests", "code-review", "commit", "push", "open-pr"),
+  ];
+  // Questions are shown on the run page (the watcher also posts them on the ticket); answer there, then resume the run.
+  delete patch(s, "ask_for_info", {
+    run: 'printf \'%s\\n\' "$FACTORY_OUT_PLAN" | sed -E \'/^(PLAN_STATUS|ROUTE):/d\'',
+    on_success: "stop",
+    resume_from: "pull_ticket",
+    description: "Show Claude's questions and stop; answer on the run page, then resume the run",
+  }).repo_access;
+  patch(s, "address_review", { on_success: "run_tests" });
+  const commit = s.find((x) => x.id === "commit");
+  commit.run = swap(commit.run, "git add -A", STAGE_WORK);
+  const openPr = s.find((x) => x.id === "open_pr");
+  openPr.run = swap(
+    openPr.run,
+    'title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null || echo "$FACTORY_TASK")',
+    "title=$(printf '%s\\n' \"$FACTORY_TASK\" | head -n 1 | sed 's/^# //' | cut -c1-200)",
+  );
+  // The ticket text is already in the ticket step's output: no second copy as "extra instructions".
+  for (const x of s) {
+    if (x.type === "claude" && typeof x.prompt === "string") {
+      x.prompt = x.prompt.replace(/\n*Extra instructions: \{\{task\}\}\n/g, "\n").replace(/\n\{\{task\}\}\n/g, "\n");
+    }
+    if (typeof x.prompt === "string" && x.prompt.includes("{{task}}")) throw new Error(`build-flows: jira-story step ${x.id} still has {{task}}`);
+    if (x.type === "shell" && (x.run.includes("{{task}}") || x.run.includes("{{steps."))) throw new Error(`build-flows: jira-story shell step ${x.id} has template text from a ticket`);
+  }
+  write("jira-story", {
+    title: "Jira ticket → code → pull request",
+    lines: [
+      "started by a `source: jira` watcher (config.yaml); the watcher posts the progress on the ticket",
+      "",
+      "pull ticket → clone → plan ─┬─ unclear → show questions → stop (resumes when answered on the run page)",
+      "                            └─ ready → code → tests ⟲ fix → review ⟲ address (→ tests) → commit → push → open PR",
+    ],
+  }, {
+    description: "Jira ticket (found by a Jira watcher) → plan (or ask for info) → code → tests → review → commit, push, pull request",
+    workspace: "empty",
+    defaults: { model: "claude-sonnet-5-5", timeout_sec: 1800 },
+    limits: { max_cost_usd: 20 },
+    vars: { github_repo: "owner/repo", ticket: "", jira_issue: "", test_cmd: "auto" },
+    var_info: { ticket: RUN_SET, jira_issue: RUN_SET },
+    steps: s,
+  });
+}
+
 // ── pr-feedback: address review comments on a factory PR ──
 write("pr-feedback", {
   title: "Address review comments on a pull request",
