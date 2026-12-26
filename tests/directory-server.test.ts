@@ -101,7 +101,7 @@ describe("directory sign-in through POST /api/session", () => {
   });
 
   it("answers 401 for a wrong password, an unknown user and an empty password, and audits the failure", async () => {
-    for (const [name, pw] of [["Pia", "fake-test-value"], ["Nobody", PASSWORD], ["Pia", ""]] as const) {
+    for (const [name, pw] of [["Pia", `${PASSWORD}-other`], ["Nobody", PASSWORD], ["Pia", ""]] as const) {
       const res = await signIn(name, pw);
       expect(res.status).toBe(401);
       expect(await res.json()).toMatchObject({ error: "wrong e-mail or password" });
