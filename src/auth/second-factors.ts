@@ -95,7 +95,7 @@ export function otpauthUri(secret: string, account: string): string {
 
 /**
  * The second factors of local accounts (#1704), in `second-factors.json` and not in `users.json`, like `reset-links.json`:
- * an older build ignores the file, so it keeps working (with the second factor silently off).
+ * an older build ignores the file, so it keeps working with the second factor silently off.
  */
 export const secondFactorsPath = () => join(dataHome(), "second-factors.json");
 
@@ -347,6 +347,7 @@ export interface Challenge {
   verifiedHash: string;
   breakGlass: boolean;
   mode: "code" | "enroll";
+  /** The session id the browser came with; dropped only after the code is used up. */
   replaces?: string | undefined;
   passwordTry: { giveBack(): void };
   expires: number;
