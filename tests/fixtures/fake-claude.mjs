@@ -171,17 +171,19 @@ for (const line of prompt.split("\n")) {
   if (line === "SHOWGH") result = `gh_token=${ghSeen}`;
   // "MCP_CALL <server> <tool>": POSTs a JSON-RPC tools/call to the url the --mcp-config file gives <server>, and shows `mcp=<status> <body>`.
   // "MCP_DUMP <path>": writes the arguments and the whole environment to <path> (JSON), to prove what the agent was given.
-  const mcpCall = line.match(/^MCP_CALL (\S+) (\S+)$/);
+  // An optional JSON object after the tool is sent as the call's arguments (`MCP_CALL docs_site read_page {"url":"fact.html"}`). The server is named as it is in the config file.
+  const mcpCall = line.match(/^MCP_CALL (\S+) (\S+)(?: (\{.*\}))?$/);
   if (mcpCall) {
+    const mcpArgs = mcpCall[3] ? JSON.parse(mcpCall[3]) : {};
     const file = args[args.indexOf("--mcp-config") + 1];
     const url = JSON.parse(readFileSync(file, "utf8")).mcpServers[mcpCall[1]].url;
     // like the real CLI: the tool_use (named mcp__<server>__<tool>) and, after the call, its tool_result in a user line
     const mcpId = `mcp-${mcpCalls++}`;
-    emit({ type: "assistant", message: { id: `msg_${mcpId}`, content: [{ type: "tool_use", id: mcpId, name: `mcp__${mcpCall[1]}__${mcpCall[2]}`, input: {} }] } });
+    emit({ type: "assistant", message: { id: `msg_${mcpId}`, content: [{ type: "tool_use", id: mcpId, name: `mcp__${mcpCall[1]}__${mcpCall[2]}`, input: mcpArgs }] } });
     const answer = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: mcpCall[2], arguments: {} } }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: mcpCall[2], arguments: mcpArgs } }),
     });
     const mcpText = await answer.text();
     emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: mcpId, content: mcpText, ...(answer.ok ? {} : { is_error: true }) }] } });

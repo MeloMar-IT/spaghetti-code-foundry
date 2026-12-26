@@ -36,6 +36,7 @@
     "tools",
     "images/local",
     "plugins/oidc",
+    "plugins/docs-site",
     "evals",
     "docs/FLOW_AUTHORING.md",
     "docs/PLUGIN_API.md",

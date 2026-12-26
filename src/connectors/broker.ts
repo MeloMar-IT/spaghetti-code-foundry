@@ -8,6 +8,7 @@ import { StringDecoder } from "node:string_decoder";
 import { hideValueSource, makeRedactor, redactStream, type Redactor } from "../credentials/redact.js";
 import { accessOf, answerDigest, callAnswers, safeToolName, type BrokerCall, type ConnectorCallSink } from "./calls.js";
 import { readConnectorSecret } from "./credentials.js";
+import { closeRunPluginEndpoint } from "./plugin-endpoint.js";
 import type { Connector } from "./schema.js";
 import type { ConnectorServer } from "./session.js";
 
@@ -389,6 +390,7 @@ export function runBroker(runId: string, log: (m: string) => void): Promise<Conn
 
 /** Closes the broker of a run, if there is one. Never throws. */
 export async function closeRunBroker(runId: string): Promise<void> {
+  await closeRunPluginEndpoint(runId); // also aborts the plugin calls in flight (#1942)
   const b = brokers.get(runId);
   if (!b) return;
   brokers.delete(runId);
@@ -447,12 +449,15 @@ export async function openSessionRoutes(o: {
   servers: readonly ConnectorServer[];
   approved: readonly Connector[];
   log: (m: string) => void;
+  /** The plugin endpoint address of each granted plugin connector (#1942). */
+  pluginUpstreams?: ReadonlyMap<string, string>;
   /** Each call the broker carried, with its access and `source: "broker"`. */
   onCall?: ConnectorCallSink;
 }): Promise<SessionRoutes | { refused: string; busy?: true }> {
   const wanted = o.servers.flatMap((s) => {
     const c = o.approved.find((a) => a.id === s.id);
-    return c && c.transport.type === "http" ? [{ s, name: c.credential, upstream: c.transport.url }] : [];
+    const upstream = c?.transport.type === "http" ? c.transport.url : c?.transport.type === "plugin" ? o.pluginUpstreams?.get(s.id) : undefined;
+    return c && upstream ? [{ s, name: c.credential, upstream }] : [];
   });
   if (!wanted.length) return { urls: new Map(), close: () => undefined };
   const secrets: string[] = [];

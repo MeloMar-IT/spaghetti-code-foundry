@@ -14,6 +14,7 @@ import type { ConnectorListing } from "../containers/connector-hosts.js";
 import { resolveStepConnectors, type StepConnectorGrant } from "../tool-profile/resolve.js";
 import { checkedConnectorIds } from "../workspaces/list.js";
 import { claudeConnectorNameCollisions, grantedServers } from "../connectors/session.js";
+import { offeredPluginTools } from "../connectors/plugin-contract.js";
 import { ALL_TARGETS, type ToolProfile } from "../tool-profile/schema.js";
 import { ToolProfileSchemaError } from "../tool-profile/version.js";
 import { codexMustIsolate, codexPushAllowed } from "./codex-home.js";
@@ -182,6 +183,7 @@ export function stepConnectorGrant(o: {
     step: o.connectors,
     approved: o.approved,
     allowed: { workspace: o.workspaceAllows, repository: checkedConnectorIds(o.watcherConnectors) ?? [] },
+    offered: offeredPluginTools,
     ...(o.declared ? { profile: o.declared } : {}),
   });
   if (!r.ok) return { refused: r.reason };
@@ -214,10 +216,10 @@ export function connectorTargetRefusal(o: {
   hosts?: ConnectorListing;
 }): string | undefined {
   if (o.requested.length === 0) return undefined;
-  // a connector a plugin supplies cannot be reached yet (#1941): refused first, so no session starts
-  const plugin = o.requested.filter((id) => o.approved.find((c) => c.id === id)?.transport.type === "plugin");
-  if (plugin.length) return `connectors: ${plugin.slice(0, 10).join(", ")}${plugin.length > 10 ? ` (+${plugin.length - 10} more)` : ""} is supplied by a plugin and cannot be reached yet [connector-plugin]`;
-  if (o.via)return "connectors: the API runner cannot load connectors [connector-api]";
+  // a plugin connector that got no tool (its plugin is not loaded, or offers none of its read tools, #1942): refused first, so no session starts
+  const plugin = o.requested.filter((id) => o.approved.find((c) => c.id === id)?.transport.type === "plugin" && !o.grant.connectors.includes(id));
+  if (plugin.length) return `connectors: ${plugin.slice(0, 10).join(", ")}${plugin.length > 10 ? ` (+${plugin.length - 10} more)` : ""} is supplied by a plugin that is not loaded, or that offers none of its read tools [connector-plugin]`;
+  if (o.via) return "connectors: the API runner cannot load connectors [connector-api]";
   if (o.container && o.hosts) {
     const listed = o.hosts.listed;
     const off = o.grant.connectors.filter((id) => !listed.includes(id));
@@ -236,6 +238,9 @@ export function connectorTargetRefusal(o: {
   // Codex takes its MCP servers on the command line, where the broker address of a step would be visible to other processes (#1741)
   const credentialed = o.agent === "codex" ? servers.filter((s) => o.approved.find((c) => c.id === s.id)?.credential) : [];
   if (credentialed.length) return `connectors: ${credentialed.slice(0, 10).map((s) => s.id).join(", ")} has a credential, which Codex cannot use yet; run the step on Claude Code [connector-credential-codex]`;
+  // a plugin connector is reached through the run's plugin endpoint; Codex takes its servers on the command line (#1942)
+  const plugged = o.agent === "codex" ? servers.filter((s) => o.approved.find((c) => c.id === s.id)?.transport.type === "plugin") : [];
+  if (plugged.length) return `connectors: ${plugged.slice(0, 10).map((s) => s.id).join(", ")}${plugged.length > 10 ? ` (+${plugged.length - 10} more)` : ""} is supplied by a plugin, which Codex cannot use yet; run the step on Claude Code [connector-plugin-codex]`;
   if (o.agent === "claude") {
     if (o.permissionMode === "bypassPermissions" || o.permissionMode === "auto") return `connectors: Claude Code in permission mode ${o.permissionMode} would not keep to the granted tools [connector-permission-mode]`;
     // any allow rule that reaches an MCP server (a whole server, a wildcard, or a tool the connector does not list) would widen the grant
