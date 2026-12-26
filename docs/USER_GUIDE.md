@@ -6361,7 +6361,10 @@ flowchart LR
     (more than 5 000 results or 20 MB of SARIF) is reported as incomplete, and the log never says
     "no findings" for it. The findings block is capped at 15 000 characters; secrets are hidden
     before the text is cut, and code snippets are never shown. Empty (the default) or `off` means no
-    scanners. Only `issue-gitflow` runs them.
+    scanners. Only `issue-gitflow` runs them. At most 10 commands run; any after the tenth are not run,
+    and the log says how many were skipped and that the scan is incomplete. Each Git call of the scan
+    has a limit of 2 minutes (and never more than the time left for the scan). When one stalls, no
+    scanner runs, and the log says the scan is skipped as incomplete; the story is not failed by it.
   - **Security gate before the merge** (`merge_gate_cmds` and `merge_gate_level`, #1720): a gate that
     a story must pass before its change is merged. **Security gate scanners** takes one command per
     line (at most 10), in the same SARIF form as the fast scanners. **Security gate level** is the

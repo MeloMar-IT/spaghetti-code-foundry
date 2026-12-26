@@ -3,9 +3,9 @@
 // Usage, in the checkout, after the tests passed:  fast-scan.mjs <run-dir> <step-id> <fix-id> <fix-max-visits> [<seconds left of the step>]
 // The commands come only from $FACTORY_VAR_SCAN_CMDS (the repository setting scan_cmds), one per line. Each one writes SARIF 2.1.0 to
 // $FACTORY_SARIF_FILE or to its output; its exit code is ignored. Findings in the files the story changed go back to the fix step.
-// Exit 0: nothing for the fix step (the scan is advisory). Exit 1: the fix step gets the findings. Exit 2: this tool failed.
+// Exit 0: nothing for the fix step (the scan is advisory; also when a git call stalled: the scan is skipped as incomplete). Exit 1: the fix step gets the findings. Exit 2: this tool failed.
 // repo-access: none
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -23,6 +23,9 @@ const sonar = await import(new URL("../dist/sonar-scan.js", import.meta.url).hre
 const runDir = resolve(dirArg);
 const line = (s, max = 200) => sonar.safeText(fast.hideTokens(String(s)), undefined, max);
 
+/** A git call that did not finish in time: the scan is skipped as incomplete (exit 0), it is not a failure of the tool. */
+class ScanStop extends Error {}
+
 /** Reads a file for the decisions: "" when it is missing, unreadable or too big. */
 const readFile = (file) => {
   try {
@@ -34,40 +37,95 @@ const readFile = (file) => {
 };
 
 try {
-  const commands = fast.scanCommands(env.FACTORY_VAR_SCAN_CMDS);
+  const { commands, omitted } = fast.scanCommands(env.FACTORY_VAR_SCAN_CMDS);
   if (commands.length === 0) process.exit(0);
+  // the scan shares the time limit of the step: all git calls and scanners together never run past what is left of it
+  const totalMs = fast.scanTotalMs(env.FACTORY_SCAN_TOTAL_MS, budgetArg);
 
   // no hook of the checkout runs: agent-written code may have added one. git runs in the folder the step runs in (not the
   // realpath of the top): a wrapper may only accept paths inside the workspace.
+  // Each call has a time limit (own limit or what is left of the scan). On a timeout the whole process group is killed and the call
+  // is given up without waiting for the pipes: a child of git that holds them cannot keep the scan.
   const here = process.cwd();
   const git = (...args) => {
-    try {
-      return execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], { cwd: here, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
-    } catch (e) {
-      throw new Error(`git ${args[0]} failed: ${String(e?.stderr ?? e?.message ?? "").trim().split("\n")[0]}`, { cause: e });
-    }
+    const limit = fast.scanGitTimeoutMs(totalMs - (Date.now() - startedAt));
+    if (limit <= 0) return Promise.reject(new ScanStop("no time left for the scan"));
+    return new Promise((done, fail) => {
+      const child = spawn("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], { cwd: here, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      let over = false;
+      let settled = false;
+      const kill = () => {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      };
+      // a cancelled step kills git's group too, so nothing is left running
+      const onSignal = (signal) => {
+        kill();
+        process.exit(signal === "SIGINT" ? 130 : 143);
+      };
+      const finish = (f, v) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        process.off("SIGTERM", onSignal);
+        process.off("SIGINT", onSignal);
+        f(v);
+      };
+      process.on("SIGTERM", onSignal);
+      process.on("SIGINT", onSignal);
+      const timer = setTimeout(() => {
+        kill();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(fail, new ScanStop(`git ${args[0]} did not finish within ${Math.ceil(limit / 1000)} s`));
+      }, limit);
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (d) => {
+        out += d;
+        if (out.length > 64 * 1024 * 1024 && !over) {
+          over = true;
+          kill();
+        }
+      });
+      child.stderr.on("data", (d) => {
+        if (err.length < 4096) err += d;
+      });
+      child.on("error", (e) => finish(fail, new Error(`git ${args[0]} failed: ${String(e?.message ?? "")}`, { cause: e })));
+      child.on("close", (code) => {
+        if (code === 0 && !over) finish(done, out);
+        else finish(fail, new Error(`git ${args[0]} failed: ${over ? "too much output" : err.trim().split("\n")[0]}`));
+      });
+    });
   };
-  const top = git("rev-parse", "--show-toplevel").trim();
+  const top = (await git("rev-parse", "--show-toplevel")).trim();
   const roots = [...new Set([top, realpathSync(top), here, realpathSync(here)])];
   const develop = /^[\w./-]{1,100}$/.test(env.FACTORY_VAR_DEVELOP_BRANCH ?? "") ? env.FACTORY_VAR_DEVELOP_BRANCH : "develop";
   let base = "HEAD";
   try {
-    const mb = git("merge-base", "HEAD", `origin/${develop}`).trim();
+    const mb = (await git("merge-base", "HEAD", `origin/${develop}`)).trim();
     if (/^[0-9a-f]{40,64}$/.test(mb)) base = mb;
-  } catch {
+  } catch (e) {
+    // a timeout is not "no merge base"
+    if (e instanceof ScanStop) throw e;
     // no merge base: the changes not committed yet
   }
   const names = (out) => out.split("\0").filter((s) => s !== "");
-  const changed = new Set([...names(git("diff-index", "-r", "--name-only", "-z", base)), ...names(git("ls-files", "-z", "--full-name", "--others", "--exclude-standard"))]);
+  const changed = new Set([...names(await git("diff-index", "-r", "--name-only", "-z", base)), ...names(await git("ls-files", "-z", "--full-name", "--others", "--exclude-standard"))]);
 
   const problems = [];
+  if (omitted > 0) problems.push(fast.omittedCommandsLine(omitted));
   const found = [];
   let incomplete = false;
   const outDir = join(runDir, "fast-scan");
   mkdirSync(outDir, { recursive: true });
   const timeoutMs = fast.scanTimeoutMs(env.FACTORY_SCAN_TIMEOUT_MS);
-  // the scan shares the time limit of the step: all scanners together never run past what is left of it
-  const totalMs = fast.scanTotalMs(env.FACTORY_SCAN_TOTAL_MS, budgetArg);
+  if (omitted > 0) incomplete = true;
   for (const [i, cmd] of commands.entries()) {
     const remaining = totalMs - (Date.now() - startedAt);
     if (remaining <= 0) {
@@ -76,7 +134,13 @@ try {
       continue;
     }
     const file = join(outDir, `${i}.sarif`);
-    rmSync(file, { force: true });
+    try {
+      rmSync(file, { force: true });
+    } catch (e) {
+      problems.push(`scanners: scanner ${i + 1}: skipped — its earlier output could not be removed (${line(e?.code ?? e?.message ?? "error", 100)})`);
+      incomplete = true;
+      continue;
+    }
     say(`scanners: $ ${line(cmd)}`);
     const r = await fast.runScanner(cmd, { cwd: here, env: { ...env, FACTORY_SARIF_FILE: file }, timeoutMs: fast.scannerDeadlineMs(timeoutMs, remaining), maxBytes: fast.SCAN_OUTPUT_MAX });
     let read = { ok: false, error: r.stopped === "timeout" ? "the deadline passed" : r.stopped === "overflow" ? "too much output" : "no output" };
@@ -151,6 +215,10 @@ try {
   for (const l of verdict.lines) say(l);
   process.exit(verdict.fail ? 1 : 0);
 } catch (e) {
+  if (e instanceof ScanStop) {
+    say(fast.scanSkippedLine(line(e.message)));
+    process.exit(0);
+  }
   say(`scanners: the check stopped with an error (${line(e instanceof Error ? e.message : String(e))}) — skipped`);
   process.exit(2);
 }
