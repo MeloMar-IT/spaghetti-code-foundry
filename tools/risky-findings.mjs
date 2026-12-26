@@ -45,7 +45,7 @@
 // empty and never overwritten. Exit 2 for bad usage. For settle and made, that problem is printed and never stops the run (exit 0). The
 // commands record, gate, posted, comment, asked, reread, pass-over and follow-up exit 1, because they decide what is asked, posted and filed.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -208,13 +208,39 @@ function load(runDir) {
     if (a) state.answered = a;
     else throw bad("answered is malformed");
   }
+  if (hasControl(j)) {
+    try {
+      guardFromOlder(runDir); // best effort: covers a record saved before the guard existed; a read never fails because of it
+    } catch {
+      // the guard is only a protection
+    }
+  }
   return state;
+}
+
+// Every older version saves through `${FILE}.tmp`; a folder there makes its save fail (EISDIR), so it cannot drop the owner's state (#1839).
+const LEGACY_TMP = `${FILE}.tmp`;
+const CONTROL_KEYS = ["question", "asked", "answered", "fixRounds"];
+const hasControl = (o) => CONTROL_KEYS.some((k) => o[k] !== undefined);
+
+/** Makes the folder that stops older versions from writing the record. A file an older writer left there is removed first. */
+function guardFromOlder(runDir) {
+  const g = join(runDir, LEGACY_TMP);
+  try {
+    if (!lstatSync(g).isDirectory()) rmSync(g, { force: true });
+  } catch (e) {
+    if (e?.code !== "ENOENT") throw e;
+  }
+  mkdirSync(g, { recursive: true });
+  // A file inside, so a backup (which keeps files, not empty folders) restores the guard with the record.
+  writeFileSync(join(g, "keep"), "Stops older versions from overwriting reliability-findings.json (#1839).\n");
 }
 
 function save(runDir, state) {
   const file = join(runDir, FILE);
-  writeFileSync(`${file}.tmp`, JSON.stringify(state, null, 2) + "\n");
-  renameSync(`${file}.tmp`, file);
+  if (hasControl(state)) guardFromOlder(runDir);
+  writeFileSync(`${file}.new`, JSON.stringify(state, null, 2) + "\n");
+  renameSync(`${file}.new`, file);
 }
 
 /** Adds the newest review as a round. Returns true when the state changed (the caller saves). */

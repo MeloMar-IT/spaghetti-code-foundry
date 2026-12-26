@@ -8978,6 +8978,14 @@ the code reviews and before `docs`. Where it goes next:
 - The run records this in `reliability-findings.json` in its folder, and the step `risky_approve` prints a line such as
   `RELIABILITY_FINDINGS: 1 fixed, 2 to a follow-up story, 2 review round(s), the review loop cost $0.45` and
   `FOLLOW_UP_STORY: <address>`. The cost is left out when the run has not recorded one.
+- The question on the issue is posted with up to 3 tries. A short GitHub failure (a 5xx answer, a timeout, a dropped
+  connection) is tried again after 20 s and then 60 s, and the step first checks whether the question is already on the
+  issue, so it is never posted twice. A refusal (HTTP 401, 403, 404 or 422, or a rate limit) is not tried again. When
+  all tries fail, the run stops; resume it from `reliability_question` when GitHub works again. Retrying uses no fix round.
+- **Going back to an older version.** The ledger has a guard folder, `reliability-findings.json.tmp`, in the run folder. An
+  older version saves through that name, so its save fails and the ledger stays as it is. The older version does not stop
+  on that error, so it can go on without recording later findings. Before you go back, finish or cancel the runs that
+  are in the reliability review.
 
 The hotfix recheck (`reliability_review_back`) keeps its stricter rule: there a `[medium]` finding also blocks.
 

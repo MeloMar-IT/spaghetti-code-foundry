@@ -656,6 +656,10 @@ const TEST_RULES = [
 // Every call that clones or fetches over the network goes through tools/git-retry: a cut connection is tried again
 // (5 s, 15 s, 45 s), anything else fails at once. After the last try a failed fetch fails the step: it never passes for success.
 const RETRY = '"$FACTORY_TOOLS/git-retry" ';
+// What gh prints when GitHub refuses (never tried again) and when it fails for a moment (tried again); the release pull request,
+// the skill pull request and the reliability question use them.
+const GH_REFUSED = "HTTP (40[134]|422)|rate limit";
+const GH_SHORT_FAILURE = "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF";
 const FETCH_ORIGIN = RETRY + 'git fetch -q origin';
 const FETCH_OR_FAIL = FETCH_ORIGIN + ' || { echo "could not fetch origin"; exit 1; }';
 const CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" .; else ' + RETRY + 'gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi';
@@ -1915,15 +1919,25 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
           'if ! printf \'%s\\n\' "$out" | grep -q \'^QUESTION: ask \'; then printf \'%s\\n\' "$out"; echo "NEXT: risky_round"; exit 0; fi',
           // A rounds question that the watcher took twice already is for a person: its first line asks the person.
           'first="$FACTORY_FIRST_QUESTIONS"; if printf \'%s\\n\' "$out" | grep -q \'^QUESTION_FOR: person$\'; then first="$FACTORY_FIRST_QUESTIONS_PERSON"; fi',
-          'view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }',
-          'printf \'%s\' "$view" | ' + RF + ' posted "{{run.dir}}"; pc=$?',
           'body=$( { echo "$first"; echo',
           '  ' + RF + ' comment "{{run.dir}}"; } ) || { echo "reliability question: the comment could not be made"; exit 1; }',
-          'case "$pc" in',
-          '  0) ;; # already on the issue: not posted again',
-          '  1) printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment >/dev/null || { echo "reliability question: the comment could not be posted"; exit 1; } ;;',
-          '  *) echo "reliability question: it could not be checked whether the question is on the issue — nothing was posted"; exit 1 ;;',
-          "esac",
+          // A short GitHub failure of the post is tried again here, in this one run of the step (#1839): before every try the issue is read
+          // again and the question's own marker is looked for, so it is never posted twice and no fix round is used.
+          'set -- ${FACTORY_GH_POST_WAITS:-20 60}; perr="{{run.dir}}/reliability-post.err"',
+          "while :; do",
+          '  view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }',
+          '  printf \'%s\' "$view" | ' + RF + ' posted "{{run.dir}}"; pc=$?',
+          '  case "$pc" in',
+          '    0) break ;; # already on the issue: not posted again',
+          "    1) ;;",
+          '    *) echo "reliability question: it could not be checked whether the question is on the issue — nothing was posted"; exit 1 ;;',
+          "  esac",
+          '  if printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment >/dev/null 2>"$perr"; then break; fi',
+          '  tail -n 3 "$perr" >&2',
+          `  if grep -Eiq "${GH_REFUSED}" "$perr" || ! grep -Eiq "${GH_SHORT_FAILURE}" "$perr"; then echo "reliability question: the comment could not be posted (not a short GitHub failure, so not tried again)"; exit 1; fi`,
+          '  if [ "$#" -eq 0 ]; then echo "reliability question: GitHub is failing — the comment could not be posted, even after waiting and trying again. Resume the run from reliability_question when GitHub works again; the question is never posted twice."; exit 1; fi',
+          '  echo "reliability question: GitHub failed for a moment — looking again in $1 s whether the question is on the issue, then posting it"; sleep "$1"; shift',
+          "done",
           RF + ' asked "{{run.dir}}" || { echo "reliability question: the question was posted but could not be recorded — the run stops here, a retry does not post it again"; exit 1; }',
           'printf \'%s\\n\' "$body"',
         ].join("\n"),
@@ -4836,9 +4850,6 @@ const OPEN_RELEASE_PR = [
 // timeout) is tried again after each wait of $FACTORY_VAR_RELEASE_PR_WAITS (seconds, default 2 min then 3 min: three tries in
 // about 5 min). Before every new try it looks for the pull request, because the failed call may have made it. Any other
 // failure stops at once. A failure that lasts says GitHub is the cause. Sets $pr and $created; leaves the step with exit 1 otherwise.
-// What gh prints when GitHub refuses (never tried again) and when it fails for a moment (tried again); the skill pull request uses them too.
-const GH_REFUSED = "HTTP (40[134]|422)|rate limit";
-const GH_SHORT_FAILURE = "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF";
 
 // The checked lookup of the open pull request develop → main (#1690). A failed lookup never counts as "none": it sets $pr to the
 // number (or empty when GitHub answered with an empty list). A short GitHub failure is tried again after each wait of

@@ -171,13 +171,13 @@ describe("a loop that settles", () => {
       const count = issues().length;
       crash(st);
       const before = readFileSync(st.file("reliability-findings.json"), "utf8");
-      mkdirSync(st.file("reliability-findings.json.tmp")); // the save of the ledger fails
+      mkdirSync(st.file("reliability-findings.json.new")); // the save of the ledger fails
       const failed = await step("risky_approve", st, outputs);
       expect(failed.ok, failed.output).toBe(true);
       expect(failed.output).toContain("the follow-up story could not be made");
       expect(existsSync(st.file("reliability-followup.md"))).toBe(true);
       expect(readFileSync(st.file("reliability-findings.json"), "utf8")).toBe(before);
-      rmSync(st.file("reliability-findings.json.tmp"), { recursive: true });
+      rmSync(st.file("reliability-findings.json.new"), { recursive: true });
       const fresh = await step("risky_approve", st, outputs);
       expect(fresh.output).toContain(`FOLLOW_UP_STORY: ${url}`);
       expect(issues()).toHaveLength(count);
