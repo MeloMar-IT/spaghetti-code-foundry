@@ -446,9 +446,17 @@ write("pr-feedback", {
       description: "Failed job logs of CI run ci_run (set by the ci-failures watcher)",
       run: [
         'case "$FACTORY_VAR_CI_RUN" in *[!0-9]*|"") echo "set var ci_run to a GitHub Actions run id"; exit 1;; esac',
-        'node "$FACTORY_TOOLS/story" ci-run "$FACTORY_VAR_CI_RUN"',
+        'node "$FACTORY_TOOLS/story" ci-run "$FACTORY_VAR_CI_RUN" || { echo "could not read the summary of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
         'echo; echo "=== failed job logs (tail) ==="',
-        'node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" 2>&1 | tail -200',
+        // The log goes to a private temporary file, not into memory, so the exit status of the command is kept (plain sh has no pipefail).
+        'logf=$(mktemp "${TMPDIR:-/tmp}/ci-log.XXXXXX") || { echo "could not create a temporary file"; exit 1; }',
+        "trap 'rm -f \"$logf\"' EXIT",
+        // A termination signal exits through the EXIT trap, so the file is removed also when the run is cancelled.
+        "trap 'exit 143' TERM",
+        "trap 'exit 130' INT HUP",
+        'node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" >"$logf" 2>&1; rc=$?',
+        'tail -200 "$logf" || { echo "could not print the failed job logs of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
+        '[ "$rc" -eq 0 ] || { echo "could not read the failed job logs of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
       ].join("\n"),
     },
     {
