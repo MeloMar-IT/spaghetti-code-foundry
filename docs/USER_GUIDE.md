@@ -9136,6 +9136,10 @@ What the plugin does to protect the run:
 - The plugin does not follow redirects and does not accept compressed pages. It checks the address a connection goes to, so a name that resolves to a private address is refused.
 - Answers are stripped of markup, cut, redacted and marked as untrusted data. A `search` or `read_page` answer never runs as a command.
 
+#### Read GitHub issues (github-issues, #1938)
+
+The built-in `github-issues` plugin (`plugins/github-issues/github-issues-plugin.mjs`) lets a step read the issues and their comments of the repositories you list, through the connector broker. It has three read-only tools, `github-issues/list_issues`, `github-issues/read_issue` and `github-issues/read_comments`, and no write tool. Set it up as the documentation site above: approve the plugin with `options: { repositories: [owner/name, ...], token_secret: <stored token name> }`, store the GitHub token on the Credentials page and name it in `token_secret`, then add a connector with the id `github-issues` and the three read tools. A call for a repository that is not in `repositories` is refused before any request is made, and a missing token stops the call with a fixed message. The plugin reads the token again for each call and talks only to `api.github.com`. `list_issues` shows 30 open issues a page (pull requests are left out; `state` may be `closed` or `all`), `read_comments` shows 50 comments a page, and paging stops at page 100. Issue and comment text is untrusted data: it comes back only as tool output and is never put into a command. The step log shows `connector call: github-issues/<tool> (read, broker) ok`, and the answer itself is never logged.
+
 A granted connector is loaded into the step's agent session, and no other MCP server is (#1740):
 
 - **Claude Code** gets a generated MCP config file in the run folder (never in the checkout) with only the granted connectors, and runs with `--strict-mcp-config`. Its allow rules name only the granted tools (`mcp__<id>__<tool>`); every other MCP tool is denied.
