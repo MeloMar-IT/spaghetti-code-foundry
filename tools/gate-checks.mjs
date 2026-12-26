@@ -219,6 +219,7 @@ function checkGuard(settings, runDir) {
       env: { ...process.env, GIT_INDEX_FILE: index, FACTORY_GIT: git, FACTORY_VAR_FORBIDDEN_PATHS: settings.forbiddenPaths },
     });
     process.stdout.write(r.stdout ?? "");
+    // change-guard.sh exits 2 when git could not show the whole change: not run, never a pass
     return r.status === 0 || r.status === 1 ? r.status : 3;
   } catch (e) {
     say(`guard: not run — ${e instanceof Error ? e.message.split("\n")[0] : "error"}`);
