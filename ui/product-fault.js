@@ -63,7 +63,7 @@ export function productFaultsPart(repo, { a = api, note } = {}) {
       h("td", {}, when(f.lastSeen))));
     mount(el,
       faults.length ? h("p", { class: "muted" }, parts.join(", ")) : h("p", { class: "muted" }, "No open faults."),
-      got?.partial ? h("p", { class: "muted" }, "Some records could not be read.") : null,
+      damageNote(got),
       faults.length ? table(["Fault", "State", "Verdict", "Change", "Seen", "Last seen"], rows, { label: "Product faults of this repository" }) : null,
       h("div", { class: "row" },
         h("a", { href: `#/product-faults?repo=${encodeURIComponent(repo)}` }, "All faults of this repository"),
@@ -93,6 +93,11 @@ export function productFaultsPart(repo, { a = api, note } = {}) {
 }
 
 const when = (t) => (t ? new Date(t).toLocaleString() : "");
+// A recent loss of the record (lostAt) says more than "partial": it names the day and that older faults may be missing.
+const damageNote = (got) => {
+  if (got?.lostAt) return h("p", { class: "muted" }, `Damage to the fault record was found on ${when(got.lostAt)}: some older faults may be missing.`);
+  return got?.partial ? h("p", { class: "muted" }, "Some records could not be read.") : null;
+};
 const field = (name, value) => h("tr", {}, h("th", { scope: "row" }, name), h("td", {}, value));
 
 function repoForm(onPick) {
@@ -124,7 +129,7 @@ export async function renderProductFaultList(box, { repo, a = api } = {}) {
   }
   if (closed) return () => {};
   const faults = got.faults ?? [];
-  const note = got.partial ? h("p", { class: "muted" }, "Some records could not be read.") : null;
+  const note = damageNote(got);
   const rows = faults.map((f) => h("tr", {},
     h("td", {}, h("a", { href: `#/product-faults/${encodeURIComponent(f.id)}` }, f.title)),
     h("td", {}, verdictText(f)),

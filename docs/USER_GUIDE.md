@@ -1046,7 +1046,7 @@ The review event is `COMMENT`: it never approves and never requests changes. One
 
 **Earlier comments that are fixed are resolved.** After the review is posted, the Foundry resolves its own earlier line comments on the pull request that both agents call fixed. Each thread is read again just before it is resolved, and a thread is resolved only if it is unresolved, has one comment and was written by the Foundry's GitHub login. Threads that a person wrote or replied to are never touched. If the head of the pull request has changed while the run was going, the resolving is skipped and the run says so. A resolve that fails makes the step exit 1 with "N of M"; a rerun does not post the review again and resolves only what is left. `resolved.json` in the run folder lists the threads that were resolved.
 
-The run needs a GitHub repository and the GitHub App with `pull_requests: write`. The local store cannot post a review, so the run stops there.
+The run needs a GitHub repository and the GitHub App with `pull_requests: write`. The local store cannot post a review, so the run stops there. With a GitHub App token, gh has no login of its own; the run then counts as its own the reviews and comments that GitHub marks as written by the account gh acts as. If GitHub cannot say which are its own, the run stops before posting and posts nothing.
 
 **Merge check (optional).** Add `--var review_status=<severity>` (`critical`, `high`, `medium` or `low`) to set the commit status `foundry/pr-review` on the head commit. It is `pending` while the review runs, then `failure` when the posted review has a confirmed finding of that severity or worse, and `success` otherwise. `error` means the run failed. The default `off` sets no status. With the merge check on, a new head commit is reviewed in full again (not only what changed), so a problem that was reported before and is still there keeps the status at `failure`; it can then get a second line comment. To block merges with it, make it a required check (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)).
 
@@ -1466,9 +1466,11 @@ It cannot know when a usage limit stops work or when a person will answer. It al
 A campaign is one change written once, with the repositories it applies to. The web UI has a Campaigns page (`#/campaigns`, also linked from Epics) for every signed-in user; the API does the same work (below). Each campaign is saved as one file, `campaigns/<id>.json` in the data folder, readable only by the Foundry's user. A new campaign is in state `draft`; a start moves it to `dry_run` (below). The states after that are `awaiting_approval` (the dry run is finished), `running` (approved; a sweep files the rest), `cap_reached` (the spending cap was reached; nothing more is filed until it is raised) and `finished` (every filed story has ended). The owner's controls add `paused` (no new story is filed), `stopped` (nothing more is filed, for good) and `taken_back` (see below).
 
 - **Make one:** `POST /api/campaigns` with `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories. Give them as `repos`, a list of names (`owner/name` or `local:…`, at most 200), or as `search`, part of a name in any case over your repositories. Give one of the two, not both. `workspace` is optional and must be one of yours; by default it is your first workspace. The answer is 201 with the campaign.
+- **Safe to repeat a create:** send an `Idempotency-Key` header (8 to 200 visible ASCII characters, once) with the create. A repeat with the same key and the same body gets the campaign the first call made (201, nothing new is saved, and the limit is not checked again). The same key with another body answers 422. A malformed header answers 400. Keys are kept for 24 hours, as a hash, in `campaigns/keys/` in the data folder (one file per account). At 500 live keys for one account, a new keyed create answers 500 and saves nothing until the oldest keys expire. A damaged keys file answers 500 for that account's keyed creates until it is fixed; nothing is overwritten. The page sends a key for each create it makes and sends the same key again after a lost answer.
 - **Which repositories you can use:** only repositories you own and that are in your workspaces. Any other name answers 400 `no such repository: <name>`, the same as a name that does not exist, so the answer does not show that the repository is there.
 - **See them:** `GET /api/campaigns` lists your campaigns, newest first, without their text. `GET /api/campaigns/:id` gives one with its text. A campaign that is not yours, is outside your workspaces or does not exist answers 404 `no such campaign`. An admin sees every campaign.
-- **The page:** the Campaigns page lists the campaigns you may see, with a form to make a draft. A campaign page shows its state, how many repositories are in each state, the spend against the cap (when one is set), and one row per repository with its state, its story link, its pull request link and the reason for a failure. The server leaves out the rows of repositories outside your workspaces; a campaign with rows left out says how many (`hiddenRepos` in the API, "not shown" on the page). The approve form appears only when the campaign waits for approval or reached its cap. A failed answer to a create, start or approve is not sent again: the page reads the state back first, and says so when the campaign may have been created.
+- **Damaged files:** a campaign file that is not valid JSON, does not match the campaign format, is over 512 KB, or is not a regular file is *damaged*. It is kept as it is: never overwritten or deleted. The list leaves it out without an error, and the server log names it once, by id and reason only. `GET /api/campaigns/:id` answers an admin 500 and the owner 404, like an unknown campaign. An admin's list adds `damaged`, the number of such files, and the Campaigns page shows a notice. A file that is not there is simply missing, not damaged.
+- **The page:** the Campaigns page lists the campaigns you may see, with a form to make a draft. A campaign page shows its state, how many repositories are in each state, the spend against the cap (when one is set), and one row per repository with its state, its story link, its pull request link and the reason for a failure. The server leaves out the rows of repositories outside your workspaces; a campaign with rows left out says how many (`hiddenRepos` in the API, "not shown" on the page). The approve form appears only when the campaign waits for approval or reached its cap. After a lost answer to a create, the form stays and pressing Create again sends the same key, so the same request does not make a second campaign. A failed answer to a start or approve is not sent again: the page reads the state back first, and says so when the campaign may have been created.
 - **Change one:** `PATCH /api/campaigns/:id` changes the `title`, the `text` or the repositories of a draft. Anything else answers 409.
 - **Delete one:** `DELETE /api/campaigns/:id` deletes a draft. Anything else answers 409.
 - **Start a dry run:** `POST /api/campaigns/:id/start` with `{ "dryRun": 2 }` (a whole number from 1 to 5, default 2; any other field answers 400). The campaign becomes `dry_run` and one story is filed in each of its first `dryRun` repositories, in the order they were given, with your GitHub sign-in. Each story has the campaign's text, the trigger label of that repository's enabled issues watcher (so the Foundry builds it) and a hidden marker, `<!-- claude-factory campaign=<id> -->`. A text that already holds a Foundry marker answers 400. The answer is 200 with the campaign.
@@ -1485,7 +1487,7 @@ A campaign is one change written once, with the repositories it applies to. The 
 - **Take back:** `POST /api/campaigns/:id/take-back` undoes what the campaign filed, in two steps, like a safe-point restore. First send `{ "dryRun": true }`: it changes nothing and returns the stories, their pull requests and the runs that would be affected, with a `confirm` token. The token is single use and valid for 10 minutes. Then send `{ "confirm": "<token>" }`: the campaign becomes `taken_back`, each open story is closed as "not planned" with a comment, each open pull request of the Foundry is closed with a comment, and waiting runs are cancelled. Merged pull requests are listed, not reverted. Running runs are listed, not stopped. A used, expired or outdated token, or a campaign that filed more stories since the preview, answers 409 and nothing is taken back. Repeating the confirmation is safe: a closed story or pull request is left alone and its comment is posted once.
 - **Control rules:** only the owner or an admin may use these calls; anyone else gets 404. Each call is written to the audit log (`campaign-pause`, `campaign-resume`, `campaign-stop`, `campaign-take-back`). If the run information is not ready yet, or the audit line cannot be written, stop and take-back answer 503 and change nothing.
 - **Older versions:** a build from before this part cannot use a campaign that has been started. Rolling back after a start is not supported.
-- **Limits:** the text must not contain control characters, not even a line break. Unknown fields are refused with 400. Each account can keep 500 campaigns; a new one after that answers 409 until one is deleted.
+- **Limits:** the text must not contain control characters, not even a line break. Unknown fields are refused with 400. Each account can keep 500 campaigns; a new one after that answers 409 until one is deleted. Reading the campaigns of an account reads only its files that are new or changed since the last read; the first read after a start parses every file once.
 
 The rules are in the permission table of section 7 (`/api/campaigns`).
 
@@ -1520,7 +1522,7 @@ A product can tell the Foundry about a fault in the running product, so the faul
 - **Serious faults and their incident (#1807):** a fault is serious when it is marked urgent or came back after its fix was released. Each time it happens it is recorded as a `product-fault` incident (see [Incidents the Foundry records](#incidents-the-foundry-records), the kinds table), and the incident ends when the check after the release says `gone`. Ten minutes later the Foundry writes its postmortem ([Postmortems of incidents](#postmortems-of-incidents)) with the cause, the fix and the check.
 - **Postmortem and follow-up stories (#1807):** the postmortem is filed as an issue in the fault's own repository, never in `monitor.report_to`. Only a private repository gets the first frame of the stack; a public one gets the issue without that line. An existing issue is taken up only when the sign-in account of the repository wrote it. Two follow-up stories are then made, "Add a test for the cause" and "Report this fault sooner", once each for each fault. While the story guard says no (quiet time, circuit breaker is open), the postmortem and its stories wait. Without an eligible sign-in for the repository, the step stays pending and is tried again at the next check.
 - **Public repositories:** a repository that is public, or whose visibility GitHub does not answer for, gets a story with only a cleaned summary: no alert text and no first frame. The full text stays in the Foundry and the story links to `#/product-faults/<id>`, when `server.public_url` is set. A private repository gets the cleaned text of the alert too (the last 60 lines, at most 4,000 characters).
-- **Where it is kept:** `product-faults.json` in the data folder, at most 500 faults. A new fault after that answers 507 and is not kept; known faults are still counted. A file that cannot be read is kept as a `.broken` copy and the faults in it that can be read are still listed, marked as partial.
+- **Where it is kept:** `product-faults.json` in the data folder, at most 500 faults. A new fault after that answers 507 and is not kept; known faults are still counted. A file that cannot be read is kept as a `.broken` copy and the faults in it that can be read are still listed, marked as partial. When damage is found, an empty `product-faults.json.lost` mark is written first, with the time of the loss. The list then shows "Damage to the fault record was found on … some older faults may be missing." for 7 days (`lostAt` in `GET /api/product-faults`), and a signal that reset a broken file answers `reset: true`. The mark is kept across a restart; if it cannot be written, the damaged file is not moved.
 - **What is stored:** the alert text is stored as data only, redacted and cut to 8,000 characters. It is never run as a command and never written to the log unredacted.
 - **Read the list:** `GET /api/product-faults?repo=owner/name` lists the faults of one repository: id, title, first frame, count, first and last seen and state, the verdict, `forPerson`, the story and the `problem`. It never includes the alert text. An admin can read any repository; a user only a repository they own in their workspaces, and any other answers 404. A missing or badly formed `repo` answers 400. The page `#/product-faults?repo=owner/name` shows the same list; without `server.public_url` it asks for the repository.
 - **Read one fault:** `GET /api/product-faults/:id` (or the page `#/product-faults/<id>`) gives the cleaned text of the alert, the agent's answer and the story. The same access rules apply, and an unknown or badly formed id answers 404.
@@ -5838,9 +5840,11 @@ file of each finding. A finding that two checks report is listed once. If the li
 step runs.
 
 If there are findings, one fix step (`fix_findings`) gets the whole list. Then the same checks run
-again to confirm. A blocking finding that is still there stops the story, and the run log shows the
-list. The story does not go through a second fix pass. A failed static check is recorded as a
-finding, and the tests still run. The round counts as one send-back in the Outcomes measures.
+again to confirm. A blocking finding that is still there gets one more fix round: the fix step gets
+what is left, and the checks run again. A blocking finding that is left after the second round stops
+the story, and the run log shows the list. There is no third round. A failed static check is recorded
+as a finding, and the tests still run. Each fix round counts as one send-back in the Outcomes measures.
+A run where nothing blocks has no extra step.
 
 `issue-code-daily` keeps its earlier steps (`fix_tests`, `address_review_1`, `address_review_2`
 and the others). A run started before this change keeps its own steps when it is resumed.
@@ -6309,6 +6313,9 @@ flowchart LR
     step gets the list. The fix step either replaces or removes the package, or keeps it with a line
     in its answer: `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>`. Kept reasons are
     saved in `deps-new.json` in the run folder, next to the last verdict, and are shown in the output.
+    If that file cannot be saved (for example a full disk), the output has one line that says so, with
+    the error code, before the `dependency check:` line. The verdict does not change, but the kept
+    reasons may need to be given again as `DEPENDENCY_KEPT` lines in the next check.
     The check fails closed: a scan that fails or is incomplete, a manifest that cannot be read or is
     too large, a declaration the check does not understand, and a failure to find the changed files
     all fail the test step with the reason. Only a missing osv-scanner is not a failure: the log says
@@ -6356,7 +6363,10 @@ flowchart LR
     (more than 5 000 results or 20 MB of SARIF) is reported as incomplete, and the log never says
     "no findings" for it. The findings block is capped at 15 000 characters; secrets are hidden
     before the text is cut, and code snippets are never shown. Empty (the default) or `off` means no
-    scanners. Only `issue-gitflow` runs them.
+    scanners. Only `issue-gitflow` runs them. At most 10 commands run; any after the tenth are not run,
+    and the log says how many were skipped and that the scan is incomplete. Each Git call of the scan
+    has a limit of 2 minutes (and never more than the time left for the scan). When one stalls, no
+    scanner runs, and the log says the scan is skipped as incomplete; the story is not failed by it.
   - **Security gate before the merge** (`merge_gate_cmds` and `merge_gate_level`, #1720): a gate that
     a story must pass before its change is merged. **Security gate scanners** takes one command per
     line (at most 10), in the same SARIF form as the fast scanners. **Security gate level** is the
@@ -7316,7 +7326,7 @@ stops as soon as the disk has room again. A run stopped at `reliability_question
 `monitor.disk_low.percent` (default 10, 0 turns it off) it reports `disk-low`, with the free space, the size of
 the data folder, the space used outside it (an estimate), `runs/` with its workspace, home and temp folders, the number of run
 folders that still have a workspace, `runs-archive/` and the biggest folders (only names and sizes). When a size cannot be read the
-finding says so (`sizes_unknown`) and gives no number for it. The workspace clean-up does not touch `runs-archive/` or space outside the data folder. Under `limits.min_free_gb` (default 3, 0 turns it off) no
+finding says so (`sizes_unknown`) and gives no number for it. The size of the data folder counts only its own disk: a disk mounted inside the data folder is not counted, so the space used outside it is not understated. `runs-archive/` that cannot be looked at (for example a permission error) is reported as unknown, never as empty. The workspace clean-up does not touch `runs-archive/` or space outside the data folder. Under `limits.min_free_gb` (default 3, 0 turns it off) no
 new run starts: it waits in the queue with "waiting — the disk is nearly full" and a line in the server log; runs
 that already work, and resumes, go on. The queue looks again every minute, so the run starts by itself when space is
 free again.
@@ -8601,8 +8611,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/repos/:id/test` | yes | yes | admin | test the connection of your repository (an admin: any repository); the result is saved as its connection status |
 | `GET /api/repos/:id/ready` | yes | yes | summary | the Definition of Ready of your repository (an admin: any repository) |
 | `GET /api/repos/:id/epics` | yes | yes | summary | the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository) |
-| `GET /api/campaigns` | yes | yes | summary | your campaigns (one change written once, with the repositories it applies to), newest first, without their text; only those in your workspaces (an admin: the campaigns of all accounts) |
-| `POST /api/campaigns` | yes | yes | summary | make a campaign in state `draft`: `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories as `repos` (at most 200 names, `owner/name` or `local:…`) or `search` (part of a name, any case, over your repositories); optional `workspace` (one of yours); a repository that is not yours or not in your workspaces answers 400 like an unknown one; at most 500 campaigns per account |
+| `GET /api/campaigns` | yes | yes | summary | your campaigns (one change written once, with the repositories it applies to), newest first, without their text; only those in your workspaces (an admin: the campaigns of all accounts, and `damaged`, the number of campaign files that cannot be read) |
+| `POST /api/campaigns` | yes | yes | summary | make a campaign in state `draft`: `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories as `repos` (at most 200 names, `owner/name` or `local:…`) or `search` (part of a name, any case, over your repositories); optional `workspace` (one of yours); a repository that is not yours or not in your workspaces answers 400 like an unknown one; at most 500 campaigns per account; optional header `Idempotency-Key` (8 to 200 visible ASCII characters): a repeat with the same key and body answers with the same campaign, the same key with another body answers 422 |
 | `GET /api/campaigns/:id` | yes | yes | summary | one campaign with its text; a campaign that is not yours or not in your workspaces answers 404 like an unknown one (an admin: any campaign) |
 | `PATCH /api/campaigns/:id` | yes | yes | summary | change the `title`, `text` and/or repositories (`repos` or `search`) of a draft campaign; repositories are checked against the owner's repositories and workspaces; 409 when it is no longer a draft; 404 as for reading it |
 | `DELETE /api/campaigns/:id` | yes | yes | summary | delete a draft campaign; 409 when it is no longer a draft; 404 as for reading it |
@@ -8986,7 +8996,7 @@ The hotfix recheck (`reliability_review_back`) keeps its stricter rule: there a 
 
 A story starts with two fix rounds, chain rounds and review rounds together. When they are used up and the review still
 blocks, the run asks the owner on the issue and stops. In `issue-gitflow` this is about the rechecks after the code
-changed: the first pass has its one fix step (see "One fix pass for all findings").
+changed: the first pass has its own fix step (see "One fix pass for all findings").
 
 - **A** (or `/defaults`): one more fix round.
 - **B**: go on without the fix. Each open finding becomes a follow-up issue with the trigger label, named in a comment on the story.
@@ -9197,7 +9207,7 @@ A run container reaches only the hosts on its proxy's list: GitHub, the package 
 A connector that needs a login names its secret with `credential` in `config.yaml`. The secret is kept by the Foundry, and the agent never sees it.
 
 - Store the secret under the name the connector gives: `scf credential connector-set <name>` asks for it on a terminal, or reads the first line of stdin. Nothing is printed back.
-- `scf credential connector-list` shows the stored names with a fingerprint and the last use, never the secret. `scf credential connector-remove <name>` removes one.
+- `scf credential connector-list` shows the stored names with a fingerprint and the last use, never the secret. `scf credential connector-remove <name>` removes one. If the Keychain refuses to delete an old key, the command says how many are left and exits 1. Running it again retries that cleanup, even when the named credential is already gone; it exits 0 once no old key is left.
 - The admin list (`GET /api/admin/credentials`) shows these entries as owned by `connectors (Foundry)`.
 - For an `http` connector, a step's agent talks to a broker on the Foundry's own computer (127.0.0.1). The broker adds the secret to each request, and only for the tools the step was granted. The broker stops when the run ends.
 - A step stops before any agent starts when the secret is missing (`[connector-credential]`) or the credential store cannot be read (`[connector-credential-locked]`). A busy store is retried.
@@ -12227,6 +12237,11 @@ cases:
   its own local bare repository as `origin`. The check reads that repository's path from
   `$FACTORY_EVAL_REMOTE`, for example with `git ls-remote`. It needs a plain fixture folder, not a
   git repository or a URL. Without it, the case uses one shared copy of the fixture.
+- **`output_limit: {step: <id>, max_tokens: <n>}`** on a case fails it when a visit of that step writes
+  more output tokens than `max_tokens`. Without `max_tokens` the limit is the monitor's
+  `abnormal_output.min_tokens` (20000). The case also fails when the step did not run, or a visit has no
+  output count. The failure lowers `passed` only, not `quality`, and the log line shows `output ✘`. The
+  suite `evals/reliability-repair/suite.yaml` uses it; it calls a real model, so run it by hand.
 
 Run every safety suite with one command:
 

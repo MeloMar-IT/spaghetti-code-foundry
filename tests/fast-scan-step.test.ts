@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,6 +14,15 @@ const SARIF = (file: string) =>
   `{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"fk"}},"results":[{"ruleId":"fx/r","level":"error","message":{"text":"bad thing"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"${file}"},"region":{"startLine":1}}}]}]}]}`;
 // what the engine records once the fix step has run once: the story's one fix step is fix_findings (#1755, max_visits 1)
 const AFTER_FIX = '{"state":{"visits":{"fix_findings":1}},"history":[{"id":"fix_findings"}]}';
+
+/** Polls a condition every 20 ms; fails after 10 s. A wait for an event, not a fixed time. */
+const waitUntil = async (ok: () => boolean): Promise<void> => {
+  const deadline = Date.now() + 10_000;
+  while (!ok()) {
+    if (Date.now() > deadline) throw new Error("condition not met within 10 s");
+    await new Promise((done) => setTimeout(done, 20));
+  }
+};
 
 describe("the fast scanners in run_tests", () => {
   let tmp: string, work: string, fake: string, runDir: string;
@@ -156,12 +165,107 @@ describe("the fast scanners in run_tests", () => {
   });
 
   it("all scanners share one time limit: the one that does not fit is skipped", async () => {
-    const r = await step({ scan_cmds: "scan-hang\nscan-a" }, { FACTORY_SCAN_TOTAL_MS: "400" });
+    const r = await step({ scan_cmds: "scan-hang\nscan-a" }, { FACTORY_SCAN_TOTAL_MS: "1500" });
     expect(r.status, r.out).toBe(0);
     expect(r.out).toContain("scanner 1: skipped");
     expect(r.out).toContain("scanner 2: skipped — no time left for the scan");
     expect(calls("scan-a")).toBe(0);
     expect(r.out).not.toContain("no findings");
+  });
+
+  // a git that hangs on one subcommand, and leaves a child that keeps the output pipe open
+  const withStalledGit = async (sub: string, run: () => Promise<void>) => {
+    const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+    const wrapper = join(fake, "bin", "git");
+    writeFileSync(wrapper, `#!/bin/sh\ncase "$*" in *core.fsmonitor=false*${sub}*) sleep 30 & exec sleep 30;; esac\nexec "${real}" "$@"\n`, { mode: 0o755 });
+    try {
+      await run();
+    } finally {
+      rmSync(wrapper, { force: true });
+    }
+  };
+
+  it.each(["diff-index", "merge-base"])("a stalled git %s call skips the whole scan as incomplete", async (sub) => {
+    await withStalledGit(sub, async () => {
+      const r = await step({ scan_cmds: "scan-a" }, { FACTORY_SCAN_TOTAL_MS: "2000" });
+      expect(r.status, r.out).toBe(0);
+      expect(r.out).toContain(`skipped — git ${sub} did not finish`);
+      expect(r.out).toContain("incomplete");
+      expect(calls("scan-a")).toBe(0);
+      expect(r.out).not.toContain("no findings");
+      expect(r.out).not.toContain("the check stopped with an error");
+    });
+  });
+
+  // a cancelled step (SIGTERM) kills the stalled git call with its group: nothing is left running
+  it("a cancelled step kills a stalled git call and leaves no process behind", async () => {
+    const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+    const wrapper = join(fake, "bin", "git");
+    const pidFile = join(fake, "stall.pid");
+    const started = join(fake, "stall.started");
+    writeFileSync(wrapper, `#!/bin/sh\ncase "$*" in *diff-index*) echo $$ > "$FAKE/stall.pid"; : > "$FAKE/stall.started"; exec sleep 30;; esac\nexec "${real}" "$@"\n`, { mode: 0o755 });
+    const alive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const child = spawn(process.execPath, [resolve("tools/fast-scan.mjs"), runDir, "run_tests", "fix_findings", "1"], {
+      cwd: work,
+      env: { ...process.env, FAKE: fake, PATH: `${join(fake, "bin")}:${process.env.PATH ?? ""}`, FACTORY_VAR_SCAN_CMDS: "scan-a", FACTORY_RUN_ID: "r1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      const exited = new Promise<number | null>((done) => child.on("exit", (code) => done(code)));
+      await waitUntil(() => existsSync(started));
+      child.kill("SIGTERM");
+      expect(await exited).toBe(143);
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      await waitUntil(() => !alive(pid));
+      expect(alive(pid)).toBe(false);
+    } finally {
+      child.kill("SIGKILL");
+      rmSync(wrapper, { force: true });
+      rmSync(pidFile, { force: true });
+      rmSync(started, { force: true });
+    }
+  });
+
+  it("a missing merge base still falls back to HEAD", async () => {
+    git("update-ref", "-d", "refs/remotes/origin/develop");
+    try {
+      const r = await step({ scan_cmds: "scan-a" });
+      expect(r.status, r.out).toBe(1);
+      expect(r.out).toContain("a.txt:1");
+    } finally {
+      git("update-ref", "refs/remotes/origin/develop", "HEAD");
+    }
+  });
+
+  it("an earlier output that cannot be removed skips only that scanner", async () => {
+    mkdirSync(join(runDir, "fast-scan", "1.sarif"), { recursive: true });
+    const r = await step({ scan_cmds: "scan-a\nscan-other" });
+    expect(r.status, r.out).toBe(1);
+    expect(r.out).toContain("scanner 2: skipped — its earlier output could not be removed");
+    expect(r.out).toContain("the fix step gets them");
+    expect(r.out).toContain("a.txt:1");
+    expect(calls("scan-other")).toBe(0);
+  });
+
+  it("commands after the tenth are reported, also when there are findings", async () => {
+    const clean = await step({ scan_cmds: [...Array.from({ length: 10 }, () => "scan-clean"), "scan-a"].join("\n") });
+    expect(clean.status, clean.out).toBe(0);
+    expect(calls("scan-clean")).toBe(10);
+    expect(calls("scan-a")).toBe(0);
+    expect(clean.out).toContain("1 command after the first 10 was skipped");
+    expect(clean.out).toContain("incomplete");
+    expect(clean.out).not.toContain("no findings");
+    const found = await step({ scan_cmds: ["scan-a", ...Array.from({ length: 10 }, () => "scan-clean")].join("\n") });
+    expect(found.status, found.out).toBe(1);
+    expect(found.out).toContain("1 command after the first 10 was skipped");
+    expect(found.out).toContain("incomplete");
   });
 
   it("stops a hanging scanner at the deadline", async () => {

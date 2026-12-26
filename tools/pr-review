@@ -86,13 +86,26 @@ async function storeOf() {
   }
 }
 
-/** The login gh acts as; "" when it cannot be read (for example a GitHub App token). */
+/** The login gh acts as; '' when it cannot be read (a GitHub App token): then readReviews asks GitHub which reviews are its own. */
 async function loginOf(store) {
   try {
     return String((await store.stepLogin?.(30_000)) ?? "").trim();
   } catch {
     return "";
   }
+}
+
+/**
+ * The reviews of the pull request. With no login (a GitHub App token has none), each is marked `mine` when GitHub says the account gh
+ * acts as wrote it (viewerDidAuthor); the REST list is read first, so a review missing from the second read counts as not ours.
+ * Throws when either read fails, or when this store cannot tell its own reviews.
+ */
+async function readReviews(store, number, login, timeoutMs) {
+  const reviews = await store.changeReviews(number, timeoutMs);
+  if (login) return reviews;
+  if (typeof store.ownReviewIds !== "function") throw new Error("this store cannot tell its own reviews without a login");
+  const own = new Set(await store.ownReviewIds(number, timeoutMs));
+  return reviews.map((r) => ({ ...r, mine: typeof r.id === "number" && own.has(r.id) }));
 }
 
 /**
@@ -127,14 +140,11 @@ async function info() {
   // Only saves the cost of the agents: the check that counts is the one in `post`. Anything unreadable here means a full review with no comments offered.
   const login = await loginOf(store);
   let reviews;
-  if (!login) {
-    console.log("The account gh acts as is not known: earlier reviews are not looked for.");
-  } else {
-    try {
-      reviews = await store.changeReviews(prNumber, 60_000);
-    } catch (e) {
-      console.log(`The earlier reviews could not be read (${firstLine(e)}): the check is made again before posting.`);
-    }
+  if (!login) console.log("gh has no login here (a GitHub App token): the Foundry's own reviews are the ones GitHub says this account wrote.");
+  try {
+    reviews = await readReviews(store, prNumber, login, 60_000);
+  } catch (e) {
+    console.log(`The earlier reviews could not be read (${firstLine(e)}): the check is made again before posting.`);
   }
   const head = change.headRefOid;
   const reviewed = reviews ? P.reviewedHeads(reviews, login).filter((h) => h !== head) : [];
@@ -169,7 +179,7 @@ async function info() {
   }
   // The Foundry's own open line comments, offered to both agents as C1…Cn.
   let comments = [];
-  if (reviews && login) {
+  if (reviews) {
     if (typeof store.reviewThreads !== "function") {
       console.log("This store cannot read review threads: no earlier comments are offered.");
     } else {
@@ -482,8 +492,7 @@ async function resolveFixed(dir, pr, ctx) {
       return [];
     }
     ctx.login ??= await loginOf(store);
-    if (!ctx.login) return ["the account gh acts as cannot be read, so no comment was resolved"];
-    ctx.reviews ??= await store.changeReviews(pr.number, left());
+    ctx.reviews ??= await readReviews(store, pr.number, ctx.login, left());
     const trusted = P.trustedReviewIds(ctx.reviews, ctx.login);
     // The verified head: a new push means the claims were made for other code.
     let now;
@@ -572,7 +581,7 @@ async function post() {
       if (!counts) {
         const login = await loginOf(store);
         try {
-          counts = P.reviewedCounts(await store.changeReviews(pr.number, 60_000), pr.head, login);
+          counts = P.reviewedCounts(await readReviews(store, pr.number, login, 60_000), pr.head, login);
         } catch (e) {
           fail(`the review is posted, but its counts could not be read to set the commit status: ${firstLine(e)}`);
         }
@@ -584,12 +593,13 @@ async function post() {
   }
   const store = (ctx.store = await storeOf());
   const login = (ctx.login = await loginOf(store));
-  if (!login) fail("the account gh acts as cannot be read, so an earlier review cannot be told from a forged one: nothing was posted");
   let reviews;
   try {
-    reviews = ctx.reviews = await store.changeReviews(pr.number, 60_000);
+    reviews = ctx.reviews = await readReviews(store, pr.number, login, 60_000);
   } catch (e) {
-    return fail(`could not read the reviews of pull request #${pr.number}: ${firstLine(e)}; nothing was posted`);
+    return fail(login
+      ? `could not read the reviews of pull request #${pr.number}: ${firstLine(e)}; nothing was posted`
+      : `the account gh acts as has no login and GitHub could not say which reviews are its own (${firstLine(e)}), so an earlier review cannot be told from a forged one: nothing was posted`);
   }
   if (P.alreadyReviewed(reviews, pr.head, login)) {
     const counts = P.reviewedCounts(reviews, pr.head, login);
@@ -647,7 +657,7 @@ async function statusError() {
   const login = await loginOf(store);
   let counts;
   try {
-    counts = P.reviewedCounts(await store.changeReviews(pr.number, 60_000), pr.head, login);
+    counts = P.reviewedCounts(await readReviews(store, pr.number, login, 60_000), pr.head, login);
   } catch (e) {
     console.log(`The earlier reviews could not be read (${firstLine(e)}): the status is set to error`);
   }

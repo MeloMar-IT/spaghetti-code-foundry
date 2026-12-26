@@ -124,11 +124,18 @@ export type ChangedLines = Record<string, number[]>;
 export const reviewMarker = (runId: string, head: string): string => `<!-- claude-factory run=${runId} pr-review head=${head} -->`;
 const MARKER = /<!-- claude-factory run=[A-Za-z0-9._-]+ pr-review head=([0-9a-f]{40}) -->/g;
 
-export interface ReviewOfChange { body: string; commitId: string; login: string; id?: number }
+export interface ReviewOfChange {
+  body: string; commitId: string; login: string; id?: number;
+  /** GitHub says the account gh acts as wrote it (viewerDidAuthor); read only when no login is known. */
+  mine?: boolean;
+}
 
-/** A review of ours that can be trusted: by `login`, made for the commit its marker names. */
+/** Ours: by `login` when one is known; with no login (a GitHub App token), only what GitHub marks as written by the viewer. */
+const byUs = (login: string | undefined, author: string, mine: boolean | undefined): boolean => (login ? author === login : mine === true);
+
+/** A review of ours that can be trusted: by `login` (or, with no login, the viewer's own), made for the commit its marker names. */
 const isTrusted = (r: ReviewOfChange, login: string | undefined): boolean =>
-  !!login && r.login === login && SHA.test(String(r.commitId)) && [...String(r.body ?? "").matchAll(MARKER)].some((m) => m[1] === r.commitId);
+  byUs(login, r.login, r.mine) && SHA.test(String(r.commitId)) && [...String(r.body ?? "").matchAll(MARKER)].some((m) => m[1] === r.commitId);
 
 /** The commits of the trusted reviews, newest first (the list is oldest first), each once, at most `max`. */
 export function reviewedHeads(reviews: readonly ReviewOfChange[], login: string | undefined, max = MAX_REVIEWED_HEADS): string[] {
@@ -148,18 +155,20 @@ export function trustedReviewIds(reviews: readonly ReviewOfChange[], login: stri
 }
 
 /** A review thread as GitHub has it; only its first comment is read. */
-export interface ThreadOfChange { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number }
+export interface ThreadOfChange { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number;
+  /** GitHub says the account gh acts as wrote it (viewerDidAuthor); read only when no login is known. */
+  mine?: boolean;
+}
 /** An open comment of the Foundry as the agents see it. */
 export interface OpenComment { id: string; thread: string; path: string; line: number; outdated: boolean; text: string }
 
-/** Ours: unresolved, one comment (no reply), by `login`, in a trusted review. */
-export function isFoundryThread(t: ThreadOfChange, login: string, trusted: ReadonlySet<number>): boolean {
-  return !!login && !t.isResolved && t.comments === 1 && t.author === login && trusted.has(t.reviewId);
+/** Ours: unresolved, one comment (no reply), by `login` (or with no login, the viewer's own), in a trusted review. */
+export function isFoundryThread(t: ThreadOfChange, login: string | undefined, trusted: ReadonlySet<number>): boolean {
+  return byUs(login, t.author, t.mine) && !t.isResolved && t.comments === 1 && trusted.has(t.reviewId);
 }
 
 /** The Foundry's open comments as C1…Cn (at most 50). */
 export function openComments(threads: readonly ThreadOfChange[], login: string | undefined, trusted: ReadonlySet<number>): OpenComment[] {
-  if (!login) return [];
   const out: OpenComment[] = [];
   for (const t of threads) {
     if (out.length >= MAX_OPEN_COMMENTS) break;
@@ -204,7 +213,7 @@ export function threadsToResolve(o: {
   claimed: readonly FixedClaim[];
   confirmed: readonly FixedClaim[];
   current: readonly ThreadOfChange[];
-  login: string;
+  login: string | undefined;
   trusted: ReadonlySet<number>;
 }): string[] {
   const claimed = new Set(o.claimed.map((c) => c.comment));
@@ -219,16 +228,16 @@ export function threadsToResolve(o: {
 }
 
 /**
- * Has this head already got a review of ours? Only a review by `login` (the account gh acts as), made for that very commit, whose body
- * holds the marker of that head counts. No known login: nothing counts.
+ * Has this head already got a review of ours? Only a review by `login` (the account gh acts as; with no login, one GitHub says the viewer
+ * wrote), made for that very commit, whose body holds the marker of that head counts. Neither known: nothing counts.
  */
 export function alreadyReviewed(reviews: readonly ReviewOfChange[], head: string, login: string | undefined): boolean {
   return trustedReviews(reviews, head, login).length > 0;
 }
 
 function trustedReviews(reviews: readonly ReviewOfChange[], head: string, login: string | undefined): ReviewOfChange[] {
-  if (!login || !SHA.test(head)) return [];
-  return reviews.filter((r) => r.login === login && r.commitId === head && [...String(r.body ?? "").matchAll(MARKER)].some((m) => m[1] === head));
+  if (!SHA.test(head)) return [];
+  return reviews.filter((r) => byUs(login, r.login, r.mine) && r.commitId === head && [...String(r.body ?? "").matchAll(MARKER)].some((m) => m[1] === head));
 }
 
 /** The commit status the merge check sets. */

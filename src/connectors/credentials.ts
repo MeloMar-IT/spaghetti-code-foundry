@@ -11,7 +11,8 @@ import {
   checkSecret,
   listCredentials,
   readSecret,
-  removeCredential,
+  cleanRetiredKeysLocked,
+  removeCredentialsLocked,
   type PublicCredential,
   type Removed,
 } from "../credentials/store.js";
@@ -52,13 +53,18 @@ export function listConnectorCredentials(): PublicCredential[] {
   return listCredentials(CONNECTORS_OWNER).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 }
 
-/** Removes the entry with that name; `removed` is 0 when there is none. */
+/**
+ * Removes the entry with that name; `removed` is 0 when there is none. Then it still retries the removal of old keys a
+ * failed delete left, and reports how many are left (#1855).
+ */
 export function removeConnectorSecret(name: unknown): Removed {
   const checked = checkCredentialName(name);
-  const found = listCredentials(CONNECTORS_OWNER).find((c) => c.name === checked);
-  if (!found) return { removed: 0, keyId: null, oldKeysLeft: 0 };
-  const r = removeCredential(CONNECTORS_OWNER, found.id);
-  if (r.removed) auditAction(undefined, "cli", "credential-remove", found.id, found.type);
+  const { r, found } = withAuthLock(() => {
+    const entry = listCredentials(CONNECTORS_OWNER).find((c) => c.name === checked);
+    if (!entry) return { r: { removed: 0, keyId: null, oldKeysLeft: cleanRetiredKeysLocked().oldKeysLeft }, found: entry };
+    return { r: removeCredentialsLocked(CONNECTORS_OWNER, entry.id), found: entry };
+  });
+  if (r.removed && found) auditAction(undefined, "cli", "credential-remove", found.id, found.type);
   return r;
 }
 

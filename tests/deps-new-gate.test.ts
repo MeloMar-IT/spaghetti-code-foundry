@@ -291,6 +291,24 @@ describe("tools/deps-new.mjs", () => {
     expect(second.code, second.out).toBe(0);
   });
 
+  it("a kept reason that cannot be saved is reported, and the verdict still stands", () => {
+    const r = repo();
+    r.addLodash();
+    // renaming a file over a non-empty folder fails; the folder stays as it was
+    mkdirSync(join(r.runDir, "deps-new.json", "x"), { recursive: true });
+    const t = r.tool({
+      FAKE_OSV_OUT: r.report("package-lock.json", "lodash", "4.17.20", "npm", VULN),
+      FACTORY_OUT_FIX_TESTS: "DEPENDENCY_KEPT: npm:lodash 4.17.20 — pinned by the client",
+    });
+    expect(t.code, t.out + t.err).toBe(0);
+    const lines = t.out.split("\n").filter((l) => l.trim() !== "");
+    expect(lines[lines.length - 1]).toMatch(/^dependency check: passed/);
+    expect(lines[lines.length - 2]).toMatch(/^Could not save the kept reasons in deps-new\.json \([A-Z][A-Z0-9_]*\): .*DEPENDENCY_KEPT lines/);
+    expect(existsSync(join(r.runDir, "deps-new.json.tmp"))).toBe(false);
+    expect(existsSync(join(r.runDir, "deps-new.json", "x"))).toBe(true);
+    expect(t.out).not.toContain(r.runDir);
+  });
+
   it("no manifest change prints nothing and does not call the scanner", () => {
     const r = repo();
     r.put("src/a.ts", "x\n");

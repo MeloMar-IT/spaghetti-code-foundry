@@ -2,10 +2,10 @@ import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
-import { appendAuditLocked, scanAuditLocked } from "../auth/audit.js";
+import { appendAuditLocked, snapshotAudit, tailAuditLocked, type AuditRecord, type AuditSnapshot } from "../auth/audit.js";
 import type { RepoRecord } from "../auth/repos.js";
 import { RepoError } from "../auth/repo-url.js";
-import { dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
+import { authLockHeld, dataHome, readJsonFile, StoreError, withAuthLock, writeJsonFile } from "../auth/store.js";
 import { idsOfRecord } from "../containers/run-docker.js";
 
 /**
@@ -169,26 +169,76 @@ type Pending = z.infer<typeof PendingSchema>;
 /** The change is saved, but its audit line is not written yet; the line is written at the next change. */
 export class EnvironmentsAuditPending extends Error {}
 
-function auditLineWritten(p: Pending): boolean {
-  let found = false;
-  scanAuditLocked(
-    (r) => {
-      if (r.time >= p.time && r.by === p.by && r.action === "repo-change" && r.target === p.id && r.detail === p.detail) found = true;
-    },
-    undefined,
-    '"repo-change"',
-  );
-  return found;
+/** The pending record could not be checked against the audit log; nothing was saved. Try again. */
+export class EnvironmentsBusy extends Error {}
+
+/** The most audit log a save reads, before the lock, to look for a leftover line. A larger read ends that try (see EnvironmentsBusy). */
+export const LOOKUP_MAX_BYTES = 32 * 1024 * 1024;
+
+/** Test seams: fewer tries, a hook between the look and the lock, and smaller limits for the look. */
+export interface TestHooks {
+  attempts?: number;
+  beforeLock?: () => void;
+  lookup?: { maxBytes?: number; chunk?: number };
 }
 
-/** Finishes a leftover change first: writes its audit line when the file has the change and the line is missing. Only inside withAuthLock. */
-function replayPendingLocked(): void {
+/** One match function for the replay and the purge keeper, so they cannot drift apart. */
+function matchesPending(r: AuditRecord, p: Pending): boolean {
+  return r.time >= p.time && r.by === p.by && r.action === "repo-change" && r.target === p.id && r.detail === p.detail;
+}
+
+const isEnvironmentsLine = (r: AuditRecord): boolean => r.action === "repo-change" && r.detail?.startsWith("environments: ") === true;
+
+/** The pending record as a person left it, or undefined when there is none or it cannot be read. Never throws. */
+function peekPending(): Pending | undefined {
+  try {
+    return readJsonFile(environmentsPendingPath(), PendingSchema.optional(), undefined);
+  } catch {
+    return undefined;
+  }
+}
+
+/** What the unlocked look at the log found for one pending record. Only the lines that match this record are kept. */
+type Lookup = { pending: Pending; snap: AuditSnapshot };
+
+/**
+ * Finishes a leftover change first: writes its audit line when the file has the change and the line is missing. Only inside
+ * withAuthLock. Returns false when the lookup cannot finish (no usable snapshot, or the log changed under it): the record stays.
+ */
+function replayPendingLocked(lookup: Lookup | undefined): boolean {
   const p = readJsonFile(environmentsPendingPath(), PendingSchema.optional(), undefined);
-  if (!p) return;
-  if (JSON.stringify(sortedEntries(readEnvironmentsFile())) === p.after && !auditLineWritten(p)) {
-    appendAuditLocked(p.by, { action: "repo-change", result: "ok", target: p.id, detail: p.detail });
+  if (!p) return true;
+  if (JSON.stringify(sortedEntries(readEnvironmentsFile())) === p.after) {
+    // the snapshot only holds the lines of the record read before the lock; another record needs another look
+    if (!lookup || JSON.stringify(lookup.pending) !== JSON.stringify(p)) return false;
+    // a line the snapshot found is enough; otherwise only the bytes added since the snapshot are read
+    const found = lookup.snap.records.length > 0;
+    const tail = found ? [] : tailAuditLocked(lookup.snap, (r) => matchesPending(r, p));
+    if (tail === undefined) return false;
+    if (!found && tail.length === 0) {
+      appendAuditLocked(p.by, { action: "repo-change", result: "ok", target: p.id, detail: p.detail });
+    }
   }
   rmSync(environmentsPendingPath(), { force: true });
+  return true;
+}
+
+/**
+ * For the audit clean-up (only inside withAuthLock): keeps the lines of a change whose pending record is still there, so the
+ * replay does not write them twice. A record that cannot be read keeps every environments change line.
+ */
+export function environmentsPurgeKeeperLocked(): (r: AuditRecord) => boolean {
+  if (!authLockHeld()) throw new Error("environmentsPurgeKeeperLocked must run inside withAuthLock");
+  let p: Pending | undefined;
+  try {
+    p = readJsonFile(environmentsPendingPath(), PendingSchema.optional(), undefined);
+  } catch (e) {
+    if (e instanceof StoreError) return isEnvironmentsLine;
+    throw e;
+  }
+  if (!p) return () => false;
+  const pending = p;
+  return (r) => matchesPending(r, pending);
 }
 
 /**
@@ -196,14 +246,40 @@ function replayPendingLocked(): void {
  * removed. `changed` tells whether the stored state differs now. Order: a pending record, the file, the audit line, then the
  * record is removed. If the audit line fails, the change is saved and EnvironmentsAuditPending is thrown; the next save writes the line.
  */
-export function setRepoEnvironments(
+export async function setRepoEnvironments(
+  ids: { id: string; all: readonly string[] },
+  list: Environment[] | null,
+  by: string,
+  opts?: TestHooks,
+): Promise<{ environments: Environment[]; changed: boolean }> {
+  const attempts = opts?.attempts ?? 3;
+  for (let i = 0; i < attempts; i++) {
+    // a leftover record is looked up in the log before the lock (async, in chunks); under the lock only the new bytes are read
+    let lookup: Lookup | undefined;
+    const pending = existsSync(environmentsPendingPath()) ? peekPending() : undefined;
+    if (pending) {
+      try {
+        const limit = { maxBytes: opts?.lookup?.maxBytes ?? LOOKUP_MAX_BYTES, done: (r: AuditRecord) => matchesPending(r, pending) };
+        lookup = { pending, snap: await snapshotAudit((r) => matchesPending(r, pending), opts?.lookup?.chunk, limit) };
+      } catch {
+        lookup = undefined; // the locked step still drops a record that never happened, and otherwise the save tries again
+      }
+    }
+    opts?.beforeLock?.();
+    const res = withAuthLock(() => (replayPendingLocked(lookup) ? saveLocked(ids, list, by) : undefined));
+    if (res) return res;
+  }
+  throw new EnvironmentsBusy("the pending audit line of an earlier environments change could not be checked");
+}
+
+function saveLocked(
   ids: { id: string; all: readonly string[] },
   list: Environment[] | null,
   by: string,
 ): { environments: Environment[]; changed: boolean } {
   const environments = list ?? [];
-  return withAuthLock(() => {
-    replayPendingLocked();
+  {
+    // (inside withAuthLock, after the leftover change is settled)
     const repos = readEnvironmentsFile();
     const before = JSON.stringify(sortedEntries(repos));
     for (const i of [...ids.all, ids.id]) delete repos[i];
@@ -224,7 +300,7 @@ export function setRepoEnvironments(
     }
     rmSync(environmentsPendingPath(), { force: true });
     return { environments, changed: true };
-  });
+  }
 }
 
 export type RepoEnvironments = { id: string; environments: Environment[] } | { id: string; error: string };

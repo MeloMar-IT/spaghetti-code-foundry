@@ -2,7 +2,7 @@
 // Stand-in for the `claude` CLI: reads the prompt from stdin, emits stream-json.
 // Prompt directives: "WRITE <file> <text>" writes a file (with an assistant line that has `usage` and a tool_use id, then a user line with its tool_result); "SAY <text>" sets the result;
 // "ERROR" returns an error result; "DENY <Tool> <text>" adds a refused tool call to the result's
-// permission_denials (command for Bash, file_path otherwise); "SHOWPROMPT" answers with the arguments and the whole prompt (as `args=…` and `PROMPT<<…>>`); "SHOWGH" reports whether it saw a GH_TOKEN. Args are echoed into the result for assertions.
+// permission_denials (command for Bash, file_path otherwise); "SHOWPROMPT" answers with the arguments and the whole prompt (as `args=…` and `PROMPT<<…>>`); "SHOWGH" reports whether it saw a GH_TOKEN; "OUT_TOKENS <n>" puts `usage` with n output tokens on the result, "IN_TOKENS_ONLY" usage with input tokens only. Args are echoed into the result for assertions.
 // Plans that ask for a skill request: a line "REQUEST_SKILLS <id> [<id>…]" requests those ids; a line "REQUEST_CATALOGUE_SKILLS" requests every id of the
 // <foundry-skill-catalogue> block of the prompt (the empty request without one); FAKE_SKILL_REQUEST wins when set. The lines come from the issue body.
 // A help turn of Ask Foundry ("You are Ask Foundry, the help assistant") has a canned JSON answer: FAKE_HELP replaces it, FAKE_HELP=ECHO reports args, folder and token state.
@@ -668,6 +668,13 @@ if (canned && prompt.includes('SKILL_REQUEST: {"version":1') && /PLAN_STATUS: RE
       : undefined;
   canned = canned.replace(/PLAN_STATUS: READY/, `SKILL_REQUEST: ${process.env.FAKE_SKILL_REQUEST ?? request ?? '{"version":1,"skills":[]}'}\nPLAN_STATUS: READY`);
 }
+// "OUT_TOKENS <n>" gives the final result event usage with n output tokens; "IN_TOKENS_ONLY" gives usage with input tokens only. Neither: no usage.
+function resultUsage() {
+  const out = /^OUT_TOKENS (\d+)$/m.exec(prompt);
+  if (out) return { usage: { input_tokens: 100, output_tokens: Number(out[1]) } };
+  if (/^IN_TOKENS_ONLY$/m.test(prompt)) return { usage: { input_tokens: 100 } };
+  return {};
+}
 const resumed = args[args.indexOf("--resume") + 1];
 const isError = prompt.includes("ERROR");
 // NO_RESULT: the work is done, then the CLI ends with an exit code and no result event.
@@ -692,6 +699,7 @@ emit({
   total_cost_usd: cost,
   num_turns: 1,
   ...(denials.length ? { permission_denials: denials } : {}),
+  ...resultUsage(),
 });
 // Not process.exit(): a large answer written to a pipe must drain first.
 process.exitCode = isError ? 1 : 0;

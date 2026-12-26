@@ -449,12 +449,20 @@ export interface AuditSnapshot {
   records: AuditRecord[];
 }
 
+/** The limits of a snapshot read: `maxBytes` is the most the read may take in (an error past it); `done` ends the read early. */
+export interface SnapshotLimit {
+  maxBytes?: number;
+  /** Stops the read after the chunk in which a kept line satisfies it. The snapshot then holds the lines read so far. */
+  done?: (r: AuditRecord) => boolean;
+}
+
 /**
  * Reads the log without the lock, in chunks, so the event loop is not held by a large file. Only the whole lines are
  * kept: `at` is the end of the last one, and a line still being written is left for `tailAuditLocked`. A missing file
- * is an empty snapshot; one that cannot be read is a StoreError. `chunk` is for tests.
+ * is an empty snapshot; one that cannot be read, or one whose read goes past `limit.maxBytes`, is a StoreError. `chunk`
+ * is for tests.
  */
-export async function snapshotAudit(keep: (r: AuditRecord) => boolean, chunk = 64 * 1024): Promise<AuditSnapshot> {
+export async function snapshotAudit(keep: (r: AuditRecord) => boolean, chunk = 64 * 1024, limit?: SnapshotLimit): Promise<AuditSnapshot> {
   const file = auditPath();
   const unreadable = () => new StoreError("unreadable", file, "cannot be read");
   // lstat: a dangling symlink is an unreadable entry, not a missing file
@@ -476,11 +484,17 @@ export async function snapshotAudit(keep: (r: AuditRecord) => boolean, chunk = 6
       for await (const data of stream as AsyncIterable<Buffer>) {
         const nl = data.lastIndexOf(10);
         if (nl !== -1) at = pos + nl + 1;
+        let hit = false;
         for (const line of cutter.push(data)) {
           const r = recordOf(line);
-          if (r && keep(r)) records.push(r);
+          if (r && keep(r)) {
+            records.push(r);
+            if (limit?.done?.(r)) hit = true;
+          }
         }
         pos += data.length;
+        if (hit) break; // what is needed is found: the rest of the log is not read
+        if (limit?.maxBytes !== undefined && pos > limit.maxBytes) throw unreadable();
       }
     } catch {
       throw unreadable();

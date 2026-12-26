@@ -353,17 +353,32 @@ describe("the confirm pass", () => {
     expect(saved.confirm!.findings).toEqual([]);
   });
 
-  it("failing tests after the fix stop the run, with the list", () => {
-    const r = confirmFindings(ENV({ FACTORY_FAILED_RUN_TESTS_1: "1", FACTORY_OUT_RUN_TESTS_1: "result: FAILED (exit 1)" }), dir);
-    expect(r.ok).toBe(false);
+  const STILL_FAILING = { FACTORY_FAILED_RUN_TESTS_1: "1", FACTORY_OUT_RUN_TESTS_1: "result: FAILED (exit 1)" };
+
+  it("failing tests after the first fix ask for one more fix round", () => {
+    const r = confirmFindings(ENV(STILL_FAILING), dir, true);
+    expect(r.ok).toBe(true);
     expect(r.text).toContain("FINDINGS_LEFT: 1 (1 block)");
-    expect(r.text).toContain("no second fix pass");
+    expect(r.text).toMatch(/\nNEXT: fix$/);
+  });
+
+  it("failing tests after the second fix stop the run, with the list", () => {
+    const r = confirmFindings(ENV({ ...STILL_FAILING, FACTORY_RAN_FINDINGS_LIST: "5", FACTORY_RAN_FINDINGS_CONFIRM: "6" }), dir, true);
+    expect(r.ok).toBe(false);
+    expect(r.text).toContain("after the last fix round");
+    expect(r.text).not.toContain("NEXT: fix");
   });
 
   it("only non-blocking points left: ok, and they are listed", () => {
     const r = confirmFindings(ENV({ FACTORY_OUT_REVIEW_2: "[high] src/a.ts:3 still odd\nVERDICT: CHANGES" }), dir);
     expect(r.ok).toBe(true);
     expect(r.text).toContain("FINDINGS_LEFT: 1 (0 block)");
+  });
+
+  it("a run saved with the older step (no second round asked) stops on a blocker, as before", () => {
+    const r = confirmFindings(ENV(STILL_FAILING), dir);
+    expect(r.ok).toBe(false);
+    expect(r.text).not.toContain("NEXT: fix");
   });
 
   it("a reliability blocker that is still there stops the run", () => {
