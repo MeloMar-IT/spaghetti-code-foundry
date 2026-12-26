@@ -492,12 +492,14 @@ esac
 # "api repos/R/releases/latest" answers {"tag_name": T, "draft": false, "prerelease": false} with T from $FAKE_GH_LATEST_RELEASES (JSON {"owner/name": "v4.2.0"}); an unknown
 # repository gives "gh: Not Found (HTTP 404)" and exit 1. "api repos/R/commits/TAG --jq .sha" prints the SHA in $FAKE_GH_TAG_SHAS (JSON {"owner/name@TAG": "<40 hex>"}), else 404.
 # $FAKE_GH_FAIL_API=release-latest|commit makes those calls fail.
+# "api -X PATCH repos/R/releases/assets/<id> -f name=X -f label=" renames an asset (and sets its label) and answers {id,name,size,label,state} (422 already_exists when the release has that name;
+# $FAKE_GH_FAIL_API=release-rename makes it fail). An upload with "&label=L" keeps the label and the answer shows it.
 REL_JS='const fs=require("fs");const f=process.argv[1];const a=process.argv.slice(2);
 const load=()=>fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const save=(l)=>fs.writeFileSync(f,JSON.stringify(l,null,1));
 const die=(m,c)=>{console.error(m);process.exit(c||1)};const failOn=(n)=>{if(process.env.FAKE_GH_FAIL_API===n)die(process.env.FAKE_GH_FAIL_TEXT||"boom")};
 const l=load();const nextId=()=>Math.max(999,...l.map((x)=>x.id))+1;const nextAsset=()=>Math.max(4999,...l.flatMap((x)=>x.assets.map((y)=>y.id)))+1;
 const stamp=()=>{const newest=Math.max(0,...l.map((x)=>Date.parse(x.created_at)));return new Date(Math.max(Date.now(),newest+1000)).toISOString()};
-const view=(r)=>({id:r.id,tag_name:r.tag_name,draft:r.draft,prerelease:r.prerelease,created_at:r.created_at,html_url:r.html_url,upload_url:r.upload_url,body:r.body,assets:r.assets.map((x)=>({id:x.id,name:x.name,size:x.size}))});
+const view=(r)=>({id:r.id,tag_name:r.tag_name,draft:r.draft,prerelease:r.prerelease,created_at:r.created_at,html_url:r.html_url,upload_url:r.upload_url,body:r.body,assets:r.assets.map((x)=>({id:x.id,name:x.name,size:x.size,...(x.label!==undefined?{label:x.label}:{}),...(x.state!==undefined?{state:x.state}:{})}))});
 const mk=(repo,o)=>{const id=nextId();const r={id,tag_name:o.tag,name:o.name||o.tag,target_commitish:o.target||"",draft:o.draft,prerelease:o.prerelease,created_at:stamp(),body:o.body||"",
  html_url:"https://github.com/"+repo+"/releases/tag/"+(o.draft?"untagged-"+id:o.tag),upload_url:"https://uploads.github.com/repos/"+repo+"/releases/"+id+"/assets{?name,label}",assets:[]};l.push(r);return r};
 const addAsset=(r,name,file)=>{const st=fs.statSync(file);const x={id:nextAsset(),name,size:st.size};if(st.size<100000)x.text=fs.readFileSync(file,"utf8");r.assets.push(x);return x};
@@ -522,12 +524,16 @@ if(m=/^https:\/\/uploads\.github\.com\/repos\/([^/]+\/[^/]+)\/releases\/(\d+)\/a
  const r=l.find((x)=>x.id===Number(m[2]));if(!r)nf();const name=new URLSearchParams(m[3]).get("name");
  if(!input||!fs.existsSync(input))die("gh: no such file: "+input);
  if(r.assets.some((x)=>x.name===name))die("gh: Validation Failed (HTTP 422)\n{\"errors\":[{\"code\":\"already_exists\",\"field\":\"name\"}]}");
- const x=addAsset(r,name,input);save(l);console.log(JSON.stringify({id:x.id,name:x.name,size:x.size}));process.exit(0)}
+ const x=addAsset(r,name,input);const label=new URLSearchParams(m[3]).get("label");if(label!==null)x.label=label;save(l);console.log(JSON.stringify({id:x.id,name:x.name,size:x.size,label:x.label===undefined?"":x.label,state:"uploaded"}));process.exit(0)}
 if(m=/^repos\/([^/]+\/[^/]+)\/releases\?per_page=100$/.exec(path)){failOn("release-list");const order=process.env.FAKE_GH_RELEASE_ORDER||"newest";
  const s=l.slice().sort((x,y)=>order==="oldest"?Date.parse(x.created_at)-Date.parse(y.created_at):order==="reverse-id"?y.id-x.id:Date.parse(y.created_at)-Date.parse(x.created_at));
  for(const r of s)console.log(JSON.stringify(view(r)));process.exit(0)}
 if(m=/^repos\/([^/]+\/[^/]+)\/releases$/.exec(path)){if(method!=="POST")process.exit(99);
  const r=mk(m[1],{tag:fields.tag_name,name:fields.name,target:fields.target_commitish,body:fields.body,draft:fields.draft==="true",prerelease:fields.prerelease==="true"});save(l);console.log(JSON.stringify(view(r)));process.exit(0)}
+if((m=/^repos\/([^/]+\/[^/]+)\/releases\/assets\/(\d+)$/.exec(path))&&method==="PATCH"){failOn("release-rename");
+ const r=l.find((x)=>x.assets.some((y)=>y.id===Number(m[2])));if(!r)nf();const y=r.assets.find((z)=>z.id===Number(m[2]));
+ if(r.assets.some((z)=>z!==y&&z.name===fields.name))die("gh: Validation Failed (HTTP 422)\n{\"errors\":[{\"code\":\"already_exists\",\"field\":\"name\"}]}");
+ y.name=fields.name;if(fields.label!==undefined)y.label=fields.label;save(l);console.log(JSON.stringify({id:y.id,name:y.name,size:y.size,label:y.label===undefined?"":y.label,state:"uploaded"}));process.exit(0)}
 if(m=/^repos\/([^/]+\/[^/]+)\/releases\/assets\/(\d+)$/.exec(path)){if(method!=="DELETE")process.exit(99);failOn("release-delete");
  const r=l.find((x)=>x.assets.some((y)=>y.id===Number(m[2])));if(!r)nf();r.assets=r.assets.filter((y)=>y.id!==Number(m[2]));save(l);process.exit(0)}
 if(m=/^repos\/([^/]+\/[^/]+)\/releases\/(\d+)$/.exec(path)){const r=l.find((x)=>x.id===Number(m[2]));
@@ -676,6 +682,8 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
     cn=$(($(cat "$FAKE_GH_LOG.comments" 2>/dev/null || echo 0) + 1)); echo "$cn" > "$FAKE_GH_LOG.comments"
     # FAKE_GH_COMMENT_MKDIR=<dir>: runs mkdir -p on that folder after logging the comment (a test points it at <runDir>/decided.json/x so the commit after the post fails).
     [ -n "$FAKE_GH_COMMENT_MKDIR" ] && mkdir -p "$FAKE_GH_COMMENT_MKDIR"
+    # FAKE_GH_COMMENT_THEN_FAIL=1: the comment is logged and counted, then the call fails (GitHub took it, the answer got lost).
+    if [ -n "$FAKE_GH_COMMENT_THEN_FAIL" ]; then printf '%s\n' "${FAKE_GH_FAIL_TEXT:-boom}" >&2; exit 1; fi
     echo "https://github.com/owner/repo/issues/$3#issuecomment-$cn" ;;
   "issue create") n=$(($(cat "$FAKE_GH_LOG.created" 2>/dev/null || echo 100) + 1)); echo "$n" > "$FAKE_GH_LOG.created"
                   echo "--- created issue: $*" >> "$FAKE_GH_LOG"; case "$*" in *--body-file*) cat >> "$FAKE_GH_LOG" ;; esac
@@ -771,6 +779,8 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
                    *"--json workflowName,headSha,headBranch,url"*)
                      if [ -n "${FAKE_GH_RUN_SUMMARY+x}" ]; then printf '%s\n' "$FAKE_GH_RUN_SUMMARY"
                      else printf 'workflow: CI\ncommit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbranch: main\nurl: https://github.com/o/r/actions/runs/%s\n' "$3"; fi ;;
+                   *" --log") # the whole log of a run as text; a run without one is a 404
+                     if [ -n "${FAKE_GH_RUN_LOG+x}" ]; then printf '%s\n' "$FAKE_GH_RUN_LOG"; else echo "HTTP 404: Not Found" >&2; exit 1; fi ;;
                    *) if [ -n "${FAKE_GH_FAILED_LOG+x}" ]; then printf '%s\n' "$FAKE_GH_FAILED_LOG"; else echo "FAIL src/app.test.js: expected 2, got 3"; fi ;;
                  esac ;;
   "pr merge")    # $FAKE_GH_CONTRACT: "pr merge <n>" marks that pull request of $FAKE_GH_LOG.prs.json as MERGED

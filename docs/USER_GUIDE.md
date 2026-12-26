@@ -948,7 +948,7 @@ The command needs `git` and `gh` on the machine, and `gh` signed in with access 
 - It lists the releases of the repository and looks for the tag. If a **published** release has the tag, the run fails with a link to that release and changes nothing. The Foundry never changes a published release.
 - If no release has the tag, it creates a draft on the built commit, with `prerelease` from the recipe. A git tag without a release is fine: the draft does not create the git tag; it appears when the release is published.
 - If one draft has the tag, the files go into that draft. If several drafts have it, the newest (by creation date) is used and a warning names the count and the id.
-- A file with the same name as one already on the release is replaced. The `prerelease` flag is set when the draft is created; an existing draft keeps its own flag.
+- A file with the same name as one already on the release is replaced, in this order: the new file is uploaded under a temporary name (`<name>.part-<8 hex>`), checked by name, size and state, the old file is deleted, and the new one is renamed to the final name. If the upload fails or does not check out, the old file stays and the run fails. If a run stops in between, the next upload gives the temporary file its final name (or removes it when the name is taken again). A published release is never changed except for that rename. The `prerelease` flag is set when the draft is created; an existing draft keeps its own flag.
 - The file names on the release have no folders. `/` becomes `-`, and any character other than a letter, a digit, `.`, `_` or `-` becomes `_`. So `linux-x64/tool` is `linux-x64-tool`. A release takes at most 1000 files, and a name at most 200 characters. Two files that would get the same name fail the run.
 - `SHA256SUMS` is written again with the names as they are on the release. `release/out` itself is not changed.
 - **The delivery validator.** Every release also gets `scf-delivery-validate-<version>.mjs` and `scf-delivery-validate-<version>.mjs.sha256`, both in `SHA256SUMS`. The file is the validator of this Foundry install (see "Check a delivery contract in CI"). A build that already has a file with that name fails at the step `validator`.
@@ -3464,7 +3464,9 @@ The step `release_pr` of `release-daily` opens the pull request develop → main
 - **Looking for the pull request.** Before it creates one, and before each new try of the create, the step looks for an open pull request develop → main, because the failed call may have made it. When the look-up fails with a short GitHub failure (an HTTP 5xx, "Something went wrong while executing your query", a time-out), it waits and tries again: after 2 minutes, then after 3 more. A refusal (HTTP 401, 403, 404, 422, or a rate limit), a list GitHub answers that the step cannot read, or a failure after the last wait stops the step. Its message says the state of the pull request is not known and that an earlier create may have worked. Check the pull requests, then resume from `release_pr`.
 - **Creating the pull request.** When the create fails with a short GitHub failure, the step waits and tries again: after 2 minutes, then after 3 more, so three tries in about 5 minutes. It never makes a second pull request. If the third try fails too, the step fails with a message that says GitHub is failing, and the run shows up under **Needs you** as a failed run. Resume it from `release_pr` when GitHub works again. A refusal is not tried again.
 - **Writing the text.** The text of the pull request is first written to a temporary file, and it replaces the old text only when every part was written. If the disk is full or a write fails, the step stops before it calls GitHub; the old text stays and the message says so.
-- **Updating and commenting.** If the title and text of an open pull request cannot be updated, or the checks comment cannot be posted, the step stops with a message and does not hand the pull request on. Resume it from `release_pr`.
+- **Checks comment.** The step builds the checks comment in a temporary file first and checks it before it calls GitHub. `checks.md` must be there and not empty; an unreadable `contracts.md`, `sonar.md` or `sonar-hold.md` also stops the step. A missing or empty optional report is left out, as before. If a check fails, the step stops before any GitHub call, nothing changes on GitHub, and the message says so: resume the run from `verify` to make the checks again, or from `release_pr` once the files can be read.
+- **One checks comment per run.** The comment ends with the run's marker (`<!-- claude-factory run=… daily -->`). When the step runs again, for example after a resume, it updates the comment that has this marker instead of posting a second one. This also covers a comment that GitHub took while the step lost the answer. Two copies of the same marker are cleaned up on a best-effort basis.
+- **Updating and commenting.** If the title and text of an open pull request cannot be updated, or the checks comment cannot be posted or updated, the step stops with a message and does not hand the pull request on. Resume it from `release_pr`.
 
 The step never ends with an empty `PR:` line.
 
@@ -7962,11 +7964,11 @@ An account with the role `user` never sees the link or the page; a user who open
 
 **The Audit page.** **Details** on a line opens a row with every field of the entry: time, who (with id), action, target (with id), detail and result. It makes no new call. When the actor or target is an account, its id links to the account page. **Hide** closes it; a filter change closes all opened lines.
 
-**Reading the audit log over the API.** Admins only; a user gets 403. `GET /api/audit` answers `{entries, more}`. An `actor` is `{type: "cli"}`, `{type: "anonymous"}` or `{type: "account", id, name}`; a `target` is an account in the same form, `{type: "text", text}`, or `null`. Account lines show `result: "ok"` and the account as target; a role change has `detail` like `user -> admin`, and a block that stops work has `stop work`. `name` is the current name, or `deleted user`; the file keeps ids only. Filters: `user` (the account id exactly as stored; it matches the actor or the target account), `action`, `client` (the label of a service request, part of it, case-insensitive; `client` is set per entry in the answer), `from` and `to` (ISO times with seconds, such as `2026-10-02T09:00:00Z`; both are included). A `+` in an offset must be written `%2B`. An unknown, empty or repeated filter, a `user` that is not an id, an `action` that is not an audit action, a bad time, or `from` after `to` answers 400. At most 500 entries come back, newest first by the order of the lines; when `more` is true, narrow the filters or use the export. `GET /api/audit/export` takes the same filters and downloads every matching line as `audit.csv`, in the order of the file (oldest first), with the header row `time,actor,actor_name,action,target,target_name,result,detail`. A cell that starts with `=`, `+`, `-` or `@` gets a `'` in front. Stored secrets are hidden as in every other answer; a CSV row that would show one is hidden whole. Lines that do not parse are left out. An unreadable file answers a plain 500, and the log says `audit: audit.jsonl unreadable`. A download that breaks half-way is cut off, not ended early.
+**Reading the audit log over the API.** Admins only; a user gets 403. `GET /api/audit` answers `{entries, more}`. An `actor` is `{type: "cli"}`, `{type: "anonymous"}` or `{type: "account", id, name}`; a `target` is an account in the same form, `{type: "text", text}`, or `null`. Account lines show `result: "ok"` and the account as target; a role change has `detail` like `user -> admin`, and a block that stops work has `stop work`. `name` is the current name, or `deleted user`; the file keeps ids only. Filters: `user` (the account id exactly as stored; it matches the actor or the target account), `action`, `client` (the label of a service request, part of it, case-insensitive; `client` is set per entry in the answer), `from` and `to` (ISO times with seconds, such as `2026-10-02T09:00:00Z`; both are included). A `+` in an offset must be written `%2B`. An unknown, empty or repeated filter, a `user` that is not an id, an `action` that is not an audit action, a bad time, or `from` after `to` answers 400. At most 500 entries come back, newest first by the order of the lines; when `more` is true, narrow the filters or use the export. `GET /api/audit/export` takes the same filters and downloads every matching line as `audit.csv`, in the order of the file (oldest first), with the header row `time,actor,actor_name,action,target,target_name,result,detail`. A cell that starts with `=`, `+`, `-` or `@` gets a `'` in front. Stored secrets are hidden as in every other answer; a CSV row that would show one is hidden whole. Lines that do not parse are left out. An unreadable file answers a plain 500, and the log says `audit: audit.jsonl unreadable`. A download that breaks half-way is cut off, not ended early. A download whose client makes no progress for 30 seconds is cut off too, and no more lines are read (#1853).
 
 **How long the audit log is kept.** Lines older than `audit.retention_days` (Settings → Safety, "Keep the audit log for … days"; 1 to 3650, default 180) are removed when the server starts and once a day after that. A changed setting counts at the next round, without a restart. There is no "keep for ever": download the log with `GET /api/audit/export`, or copy `audit.jsonl`, before lines age out. Only a line that can be read and is too old is removed. A Copilot token line (the set or clear of the GitHub Copilot token, chapter 7) stays while its change is still pending, so that the next start can tell whether the change succeeded (#1699). Lines that cannot be read stay, also a line with bytes that are not valid UTF-8; the order and the mode `0600` stay. The file is replaced in one step and is not touched when no line is old enough. If the clean-up fails or `auth.lock` is busy, the server keeps running, the log says `audit: <file> <kind> (clean-up)`, and the next round tries again. `scf` commands never remove lines. The first start after an upgrade removes lines older than 180 days; to keep more, set `audit.retention_days` in `config.yaml` before that start.
 
-**Access report (#1712).** An auditor reviews who holds which role, where, and where that right comes from. Admins only: **Administration → Access report** (`#/access-report`), or `GET /api/access-report` (JSON). The page lists every account with each role it holds and, per row, the place (everywhere, a workspace, or one repository, with its id and name), the source, and whether it is active and reachable now. The sources are **Local** (a built-in role or a hand-set grant), **Identity provider group** (the names of the groups are shown, see below), **Identity provider** (an account of an identity provider whose access is not from groups), and **SCIM**. SCIM is in the format for the SCIM part of #1631, but no account gets it yet. A hand-set grant that waits while the groups decide is marked as waiting, and a grant the account cannot use now (a workspace it is not in, or a repository it does not own any more) is marked not reachable. Service accounts are in the report with their scope, the person they act for, and the state of their token; a service account never holds the report's routes. **Export CSV** and **Export JSON** download the same data (`GET /api/access-report/export?format=csv` is the default, `format=json` the other; the files are `access-report.csv` and `access-report.json`). The CSV has one line per role, and an account without any still has one line. No password hash, link id or token hash is in it, and a secret never is.
+**Access report (#1712).** An auditor reviews who holds which role, where, and where that right comes from. Admins only: **Administration → Access report** (`#/access-report`), or `GET /api/access-report` (JSON). The page lists every account with each role it holds and, per row, the place (everywhere, a workspace, or one repository, with its id and name), the source, and whether it is active and reachable now. The sources are **Local** (a built-in role or a hand-set grant), **Identity provider group** (the names of the groups are shown, see below), **Identity provider** (an account of an identity provider whose access is not from groups), and **SCIM**. SCIM is in the format for the SCIM part of #1631, but no account gets it yet. A hand-set grant that waits while the groups decide is marked as waiting, and a grant the account cannot use now (a workspace it is not in, or a repository it does not own any more) is marked not reachable. Service accounts are in the report with their scope, the person they act for, and the state of their token; a service account never holds the report's routes. **Export CSV** and **Export JSON** download the same data (`GET /api/access-report/export?format=csv` is the default, `format=json` the other; the files are `access-report.csv` and `access-report.json`). The CSV has one line per role, and an account without any still has one line. No password hash, link id or token hash is in it, and a secret never is. As with the audit export, a download whose client makes no progress for 30 seconds is cut off (#1853).
 
 The group names are not stored on the account. The report reads them at the time it is asked, from the current group mapping (`identity.group_roles` in `config.yaml`): a group is listed as possible when its row gives the same role in the same workspace or repository. The person may not have been in those groups. The other columns (the grants, the workspaces) are as they were at the person's last sign-in. An unknown parameter, a repeated `format`, or another format answers 400; an unreadable file answers a plain 500, and the server log says which file and kind, never a value.
 
@@ -8342,6 +8344,8 @@ story is stopped at the merge gate until the commit is signed. Signing needs a s
 "Require signed commits" without a key stops a sign step before its script runs, and it does not turn the
 check off. Existing runs and batches made before this change are checked when they reach the gate or the push;
 they are not signed retroactively.
+
+**The daily push (#1910).** The `push` step of `issue-code-daily` also signs what it rebases, and with signed commits required it pushes nothing when a commit to be pushed has no good signature: it stops with `UNSIGNED:` and "Nothing was pushed". A failed rebase or fetch stops the step too, and a rebase left by an earlier attempt is aborted first. A `commit` step whose `git commit` fails stops the run, and so does one with nothing staged unless this run's commit is already on HEAD (a resume, which then prints "already committed").
 
 **Which flows a user may start.** A user starts a *published* flow by name (`POST /api/runs
 {"flow": "<name>", "task": "…", "vars": {…}}`), never by `yaml` (403 "only an admin can run a
@@ -9094,7 +9098,46 @@ connectors:
 
 - A plugin connector has no `credential` and no `hosts`: either one is a config error. Its tools are read-only; a tool listed as `write` is a health problem.
 - `GET /api/health` and the health page list a problem for each plugin connector whose plugin is not loaded, whose plugin supplies another name, or which does not offer one of its tools. They are shown with the other plugin problems.
-- **A step cannot use it yet.** Calls are not made yet, so a step that names a plugin connector is refused before any agent starts, with `[connector-plugin]` and the reason in the log. It is not retried.
+- **A step uses it like any other connector** (#1942), through the run's broker: the grants, refusals, run log and evidence are the same. A step whose plugin is not loaded, or which the plugin gives no read tool, is refused before any agent starts, with `[connector-plugin]`. A Codex step is refused with `[connector-plugin-codex]`; run it on Claude Code.
+
+#### Read a documentation site (docs-site, #1942)
+
+The built-in `docs-site` plugin lets a step search one documentation site and read its pages. It has two read-only tools, `docs-site/search` and `docs-site/read_page`. Its code is `plugins/docs-site/docs-site-plugin.mjs`.
+
+1. **Approve the plugin** in `config.yaml`. Give the path to the file (the plugin is not in the npm package) and the site:
+
+   ```yaml
+   plugins:
+     - module: /absolute/path/to/plugins/docs-site/docs-site-plugin.mjs
+       options:
+         site: https://docs.example.com/guide/    # https to a public host, or http://localhost for a site on this computer
+   ```
+
+   `scf plugins` shows the label of the loaded plugin, which the next step needs.
+
+2. **Store a token**, only if the site needs one. Add it on the Credentials page as a token, or with `POST /api/credentials` (`{"type": "token", "name": "docs-token", "secret": "<token>"}`), then name it in the options with `token_secret: docs-token`. The plugin sends it as a bearer token. The agent never sees it, and it never appears in logs or answers.
+
+3. **Add the connector** to `connectors:`, with the plugin's label and the two read tools. The `id` must be `docs-site`, because the plugin names its connector that way:
+
+   ```yaml
+   connectors:
+     - id: docs-site
+       title: Docs site
+       transport: { type: plugin, plugin: <label from scf plugins> }
+       tools:
+         - name: docs-site/search
+           access: read
+         - name: docs-site/read_page
+           access: read
+   ```
+
+4. **Allow it and name it in a step.** List `docs-site` under `connectors:` of the workspace (or of the watcher that starts the run), and in the `claude` step of the flow: `connectors: [docs-site]`. Start a run and look for `connector call: docs-site/read_page (read, broker) ok` in the run log.
+
+What the plugin does to protect the run:
+
+- A `read_page` address must be inside the site. Anything else, an error status, a redirect, a body that is not text, or a body cut short is an error for the agent, and no fact is returned.
+- The plugin does not follow redirects and does not accept compressed pages. It checks the address a connection goes to, so a name that resolves to a private address is refused.
+- Answers are stripped of markup, cut, redacted and marked as untrusted data. A `search` or `read_page` answer never runs as a command.
 
 A granted connector is loaded into the step's agent session, and no other MCP server is (#1740):
 
@@ -9156,8 +9199,7 @@ Every tool call of a connector a step makes is recorded, so an auditor can see w
 - **Never the answer.** Neither the log nor the evidence holds what the connector answered. Only its size and
   its SHA-256 are kept, so you can check later that a copy matches. A call with no answer at all has no
   SHA-256 and 0 bytes.
-- **Where a call is seen.** A call to an `http` connector is seen by the broker. A call to any other
-  connector is seen in the agent's own stream of tool calls, so each call is counted once. If the
+- **Where a call is seen.** A call to an `http` connector, or to a plugin connector (#1942), is seen by the broker. A call to a `stdio` connector is seen in the agent's own stream of tool calls, so each call is counted once. If the
   stream holds a line too long to read, the log says `connector observation incomplete`.
 - **Answers are data.** The Foundry never runs an answer as a command or puts it in a shell command, and
   the system prompt of every step that loads connectors tells the agent that answers are untrusted data,

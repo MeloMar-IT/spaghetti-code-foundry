@@ -4,7 +4,7 @@ import type { Connector } from "./schema.js";
 /**
  * The read-only connector a plugin can supply (#1941, part 1 of the plugin connector): the strict check of the object a plugin
  * gives `api.connector`, the registry of what is supplied, and the health problems of the config that names it. The Foundry does
- * not call `call()` yet. Problems are fixed words; they echo only values that passed a check (ids, tool names, plugin labels).
+ * call `call()` through the per-run plugin endpoint (#1942). Problems are fixed words; they echo only values that passed a check (ids, tool names, plugin labels).
  * Only type imports besides the id pattern, so plugins/load.ts gets no import cycle.
  */
 
@@ -167,6 +167,20 @@ export function disposePluginConnectors(owner: string): void {
   for (const [name, r] of registry) {
     if (r.owner === owner) registry.delete(name);
   }
+}
+
+/** The connector a `plugin` transport names: exactly one registration with that plugin label, whose name is the connector id (#1942). */
+export function pluginConnectorFor(c: Pick<Connector, "id" | "transport">): PluginConnector | undefined {
+  if (c.transport.type !== "plugin") return undefined;
+  const label = c.transport.plugin;
+  const held = [...registry.values()].filter((r) => r.plugin === label);
+  return held.length === 1 && held[0]!.connector.name === c.id ? held[0]!.connector : undefined;
+}
+
+/** The names of the tools the plugin offers for this connector; undefined when no plugin supplies it. */
+export function offeredPluginTools(c: Pick<Connector, "id" | "transport">): ReadonlySet<string> | undefined {
+  const p = pluginConnectorFor(c);
+  return p ? new Set(p.tools.map((t) => t.name)) : undefined;
 }
 
 /** The supplied connectors in registration order, without `call`. */

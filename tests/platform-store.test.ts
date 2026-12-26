@@ -36,6 +36,10 @@ describe("GitHubStore releases on a recording runner", () => {
     expect(last().args).toEqual(["api", "-X", "DELETE", `repos/${REPO}/releases/12`]);
     await rel().removeAsset(5);
     expect(last().args).toEqual(["api", "-X", "DELETE", `repos/${REPO}/releases/assets/5`]);
+    await rel().renameAsset(5, "x.tgz");
+    expect(last().args).toEqual(["api", "-X", "PATCH", `repos/${REPO}/releases/assets/5`, "-f", "name=x.tgz", "-f", "label="]);
+    await rel().upload("https://uploads.example.invalid/a", "x.tgz.part-0123abcd", "/tmp/f", "foundry-part");
+    expect(last().args[3]).toBe("https://uploads.example.invalid/a?name=x.tgz.part-0123abcd&label=foundry-part");
     await rel().tagObject(SHA);
     expect(last()).toEqual({ args: ["api", `repos/${REPO}/git/tags/${SHA}`], input: undefined });
     await rel().tagRef("v1");
@@ -115,7 +119,7 @@ describe("GitHubStore releases on a recording runner", () => {
   it("refuses bad values without calling the runner", async () => {
     const before = rec.calls.length;
     const bad: Promise<unknown>[] = [
-      rel().get(0), rel().get(1.5), rel().remove(-1), rel().removeAsset(Number.NaN),
+      rel().get(0), rel().get(1.5), rel().remove(-1), rel().removeAsset(Number.NaN), rel().renameAsset(0, "x"), rel().renameAsset(5, "-x"), rel().renameAsset(5, "a b"),
       rel().tagObject("xyz"), rel().tagRef("a b"), rel().tagRef("-x"), rel().tagRef("a..b"), rel().tagRef(""),
       rel().tagRefs("-x"), rel().createTagRef("v1", "nope"),
       rel().upload("http://x.example.invalid/a", "n", "/f"), rel().upload("https://x.example.invalid?y", "n", "/f"), rel().upload("https://x.example.invalid/a", "n", ""),
@@ -212,9 +216,12 @@ describe("GitHubStore direct reads", () => {
     expect(JSON.parse(await store().ciRun(31)) as { id: number }).toEqual({ id: 31, conclusion: "failure" });
     logged(`api repos/${REPO}/actions/runs/31`);
     await expect(store().ciRunLog(31)).rejects.toMatchObject({ stderr: expect.stringContaining("HTTP 404") as unknown });
-    process.env.FAKE_GH_RUN_LOG = "whole run log";
-    expect((await store().ciRunLog(31)).trim()).toBe("whole run log");
-    logged(`api repos/${REPO}/actions/runs/31/logs`);
+    const line = "build\tRun tests\t2026-12-26T10:00:00.0000000Z FAIL a.test.js";
+    process.env.FAKE_GH_RUN_LOG = line;
+    expect(await store().ciRunLog(31)).toBe(`${line}\n`);
+    logged(`run view 31 --repo ${REPO} --log`);
+    expect(gh.ghLog()).not.toContain(`actions/runs/31/logs`);
+    await expect(store().ciRunLog(0)).rejects.toThrow("not a run number");
     process.env.FAKE_GH_ACTION_RUNS = JSON.stringify({ main: [{ id: 31, conclusion: "failure" }] });
     expect(JSON.parse(await store().ciLatestFailed("main")) as { total_count: number }).toMatchObject({ total_count: 1 });
     logged(`api repos/${REPO}/actions/runs?branch=main&status=failure&per_page=1`);
@@ -261,6 +268,11 @@ describe("GitHubStore direct reads", () => {
       const up = JSON.parse(await rel().upload(url, "app.zip", file)) as { name: string; id: number };
       expect(up.name).toBe("app.zip");
       expect(gh.releases()[0]!.assets.map((a) => a.name)).toEqual(["app.zip"]);
+      await rel().renameAsset(up.id, "app2.zip");
+      expect(gh.releases()[0]!.assets.map((a) => a.name)).toEqual(["app2.zip"]);
+      process.env.FAKE_GH_FAIL_API = "release-rename";
+      await expect(rel().renameAsset(up.id, "app3.zip")).rejects.toBeDefined();
+      delete process.env.FAKE_GH_FAIL_API;
       await rel().removeAsset(up.id);
       expect(gh.releases()[0]!.assets).toEqual([]);
       process.env.FAKE_GH_FAIL_API = "release-upload";
@@ -319,7 +331,7 @@ describe("LocalStore", () => {
     const rec = recorder();
     const r = store.releases(rec.run);
     const refused: Promise<unknown>[] = [
-      r.list(), r.get(1), r.latest(), r.create({ tag: "v1", body: "", prerelease: false }), r.remove(1), r.removeAsset(1), r.updateNotes(1, ""), r.upload("https://x.example.invalid", "n", "f"),
+      r.list(), r.get(1), r.latest(), r.create({ tag: "v1", body: "", prerelease: false }), r.remove(1), r.removeAsset(1), r.renameAsset(1, "a"), r.updateNotes(1, ""), r.upload("https://x.example.invalid", "n", "f"),
       r.tagObject(SHA), r.tagRefs("v"), r.tagRef("v1"), r.createTagObject({ tag: "v1", message: "m", commit: SHA }), r.createTagRef("v1", SHA),
     ];
     for (const p of refused) await expect(p).rejects.toThrow(NO_PLATFORM);

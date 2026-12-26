@@ -133,6 +133,8 @@ export interface TagReleaseRecord {
   checks?: number[];
   /** When the Foundry made the tag (ISO): the start of the quiet window of a product fault's check (#1806). */
   madeAt?: string;
+  /** `at` is not the merge time (a record rebuilt without one): the release never takes the "latest" flag (#1777). */
+  unknownAt?: boolean;
 }
 
 const MAX_CLOSES = 100;
