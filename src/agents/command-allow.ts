@@ -283,28 +283,48 @@ export function commandProgram(command: string): string | undefined {
 
 const SAFE_PROGRAM = /^[A-Za-z0-9._+-]{1,40}$/;
 const SAFE_SUBCOMMAND = /^[a-z][a-z0-9:._-]{0,30}$/;
-const SUBCOMMAND_PROGRAMS: ReadonlySet<string> = new Set(["git", "gh", "npm", "npx", "pnpm", "yarn"]);
 const REFUSED_NAME_MAX = 100;
 
-/** Flags that take no value and may come before a subcommand (`npx --yes tsc`, `git --no-pager diff`). Unknown flags end the search. */
-const BOOLEAN_FLAGS: ReadonlySet<string> = new Set(["--no-pager", "--paginate", "--bare", "--no-optional-locks", "--version", "--help", "-h", "--yes", "-y", "--silent", "-s", "--quiet", "-q", "--no-color", "--verbose", "--no-audit", "--no-fund"]);
-/** Flags whose value is the next word (`git -C dir status`, `git --git-dir x status`). */
-const VALUE_FLAGS: ReadonlySet<string> = new Set(["-C", "-c", "-p", "--git-dir", "--work-tree", "--namespace", "-R", "--repo", "--package", "--call", "--registry", "--prefix", "--workspace", "-w"]);
+/** The flags of one program that may come before its subcommand: `boolean` take no value, `value` take the next word (or `=value`). */
+interface FlagTable {
+  readonly boolean: ReadonlySet<string>;
+  readonly value: ReadonlySet<string>;
+}
+
+function flagTable(boolean: string[], value: string[]): FlagTable {
+  return { boolean: new Set(["--version", "--help", "-h", ...boolean]), value: new Set(value) };
+}
+
+/** Flags per program. A flag that is not listed (with or without `=`) ends the search, so a flag of unsure class is left out. */
+const FLAGS: ReadonlyMap<string, FlagTable> = new Map([
+  ["git", flagTable(["--no-pager", "--paginate", "-p", "-P", "--bare", "--no-optional-locks"], ["-C", "-c", "--git-dir", "--work-tree", "--namespace"])],
+  ["gh", flagTable([], ["-R", "--repo"])],
+  ["npm", flagTable(["--yes", "-y", "--silent", "-s", "--quiet", "-q", "--no-color", "--verbose", "--no-audit", "--no-fund"], ["-C", "--prefix", "-w", "--workspace", "--registry"])],
+  ["npx", flagTable(["--yes", "-y", "--silent", "-s", "--quiet", "-q", "--no-color", "--verbose"], ["-p", "--package", "-c", "--call", "--registry", "--prefix", "-w", "--workspace"])],
+  ["pnpm", flagTable(["--silent", "-s", "--no-color", "--verbose", "-w"], ["-C", "--dir", "--registry"])],
+  ["yarn", flagTable(["--silent", "-s", "--verbose"], ["--cwd", "--registry"])],
+]);
 
 /**
  * The subcommand after the program: the first word that is not a flag. A word is named only when every word before it is
  * exactly its raw token (no quotes, no escapes), so a quoted argument is never named. Pure, linear in the input.
  */
 function subcommandOf(program: string, rest: string): string {
-  if (!SUBCOMMAND_PROGRAMS.has(program)) return "";
+  const table = FLAGS.get(program);
+  if (!table) return "";
   const raws = rest.split(/\s+/);
-  const words = shellWords(rest) ?? [];
+  const words = completeWords(rest);
   for (let i = 1; i < words.length; i++) {
     const w = words[i]!;
     if (w !== raws[i]) return "";
     if (w.startsWith("-")) {
-      if (w.includes("=") || BOOLEAN_FLAGS.has(w)) continue;
-      if (!VALUE_FLAGS.has(w)) return "";
+      const eq = w.indexOf("=");
+      if (eq >= 0) {
+        if (!table.value.has(w.slice(0, eq))) return "";
+        continue;
+      }
+      if (table.boolean.has(w)) continue;
+      if (!table.value.has(w)) return "";
       i++;
       if (i < words.length && words[i] !== raws[i]) return "";
       continue;
@@ -319,7 +339,7 @@ function refusedPartName(part: string): string {
   const prefix = LEADING_ASSIGNMENTS.test(part) ? "VAR=… " : "";
   const rest = part.replace(LEADING_ASSIGNMENTS, "").replace(/^[\s({]+/, "");
   const token = rest.split(/\s+/, 1)[0] ?? "";
-  const resolved = shellWords(rest)?.[0];
+  const resolved = completeWords(rest)[0];
   // only a raw token without quotes or escapes names the program
   const raw = resolved !== undefined && resolved === token ? resolved.slice(resolved.lastIndexOf("/") + 1) : "";
   const program = raw && SAFE_PROGRAM.test(raw) ? raw : "?";
@@ -426,6 +446,16 @@ export function allowedCommand(command: string, allowRules: readonly string[] | 
 
 /** The words of a simple command as the shell sees them (quotes and backslashes resolved); undefined when a quote is open. */
 function shellWords(command: string): string[] | undefined {
+  const { words, open } = scanWords(command);
+  return open ? undefined : words;
+}
+
+/** The complete words of a command: when a quote is never closed, the word that holds it and all after it are left out. */
+function completeWords(command: string): string[] {
+  return scanWords(command).words;
+}
+
+function scanWords(command: string): { words: string[]; open: boolean } {
   const words: string[] = [];
   let cur = "";
   let has = false;
@@ -453,9 +483,9 @@ function shellWords(command: string): string[] | undefined {
       cur += c;
     }
   }
-  if (q) return undefined;
+  if (q) return { words, open: true };
   if (has || cur) words.push(cur);
-  return words;
+  return { words, open: false };
 }
 
 /** Same words once the shell's quotes and escapes are resolved (the gate logs its argv, space separated). */
