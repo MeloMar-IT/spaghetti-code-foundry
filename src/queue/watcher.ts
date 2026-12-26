@@ -767,7 +767,7 @@ export class Watcher {
       else candidates.push({ runId: run.runId, rev, issue: n, sources });
     }
     const until = Date.now() + HAND_MERGE_MS;
-    const read = async (s: HandMergeSource, c: { issue: number }): Promise<HandMergeState> => {
+    const read = async (s: HandMergeSource, c: { issue: number }, more: () => boolean): Promise<HandMergeState> => {
       // The round stops at the deadline before it starts a read (see HandMergeReads.next), so time is left here.
       const msLeft = (): number => Math.min(HAND_MERGE_READ_MS, until - Date.now());
       const compare = async (base: string, head: string, ms: number): Promise<BranchMergeState> => {
@@ -775,8 +775,8 @@ export class Watcher {
       };
       let state: string;
       try {
-        // A branch by its name first (it may be rewritten, #1698); the pushed commit only when the branch is gone (#1684).
-        state = s.kind === "pr" ? await this.store.changeState(s.pr, Math.max(1, msLeft())) : await branchSourceState(s, compare, msLeft);
+        // A branch by its name first (it may be rewritten, #1698); the pushed commit only when the branch is gone (#1684); that read counts against the cap (#1752).
+        state = s.kind === "pr" ? await this.store.changeState(s.pr, Math.max(1, msLeft())) : await branchSourceState(s, compare, msLeft, more);
       } catch (e) {
         alive();
         this.d.log(`[${this.cfg.id}] ! #${c.issue} hand merge check: ${errorLine((e as Error).message)}`);
