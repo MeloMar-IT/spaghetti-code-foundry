@@ -17,6 +17,8 @@ export interface TagReleaseInput {
   body: string;
   /** When the tagged change reached main: a published release that is newer than this keeps the "latest" mark. */
   at: Date;
+  /** `at` is only a guess: the release never takes the "latest" flag. */
+  unknownAt?: boolean;
 }
 
 export type TagReleaseResult =
@@ -61,7 +63,7 @@ export async function makeTagRelease(i: TagReleaseInput): Promise<TagReleaseResu
     // A release-build draft (or any release) for the tag stays as it is: never published over, never rewritten.
     const there = same.find((r) => r.draft) ?? same[0];
     if (there) return { kind: "left", id: there.id, draft: there.draft, url: there.url };
-    const newer = all.some((r) => !r.draft && !r.prerelease && Date.parse(r.createdAt) > i.at.getTime());
+    const newer = i.unknownAt === true || all.some((r) => !r.draft && !r.prerelease && Date.parse(r.createdAt) > i.at.getTime());
     const answer = await storeFor(i.repo).releases(i.gh).create({
       tag: i.tag, body: `${i.body}\n\n${tagReleaseMarker(i.tag)}`, prerelease: false, latest: newer ? "false" : "legacy",
     });

@@ -99,6 +99,7 @@ import type { SafeRestart } from "../safe-restart.js";
 import type { ExportHold } from "./data-export-hold.js";
 import { BUSY_RENEW_MS, syncBusyCap } from "../ops/busy.js";
 import { loadPlugins, pluginBlockedDirs, type PluginRegistry } from "../plugins/load.js";
+import { startStallGuard } from "../plugins/stall-guard.js";
 import { PLUGIN_PATH, servePluginFile } from "./plugin-files.js";
 import { CSP, HSTS, effectiveListen, listenProblem, listenWarning, localUrl, requestAccess } from "./net.js";
 import { inContainer } from "../platform/setup.js";
@@ -431,15 +432,20 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   // Plugins load once, in order, before the queue and the watchers exist. A failure stops the start.
   let plugins: PluginRegistry;
   opts.onStartStage?.("plugins");
+  // A plugin stuck in a synchronous loop cannot be timed out on this event loop: the guard thread ends the process instead.
+  const guard = config.plugins.length ? await startStallGuard() : undefined;
   try {
     plugins = await loadPlugins(config.plugins, {
       blockedDirs: pluginBlockedDirs(opts.runsDir, process.env.FACTORY_HOME ?? factoryHome(), opts.repo),
       log,
       pluginSettings: () => config.plugin_settings,
+      ...(guard ? { guard } : {}),
     });
   } catch (e) {
     log((e as Error).message);
     throw e;
+  } finally {
+    guard?.stop();
   }
   loaded.plugins = plugins;
   stage("plugins");

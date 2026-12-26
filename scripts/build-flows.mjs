@@ -47,6 +47,19 @@ const SIGNED_CHECK = (base, tip, what = "merged") => [
   '  [ "$sc_n" -eq 0 ] || { echo "UNSIGNED:$sc_bad"; echo "Nothing was ' + what + ': this repository requires signed commits, and the commits above have no good SSH signature of its key or of an allowed signer. Sign them, then run the story again."; exit 1; }',
   'fi',
 ];
+// The daily push (#1910): with signing on (FACTORY_SIGNING=on, only a step that signs has it), every commit the push would send
+// (`HEAD --not --remotes=origin`, against refs the step just fetched) needs a good SSH signature, the same test as SIGNED_CHECK.
+const SIGNED_PUSH = [
+  'if [ "${FACTORY_SIGNING:-}" = on ]; then',
+  '  sp_list=$(git rev-list HEAD --not --remotes=origin) || { echo "could not list the commits to push — nothing was pushed"; exit 1; }',
+  '  sp_bad=""; sp_n=0',
+  '  for sp_c in $sp_list; do',
+  '    if [ "$(git log -1 --format=%G? "$sp_c" 2>/dev/null)" = G ] && git cat-file commit "$sp_c" | sed \'/^$/q\' | grep -q \'^gpgsig -----BEGIN SSH SIGNATURE-----$\'; then continue; fi',
+  '    sp_n=$((sp_n + 1)); [ "$sp_n" -gt 20 ] || sp_bad="$sp_bad $(git rev-parse --short "$sp_c")"',
+  '  done',
+  '  [ "$sp_n" -eq 0 ] || { echo "UNSIGNED:$sp_bad"; echo "Nothing was pushed: signing is on for this repository, and the commits above have no good SSH signature of its key or of an allowed signer."; exit 1; }',
+  'fi',
+];
 // How every test step runs the tests: in a test slot, under the silence watchdog (tools/test-env silence).
 // test-slot records the run for the run page: "full" for the whole suite (`$suite`, when the step set it), "below" for less.
 const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
@@ -433,9 +446,17 @@ write("pr-feedback", {
       description: "Failed job logs of CI run ci_run (set by the ci-failures watcher)",
       run: [
         'case "$FACTORY_VAR_CI_RUN" in *[!0-9]*|"") echo "set var ci_run to a GitHub Actions run id"; exit 1;; esac',
-        'node "$FACTORY_TOOLS/story" ci-run "$FACTORY_VAR_CI_RUN"',
+        'node "$FACTORY_TOOLS/story" ci-run "$FACTORY_VAR_CI_RUN" || { echo "could not read the summary of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
         'echo; echo "=== failed job logs (tail) ==="',
-        'node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" 2>&1 | tail -200',
+        // The log goes to a private temporary file, not into memory, so the exit status of the command is kept (plain sh has no pipefail).
+        'logf=$(mktemp "${TMPDIR:-/tmp}/ci-log.XXXXXX") || { echo "could not create a temporary file"; exit 1; }',
+        "trap 'rm -f \"$logf\"' EXIT",
+        // A termination signal exits through the EXIT trap, so the file is removed also when the run is cancelled.
+        "trap 'exit 143' TERM",
+        "trap 'exit 130' INT HUP",
+        'node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" >"$logf" 2>&1; rc=$?',
+        'tail -200 "$logf" || { echo "could not print the failed job logs of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
+        '[ "$rc" -eq 0 ] || { echo "could not read the failed job logs of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
       ].join("\n"),
     },
     {
@@ -1706,12 +1727,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // Then the code of the working tree is recorded as approved.
   const RISKY_APPROVE_LINES = [
     'node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"',
-    'f="{{run.dir}}/reliability-followup.md"',
-    'if [ -s "$f" ]; then',
-    '  if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")"); then',
-    '    node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"',
-    '  else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi',
-    "fi",
+    // The story ends with a run marker: a story an earlier try made is found again, not made twice (#1898).
+    'node "$FACTORY_TOOLS/risky-findings.mjs" follow-up "{{run.dir}}" || echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"',
     RISKY_APPROVAL + ' approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }',
   ];
   const riskyApprove = {
@@ -2227,7 +2244,12 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         // no file is no finding; a file that cannot be read is an error: the commit never goes out without its findings
         'open=""; if [ -e "{{run.dir}}/security-open.txt" ]; then open=$(cat "{{run.dir}}/security-open.txt") || { echo "security review: the open findings cannot be read — nothing is committed"; exit 1; }; fi',
         '[ -n "$open" ] && set -- "$@" -m "$open"',
-        'git commit -q "$@"',
+        // #1910: a failed commit stops the run; nothing staged is fine only when this run's commit is already there (a resume).
+        'if git diff --cached --quiet; then',
+        '  if git log -1 --format=%B 2>/dev/null | grep -qF "Spaghetti Code Foundry run $FACTORY_RUN_ID"; then echo "already committed by this run:"; git log --oneline -1; exit 0; fi',
+        '  echo "there is nothing to commit — nothing is committed or pushed"; exit 1',
+        'fi',
+        'git commit -q "$@" || { echo "the commit failed (a hook, the identity, the signing key or the disk) — nothing is committed or pushed; the work is kept"; exit 1; }',
         "git log --oneline -1",
       ].join("\n"),
       routes: [{ if: "^RISKY_RECHECK:", goto: "risky_check" }],
@@ -2236,10 +2258,25 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       id: "push",
       type: "shell",
       repo_access: true,
+      // #1910: the rebase writes the commits again, so it signs them; this step runs no tests, it only checks the signatures.
+      sign: true,
+      description: "Rebases onto the remote branch (signed when signing is on) and pushes; with signing on only well-signed commits go out.",
       run: [
+        'if g=$(git rev-parse --git-path rebase-merge) && { [ -d "$g" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; }; then',
+        '  git rebase --abort >/dev/null 2>&1 || { echo "a rebase left by an earlier attempt could not be aborted — nothing was pushed"; exit 1; }',
+        'fi',
         "branch=$(git branch --show-current)",
-        'if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then git pull -q --rebase origin "$branch"; fi',
-        'git push -q -u origin HEAD && echo "pushed $branch"',
+        '[ -n "$branch" ] || { echo "the workspace is on no branch — nothing was pushed"; exit 1; }',
+        'git fetch -q --prune origin "+refs/heads/*:refs/remotes/origin/*" || { echo "could not fetch from origin — nothing was pushed"; exit 1; }',
+        'git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; rc=$?',
+        'case "$rc" in',
+        '  0) git rebase -q ${FACTORY_SIGNING:+-S} "origin/$branch" || { git rebase --abort >/dev/null 2>&1 || echo "the abort of the rebase failed too — check the workspace"; echo "the rebase onto origin/$branch failed (see above) — nothing was pushed; the commit is kept"; exit 1; } ;;',
+        '  2) ;;',
+        '  *) echo "could not ask the remote about $branch — nothing was pushed"; exit 1 ;;',
+        'esac',
+        ...SIGNED_PUSH,
+        'git push -q -u origin HEAD || { echo "the push of $branch failed — nothing was pushed"; exit 1; }',
+        'echo "pushed $branch"',
       ].join("\n"),
     },
     {
@@ -3372,7 +3409,14 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'git rev-parse HEAD > "{{run.dir}}/develop-before"',
       'title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)',
       'if git merge --no-ff --no-edit -m "Merge #$FACTORY_VAR_ISSUE: $title ($f)" "$f" >/dev/null 2>&1; then',
-      '  node "$FACTORY_TOOLS/develop-batch.mjs" plan "{{run.dir}}" || echo "batch: could not be made — this story is tested on its own"',
+      // #1910: a failed plan must leave develop on the own merge and no batch record; otherwise the step stops (exit 2).
+      '  own_merge=$(git rev-parse HEAD)',
+      '  node "$FACTORY_TOOLS/develop-batch.mjs" plan "{{run.dir}}"; bc=$?',
+      '  if [ "$bc" -ne 0 ]; then',
+      '    rm -rf "{{run.dir}}/batch.json"',
+      '    if [ "$bc" -ne 3 ] && [ "$(git rev-parse HEAD 2>/dev/null)" = "$own_merge" ] && [ ! -e "{{run.dir}}/batch.json" ]; then echo "batch: could not be made — this story is tested on its own"',
+      '    else echo "batch: could not be made, and $dev is not back on this story\'s own merge (or the batch record is still there) — nothing is tested or pushed; resume the run to merge again"; exit 2; fi',
+      '  fi',
       '  echo "MERGED: $f into $dev"; exit 0',
       'fi',
       'if [ -z "$(git diff --name-only --diff-filter=U)" ]; then echo "the merge failed without conflicts:"; git status --short | head -20; exit 2; fi',
@@ -6315,6 +6359,15 @@ write("release-daily", {
         'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi',
         'held=no; if printf \'%s\\n\' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi',
         'created=""; draft=""; if [ "$ok" = no ] || [ "$held" = yes ]; then draft=--draft; fi',
+        // #1701: the parts of the checks comment after its heading go to a temporary file first, checked like the text above.
+        // checks.md is a must; the optional reports are skipped when missing or empty, but an unreadable one stops the step.
+        '( set -e; [ -s "{{run.dir}}/checks.md" ]; cat "{{run.dir}}/checks.md"; echo',
+        SONAR_INSERT,
+        '  if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->" ) > "{{run.dir}}/checks-comment.md.tmp"; comment_rc=$?',
+        '[ "$comment_rc" -eq 0 ] \\',
+        '  && [ "$(tail -n 1 "{{run.dir}}/checks-comment.md.tmp")" = "<!-- claude-factory run=$FACTORY_RUN_ID daily -->" ] \\',
+        '  && mv -f "{{run.dir}}/checks-comment.md.tmp" "{{run.dir}}/checks-comment.md" \\',
+        '  || { rm -f "{{run.dir}}/checks-comment.md.tmp" 2>/dev/null; echo "the checks comment of the release pull request could not be written completely: checks.md or another report of this run is missing, empty or cannot be read, or the disk is full. Nothing was changed on GitHub. Resume the run from verify to make the checks again, or free some space, then resume from release_pr."; exit 1; }',
         RELEASE_PR_AUTHOR,
         'release_pr_find',
         RELEASE_PR_TAKE_OVER,
@@ -6327,10 +6380,9 @@ write("release-daily", {
         'case "$pr" in \'\'|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac',
         'node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true',
         '{ echo "$first"; echo',
-        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo',
-        SONAR_INSERT,
-        '  if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
-        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null \\',
+        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks-comment.md"; } \\',
+        // #1701: one comment per run: a resume updates the comment GitHub already took
+        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" --marker "<!-- claude-factory run=$FACTORY_RUN_ID daily -->" >/dev/null \\',
         '  || { echo "the checks comment on the release pull request #$pr could not be posted, so the step stops before it hands the pull request on. Resume the run from release_pr."; exit 1; }',
         // ready or draft is decided by the handoff step, after the delivery contract is checked
         'echo "PR: $pr"; echo "TITLE: $title"',

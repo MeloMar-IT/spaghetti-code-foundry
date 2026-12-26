@@ -266,12 +266,17 @@ function flowUsesBot(flow: Flow): boolean {
 
 export function effectiveVars(flow: Flow, repo: string, given: Record<string, string> = {}, log?: (msg: string) => void): Record<string, string> {
   let repoVars: Record<string, string> = {};
+  // A config file that exists but cannot be read is recorded, so a step that must not fall back (the merge block's security gate, #1861)
+  // can stop. A missing file is no error: loadRepoVars gives no variables for it.
+  const failed: Record<string, string> = {};
   try {
     if (flow.workspace !== "empty") repoVars = loadRepoVars(repo);
   } catch (e) {
-    log?.(redactText(`! ignoring repo config: ${(e as Error).message}`));
+    const text = redactText(`! ignoring repo config: ${(e as Error).message}`);
+    log?.(text);
+    failed.repo_config_error = text.replace(/^! ignoring repo config: /, "").slice(0, 300);
   }
-  return { ...flow.vars, ...repoVars, ...given };
+  return { ...flow.vars, ...repoVars, ...given, ...failed };
 }
 
 /** Start a new run of a flow. */

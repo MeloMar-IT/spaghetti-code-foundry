@@ -1632,8 +1632,16 @@ const RepoConfigSchema = z
 
 export function loadRepoVars(repo: string): Record<string, string> {
   const p = join(repo, ".claude-factory", "config.yaml");
-  if (!existsSync(p)) return {};
-  const res = RepoConfigSchema.safeParse(parse(readFileSync(p, "utf8")) ?? {});
+  // Only a file that is not there is "no config". Any other failure (no access, a folder in the way) is thrown, so a caller that must not
+  // fall back (the merge block's security gate, #1861) sees it; existsSync would say "missing" for those too.
+  let text: string;
+  try {
+    text = readFileSync(p, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new Error(`${p}: the repo config cannot be read (${(e as NodeJS.ErrnoException).code ?? "error"})`, { cause: e });
+  }
+  const res = RepoConfigSchema.safeParse(parse(text) ?? {});
   if (!res.success) throw new Error(`${p}: invalid repo config`);
   return res.data.vars;
 }

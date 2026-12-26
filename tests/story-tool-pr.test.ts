@@ -63,6 +63,8 @@ describe("tools/story sends the gh call of the old shell line", () => {
     [["open-stories", "--state", "all"], "gh api repos/o/r/issues?state=all&per_page=100&page=1"],
     [["pr-open", "--base", "main", "--head", "dev", "--title", "T", "--draft"], "gh pr create --repo o/r --base main --head dev --title T --body-file - --draft"],
     [["pr-merge", "feat"], "gh pr merge feat --repo o/r --squash --delete-branch"],
+    [["pr-merge", "feat", "--match-head", "a".repeat(40)], `gh pr merge feat --repo o/r --squash --delete-branch --match-head-commit ${"a".repeat(40)}`],
+    [["pr-merge-state", "feat"], "gh pr view feat --repo o/r --json state,headRefOid,baseRefName,reviewDecision,reviews"],
     [["pr-checks", "feat"], "gh pr checks feat --repo o/r --watch --fail-fast --interval 20"],
     [["pr-checkout", "5"], "gh pr checkout 5 --repo o/r --force"],
     [["ci-failed-run", "--branch", "feat"], "gh api repos/o/r/actions/runs?branch=feat&status=failure&per_page=1"],
@@ -107,6 +109,25 @@ describe("pr-open", () => {
     expect(r.status).toBe(1);
     expect(r.stdout).toBe("https://github.com/owner/repo/pull/99\n");
     expect(r.stderr).toContain("gh died");
+  });
+});
+
+describe("pr-merge-state", () => {
+  const sha = "b".repeat(40);
+  const view = (over: Record<string, unknown>) => JSON.stringify({ state: "OPEN", headRefOid: sha, baseRefName: "develop", reviewDecision: "APPROVED", reviews: [{ state: "APPROVED", authorAssociation: "MEMBER", commit: { oid: sha } }], ...over });
+  it("prints one line of five words", () => {
+    const r = run(["pr-merge-state", "feat"], { env: { FAKE_GH_PR_MERGE_STATE: view({}) } });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe(`${sha} develop APPROVED yes OPEN\n`);
+  });
+  it("exits 1 for a closed pull request and for a head that is not a commit id", () => {
+    const closed = run(["pr-merge-state", "feat"], { env: { FAKE_GH_PR_MERGE_STATE: view({ state: "CLOSED" }) } });
+    expect(closed.status).toBe(1);
+    expect(closed.stderr).toContain("not open");
+    expect(run(["pr-merge-state", "feat"], { env: { FAKE_GH_PR_MERGE_STATE: view({ headRefOid: "$(x)" }) } }).status).toBe(1);
+  });
+  it("exits 1 when no pull request is found", () => {
+    expect(run(["pr-merge-state", "feat"]).status).toBe(1);
   });
 });
 
@@ -169,6 +190,11 @@ describe("bad input is refused before gh runs", () => {
     [["pr-merge"], {}],
     [["pr-merge", "--admin"], {}],
     [["pr-merge", "a b"], {}],
+    [["pr-merge", "feat", "--match-head", "zz"], {}],
+    [["pr-merge", "feat", "--match-head", "A".repeat(40)], {}],
+    [["pr-merge", "feat", "--match-head"], {}],
+    [["pr-merge-state"], {}],
+    [["pr-merge-state", "-x"], {}],
     [["pr-checks"], {}],
     [["pr-checks", "--"], {}],
     [["pr-find"], {}],
@@ -176,6 +202,8 @@ describe("bad input is refused before gh runs", () => {
     [["pr-review-decision", "a", "b"], {}],
     [["pr-comment", "abc"], {}],
     [["pr-comment", "012"], {}],
+    [["pr-comment", "5", "--marker", "<!-- x -->"], {}],
+    [["pr-comment", "5", "--marker", ""], {}],
     [["pr-ready", "0"], {}],
     [["pr-checkout", "--force"], {}],
     [["pr-text"], {}],

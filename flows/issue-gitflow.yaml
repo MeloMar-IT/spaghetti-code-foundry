@@ -2542,12 +2542,7 @@ steps:
     description: "The chain tests and the reliability review passed: record this code as approved, and go back to where a recheck came from"
     run: |-
       node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"
-      f="{{run.dir}}/reliability-followup.md"
-      if [ -s "$f" ]; then
-        if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")"); then
-          node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"
-        else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi
-      fi
+      node "$FACTORY_TOOLS/risky-findings.mjs" follow-up "{{run.dir}}" || echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"
       node "$FACTORY_TOOLS/risky-approval.mjs" approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }
       next=$(cat "{{run.dir}}/risky-return" 2>/dev/null); rm -f "{{run.dir}}/risky-return"
       case "$next" in final_guard|merge_develop|push_back) echo "NEXT: $next" ;; *)
@@ -2582,12 +2577,7 @@ steps:
       if printf '%s\n' "$out" | grep -q '^NEXT: none$'; then
         if [ "${FACTORY_RAN_RISKY_COLLECT:-0}" -gt 0 ]; then
           node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"
-          f="{{run.dir}}/reliability-followup.md"
-          if [ -s "$f" ]; then
-            if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")"); then
-              node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"
-            else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi
-          fi
+          node "$FACTORY_TOOLS/risky-findings.mjs" follow-up "{{run.dir}}" || echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"
           node "$FACTORY_TOOLS/risky-approval.mjs" approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }
         fi
       fi
@@ -2932,12 +2922,7 @@ steps:
       [ "$code" -eq 0 ] || exit 1
       if [ "${FACTORY_RAN_RISKY_COLLECT:-0}" -gt "${FACTORY_RAN_FIX_FINDINGS:-0}" ]; then
         node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"
-        f="{{run.dir}}/reliability-followup.md"
-        if [ -s "$f" ]; then
-          if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")"); then
-            node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"
-          else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi
-        fi
+        node "$FACTORY_TOOLS/risky-findings.mjs" follow-up "{{run.dir}}" || echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"
         node "$FACTORY_TOOLS/risky-approval.mjs" approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }
       fi
     on_success: docs
@@ -3203,7 +3188,11 @@ steps:
       set -- -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by ${FACTORY_AGENT_OF_IMPLEMENT:-Claude}, reviewed by $rv, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"
       open=""; if [ -e "{{run.dir}}/security-open.txt" ]; then open=$(cat "{{run.dir}}/security-open.txt") || { echo "security review: the open findings cannot be read — nothing is committed"; exit 1; }; fi
       [ -n "$open" ] && set -- "$@" -m "$open"
-      git commit -q "$@"
+      if git diff --cached --quiet; then
+        if git log -1 --format=%B 2>/dev/null | grep -qF "Spaghetti Code Foundry run $FACTORY_RUN_ID"; then echo "already committed by this run:"; git log --oneline -1; exit 0; fi
+        echo "there is nothing to commit — nothing is committed or pushed"; exit 1
+      fi
+      git commit -q "$@" || { echo "the commit failed (a hook, the identity, the signing key or the disk) — nothing is committed or pushed; the work is kept"; exit 1; }
       git log --oneline -1
     routes:
       - if: "^RISKY_RECHECK:"
@@ -3410,7 +3399,13 @@ steps:
       git rev-parse HEAD > "{{run.dir}}/develop-before"
       title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)
       if git merge --no-ff --no-edit -m "Merge #$FACTORY_VAR_ISSUE: $title ($f)" "$f" >/dev/null 2>&1; then
-        node "$FACTORY_TOOLS/develop-batch.mjs" plan "{{run.dir}}" || echo "batch: could not be made — this story is tested on its own"
+        own_merge=$(git rev-parse HEAD)
+        node "$FACTORY_TOOLS/develop-batch.mjs" plan "{{run.dir}}"; bc=$?
+        if [ "$bc" -ne 0 ]; then
+          rm -rf "{{run.dir}}/batch.json"
+          if [ "$bc" -ne 3 ] && [ "$(git rev-parse HEAD 2>/dev/null)" = "$own_merge" ] && [ ! -e "{{run.dir}}/batch.json" ]; then echo "batch: could not be made — this story is tested on its own"
+          else echo "batch: could not be made, and $dev is not back on this story's own merge (or the batch record is still there) — nothing is tested or pushed; resume the run to merge again"; exit 2; fi
+        fi
         echo "MERGED: $f into $dev"; exit 0
       fi
       if [ -z "$(git diff --name-only --diff-filter=U)" ]; then echo "the merge failed without conflicts:"; git status --short | head -20; exit 2; fi

@@ -188,6 +188,8 @@ export interface LoadDeps {
   pluginSettings?: () => Record<string, unknown> | undefined;
   /** The lookup behind `api.secret` (a test can replace it). */
   secret?: (name: string) => string | undefined;
+  /** Ends the process when a plugin blocks the event loop in import or register(api) (see stall-guard.ts). */
+  guard?: { arm(text: string, ms: number): void; disarm(): void };
 }
 
 const firstLine = (e: unknown, max = 300) => String((e as Error)?.message ?? e).split("\n")[0]!.slice(0, max);
@@ -224,16 +226,19 @@ const real = (p: string): string => {
  * Runs `work` and fails with a PluginLoadError when it does not settle in time. The timer is referenced on purpose: a
  * pending promise alone does not keep Node alive, and the start would end silently. It is cleared on every path.
  */
-async function withDeadline<T>(spec: string, what: string, ms: number, work: () => T | PromiseLike<T>): Promise<T> {
+async function withDeadline<T>(spec: string, what: string, ms: number, work: () => T | PromiseLike<T>, guard?: LoadDeps["guard"]): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
+  const limit = ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`;
   try {
+    // a plugin that blocks this event loop cannot be timed out here: the guard (another thread) ends the process instead
+    guard?.arm(`plugin "${spec}" ${what} did not finish within ${limit} and blocks the Foundry; the process is stopped`, ms);
     const deadline = new Promise<never>((_, reject) => {
-      const limit = ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`;
       timer = setTimeout(() => reject(new PluginLoadError(spec, `${what} did not finish within ${limit}`)), ms);
     });
     return await Promise.race([Promise.resolve().then(work), deadline]);
   } finally {
     clearTimeout(timer);
+    guard?.disarm();
   }
 }
 
@@ -313,7 +318,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     if (dir) throw new PluginLoadError(spec, "is inside a folder where runs write: install it outside");
     let mod: Record<string, unknown>;
     try {
-      mod = await withDeadline(spec, "import", timeoutMs, () => importModule(pathToFileURL(path).href));
+      mod = await withDeadline(spec, "import", timeoutMs, () => importModule(pathToFileURL(path).href), deps.guard);
     } catch (e) {
       if (e instanceof PluginLoadError) throw e;
       throw new PluginLoadError(spec, `could not be imported: ${firstLine(e)}`);
@@ -634,7 +639,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     });
     let failed: PluginLoadError | undefined;
     try {
-      await withDeadline(spec, "register(api)", timeoutMs, () => (register as (a: PluginApi) => unknown)(api));
+      await withDeadline(spec, "register(api)", timeoutMs, () => (register as (a: PluginApi) => unknown)(api), deps.guard);
     } catch (e) {
       failed = e instanceof PluginLoadError ? e : new PluginLoadError(spec, `register(api) failed: ${firstLine(e)}`);
     } finally {

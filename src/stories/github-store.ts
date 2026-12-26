@@ -3,6 +3,7 @@ import * as github from "../github.js";
 import { gh, ghInherit, ghJson } from "../github.js";
 import type { Comment, Issue, RestIssue, UpsertOptions, UpsertResult } from "../github.js";
 import { lastCiOf } from "./ci-last.js";
+import { mergeStateLine } from "./merge-state.js";
 import type { BranchMergeState, ChangeActivity, ChangeForFix, ChangeForReview, ChangeId, ChangeRef, ChangeReview, ChangeState, CommitStatusToSet, GhCall, ReviewThread, ReviewToPost, GhRunner, MergedChange, OpenChange, PlatformRunner, ReleaseCalls, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
 
 const whole = (n: unknown, max = Number.MAX_SAFE_INTEGER): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= max;
@@ -46,6 +47,9 @@ const RESOLVE_QUERY = String.raw`mutation($id:ID!){resolveReviewThread(input:{th
 /** The most threads that are read; the rest are left alone. */
 const MAX_THREADS = 1000;
 /** A GraphQL node id: it is an argument of gh, so only plain characters pass. */
+const RUN_MARKER = /^<!-- claude-factory run=[A-Za-z0-9._-]{1,100}(?: [a-z][a-z-]{0,39})? -->$/;
+const KEEP_COMMENT_BUDGET_MS = 120_000;
+const lastLine = (s: string): string => (s.replace(/\r\n/g, "\n").trimEnd().split("\n").at(-1) ?? "").trim();
 const THREAD_ID = /^[A-Za-z0-9_=-]{1,200}$/;
 
 /** A branch as gh takes it: it must not become an option. Empty passes (a detached HEAD sends one today). */
@@ -314,6 +318,16 @@ export class GitHubStore implements StoryStore {
   async stepCommentOnChange(pr: ChangeId, body: string, timeoutMs?: number): Promise<string> {
     return gh(["pr", "comment", changeRef(pr), "--repo", this.repo, "--body-file", "-"], undefined, timeoutMs, body);
   }
+  /** Keeps one comment of ours on a pull request whose last line is `marker` (a run marker): updates it, or posts it when there is none.
+   *  A resume after a lost answer updates the comment GitHub took instead of posting a second one (#1701). Prints nothing. */
+  async stepKeepCommentOnChange(pr: number, body: string, marker: string, timeoutMs?: number): Promise<string> {
+    number(pr, "a pull request number");
+    if (!RUN_MARKER.test(marker)) throw new Error("not a run marker of the Foundry");
+    if (lastLine(body) !== marker) throw new Error("the text does not end with its marker, so it is not posted");
+    const budget = timeoutMs ?? KEEP_COMMENT_BUDGET_MS;
+    await github.upsertStatusComment(this.repo, pr, body, { create: true, on: "pr", match: (c) => lastLine(c.body) === marker, timeoutMs: budget, deadline: Date.now() + budget });
+    return "";
+  }
   async stepSetReady(pr: ChangeId, ready: boolean, timeoutMs?: number): Promise<string> {
     return gh(["pr", "ready", changeRef(pr), "--repo", this.repo, ...(ready ? [] : ["--undo"])], undefined, timeoutMs);
   }
@@ -392,9 +406,14 @@ export class GitHubStore implements StoryStore {
   async stepCheckout(pr: ChangeId): Promise<number> {
     return ghInherit(["pr", "checkout", changeRef(pr), "--repo", this.repo, "--force"]);
   }
-  async stepMerge(branch: string): Promise<number> {
+  async stepMerge(branch: string, matchHead?: string, timeoutMs?: number): Promise<number> {
     const ref = branchRef(branch);
-    return ghInherit(["pr", "merge", ref, "--repo", this.repo, "--squash", "--delete-branch"]);
+    if (matchHead !== undefined && !/^[0-9a-f]{40,64}$/.test(matchHead)) throw new Error("not a commit");
+    return ghInherit(["pr", "merge", ref, "--repo", this.repo, "--squash", "--delete-branch", ...(matchHead === undefined ? [] : ["--match-head-commit", matchHead])], undefined, timeoutMs);
+  }
+  async stepMergeState(branch: string, timeoutMs: number): Promise<string> {
+    const raw = await ghJson<unknown>(["pr", "view", branchRef(branch), "--repo", this.repo, "--json", "state,headRefOid,baseRefName,reviewDecision,reviews"], undefined, timeoutMs);
+    return `${mergeStateLine(raw)}\n`;
   }
   upsertStatusComment(issue: number, body: string, o: UpsertOptions): Promise<UpsertResult> {
     return github.upsertStatusComment(this.repo, issue, body, o);
@@ -745,7 +764,8 @@ export class GitHubStore implements StoryStore {
     return this.read(`actions/runs/${number(runId, "a run number")}`, timeoutMs);
   }
   async ciRunLog(runId: number, timeoutMs?: number): Promise<string> {
-    return this.read(`actions/runs/${number(runId, "a run number")}/logs`, timeoutMs);
+    // `actions/runs/<id>/logs` answers with a zip archive; `gh run view --log` prints the same logs as text
+    return gh(["run", "view", String(number(runId, "a run number")), "--repo", this.repo, "--log"], undefined, timeoutMs);
   }
   async ciLatestFailed(branch: string, timeoutMs?: number): Promise<string> {
     return this.read(`actions/runs?branch=${encodeURIComponent(nonEmptyBranch(branch))}&status=failure&per_page=1`, timeoutMs);
@@ -783,11 +803,13 @@ export class GitHubStore implements StoryStore {
       },
       remove: async (id) => run(["api", "-X", "DELETE", `repos/${repo}/releases/${number(id, "a release number")}`]),
       removeAsset: async (id) => run(["api", "-X", "DELETE", `repos/${repo}/releases/assets/${number(id, "an asset number")}`]),
+      renameAsset: async (id, name) => run(["api", "-X", "PATCH", `repos/${repo}/releases/assets/${number(id, "an asset number")}`, "-f", `name=${assetFileName(name)}`, "-f", "label="]),
       updateNotes: async (id, body) => run(["api", "-X", "PATCH", `repos/${repo}/releases/${number(id, "a release number")}`, "-f", `body=${body}`]),
-      upload: async (uploadUrl, name, file) => {
+      upload: async (uploadUrl, name, file, label) => {
         if (typeof uploadUrl !== "string" || !/^https:\/\/[^\s?#]+$/.test(uploadUrl)) throw new Error("not an upload address");
         if (typeof file !== "string" || !file) throw new Error("not a file");
-        return run(["api", "-X", "POST", `${uploadUrl}?name=${encodeURIComponent(name)}`, "-H", "Content-Type: application/octet-stream", "--input", file]);
+        const labelArg = label === undefined ? "" : `&label=${encodeURIComponent(label)}`;
+        return run(["api", "-X", "POST", `${uploadUrl}?name=${encodeURIComponent(name)}${labelArg}`, "-H", "Content-Type: application/octet-stream", "--input", file]);
       },
       tagObject: async (sha) => run(["api", `repos/${repo}/git/tags/${commitSha(sha)}`]),
       tagRefs: async (prefix) => run(["api", "--paginate", `repos/${repo}/git/matching-refs/tags/${pathOf(tagName(prefix, true))}`, "--jq", '.[] | "\\(.ref) \\(.object.type) \\(.object.sha)"']),
@@ -802,7 +824,13 @@ export class GitHubStore implements StoryStore {
 const LIST_JQ =
   ".[] | {id, tag_name, draft, prerelease, created_at, html_url, upload_url, body, assets: [.assets[] | {id, name, size}]} | tojson";
 
-const pathOf = (s: string): string => s.split("/").map(encodeURIComponent).join("/");
+/** The name of a release asset as it goes into a gh argument: no leading `-` or `.`, no spaces. */
+function assetFileName(n: unknown): string {
+  if (typeof n !== "string" || !/^\w[\w.-]{0,254}$/.test(n)) throw new Error("not an asset name");
+  return n;
+}
+
+const pathOf =(s: string): string => s.split("/").map(encodeURIComponent).join("/");
 
 function nonEmptyBranch(branch: string): string {
   if (!branchRef(branch)) throw new Error("not a branch");
