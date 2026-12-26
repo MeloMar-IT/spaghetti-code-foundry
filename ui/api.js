@@ -144,6 +144,30 @@ async function runEnvironmentsRead(id) {
   }
 }
 
+/** How long the Security gate list or an accept may take (#1897). The server waits at most 500 ms for its lock. */
+export const SECURITY_GATE_TIMEOUT_MS = 15000;
+/** The words when an accept's answer is late: the accept may have been stored, so the list is loaded again. */
+export const SECURITY_ACCEPT_LATE_TEXT = "The accept did not finish in time. It may have been stored: the list is loaded again.";
+export const SECURITY_GATE_LATE_TEXT = "The security gate did not load in time.";
+
+/** One call of the Security gate section with a time limit that covers the headers and the body; the timer is cleared on every path. */
+async function securityGateCall(method, url, body, lateText, late) {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(new DOMException("the security gate call took too long", "TimeoutError")), SECURITY_GATE_TIMEOUT_MS);
+  try {
+    return await req(method, url, body, false, false, undefined, limit.signal);
+  } catch (e) {
+    if (timedOut(e, limit.signal)) throw Object.assign(new Error(lateText), late ? { late: true } : {});
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const securityGateRead = (id) => securityGateCall("GET", `/api/runs/${enc(id)}/security-gate`, undefined, SECURITY_GATE_LATE_TEXT, false);
+const securityAccept = (id, fingerprint, commit, reason) =>
+  securityGateCall("POST", `/api/runs/${enc(id)}/security-gate/accept`, { fingerprint, commit, reason }, SECURITY_ACCEPT_LATE_TEXT, true);
+
 /** A save with a time limit. A late answer says so (`late: true`), because the server may have written the change anyway. */
 async function watcherSave(method, url, body, shown) {
   const limit = AbortSignal.timeout(SAVE_TIMEOUT_MS);
@@ -273,9 +297,9 @@ export const api = {
   evidence: (id) => req("GET", `/api/runs/${enc(id)}/evidence`),
   context: (id) => req("GET", `/api/runs/${enc(id)}/context`),
   runTestTimes: (id) =>req("GET", `/api/runs/${enc(id)}/test-times`),
-  securityGate: (id) => req("GET", `/api/runs/${enc(id)}/security-gate`),
+  securityGate: (id) => securityGateRead(id),
   securityReport: (id) => req("GET", `/api/runs/${enc(id)}/security-report`),
-  acceptSecurityFinding: (id, fingerprint, commit, reason) => req("POST", `/api/runs/${enc(id)}/security-gate/accept`, { fingerprint, commit, reason }),
+  acceptSecurityFinding: (id, fingerprint, commit, reason) => securityAccept(id, fingerprint, commit, reason),
   runEnvironments: (id) => runEnvironmentsRead(id),
   repos: () => req("GET", "/api/repos"),
   productFaults: (repo) => req("GET", `/api/product-faults?repo=${enc(repo)}`),

@@ -135,10 +135,43 @@ function writeGateFile(path: string, text: string): void {
   }
 }
 
-interface AcceptBody {
+export interface AcceptBody {
   fingerprint: string;
   commit: string;
   reason: string;
+}
+
+/**
+ * Stores one acceptance (#1897): the checks, then the record, then the list. The caller holds the run-state lock and has checked that the
+ * run is not running. Returns the entry; throws an HttpError for a refusal. A list that cannot be written takes the record back.
+ */
+export function storeAcceptance(dir: string, body: AcceptBody, by: string, diagLog?: (line: string) => void): GateAcceptance {
+  const b = readBlocking(dir);
+  if ("problem" in b) throw new HttpError(409, NOT_BLOCKED);
+  if (b.file.head !== body.commit) throw new HttpError(409, STALE);
+  if (!b.file.findings.some((f) => f.fingerprint === body.fingerprint)) throw new HttpError(409, "this finding is not one the gate blocks on now; load the page again");
+  const have = readAccepted(dir);
+  if (have === undefined) {
+    diagLog?.("security gate: the accepted findings of a run cannot be read");
+    throw new HttpError(500, BROKEN);
+  }
+  if (have.some((a) => a.fingerprint === body.fingerprint)) throw new HttpError(409, "this finding is already accepted");
+  if (have.length >= ACCEPTED_MAX) throw new HttpError(409, `a run keeps at most ${ACCEPTED_MAX} accepted findings`);
+  const entry: GateAcceptance = { fingerprint: body.fingerprint, commit: body.commit, by, at: new Date().toISOString(), reason: body.reason };
+  const text = acceptedFileContent([...have, entry]);
+  // checked before anything is written: a file the reader would reject must never replace a readable one
+  if (!fitsGateFile(text)) throw new HttpError(409, FULL);
+  // the record first: if it cannot be written nothing is accepted; if the list cannot be written the record is taken back
+  const record = acceptanceEntryRecord(entry);
+  const recordPath = join(dir, ACCEPT_RECORD_DIR, record.name);
+  writeGateFile(recordPath, record.text);
+  try {
+    writeGateFile(join(dir, ACCEPTED_PATH), text);
+  } catch (e) {
+    rmSync(recordPath, { force: true });
+    throw e;
+  }
+  return entry;
 }
 
 function checkBody(body: Record<string, unknown>): AcceptBody {
@@ -209,32 +242,7 @@ export const securityGateRoutes: Route = async (ctx, req, res, seg, method, user
         if (!now) throw new HttpError(404, "run not found");
         if (ctx.scheduler.inRunsArchive(id)) throw new HttpError(409, RUN_IN_ARCHIVE);
         if (busyNow(ctx, id, now.status)) throw new HttpError(409, "the run is running, queued or held; wait until it stops, then accept");
-        const b = readBlocking(dir);
-        if ("problem" in b) throw new HttpError(409, NOT_BLOCKED);
-        if (b.file.head !== body.commit) throw new HttpError(409, STALE);
-        if (!b.file.findings.some((f) => f.fingerprint === body.fingerprint)) throw new HttpError(409, "this finding is not one the gate blocks on now; load the page again");
-        const have = readAccepted(dir);
-        if (have === undefined) {
-          ctx.diagLog?.("security gate: the accepted findings of a run cannot be read");
-          throw new HttpError(500, BROKEN);
-        }
-        if (have.some((a) => a.fingerprint === body.fingerprint)) throw new HttpError(409, "this finding is already accepted");
-        if (have.length >= ACCEPTED_MAX) throw new HttpError(409, `a run keeps at most ${ACCEPTED_MAX} accepted findings`);
-        const entry: GateAcceptance = { fingerprint: body.fingerprint, commit: body.commit, by: user.id, at: new Date().toISOString(), reason: body.reason };
-        const next = [...have, entry];
-        const text = acceptedFileContent(next);
-        // checked before anything is written: a file the reader would reject must never replace a readable one
-        if (!fitsGateFile(text)) throw new HttpError(409, FULL);
-        // the record first: if it cannot be written nothing is accepted; if the list cannot be written the record is taken back
-        const record = acceptanceEntryRecord(entry);
-        const recordPath = join(dir, ACCEPT_RECORD_DIR, record.name);
-        writeGateFile(recordPath, record.text);
-        try {
-          writeGateFile(join(dir, ACCEPTED_PATH), text);
-        } catch (e) {
-          rmSync(recordPath, { force: true });
-          throw e;
-        }
+        storeAcceptance(dir, body, user.id, ctx.diagLog);
         auditAction(ctx.diagLog, user.id, "security-accept", id, body.fingerprint.slice(0, 16));
       },
       ACCEPT_LOCK_WAIT_MS,

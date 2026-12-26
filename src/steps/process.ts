@@ -643,9 +643,9 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       cleanup();
       if (phase === "detaching") resumeFeed(); // the step ended by itself while the log was flushed
       if (phase === "detached") return settleDetached();
-      const finish = (exit: number | null) => {
-        if (grouped && child.pid && killedAt) void groupGone().then(() => settle(exit));
-        else settle(exit);
+      const finish = (exit: number | null, failure?: string) => {
+        if (grouped && child.pid && killedAt) void groupGone().then(() => settle(exit, failure));
+        else settle(exit, failure);
       };
       if (!follow) return finish(code);
       // the relay copied everything (0): the exit code is the one Docker reported; any other relay result stands
@@ -655,7 +655,8 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
         try {
           takeStepFiles(opts.container!);
         } catch (e) {
-          return reject(new Error(`the files of the step could not be read back (${(e as NodeJS.ErrnoException).code ?? "error"})`));
+          // the step ends the way every step ends (unmark, kill timer, log), and the log says why it fails (#1897)
+          return finish(RELAY_FAILED, `the files of the step could not be read back (${(e as NodeJS.ErrnoException).code ?? "error"})`);
         }
         finish(o.failed ? RELAY_FAILED : o.code);
       });
@@ -671,7 +672,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
         resolve({ exitCode: null, ...collected(stdout, stderr), timedOut: false, aborted: true });
       });
     };
-    const settle = (code: number | null) => {
+    const settle = (code: number | null, failure?: string) => {
       clearTimeout(killTimer);
       unmark();
       if (child.pid) liveGroups.delete(child.pid);
@@ -697,11 +698,13 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
         }
       }
       if (dockerSharing && !logError) log.write(`! ${DOCKER_SHARING_STOPPED}\n`);
+      if (failure && !logError) log.write(`! ${failure}\n`);
       if (logError) {
         log.end();
-        return reject(new Error(`could not write the log file (${logError.code ?? "error"})`));
+        return reject(new Error(failure ?? `could not write the log file (${logError.code ?? "error"})`));
       }
       log.end((err?: Error | null) => {
+        if (failure) return reject(new Error(failure));
         if (err || logError) return reject(new Error(`could not write the log file (${(err as NodeJS.ErrnoException | null | undefined)?.code ?? logError?.code ?? "error"})`));
         resolve({ exitCode: code, ...collected(stdout, stderr), timedOut, aborted, ...(slotWait ? { slotWait } : {}), ...(dockerSharing ? { dockerSharing: true as const } : {}), ...(kept ? { pickedUp: true as const } : {}) });
       });

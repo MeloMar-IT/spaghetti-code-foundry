@@ -1,5 +1,6 @@
 // The server side of the steps in a run container (#1451): the step request, the lifecycle calls and their failure paths. Unit tests: no Docker, no process.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
@@ -352,6 +353,205 @@ describe("the commit the merge gate approved, in a run container (#1861)", () =>
     takeGateFiles(runDir);
     writeStepRequest(c, input({ cwd: workspace }));
     expect(existsSync(given(c))).toBe(false);
+  });
+});
+
+describe("taking the gate's files, when something fails (#1897)", () => {
+  const SHA = "a".repeat(40);
+  const root0 = typeof process.getuid === "function" && process.getuid() === 0;
+  const ENTRY = { fingerprint: "1".repeat(64), commit: "b".repeat(40), by: "11111111-2222-4333-8444-555555555555", at: "2026-01-31T12:00:00.000Z", reason: "checked by hand" };
+  const recordText = `${JSON.stringify({ version: 1, base: "d".repeat(40), head: ENTRY.commit, level: "error", accepted: [{ ...ENTRY, finding: { rule: "r1" } }] })}\n`;
+  const RECORD = `acceptance-${createHash("sha256").update(recordText).digest("hex").slice(0, 16)}.json`;
+  const box = (runDir: string) => join(runDir, "files", "merge-gate");
+  const serverGate = (runDir: string) => join(runDir, "merge-gate");
+  const pending = (runDir: string) => join(runDir, "pending-gate");
+  const BLOCKING = "{\"version\":1}\n";
+  const NEW_BLOCKING = "{\"version\":1,\"new\":true}\n";
+  const writeList = (runDir: string, entries: unknown[]) => {
+    mkdirSync(join(runDir, "logs"), { recursive: true });
+    writeFileSync(join(runDir, "logs", "security-accepted.json"), `${JSON.stringify({ version: 1, accepted: entries })}\n`);
+  };
+  const inBox = (runDir: string, files: Record<string, string>) => {
+    mkdirSync(box(runDir), { recursive: true });
+    for (const [k, v] of Object.entries(files)) writeFileSync(join(box(runDir), k), v);
+  };
+  const serverHas = (runDir: string, name: string) => existsSync(join(serverGate(runDir), name));
+  const codeOf = (fn: () => void): unknown => {
+    try {
+      fn();
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code ?? "error";
+    }
+    return undefined;
+  };
+
+  it("fails when the server's folder cannot be written, keeps the container's files, and brings them over once it can", () => {
+    const { runDir } = makeRun();
+    writeList(runDir, [ENTRY]);
+    inBox(runDir, { approved: SHA, [RECORD]: recordText });
+    writeFileSync(serverGate(runDir), "in the way"); // a plain file where the folder belongs
+    expect(codeOf(() => takeGateFiles(runDir))).toBeDefined();
+    const both = [RECORD, "approved"].sort((a, b) => a.localeCompare(b));
+    expect(readdirSync(box(runDir)).sort((a, b) => a.localeCompare(b))).toEqual(both);
+    // an approval is never kept in pending (an old one must not count after a rerun): only the record is
+    expect(readdirSync(pending(runDir))).toEqual([RECORD]);
+    rmSync(serverGate(runDir));
+    takeGateFiles(runDir);
+    expect(readFileSync(join(serverGate(runDir), "approved"), "utf8")).toBe(SHA);
+    expect(readFileSync(join(serverGate(runDir), RECORD), "utf8")).toBe(recordText);
+    expect(existsSync(pending(runDir))).toBe(false);
+  });
+
+  it("takes what the container no longer has from the folder of the failed take, and lets the container's own file win", () => {
+    const { runDir } = makeRun();
+    writeList(runDir, [ENTRY]);
+    inBox(runDir, { "blocking.json": BLOCKING, approved: SHA, [RECORD]: recordText });
+    writeFileSync(serverGate(runDir), "in the way");
+    expect(codeOf(() => takeGateFiles(runDir))).toBeDefined();
+    // the gate runs again: it clears its list at its start and then fails before it writes anything
+    rmSync(box(runDir), { recursive: true });
+    rmSync(serverGate(runDir));
+    takeGateFiles(runDir);
+    expect(readFileSync(join(serverGate(runDir), "blocking.json"), "utf8")).toBe(BLOCKING);
+    expect(serverHas(runDir, RECORD)).toBe(true);
+    expect(existsSync(pending(runDir))).toBe(false);
+    // a rerun that writes its own list wins over an older pending one
+    mkdirSync(pending(runDir), { recursive: true });
+    writeFileSync(join(pending(runDir), "blocking.json"), "{\"old\":true}\n");
+    inBox(runDir, { "blocking.json": "{\"new\":true}\n" });
+    takeGateFiles(runDir);
+    expect(readFileSync(join(serverGate(runDir), "blocking.json"), "utf8")).toBe("{\"new\":true}\n");
+    expect(existsSync(pending(runDir))).toBe(false);
+  });
+
+  it.skipIf(root0)("keeps the server's list and throws when the container's list cannot be read", () => {
+    const { runDir } = makeRun();
+    mkdirSync(serverGate(runDir), { recursive: true });
+    writeFileSync(join(serverGate(runDir), "blocking.json"), BLOCKING);
+    inBox(runDir, { "blocking.json": "{\"new\":true}\n" });
+    chmodSync(join(box(runDir), "blocking.json"), 0o000);
+    try {
+      expect(codeOf(() => takeGateFiles(runDir))).toBe("EACCES");
+    } finally {
+      chmodSync(join(box(runDir), "blocking.json"), 0o600);
+    }
+    expect(readFileSync(join(serverGate(runDir), "blocking.json"), "utf8")).toBe(BLOCKING);
+  });
+
+  it("keeps the server's list when the step has none and did not pass: a stale block, never a lost one (#1897)", () => {
+    const { runDir } = makeRun();
+    mkdirSync(serverGate(runDir), { recursive: true });
+    writeFileSync(join(serverGate(runDir), "blocking.json"), BLOCKING);
+    mkdirSync(box(runDir), { recursive: true });
+    expect(codeOf(() => takeGateFiles(runDir))).toBeUndefined();
+    expect(readFileSync(join(serverGate(runDir), "blocking.json"), "utf8")).toBe(BLOCKING);
+  });
+
+  it("removes the server's list when the step passed (the approval is in the container)", () => {
+    const { runDir } = makeRun();
+    mkdirSync(serverGate(runDir), { recursive: true });
+    writeFileSync(join(serverGate(runDir), "blocking.json"), BLOCKING);
+    inBox(runDir, { approved: SHA });
+    expect(codeOf(() => takeGateFiles(runDir))).toBeUndefined();
+    expect(serverHas(runDir, "blocking.json")).toBe(false);
+    expect(readFileSync(join(serverGate(runDir), "approved"), "utf8")).toBe(SHA);
+  });
+
+  it("keeps the server's list when the step made its list a link and did not pass", () => {
+    const { runDir } = makeRun();
+    mkdirSync(serverGate(runDir), { recursive: true });
+    writeFileSync(join(serverGate(runDir), "blocking.json"), BLOCKING);
+    inBox(runDir, { "elsewhere.json": BLOCKING });
+    symlinkSync(join(box(runDir), "elsewhere.json"), join(box(runDir), "blocking.json"));
+    expect(codeOf(() => takeGateFiles(runDir))).toBeUndefined();
+    expect(readFileSync(join(serverGate(runDir), "blocking.json"), "utf8")).toBe(BLOCKING);
+  });
+
+  it("does not bring back an approval of an earlier take once a rerun blocks: the new list wins (#1897)", () => {
+    const { runDir } = makeRun();
+    inBox(runDir, { "blocking.json": BLOCKING, approved: SHA });
+    writeFileSync(serverGate(runDir), "in the way");
+    expect(codeOf(() => takeGateFiles(runDir))).toBeDefined();
+    expect(existsSync(join(pending(runDir), "approved"))).toBe(false);
+    // the rerun blocks again: its approval is gone from the container and its own list is there
+    rmSync(serverGate(runDir));
+    rmSync(join(box(runDir), "approved"));
+    writeFileSync(join(box(runDir), "blocking.json"), NEW_BLOCKING);
+    takeGateFiles(runDir);
+    expect(readFileSync(join(serverGate(runDir), "blocking.json"), "utf8")).toBe(NEW_BLOCKING);
+    expect(existsSync(join(serverGate(runDir), "approved"))).toBe(false);
+    expect(existsSync(pending(runDir))).toBe(false);
+  });
+
+  it("does not bring back a list an earlier take kept once the rerun passed (#1897)", () => {
+    const { runDir } = makeRun();
+    inBox(runDir, { "blocking.json": BLOCKING, approved: SHA });
+    writeFileSync(serverGate(runDir), "in the way");
+    expect(codeOf(() => takeGateFiles(runDir))).toBeDefined();
+    // the rerun passed: its list is gone from the container and the approval is there
+    rmSync(serverGate(runDir));
+    rmSync(join(box(runDir), "blocking.json"));
+    takeGateFiles(runDir);
+    expect(existsSync(join(serverGate(runDir), "blocking.json"))).toBe(false);
+    expect(readFileSync(join(serverGate(runDir), "approved"), "utf8")).toBe(SHA);
+    expect(existsSync(pending(runDir))).toBe(false);
+  });
+
+  it.skipIf(root0)("fails both writes, keeps the server's list, and a resume does not delete it (#1897)", () => {
+    const { runDir } = makeRun();
+    mkdirSync(serverGate(runDir), { recursive: true });
+    writeFileSync(join(serverGate(runDir), "blocking.json"), BLOCKING);
+    inBox(runDir, { "blocking.json": NEW_BLOCKING });
+    writeFileSync(pending(runDir), "in the way"); // the pending copy cannot be made either
+    chmodSync(serverGate(runDir), 0o500); // the server's folder cannot be written
+    try {
+      expect(codeOf(() => takeGateFiles(runDir))).toBeDefined();
+      // the resume: the rerun removed its list from the container and wrote nothing; the take must not delete the server's list
+      rmSync(join(box(runDir), "blocking.json"));
+      expect(codeOf(() => takeGateFiles(runDir))).toBeUndefined();
+    } finally {
+      chmodSync(serverGate(runDir), 0o700);
+    }
+    expect(readFileSync(join(serverGate(runDir), "blocking.json"), "utf8")).toBe(BLOCKING);
+  });
+
+  it.skipIf(root0)("removes the server's copy of the approval and throws when the approval cannot be read", () => {
+    const { runDir } = makeRun();
+    mkdirSync(serverGate(runDir), { recursive: true });
+    writeFileSync(join(serverGate(runDir), "approved"), SHA);
+    inBox(runDir, { approved: SHA });
+    chmodSync(join(box(runDir), "approved"), 0o000);
+    try {
+      expect(codeOf(() => takeGateFiles(runDir))).toBe("EACCES");
+    } finally {
+      chmodSync(join(box(runDir), "approved"), 0o600);
+    }
+    expect(serverHas(runDir, "approved")).toBe(false);
+  });
+
+  it.skipIf(root0)("throws when the server's list of acceptances cannot be read, and the container's records stay", () => {
+    const { runDir } = makeRun();
+    writeList(runDir, [ENTRY]);
+    mkdirSync(serverGate(runDir), { recursive: true });
+    inBox(runDir, { [RECORD]: recordText });
+    const list = join(runDir, "logs", "security-accepted.json");
+    chmodSync(list, 0o000);
+    try {
+      expect(codeOf(() => takeGateFiles(runDir))).toBe("EACCES");
+    } finally {
+      chmodSync(list, 0o600);
+    }
+    expect(readFileSync(join(box(runDir), RECORD), "utf8")).toBe(recordText);
+    expect(readdirSync(serverGate(runDir))).toEqual([]);
+    takeGateFiles(runDir);
+    expect(serverHas(runDir, RECORD)).toBe(true);
+  });
+
+  it("counts a missing list of acceptances as no entries: a record is then not taken, and nothing throws", () => {
+    const { runDir } = makeRun();
+    inBox(runDir, { [RECORD]: recordText });
+    expect(codeOf(() => takeGateFiles(runDir))).toBeUndefined();
+    expect(serverHas(runDir, RECORD)).toBe(false);
   });
 });
 
