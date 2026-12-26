@@ -1,4 +1,4 @@
-import { rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { repairFile, repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -9,6 +9,7 @@ import type { RateReading } from "../src/github.js";
 import { loadFindings, saveFindings } from "../src/monitor/findings.js";
 import { logFile, writeLog } from "../src/monitor/guard.js";
 import { Monitor } from "../src/monitor/monitor.js";
+import { readLedger, storyLedgerFile, storyMadeId } from "../src/monitor/story-ledger.js";
 import { buildLabelFor, Reporter } from "../src/monitor/report.js";
 import { markerFor } from "../src/monitor/story.js";
 import { Scheduler } from "../src/queue/scheduler.js";
@@ -27,6 +28,8 @@ describe("bug stories from the monitor", () => {
   let found: FindingInput[];
   let report_to: string | undefined;
   let limits: { per_day: number; per_check: number };
+  /** The product-fault stories that are pending (the Reporter's places of the day limit). */
+  let pendingFaults: () => number | undefined;
   let label: string | undefined;
   let rate: (() => RateReading) | undefined;
   let clock: Date;
@@ -37,7 +40,7 @@ describe("bug stories from the monitor", () => {
     evidence: { counts: { runs: 2 }, times: [at(0).toISOString()], steps: ["claim_areas"], flows: ["issue-gitflow"], lines: ["exit code 1"] }, ...over,
   });
   const cfg = () => ConfigSchema.parse({ monitor: { ...(report_to ? { report_to } : {}), report_limits: limits } }).monitor;
-  const newReporter = () => new Reporter({ config: cfg, buildLabel: () => label, names: () => NAMES, builtinSteps: () => ({ "issue-gitflow": ["claim_areas"] }), rateLimit: () => rate?.(), log: (m) => logLines.push(m) });
+  const newReporter = () => new Reporter({ config: cfg, buildLabel: () => label, names: () => NAMES, builtinSteps: () => ({ "issue-gitflow": ["claim_areas"] }), rateLimit: () => rate?.(), log: (m) => logLines.push(m), pendingFaults: () => pendingFaults() });
   const newMonitor = (reporter = newReporter(), startedAt?: Date) =>
     new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: startedAt ? "1h" : "5m" }), {
       scheduler, watchers: () => [], thresholds: cfg, log: () => {}, file, now: () => clock, reporter, detectors: [{ name: "t", description: "test", run: () => found }],
@@ -67,12 +70,16 @@ describe("bug stories from the monitor", () => {
     found = [fi("a")];
     report_to = TARGET;
     limits = { per_day: 3, per_check: 1 };
+    pendingFaults = () => 0;
     label = "go";
     rate = undefined;
     logLines = [];
     monitor = newMonitor();
   });
-  afterEach(() => gh.restore());
+  afterEach(() => {
+    gh.restore();
+    rmSync(storyLedgerFile(), { recursive: true, force: true }); // the count of stories is shared by the checks of a test file
+  });
 
   it("does nothing without report_to", async () => {
     report_to = undefined;
@@ -484,6 +491,51 @@ describe("bug stories from the monitor", () => {
     } finally {
       rmSync(logFile(), { force: true });
     }
+  });
+
+  it("holds the day limit from the count file when the monitor log is gone (#1852)", async () => {
+    limits = { per_day: 1, per_check: 1 };
+    writeFileSync(storyLedgerFile(), JSON.stringify({ version: 1, entries: [{ at: at(0).toISOString(), detector: "product-fault", id: "pf-x" }] }));
+    rmSync(logFile(), { force: true });
+    await check(0);
+    await check(1);
+    expect(gh.createdBodies()).toHaveLength(0);
+    expect(stored()[0]!.due).toBeDefined();
+  });
+
+  it("holds the day limit for a product-fault story that may exist but is not counted yet (#1852 review)", async () => {
+    limits = { per_day: 1, per_check: 1 };
+    pendingFaults = () => 1; // a create whose answer got lost: its story may exist and is not counted
+    found = [fi("a")];
+    await check(0);
+    await check(1);
+    expect(gh.createdBodies()).toHaveLength(0);
+    expect(stored()[0]!.due).toBeDefined();
+  });
+
+  it("makes no story when the count file cannot be read, and does not overwrite it (#1852)", async () => {
+    limits = { per_day: 3, per_check: 1 };
+    writeFileSync(storyLedgerFile(), "{ broken");
+    await check(0);
+    await check(1);
+    expect(gh.createdBodies()).toHaveLength(0);
+    expect(stored()[0]!.due).toBeDefined();
+    expect(readLedger(storyLedgerFile())).toEqual({ ok: false });
+  });
+
+  it("counts a story of the count file against the day limit after the report reference of its finding is gone (#1852)", async () => {
+    limits = { per_day: 1, per_check: 1 };
+    found = [fi("a")];
+    await check(0);
+    await check(1);
+    expect(gh.createdBodies()).toHaveLength(1);
+    // the Reporter of this test counts nothing itself: put the made story in the count file, then drop the reference of the finding
+    writeFileSync(storyLedgerFile(), JSON.stringify({ version: 1, entries: [{ at: at(0).toISOString(), detector: "restart-loop", id: storyMadeId(TARGET, 101), repo: TARGET, issue: 101 }] }));
+    saveFindings(stored().map((f) => { const { report, ...rest } = f; void report; return rest; }), file);
+    found = [fi("a"), fi("b")];
+    await check(2);
+    await check(3);
+    expect(gh.createdBodies()).toHaveLength(1);
   });
 
   it("when GitHub is down, loses nothing and shows a note", async () => {

@@ -12,7 +12,8 @@ import { dayOf, episodeOf, type Finding, type FindingInvestigation, type Severit
 import { cleanAnswer, heldOneOff, MAX_INVESTIGATIONS_PER_CHECK } from "./investigate.js";
 import { buildableParts, checkStoryText, handedToPerson, type BuildableParts } from "./story-shape.js";
 import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, mayFollow, triesOf } from "./fix.js";
-import { countStoriesMade, type LogEntry, type Mute, type Verdict } from "./guard.js";
+import type { LogEntry, Mute, Verdict } from "./guard.js";
+import { readMade, storyMadeId } from "./story-ledger.js";
 import { muteFor } from "./mutes.js";
 import { bugStoryMade, recordRepair } from "./repair-log.js";
 import { buildStory, explicitlyOwn, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment, type BuiltinSteps } from "./story.js";
@@ -91,6 +92,8 @@ export interface ReporterDeps {
   guard?: () => Verdict;
   /** Writes one line to the monitor's own log (a story made or skipped, with the reason). */
   record?: (entry: LogEntry) => void;
+  /** The product-fault stories that may exist but are not counted yet (their places of the day limit); undefined: cannot be read. */
+  pendingFaults?: () => number | undefined;
   /** The admin's mutes in force at a time. Asked at the top of a check and again right before a story or a comment. Without it, nothing is muted. */
   mutes?: (now: Date) => Mute[];
   /** Does the detector ask first? Default: its class in `detectorInfo()`. */
@@ -488,9 +491,14 @@ export class Reporter {
     const handOver = () => findings.filter((f) => wouldOwe(f) && spent(f) && !f.needsYou && !muteOf(f));
     const queueOf = () => findings.filter((f) => f.due && !muted(f) && !open(f) && !muteOf(f)).sort((a, b) => RANK[a.severity] - RANK[b.severity] || Date.parse(a.due!) - Date.parse(b.due!));
     // A shared story is one story.
-    // The stories of product faults (#1804) share the day limit: they are counted from the monitor log, where each one wrote a line.
-    const faultsToday = countStoriesMade(new Date(now.getFullYear(), now.getMonth(), now.getDate()), { detector: "product-fault" });
-    const madeToday = () => faultsToday + new Set(findings.flatMap((f) => (f.report && dayOf(new Date(f.report.at)) === dayOf(now) ? [storyKey(f.report.repo, f.report.issue)] : []))).size;
+    // Every story made today (the Reporter's and the product faults', #1804) is counted in monitor-stories.json (#1852). A story of a finding
+    // that the count does not have yet (made in this check) is added by its report reference. A count that cannot be read uses up the day.
+    const ledgerMade = readMade(new Date(now.getFullYear(), now.getMonth(), now.getDate()), { now });
+    const counted = new Set((ledgerMade ?? []).flatMap((e) => [...(e.id ? [e.id] : []), ...(e.repo !== undefined && e.issue !== undefined ? [storyMadeId(e.repo, e.issue)] : [])]));
+    // The pending bug stories of product faults may already exist uncounted (a create whose answer got lost): they hold their places too (#1852).
+    // A fault file that cannot be read uses up the day.
+    const pendingFaults = this.d.pendingFaults ? (this.d.pendingFaults() ?? per_day) : 0;
+    const madeToday = () => (ledgerMade ? ledgerMade.length : per_day) + pendingFaults + new Set(findings.flatMap((f) => (f.report && dayOf(new Date(f.report.at)) === dayOf(now) && !counted.has(storyMadeId(f.report.repo, f.report.issue)) ? [storyKey(f.report.repo, f.report.issue)] : []))).size;
     const siblings = (f: Finding) => openSiblings(f, findings, target);
     const allowedNow = () => Math.max(0, Math.min(per_check, per_day - madeToday()));
     let queue = queueOf();
