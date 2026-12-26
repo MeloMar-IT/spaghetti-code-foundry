@@ -381,6 +381,30 @@ describe("step methods send the arguments of the old flow steps and return gh's 
     for (const log of [lines, reviews]) expect(log.split('contains("spaghetti-code-foundry")')).toHaveLength(2);
   });
 
+  it("the merge steps send the merge-state read and the head-bound merge (#1861)", async () => {
+    const sha = "c".repeat(40);
+    const state = JSON.stringify({ state: "OPEN", headRefOid: sha, baseRefName: "main", reviewDecision: "APPROVED", reviews: [{ state: "APPROVED", authorAssociation: "MEMBER", commit: { oid: sha } }] });
+    await withEnv({ FAKE_GH_PR_MERGE_STATE: state }, async () => {
+      expect(await sent(() => store.stepMergeState("b", 120000))).toEqual([`gh pr view b --repo ${R} --json state,headRefOid,baseRefName,reviewDecision,reviews`]);
+      expect(await store.stepMergeState("b", 120000)).toBe(`${sha} main APPROVED yes OPEN\n`);
+    });
+    expect(await sent(() => store.stepMerge("b", sha))).toEqual([`gh pr merge b --repo ${R} --squash --delete-branch --match-head-commit ${sha}`]);
+    expect(await sent(() => store.stepMerge("b"))).toEqual([`gh pr merge b --repo ${R} --squash --delete-branch`]);
+  });
+
+  it("refuses a merge head that is not a commit id, and a merge-state branch that is an option, before gh runs", async () => {
+    expect(await logOf(async () => void (await store.stepMerge("b", "xyz").then(() => expect.unreachable(), (e) => expect(e).toBeInstanceOf(Error))))).toBe("");
+    expect(await logOf(async () => void (await store.stepMergeState("-x", 1000).then(() => expect.unreachable(), (e) => expect(e).toBeInstanceOf(Error))))).toBe("");
+  });
+
+  it("a merge-state read that gets no answer fails at its timeout (gh-timeout.test.ts checks that the child is stopped)", async () => {
+    await withEnv({ FAKE_GH_HANG: "1" }, async () => {
+      const started = Date.now();
+      await expect(store.stepMergeState("b", 300)).rejects.toBeInstanceOf(Error);
+      expect(Date.now() - started).toBeLessThan(20_000);
+    });
+  });
+
   it.each<[string, () => Promise<unknown>]>([
     ["stepClose(0)", () => store.stepClose(0, "completed")],
     ["stepClose reason", () => store.stepClose(7, "x" as "completed")],

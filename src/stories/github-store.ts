@@ -3,6 +3,7 @@ import * as github from "../github.js";
 import { gh, ghInherit, ghJson } from "../github.js";
 import type { Comment, Issue, RestIssue, UpsertOptions, UpsertResult } from "../github.js";
 import { lastCiOf } from "./ci-last.js";
+import { mergeStateLine } from "./merge-state.js";
 import type { BranchMergeState, ChangeActivity, ChangeForFix, ChangeForReview, ChangeId, ChangeRef, ChangeReview, ChangeState, CommitStatusToSet, GhCall, ReviewThread, ReviewToPost, GhRunner, MergedChange, OpenChange, PlatformRunner, ReleaseCalls, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
 
 const whole = (n: unknown, max = Number.MAX_SAFE_INTEGER): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= max;
@@ -392,9 +393,14 @@ export class GitHubStore implements StoryStore {
   async stepCheckout(pr: ChangeId): Promise<number> {
     return ghInherit(["pr", "checkout", changeRef(pr), "--repo", this.repo, "--force"]);
   }
-  async stepMerge(branch: string): Promise<number> {
+  async stepMerge(branch: string, matchHead?: string, timeoutMs?: number): Promise<number> {
     const ref = branchRef(branch);
-    return ghInherit(["pr", "merge", ref, "--repo", this.repo, "--squash", "--delete-branch"]);
+    if (matchHead !== undefined && !/^[0-9a-f]{40,64}$/.test(matchHead)) throw new Error("not a commit");
+    return ghInherit(["pr", "merge", ref, "--repo", this.repo, "--squash", "--delete-branch", ...(matchHead === undefined ? [] : ["--match-head-commit", matchHead])], undefined, timeoutMs);
+  }
+  async stepMergeState(branch: string, timeoutMs: number): Promise<string> {
+    const raw = await ghJson<unknown>(["pr", "view", branchRef(branch), "--repo", this.repo, "--json", "state,headRefOid,baseRefName,reviewDecision,reviews"], undefined, timeoutMs);
+    return `${mergeStateLine(raw)}\n`;
   }
   upsertStatusComment(issue: number, body: string, o: UpsertOptions): Promise<UpsertResult> {
     return github.upsertStatusComment(this.repo, issue, body, o);

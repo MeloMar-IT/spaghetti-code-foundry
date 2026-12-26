@@ -25,7 +25,10 @@
 //   story ci-failed-run --branch <branch>                      the id of the newest failed CI run of the branch, or nothing (store: ciLatestFailed)
 //   story ci-run <run> | ci-failed-log <run>                   the run's summary or its failed log (live gh, GitHub only)
 //   story permission <login>                                   the login's permission on the repository
-//   story pr-merge <branch> | pr-checks <branch> | pr-checkout <pr>   squash-merge, wait for the checks, check out (live gh)
+//   story pr-merge <branch> [--match-head <sha>]               squash-merge; with --match-head GitHub refuses it when the head is another commit (live gh)
+//   story pr-merge-state <branch>                              one line: <head> <base> <APPROVED|CHANGES_REQUESTED|REVIEW_REQUIRED|NONE> <yes|no: approved on the head> <OPEN|MERGED>
+//                                                              (GitHub only; exit 1 for a closed pull request or an unsafe value)
+//   story pr-checks <branch> | pr-checkout <pr>                wait for the checks, check out (live gh)
 // On a repository whose code platform a plugin supplies (FACTORY_CODE_PLATFORM is set, #1876) only pr-open and pr-merge work: they
 // write one request into $FACTORY_PLATFORM_REQUESTS (a shell step with repo_access: true) and wait for the server's answer. Every
 // other pr- and ci- command exits 1 with "story <sub> is not available on code platform <name> yet" and calls no gh.
@@ -138,7 +141,11 @@ const COMMANDS = new Map([
   ["ci-run", ciLive("stepCiRun")],
   ["ci-failed-log", ciLive("stepCiFailedLog")],
   ["permission", { arg: "login", run: async (c) => `${(await c.store.permission(c.arg, 30_000)).trim()}\n` }],
-  ["pr-merge", live("stepMerge", "branch", true)],
+  ["pr-merge-state", {
+    arg: "branch",
+    run: (c) => (c.store.stepMergeState ? c.store.stepMergeState(c.arg, 120000) : Promise.reject(new Error("story: the merge state is not available for this store\n"))),
+  }],
+  ["pr-merge", { arg: "branch", gated: true, values: ["--match-head"], run: (c) => c.store.stepMerge(c.arg, c.values.get("--match-head"), c.values.has("--match-head") ? 240000 : undefined) }],
   ["pr-checks", live("stepChecks", "branch")],
   ["pr-checkout", live("stepCheckout", "pr")],
 ]);
@@ -185,6 +192,7 @@ for (const f of spec.nonEmpty ?? []) if (values.get(f) === "" || (repeats.get(f)
 for (const f of spec.branches ?? []) if (values.has(f) && !branchOk(values.get(f))) fail(`not a branch: ${values.get(f)}`);
 for (const [f, ok] of Object.entries(spec.oneOf ?? {})) if (!ok.includes(values.get(f))) fail(`${f} must be ${ok.join(" or ")}`);
 if (spec.anyOf && !spec.anyOf.some((f) => values.has(f) || repeats.has(f))) fail(`${sub} needs ${spec.anyOf.join(" or ")}`);
+if (values.has("--match-head") && !/^[0-9a-f]{40,64}$/.test(values.get("--match-head"))) fail("--match-head must be a commit id");
 const limitSec = values.get("--timeout-sec");
 if (limitSec !== undefined && !(/^[1-9]\d{0,3}$/.test(limitSec) && Number(limitSec) <= 3600)) fail("--timeout-sec must be 1 to 3600");
 if (spec.limit && values.has(spec.limit) && !(/^[1-9]\d{0,3}$/.test(values.get(spec.limit)) && Number(values.get(spec.limit)) <= 1000)) fail(`${spec.limit} must be 1 to 1000`);
@@ -197,6 +205,7 @@ if (codePlatform !== "" && (sub.startsWith("pr-") || sub.startsWith("ci-"))) awa
 
 async function platformCommand() {
   if (sub !== "pr-open" && sub !== "pr-merge") fail(`story ${sub} is not available on code platform ${codePlatform} yet`);
+  if (sub === "pr-merge" && values.has("--match-head")) fail(`story pr-merge --match-head is not available on code platform ${codePlatform} yet`);
   // delivery: below the autonomy level delivery-handoff the request is not even written
   let refusal;
   try {

@@ -99,6 +99,7 @@ const BLOCK_STOPS: Record<string, { id: string; why: string }> = {
   "pr-comments": { id: "checkout_pr", why: "refuses a wrong pull request number" },
   "github-repo": { id: "check_repo", why: "the folder of the local project is not known" },
   "secret-scan": { id: "secret_scan", why: "the commits contain a secret" },
+  merge: { id: "merge_gate", why: "the security gate blocked the merge" },
 };
 
 /** Whether a script's last command is an `exit 1` that always runs (not after `&&`, `||` or `|`, not inside a block). */

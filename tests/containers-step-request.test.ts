@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
+import { takeGateFiles } from "../src/containers/accepted-files.js";
 import { containerCommand } from "../src/containers/run-git.js";
 import { watchRunHeartbeat, watchedRuns } from "../src/containers/heartbeats.js";
 import type { ContainerRequest, ContainerResponse } from "../src/containers/requests.js";
@@ -310,6 +311,45 @@ describe("the accepted findings in a run container (#1721)", () => {
     expect(existsSync(given(c))).toBe(false);
     rmSync(serverFile(runDir));
     writeFileSync(serverFile(runDir), Buffer.alloc(8_388_608 + 1));
+    writeStepRequest(c, input({ cwd: workspace }));
+    expect(existsSync(given(c))).toBe(false);
+  });
+});
+
+describe("the commit the merge gate approved, in a run container (#1861)", () => {
+  const SHA = "a".repeat(40);
+  const given = (c: StepContainer) => join(c.requestsDir, "security", "merge-approved");
+  const stepWrites = (runDir: string, text: string) => {
+    mkdirSync(join(runDir, "files", "merge-gate"), { recursive: true });
+    writeFileSync(join(runDir, "files", "merge-gate", "approved"), text);
+  };
+
+  it("names the read-only copy in the step's environment, over a value the step brings", () => {
+    const { workspace, c } = makeRun();
+    const forged = stepRequest(c, "a".repeat(32), input({ cwd: workspace, env: { FACTORY_MERGE_APPROVED_FILE: "/scf/files/merge-gate/approved" } }));
+    expect((forged.env as Record<string, string>).FACTORY_MERGE_APPROVED_FILE).toBe("/scf/requests/security/merge-approved");
+  });
+
+  it("gives the step only what the server took after an earlier step, never what the container holds now", () => {
+    const { runDir, workspace, c } = makeRun();
+    stepWrites(runDir, SHA);
+    writeStepRequest(c, input({ cwd: workspace }));
+    expect(existsSync(given(c))).toBe(false);
+    takeGateFiles(runDir);
+    writeStepRequest(c, input({ cwd: workspace }));
+    expect(readFileSync(given(c), "utf8")).toBe(SHA);
+    // a step changes the file in the container: the copy stays until the server takes it again
+    stepWrites(runDir, "b".repeat(40));
+    writeStepRequest(c, input({ cwd: workspace }));
+    expect(readFileSync(given(c), "utf8")).toBe(SHA);
+  });
+
+  it("takes nothing that is not a commit id, and drops the copy when the gate removed the file", () => {
+    const { runDir, workspace, c } = makeRun();
+    stepWrites(runDir, SHA);
+    takeGateFiles(runDir);
+    stepWrites(runDir, "not a commit");
+    takeGateFiles(runDir);
     writeStepRequest(c, input({ cwd: workspace }));
     expect(existsSync(given(c))).toBe(false);
   });

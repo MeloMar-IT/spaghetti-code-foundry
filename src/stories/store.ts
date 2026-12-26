@@ -193,7 +193,10 @@ export interface StoryStore {
   stepCommentAuthor?(commentId: number, timeoutMs?: number): Promise<string>;
   stepChecks(branch: string): Promise<number>;
   stepCheckout(pr: ChangeId): Promise<number>;
-  stepMerge(branch: string): Promise<number>;
+  /** Squash-merges the pull request of a branch. `matchHead`: GitHub refuses the merge when the head is another commit (`--match-head-commit`). */
+  stepMerge(branch: string, matchHead?: string, timeoutMs?: number): Promise<number>;
+  /** One line `<head> <base> <decision> <yes|no> <OPEN|MERGED>` of the branch's pull request (see merge-state.ts). GitHub only. The timeout is not optional. */
+  stepMergeState?(branch: string, timeoutMs: number): Promise<string>;
   upsertStatusComment(issue: number, body: string, o: UpsertOptions): Promise<UpsertResult>;
   close(issue: number, reason: "completed" | "not_planned", timeoutMs?: number): Promise<RestIssue>;
   reopen(issue: number, timeoutMs?: number): Promise<RestIssue>;
