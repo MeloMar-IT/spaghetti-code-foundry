@@ -201,7 +201,7 @@ describe("a loop that settles", () => {
       const st = story();
       const count = issues().length;
       writeFileSync(st.file("reliability-followup.md"), "Old\n\n- an old point\n");
-      mkdirSync(st.file("reliability-findings.json.tmp")); // the save of the ledger fails
+      mkdirSync(st.file("reliability-findings.json.new")); // the save of the ledger fails
       const r = await step("risky_approve", st, outputs);
       expect(r.output).toContain("not recorded");
       expect(r.output).toContain("no follow-up story was made");
@@ -500,7 +500,7 @@ describe("a finding's newest round decides, and a failed settle exits 1 (#1830)"
 
   it("a ledger save that fails exits 1, and the old follow-up text is removed", () => {
     writeFileSync(followUpFile(), MEDIUM_OLD);
-    mkdirSync(join(dir, "reliability-findings.json.tmp"));
+    mkdirSync(join(dir, "reliability-findings.json.new"));
     call("settle", "1", "[medium] [changed] src/a.ts:9 a nit\nVERDICT: APPROVE");
     expect(process.exitCode).toBe(1);
     expect(out.join("\n")).toContain("not recorded");
