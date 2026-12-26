@@ -727,9 +727,20 @@ const CHECK_SKILLS = [
 ].join("\n");
 
 // The one "**Security:** …" line of the plan comment, from the plan text and the canonical skill line (#1715).
-// Only for the comment: never on stdout (plan-carry and the risk parsing read that). It never fails the step.
-const SECURITY_SUMMARY =
-  'sec=$(printf \'%s\\n%s\\n\' "$out" "$skill_line" | node "$FACTORY_TOOLS/plan-security.mjs" 2>/dev/null) || sec=""';
+// Only for the comment: never on stdout (plan-carry and the risk parsing read that). It never fails the step: a summary
+// that cannot be made (the helper fails, exits non-zero or prints nothing) is shown as "unavailable", and one line on
+// stderr (the step log) gives the exit status and at most 300 bytes of the helper's stderr. No temporary file: the helper's
+// output and its exit status come through one pipe, and `tail -c` keeps at most 4000 bytes of it in memory.
+const SECURITY_SUMMARY = [
+  'res=$( { printf \'%s\\n%s\\n\' "$out" "$skill_line" | node "$FACTORY_TOOLS/plan-security.mjs" 2>&1; sec_r=$?; echo; echo "SEC_RC=$sec_r"; } | tail -c 4000 )',
+  'sec_rc=$(printf \'%s\\n\' "$res" | sed -n \'s/^SEC_RC=\\([0-9][0-9]*\\)$/\\1/p\' | tail -1)',
+  'sec=$(printf \'%s\\n\' "$res" | grep -m1 \'^\\*\\*Security:\\*\\*\' || true)',
+  'if [ "$sec_rc" != 0 ] || [ -z "$sec" ]; then',
+  '  sec_msg=$(printf \'%s\\n\' "$res" | grep -v \'^SEC_RC=\' | tr -c \'[:print:]\' \' \' | head -c 300)',
+  '  echo "security summary: unavailable (exit ${sec_rc:-?}): $sec_msg" >&2',
+  '  sec=\'**Security summary unavailable** — the reason is in the log of this step.\'',
+  'fi',
+].join("\n");
 
 // Opus plans (xhigh), Codex checks the plan against the code, Opus revises in a fresh session;
 // unclear / non-code / too-big issues are sent back with questions. `post` is the step after a
@@ -1180,7 +1191,7 @@ write("issue-plan", {
         '  echo "remove the planned label and add \\`$FACTORY_VAR_READY_LABEL\\` again._"',
         '  echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID plan -->"; } )',
         'comment_hash=$(printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/plan-comment" hash) || { printf \'%s\\n\' "$comment_hash"; exit 1; }',
-        'posted=$(printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment) || { printf \'%s\\n\' "$posted"; exit 1; }',
+        'posted=$(printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment --marker "<!-- claude-factory run=$FACTORY_RUN_ID plan -->") || { printf \'%s\\n\' "$posted"; exit 1; }',
         // Only the CHECK / NO_CHECKS lines of the plan are printed, at column 0 and outside code fences (awk keeps the
         // fence state), never the plan text: the plan may hold comment links, which planCommentRefOf reads. Codex's notes
         // are not in $out, so they cannot add checks. src/engine/plan-checks.ts reads these lines.
@@ -2382,7 +2393,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'printf \'%s\\n\' "$FACTORY_OUT_REVISE_GATE" | grep -q "^SKIPPED" && reviewed=" (checked against the code by $rn — low risk, so the coder works in $rn\'s notes below)"',
       '[ -n "$unchecked" ] && reviewed=" (not checked against the code: the reviewer could not run)"',
       'if [ "$gate" = yes ]; then first="$FACTORY_FIRST_APPROVE_PLAN"; else first="$FACTORY_FIRST_NOTHING"; fi',
-      '{ echo "$first"; echo',
+      'if [ "$gate" = yes ]; then marker="<!-- claude-factory run=$FACTORY_RUN_ID approval -->"; else marker="<!-- claude-factory run=$FACTORY_RUN_ID plan -->"; fi',
+      'body=$( { echo "$first"; echo',
       '  echo "🤖 **Spaghetti Code Foundry plan**$reviewed"; echo; echo "**Risk: $risk/100**${reason:+ — $reason}"; echo',
       '  [ -n "$sec" ] && { echo "$sec"; echo; }',
       '  [ -n "$size_note" ] && { echo "**Size:** $size_note"; echo; }',
@@ -2393,11 +2405,12 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '  if [ "$gate" = yes ]; then',
       '    echo "✋ **A human decides before coding starts:** $why."',
       '    echo; echo "_${FACTORY_NEXT_APPROVE_PLAN}_"',
-      '    echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID approval -->"',
       '  else',
       '    echo "_Coding starts now; the result goes into the Foundry pull request, where you review it._"',
-      '    echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID plan -->"',
-      '  fi; } | node "$FACTORY_TOOLS/story" comment >/dev/null',
+      '  fi',
+      '  echo; echo "$marker"; } )',
+      // A failed read, post or edit fails the step before any success output (no `set -e` in shell steps).
+      'posted=$(printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment --marker "$marker") || { printf \'%s\\n\' "$posted"; exit 1; }',
       'printf \'%s\\n\' "$plan"',
       '[ -n "$notes" ] && { echo; echo "## Review notes to work in"; printf \'%s\\n\' "$notes" | sed \'/^VERDICT:/d; /^RISK_SCORE:/d; /^SKILL_REQUEST:/d; /^MECHANICAL:/d\'; }',
       'echo; echo "RISK: $risk"; echo "GATE: $gate"; printf \'%s\\n\' "$skill_line"',
