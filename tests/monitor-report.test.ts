@@ -617,13 +617,13 @@ describe("bug stories from the monitor", () => {
       found = [slow()];
     });
 
-    it("gets one story with only the enhancement label, once per file", async () => {
+    it("gets one story with the enhancement and the build label, once per file", async () => {
       await check(0);
       expect(calls()).toHaveLength(0);
       await check(1);
-      expect(gh.createdBodies()).toMatchObject([{ title: "Speed up the test file tests/a.test.ts", labels: ["enhancement"] }]);
+      expect(gh.createdBodies()).toMatchObject([{ title: "Speed up the test file tests/a.test.ts", labels: ["enhancement", label] }]);
       expect(enhancementLists()).toHaveLength(1);
-      expect(gh.labels()).toEqual(["enhancement"]);
+      expect(gh.labels()).toEqual(["enhancement", label]);
       for (const h of [2, 3, 8, 15]) await check(h);
       expect(gh.createdBodies()).toHaveLength(1);
     });
@@ -663,7 +663,7 @@ describe("bug stories from the monitor", () => {
       await check(1);
       expect(gh.createdBodies()).toEqual([]); // pages 1 to 3 read: 300 open stories, the rest not yet
       await check(2); // page 4 (the last) read: the search is complete
-      expect(gh.createdBodies()).toMatchObject([{ title: "Speed up the test file tests/a.test.ts", labels: ["enhancement"] }]);
+      expect(gh.createdBodies()).toMatchObject([{ title: "Speed up the test file tests/a.test.ts", labels: ["enhancement", label] }]);
     });
 
     it("makes no story while not every open story can be searched", async () => {

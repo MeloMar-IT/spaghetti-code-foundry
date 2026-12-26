@@ -76,9 +76,9 @@ describe("make a story now", () => {
     const open = (n: number, body = "another story") => issue(n, "none", { body, labels: [{ name: "enhancement" }] });
     const many = (n: number) => Array.from({ length: n }, (_, i) => open(i + 1));
 
-    it("makes it with only the enhancement label", async () => {
+    it("makes it with the enhancement and the build label", async () => {
       expect(await ask()).toMatchObject({ ok: true, made: true });
-      expect(gh.createdBodies()[0]!.labels).toEqual(["enhancement"]);
+      expect(gh.createdBodies()[0]!.labels).toEqual(["enhancement", "go"]);
       expect(gh.ghLog()).toContain("labels=enhancement");
       expect(gh.ghLog()).not.toContain("labels=bug");
     });

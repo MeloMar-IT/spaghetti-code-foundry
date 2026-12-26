@@ -49,8 +49,7 @@ const BUG: Label = { name: "bug", color: "d73a4a", description: "Something isn't
 const ENHANCEMENT: Label = { name: "enhancement", color: "a2eeef", description: "New feature or request" };
 
 /**
- * The detectors whose stories do not get `bug` and the build label, but exactly these labels: such a story is not built
- * until a person adds the build label. There is one story per thing (such as a test file), so before one is made all open
+ * The detectors whose stories do not get `bug`, but these labels and the build label. There is one story per thing (such as a test file), so before one is made all open
  * stories with its first label are searched for the marker.
  */
 const STORY_LABELS: Readonly<Record<string, readonly Label[]>> = { "slow-test-file": [ENHANCEMENT] };
@@ -59,8 +58,7 @@ const ownLabels = (detector: string): readonly Label[] | undefined => (Object.ha
 /** The labels of a new story of a detector. The story is looked up by the first one. */
 export function storyLabels(detector: string, buildLabel: string | undefined): Label[] {
   const own = ownLabels(detector);
-  if (own) return [...own];
-  return [BUG, ...(buildLabel ? [{ name: buildLabel, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
+  return [...(own ?? [BUG]), ...(buildLabel ? [{ name: buildLabel, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
 }
 
 export const GAP_LABEL: Label = { name: "postmortem-gap", color: "5319e7", description: "A story for a gap an incident showed" };
