@@ -12035,8 +12035,9 @@ definition, and what is not counted.
   and test steps of the flow).
   - *Definition:* The mean number of send-back rounds per story run: fix and address steps after the
     first build, a replan, a red baseline and a resume after the build. A resume that ends an approval
-    wait is not a round. The details give the rounds per cause (review findings, failing tests, replan,
-    baseline red, other), and the number of runs with a round.
+    wait is not a round. A step that was stopped by a restart counts as a round even when its history
+    entry was never saved, unless a later resume runs that step again. The details give the rounds per
+    cause (review findings, failing tests, replan, baseline red, other), and the number of runs with a round.
   - *Not counted:* Runs without readable evidence (older runs, or a file that is missing, too large or a link).
     Runs whose evidence has lines that could not be read or is cut short. Runs that are not story runs,
     such as plan-only flows and runs without an issue. Refinement runs.
