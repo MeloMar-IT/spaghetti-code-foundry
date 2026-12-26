@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-import { githubKey } from "../auth/repo-url.js";
 import { withAuthLock } from "../auth/store.js";
 import { breakDeps } from "../ci-watch.js";
 import type { Config } from "../config.js";
@@ -8,13 +6,15 @@ import { repoVisibility, searchIssuesWithText, type RepoVisibility, type RestIss
 import { scrub, type GuardOptions } from "../help/guard.js";
 import { cleanValues, LEFTOVER, type CleanDeps, type Names } from "../monitor/clean.js";
 import type { GapPolicy } from "../monitor/gap-stories.js";
-import { countStoriesMade, wasLogged, type LogEntry, type Verdict } from "../monitor/guard.js";
+import type { LogEntry, Verdict } from "../monitor/guard.js";
+import { countStoriesMade, settleStories, storyCounted } from "../monitor/story-ledger.js";
 import { withStoryLock } from "../monitor/story-lock.js";
 import { storeFor, type StoryStore } from "../stories/store.js";
 import { storyLabels } from "./hotfix.js";
 import type { LockFn } from "./investigate.js";
 import type { ProductFault } from "./model.js";
 import { productFaultsFile, readProductFaults } from "./store.js";
+import { faultAccountEntry, faultAccountId, faultHash, readOwed, settleOwed, updateOwed, type OwedEntry, type OwedStory } from "./story-accounting.js";
 import { applyIntake, readFaultStories, readHotfixFile, saveFaultStory, type FaultStory } from "./story-files.js";
 
 /**
@@ -45,17 +45,17 @@ export const FAULT_PROBLEM_PENDING = "An earlier try to make a story of this fau
 
 /** Calls kept back for one candidate after its listing: the visibility, the marker search and the create. */
 const RESERVED_CALLS = 3;
-/** The fewest calls a candidate can start with: one listing page and the reserve. */
-const MIN_CALLS = RESERVED_CALLS + 1;
+/** The listing reads one page past the last one when every page is full, to learn whether there are more: that call is paid for too. */
+const SENTINEL_CALLS = 1;
+/** The fewest calls a candidate can start with: one listing page, its extra page and the reserve. */
+const MIN_CALLS = RESERVED_CALLS + 1 + SENTINEL_CALLS;
 const MAX_TITLE = 120;
 const MAX_FULL_LINES = 60;
 const MAX_FULL_CHARS = 4_000;
 const LEFT_OUT = "[line left out]";
 
-const hash = (t: string): string => createHash("sha256").update(t).digest("hex").slice(0, 24);
-
 /** The hidden line that finds the story of a fault again (the same form as `ciMarker`). */
-export const faultHash = (repo: string, id: string): string => hash(`${githubKey(repo)}|${id}`);
+export { faultHash };
 export const faultMarker = (repo: string, id: string): string => `<!-- claude-factory product-fault=${faultHash(repo, id)} -->`;
 
 /** The story of a marker among the listed issues: not a pull request, the body holds the marker, the lowest number (open or closed). */
@@ -63,12 +63,20 @@ export function issueWithMarker(issues: readonly RestIssue[], marker: string): R
   return issues.filter((i) => !i.pull_request && (i.body ?? "").includes(marker)).sort((a, b) => a.number - b.number)[0];
 }
 
-/** Faults owed a story: judged a bug, in a configured repository, without a story yet. Oldest verdict first (ties by id). */
+/**
+ * Faults owed a story: judged a bug, in a configured repository, without a story yet. A fault never tried comes first, then the one tried
+ * longest ago (so a fault that keeps failing, pending or not, cannot take every check, #1844); then the oldest verdict first (ties by id).
+ * A create whose answer may have got lost keeps its allowance reserved (see `unresolved` in `run`), so the order cannot exceed the limit.
+ */
 export function faultsWantingStory(faults: readonly ProductFault[], stories: ReadonlyMap<string, FaultStory>, repos: ReadonlySet<string>): ProductFault[] {
   const at = (f: ProductFault): number => Date.parse(f.investigation?.at ?? f.firstSeen);
+  const tried = (f: ProductFault): number => {
+    const t = stories.get(f.id)?.tried;
+    return t === undefined ? Number.NEGATIVE_INFINITY : Date.parse(t);
+  };
   return faults
     .filter((f) => f.investigation?.verdict === "bug" && repos.has(f.repo.toLowerCase()) && stories.get(f.id)?.issue === undefined)
-    .sort((a, b) => (at(a) !== at(b) ? at(a) - at(b) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    .sort((a, b) => (tried(a) !== tried(b) ? (tried(a) < tried(b) ? -1 : 1) : at(a) !== at(b) ? at(a) - at(b) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 /** Faults whose story exists and whose hotfix decision is not on it yet (#1805), in a configured repository. Oldest decision first (ties by id). */
@@ -175,8 +183,8 @@ export interface FaultStoryDeps {
   signIn: <T>(repo: string, fn: () => Promise<T>) => Promise<T>;
   act: (m: string) => void;
   log: (m: string) => void;
-  /** Writes a `story-made` line; `at` is the time the story was made (for a story whose create answer got lost). */
-  record: (e: LogEntry, at?: Date) => void;
+  /** Writes a `story-made` line; `at` is the time the story was made (for a story whose create answer got lost). True when the ledger has it. */
+  record: (e: LogEntry, at?: Date) => boolean;
   /** The monitor's GitHub call budget of this check: the calls that are left. */
   budget: { left(): number; spend(n: number): void };
   file?: string;
@@ -188,8 +196,12 @@ export interface FaultStoryDeps {
   tookRun?: (repo: string, issue: number) => boolean;
   /** The marker search of a repository whose listing was cut short (default: GitHub's search). */
   search?: (repo: string, needle: string, timeoutMs?: number) => Promise<RestIssue[]>;
-  /** The monitor log files that hold `story-made` lines (default: the monitor's own). */
+  /** The monitor log files read for the count (default: the monitor's own). */
   logFiles?: string[];
+  /** The story ledger file (default: the data folder's). */
+  ledger?: string;
+  /** How long a check waits for the lock of the ledger to write the lines it owes (default: 1 s, once for the whole check). */
+  ledgerWaitMs?: number;
   visibility?: (repo: string) => Promise<RepoVisibility>;
   /** Stories made today by every writer, and since `from` (default: the monitor log). */
   madeToday?: (now: Date) => number;
@@ -219,13 +231,20 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
   const file = d.file ?? productFaultsFile();
   const lock: LockFn = d.lock ?? ((fn, wait) => withAuthLock(fn, wait));
   const timeoutMs = d.timeoutMs ?? CALL_MS;
+  // Lines owed to the ledger are written first, once for the whole check, whatever the guard says: they make no GitHub call.
+  settleStories({ ledger: d.ledger, files: d.logFiles, now, ...(d.ledgerWaitMs !== undefined ? { waitMs: d.ledgerWaitMs } : {}) });
   let wanting: ProductFault[];
   let toLabel: ProductFault[];
+  let owedNow: OwedStory[] = [];
+  let owed: Map<string, OwedEntry> | undefined;
   try {
     // The urgent alerts recorded but not applied yet are applied first; their faults get no story until they are (#1805).
     const waiting = lock(() => applyIntake(now, file)).waiting;
     const faults = readProductFaults(file).file.faults.filter((f) => !waiting.has(f.id));
     const stories = readFaultStories(file).map;
+    // Stories whose ledger line is still owed are written now, and the rest still count (#1844).
+    owed = readOwed(file);
+    if (owed !== undefined) owedNow = settleOwed(owed, { lock, file, ...(d.ledger ? { ledger: d.ledger } : {}), ...(d.ledgerWaitMs !== undefined ? { waitMs: d.ledgerWaitMs } : {}), log: d.log });
     const repos = new Set(Object.keys(config.product_signals.repositories).map((r) => r.toLowerCase()));
     wanting = faultsWantingStory(faults, stories, repos);
     toLabel = faultsWantingLabels(faults, stories, repos);
@@ -254,7 +273,21 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
   if (!v.go) return holdAll(faultHeldNote(v.note));
 
   const { per_day, per_check } = config.monitor.report_limits;
-  const allowed = Math.max(0, Math.min(per_check - (d.madeSince ?? ((from: Date) => countStoriesMade(from)))(now), per_day - (d.madeToday ?? ((n: Date) => countStoriesMade(startOfDay(n))))(now)));
+  // The owed file is the durable copy of the stories whose ledger line is not written: it cannot be read, nothing is counted, so nothing is made.
+  if (owed === undefined) return holdAll(faultHeldNote("the owed story file cannot be read"));
+  // The owed stories count whether or not a log has them; an override of the count (a test) gets them added.
+  const extra = owedNow.map((o) => ({ repo: o.repo, issue: o.issue, at: o.at, detector: "product-fault" }));
+  const owedFrom = (from: Date): number => owedNow.filter((o) => Date.parse(o.at) >= from.getTime()).length;
+  const madeSince = d.madeSince ? d.madeSince(now) + owedFrom(now) : countStoriesMade(now, { ledger: d.ledger, files: d.logFiles, extra });
+  const madeToday = d.madeToday ? d.madeToday(now) + owedFrom(startOfDay(now)) : countStoriesMade(startOfDay(now), { ledger: d.ledger, files: d.logFiles, extra });
+  // A count that cannot be read is no count: nothing is made until it can (fail closed).
+  const countable = Number.isFinite(madeSince) && Number.isFinite(madeToday);
+  const allowed = Math.max(0, Math.min(per_check - madeSince, per_day - madeToday));
+  /** The faults whose create may have made a story and is not resolved yet: their allowance is kept for them (#1844). */
+  const unresolved = (): number => {
+    const map = readFaultStories(file).map;
+    return wanting.filter((g) => map.get(g.id)?.pending !== undefined).length;
+  };
   const base = config.server.public_url?.replace(/\/+$/, "");
   let tried = 0;
 
@@ -270,6 +303,7 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
     }
   }
 
+  if (!countable) return holdAll(faultHeldNote("the story count file monitor-stories.jsonl cannot be read"));
   for (const f of wanting) {
     if (tried >= MAX_CANDIDATES || d.budget.left() < MIN_CALLS) break;
     const policy = d.policy(f.repo);
@@ -278,8 +312,14 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
     if (!policy.allowed) { problem(f, FAULT_NO_STORY_AUTONOMY); continue; }
     const hasPending = readFaultStories(file).map.get(f.id)?.pending !== undefined;
     // A story that may already exist (a create whose answer got lost) is looked for even when the limit is used up: finding it makes none.
-    if (out.made >= allowed && !hasPending) { problem(f, faultLimitNote(per_day, per_check)); continue; }
+    if (!hasPending && out.made + unresolved() >= allowed) { problem(f, faultLimitNote(per_day, per_check)); continue; }
     tried++;
+    // The turn of this fault is noted before the work, so one that fails every time goes behind the others at the next check.
+    try {
+      lock(() => saveFaultStory(f.id, (cur) => ({ ...(cur ?? { at: now.toISOString() }), tried: now.toISOString() }), now, file));
+    } catch (e) {
+      d.log(prefixed(`the turn of a fault could not be saved: ${(e as Error).message}`));
+    }
     try {
       await withStoryLock(f.repo, () => d.signIn(f.repo, () => makeFaultStory(f, now, d, { out, allowed, per_day, per_check, link: base ? `${base}/#/product-faults/${f.id}` : undefined, file, lock, timeoutMs, problem })));
     } catch (e) {
@@ -387,9 +427,9 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
       ...(fresh && carried !== undefined && cur?.hotfix?.at === carried ? { labelled: now.toISOString() } : cur?.labelled !== undefined ? { labelled: cur.labelled } : {}),
     }), now, c.file));
   };
-  // The pages are paid for before the call; the calls kept back are for the visibility, the marker search and the create.
-  const pages = Math.min(LIST_PAGES, d.budget.left() - RESERVED_CALLS);
-  d.budget.spend(pages);
+  // The pages and the listing's extra page are paid for before the call; the calls kept back are for the visibility, the marker search and the create.
+  const pages = Math.min(LIST_PAGES, d.budget.left() - RESERVED_CALLS - SENTINEL_CALLS);
+  d.budget.spend(pages + SENTINEL_CALLS);
   let found: { issues: RestIssue[]; cut: boolean };
   try {
     found = await store.listAll({ pages, timeoutMs: c.timeoutMs });
@@ -418,9 +458,14 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
     // A story still pending is one whose create answer got lost: its accounting line is written now, once, with the time it was created.
     const pending = pendingOf(f.id, c.file);
     try {
-      if (pending && !wasLogged("story-made", `pf-${hit.number}`, d.logFiles)) {
-        d.record({ event: "story-made", detector: "product-fault", fingerprint: f.id, repo: f.repo, issue: hit.number, id: `pf-${hit.number}` }, new Date(pending.at));
+      // Only the ledger shows that the story is counted for good: a log line may rotate away.
+      if (pending && !storyCounted({ repo: f.repo, issue: hit.number, id: faultAccountId(f.repo, f.id) }, { ledger: d.ledger })) {
         c.out.made++;
+        if (!d.record(faultAccountEntry(f, hit.number), new Date(pending.at))) {
+          // The owed mark is saved (under the lock) BEFORE the pending mark goes: if that fails, the throw below keeps the pending mark (#1844).
+          c.lock(() => updateOwed(c.file, (m) => { m.set(f.id, { repo: f.repo, issue: hit.number, at: pending.at }); }));
+          d.log(prefixed("the line of a story found again is kept in the owed file and written to the ledger at a later check"));
+        }
       }
       keep(hit.number);
     } catch (e) {
@@ -497,10 +542,19 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
     c.problem(f, FAULT_PROBLEM_CREATE);
     return;
   }
-  // The line comes before the save: after a failed save the story is found again by its marker, and the limit count still has it.
-  d.record({ event: "story-made", detector: "product-fault", fingerprint: f.id, repo: f.repo, issue: made.number, id: `pf-${made.number}` });
+  // The story counts from here on, whether or not its ledger line is written now.
   c.out.made++;
   d.act(`product fault story #${made.number} made in ${f.repo}`);
+  if (!d.record(faultAccountEntry(f, made.number))) {
+    // The owed mark is saved BEFORE the pending mark goes. If that fails, the create stays pending: the next check finds it by its marker (#1844).
+    try {
+      c.lock(() => updateOwed(c.file, (m) => { m.set(f.id, { repo: f.repo, issue: made.number, at: now.toISOString() }); }));
+    } catch (e) {
+      d.log(prefixed(`story #${made.number} is not counted in the owed file yet; the next check takes it up (${(e as Error).message})`));
+      return;
+    }
+    d.log(prefixed("the line of a new story is kept in the owed file and written to the ledger at a later check"));
+  }
   try {
     keep(made.number, true);
   } catch (e) {

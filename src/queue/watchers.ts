@@ -15,6 +15,7 @@ import { collectNames } from "../monitor/clean.js";
 import type { DetectorInput, ErrorBudgetReading, LogLine } from "../monitor/detectors.js";
 import { redBranchSources } from "../monitor/incident-check.js";
 import { describeEntry, loadGuard, reachesActivity, storiesVerdict, writeLog } from "../monitor/guard.js";
+import { recordStoryMade } from "../monitor/story-ledger.js";
 import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
@@ -386,7 +387,7 @@ export class WatcherManager {
             },
             act: (m) => monitor.act(m),
             log: (m) => this.o.log(`[${cfg.id}] ${m}`),
-            record: (e, at) => writeLog(e, { ...(at ? { now: at } : {}), onError: (m) => this.o.log(`[${cfg.id}] ${m}`) }),
+            record: (e, at) => recordStoryMade(e, { ...(at ? { at } : {}), onError: (m) => this.o.log(`[${cfg.id}] ${m}`) }),
             budget: { left: () => Math.max(0, calls), spend: (c) => { calls -= c; } },
             guardOptions: { patterns: this.o.config().help.sensitive_patterns ?? [] },
           });
@@ -467,7 +468,9 @@ export class WatcherManager {
       guard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
       mutes: (now) => activeMutes(loadGuard(), now),
       record: (e) => {
-        writeLog(e, { onError: (m) => this.o.log(`[${id}] ${m}`) });
+        const onError = (m: string): void => this.o.log(`[${id}] ${m}`);
+        if (e.event === "story-made") recordStoryMade(e, { onError });
+        else writeLog(e, { onError });
         if (reachesActivity(e)) act(describeEntry(e));
       },
       log: this.o.log,

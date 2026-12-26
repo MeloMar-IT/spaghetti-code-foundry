@@ -366,7 +366,7 @@ describe("the labels of a decision (the monitor's second phase)", () => {
   const deps = (over: Partial<FaultStoryDeps> = {}): FaultStoryDeps => ({
     config: () => ConfigSchema.parse({ product_signals: { repositories: { [REPO]: {} } } }),
     names: () => NAMES, guard: () => ({ go: true }), policy: () => ({ buildLabel: "build", allowed: true }),
-    signIn: (_r, fn) => fn(), act: () => undefined, log: (m) => logs.push(m), record: (e) => records.push(e),
+    signIn: (_r, fn) => fn(), act: () => undefined, log: (m) => logs.push(m), record: (e) => { records.push(e); return true; },
     budget: { left: () => left, spend: (n) => { left -= n; } },
     file, lock: (fn) => fn(), timeoutMs: 1234,
     store: () => ({

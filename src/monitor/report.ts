@@ -12,7 +12,9 @@ import { dayOf, episodeOf, type Finding, type FindingInvestigation, type Severit
 import { cleanAnswer, heldOneOff, MAX_INVESTIGATIONS_PER_CHECK } from "./investigate.js";
 import { buildableParts, checkStoryText, handedToPerson, type BuildableParts } from "./story-shape.js";
 import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, mayFollow, triesOf } from "./fix.js";
-import { countStoriesMade, type LogEntry, type Mute, type Verdict } from "./guard.js";
+import type { LogEntry, Mute, Verdict } from "./guard.js";
+import { countStoriesMade, settleStories } from "./story-ledger.js";
+import { owedStoryNotes } from "../product-faults/story-accounting.js";
 import { muteFor } from "./mutes.js";
 import { bugStoryMade, recordRepair } from "./repair-log.js";
 import { buildStory, explicitlyOwn, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment, type BuiltinSteps } from "./story.js";
@@ -486,7 +488,10 @@ export class Reporter {
     const queueOf = () => findings.filter((f) => f.due && !muted(f) && !open(f) && !muteOf(f)).sort((a, b) => RANK[a.severity] - RANK[b.severity] || Date.parse(a.due!) - Date.parse(b.due!));
     // A shared story is one story.
     // The stories of product faults (#1804) share the day limit: they are counted from the monitor log, where each one wrote a line.
-    const faultsToday = countStoriesMade(new Date(now.getFullYear(), now.getMonth(), now.getDate()), { detector: "product-fault" });
+    settleStories({ now }); // lines of stories whose write to the ledger failed earlier are written before the allowance is worked out
+    // The owed stories of product faults (whose ledger line is not written yet) count too; an owed file that cannot be read stops the Reporter (#1844).
+    const owedNotes = owedStoryNotes();
+    const faultsToday = owedNotes === undefined ? Number.POSITIVE_INFINITY : countStoriesMade(new Date(now.getFullYear(), now.getMonth(), now.getDate()), { detector: "product-fault", extra: owedNotes });
     const madeToday = () => faultsToday + new Set(findings.flatMap((f) => (f.report && dayOf(new Date(f.report.at)) === dayOf(now) ? [storyKey(f.report.repo, f.report.issue)] : []))).size;
     const siblings = (f: Finding) => openSiblings(f, findings, target);
     const allowedNow = () => Math.max(0, Math.min(per_check, per_day - madeToday()));

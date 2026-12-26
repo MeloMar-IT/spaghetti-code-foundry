@@ -1,9 +1,5 @@
-import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { repoVisibility } from "../src/github.js";
-import { countStoriesMade, writeLog } from "../src/monitor/guard.js";
 
 // repoVisibility: only a confirmed `private: true` is private; every doubt is "unknown". No GitHub, no process: `run` is a stand-in for gh.
 
@@ -36,28 +32,5 @@ describe("repoVisibility", () => {
       expect(await repoVisibility(name, { run: spy.run }), name).toBe("unknown");
     }
     expect(spy.calls).toEqual([]);
-  });
-});
-
-describe("countStoriesMade", () => {
-  it("counts the story-made lines since a time, of one detector or of all, and skips broken lines and missing files", () => {
-    const dir = mkdtempSync(join(tmpdir(), "story-count-"));
-    try {
-      const file = join(dir, "monitor-log.jsonl");
-      const day1 = new Date("2026-01-09T10:00:00.000Z");
-      const day2 = new Date("2026-01-10T10:00:00.000Z");
-      writeLog({ event: "story-made", detector: "product-fault", fingerprint: "a", repo: "acme/shop", issue: 1 }, { file, now: day1 });
-      writeLog({ event: "story-made", detector: "product-fault", fingerprint: "b", repo: "acme/shop", issue: 2 }, { file, now: day2 });
-      writeLog({ event: "story-made", detector: "restart-loop", fingerprint: "c", repo: "acme/app", issue: 3 }, { file, now: day2 });
-      writeLog({ event: "story-skipped", detector: "product-fault", reason: "off" }, { file, now: day2 });
-      appendFileSync(file, '{"at":"2026-01-10T11:00:00.000Z","event":"story-made" broken\n');
-      const from = new Date("2026-01-10T00:00:00.000Z");
-      expect(countStoriesMade(from, { files: [join(dir, "missing.jsonl"), file] })).toBe(2);
-      expect(countStoriesMade(from, { files: [file], detector: "product-fault" })).toBe(1);
-      expect(countStoriesMade(new Date("2026-01-09T00:00:00.000Z"), { files: [file], detector: "product-fault" })).toBe(2);
-      expect(countStoriesMade(new Date("2026-01-11T00:00:00.000Z"), { files: [file] })).toBe(0);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 });

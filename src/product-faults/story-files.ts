@@ -12,6 +12,8 @@ export interface FaultStory {
   issue?: number;
   url?: string;
   pending?: { at: string };
+  /** The last time a check started to make this story (#1844): a fault that keeps failing goes behind the ones not tried yet. */
+  tried?: string;
   /** Why there is no story now (one short fixed line). */
   problem?: string;
   /** An urgent fault (#1805): `by` is `alert` or the account that marked it; `normal` is why it is built as a normal bug. */
@@ -89,8 +91,9 @@ export interface Intake {
 /** A stored story entry (the story fields), or undefined when its basic parts are malformed. */
 function tidyStory(v: unknown): FaultStory | undefined {
   if (!isObject(v)) return undefined;
-  const { at, issue, url, pending, problem } = v;
+  const { at, issue, url, pending, problem, tried } = v;
   if (!isTime(at)) return undefined;
+  if (tried !== undefined && !isTime(tried)) return undefined;
   if (issue !== undefined && !(typeof issue === "number" && Number.isSafeInteger(issue) && issue >= 1)) return undefined;
   if (url !== undefined && !(typeof url === "string" && url.startsWith("https://github.com/") && url.length <= 300)) return undefined;
   if (problem !== undefined && !(typeof problem === "string" && problem.length >= 1 && problem.length <= MAX_PROBLEM)) return undefined;
@@ -99,7 +102,7 @@ function tidyStory(v: unknown): FaultStory | undefined {
     if (!isObject(pending) || !isTime(pending.at)) return undefined;
     pend = { at: pending.at };
   }
-  return { at, ...(issue !== undefined ? { issue } : {}), ...(url !== undefined ? { url } : {}), ...(pend ? { pending: pend } : {}), ...(problem !== undefined ? { problem } : {}) };
+  return { at, ...(issue !== undefined ? { issue } : {}), ...(url !== undefined ? { url } : {}), ...(pend ? { pending: pend } : {}), ...(tried !== undefined ? { tried } : {}), ...(problem !== undefined ? { problem } : {}) };
 }
 
 /** A stored hotfix entry: its time and whatever of the urgent fields is well formed (`ok` is false when one was left out). */
@@ -192,9 +195,9 @@ export function readFaultStories(file: string = productFaultsFile()): { map: Map
 
 /** The story fields of an entry, or undefined when it has none (then the stories file has no entry for the fault). */
 function storyPart(e: FaultStory): FaultStory | undefined {
-  const { issue, url, pending, problem } = e;
-  if (issue === undefined && url === undefined && pending === undefined && problem === undefined) return undefined;
-  return { at: e.at, ...(issue !== undefined ? { issue } : {}), ...(url !== undefined ? { url } : {}), ...(pending !== undefined ? { pending } : {}), ...(problem !== undefined ? { problem } : {}) };
+  const { issue, url, pending, problem, tried } = e;
+  if (issue === undefined && url === undefined && pending === undefined && problem === undefined && tried === undefined) return undefined;
+  return { at: e.at, ...(issue !== undefined ? { issue } : {}), ...(url !== undefined ? { url } : {}), ...(pending !== undefined ? { pending } : {}), ...(tried !== undefined ? { tried } : {}), ...(problem !== undefined ? { problem } : {}) };
 }
 
 /** The urgent fields of an entry, or undefined when it has none. */
