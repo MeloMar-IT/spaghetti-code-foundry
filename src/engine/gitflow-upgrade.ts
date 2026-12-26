@@ -29,6 +29,11 @@ export const HOTFIX_WAIT_GITFLOW_DIGEST = "d2602a820f3806447f31b7d9509e6c342e298
 export const SIGNING_GITFLOW_DIGEST = "503f9239b26e91ec8c966f442377509c5389bca6d7c0a0a8fbbb66f8b695dd86";
 /** sha256 of the JSON array of the script of merge_main as shipped before the signature gate (#1820). */
 export const SIGNING_MAIN_GITFLOW_DIGEST = "f7a2985fdfbf432304f60e92a70e71e6b4a3fbc96687108787cf68e44dad7e31";
+/**
+ * The same digest for the shipped flow before the batch rollback was checked (#1910): its merge_develop went on after a failed
+ * `plan` without looking where develop was, and knew no exit 3. A saved run of it gets the current steps.
+ */
+export const BATCH_ROLLBACK_GITFLOW_DIGEST = "24ab328dc34cb6ae31b22b7d837c417a7ce0fa77e85626ac723788620fe772e6";
 const MAIN_STEPS = ["merge_main"] as const;
 
 interface Upgrade {
@@ -36,7 +41,7 @@ interface Upgrade {
   digests: readonly string[];
 }
 const UPGRADES: readonly Upgrade[] = [
-  { steps: DEVELOP_STEPS, digests: [HISTORICAL_GITFLOW_DIGEST, PREVIOUS_GITFLOW_DIGEST, DEVELOP_WAIT_GITFLOW_DIGEST, SIGNING_GITFLOW_DIGEST] },
+  { steps: DEVELOP_STEPS, digests: [HISTORICAL_GITFLOW_DIGEST, PREVIOUS_GITFLOW_DIGEST, DEVELOP_WAIT_GITFLOW_DIGEST, SIGNING_GITFLOW_DIGEST, BATCH_ROLLBACK_GITFLOW_DIGEST] },
   { steps: BACK_STEPS, digests: [HOTFIX_WAIT_GITFLOW_DIGEST] },
   { steps: MAIN_STEPS, digests: [SIGNING_MAIN_GITFLOW_DIGEST] },
 ];

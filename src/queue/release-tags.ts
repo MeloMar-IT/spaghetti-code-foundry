@@ -224,7 +224,7 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
       const rec = readTagRelease(repo, sha);
       if (!rec || rec.state !== "wait") return;
       const body = rec.first ? firstTagNotes(branch) : rec.pr ? storyNotes(rec.body ?? "", rec.pr) : "Tagged by the Spaghetti Code Foundry.";
-      const res = await makeTagRelease({ gh: sessionRunner(left), repo, tag: rec.name, body, at: new Date(rec.at) });
+      const res = await makeTagRelease({ gh: sessionRunner(left), repo, tag: rec.name, body, at: new Date(rec.at), ...(rec.unknownAt ? { unknownAt: true } : {}) });
       alive();
       if (res.kind === "failed") left(); // a call that failed because the time ran out or the check was given up is not a failure of GitHub
       if (res.kind === "failed" && res.retry) return; // a passing error: the next check tries again
@@ -264,9 +264,16 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
       });
       if (there === pending.sha) {
         // A stop between the tag and its release record: the record is rebuilt from what was written before the tag calls.
-        if (pending.rec && !readTagRelease(repo, pending.sha)) {
+        if (!readTagRelease(repo, pending.sha)) {
           const r = pending.rec;
-          writeTagRelease(repo, pending.sha, { state: "wait", name: pending.name, at: r.at, madeAt: r.madeAt, ...(pending.pr ? { pr: pending.pr } : {}), ...(r.body ? { body: r.body } : {}), ...(r.first ? { first: true } : {}), ...(r.closes?.length ? { closes: r.closes } : {}), ...(r.checks?.length ? { checks: r.checks } : {}) });
+          if (r) {
+            writeTagRelease(repo, pending.sha, { state: "wait", name: pending.name, at: r.at, madeAt: r.madeAt, ...(pending.pr ? { pr: pending.pr } : {}), ...(r.body ? { body: r.body } : {}), ...(r.first ? { first: true } : {}), ...(r.closes?.length ? { closes: r.closes } : {}), ...(r.checks?.length ? { checks: r.checks } : {}) });
+          } else {
+            // A pending tag from before #1806 has no saved record: a minimal one, so its draft release is still made (#1777).
+            const at = now().toISOString();
+            const merged = releases.find((c) => c.sha === pending.sha)?.at;
+            writeTagRelease(repo, pending.sha, { state: "wait", name: pending.name, madeAt: at, at: merged ? merged.toISOString() : at, ...(merged ? {} : { unknownAt: true }), ...(pending.pr ? { pr: pending.pr } : {}), ...(state.initial === pending.sha ? { first: true } : {}) });
+          }
         }
         settle(pending.sha, `tagged ${pending.name}`);
         report({ kind: "found", sha: pending.sha, name: pending.name, ...(pending.pr ? { pr: pending.pr } : {}) });

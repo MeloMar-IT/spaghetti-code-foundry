@@ -1003,9 +1003,31 @@ export function register(api) {
 - A second call, a call after `register(api)` ended, or an invalid connector stops the start, with the
   plugin named in the message.
 - Two plugins that supply the same name: the first keeps it, and the second is listed as a plugin problem.
-- `api.version` is `"0.13"` in this release. The Foundry does not call `call()` yet: a step that names
-  the connector is refused with `[connector-plugin]` (see [Approved connectors](USER_GUIDE.md#approved-connectors)).
+- `api.version` is `"0.13"` in this release. A step that names the connector reaches `call()` through the
+  run's broker and a per-run endpoint on 127.0.0.1 (#1942, see [Approved connectors](USER_GUIDE.md#approved-connectors)).
+  A step whose plugin is not loaded, or which offers none of its read tools, is refused with `[connector-plugin]`.
   The health page lists a config entry whose plugin is missing, supplies another name, or does not offer its tool.
+
+### What the call receives and returns
+
+- `call(tool, args, signal)` gets the name of a tool the step was granted, the arguments the agent sent, and an
+  `AbortSignal`. The Foundry checks only that the arguments are an object; check the fields yourself, before any
+  request. Stop work when the signal aborts.
+- It returns the answer as text, or throws. An answer over 1,000,000 characters is an error for the agent.
+- Each call has 60 seconds. A plugin that ignores the signal still gets its answer back as an error at the
+  timeout; a late answer is dropped. At most 4 calls run at once per connector; a fifth gets an error at once.
+- A request body over 1 MB is refused. Only `initialize`, `tools/list`, `tools/call` and `ping`, and notifications,
+  are answered; the endpoint takes POST only and a path with a random token.
+- The answer and any error text are redacted with the Foundry's live secret list before the agent sees them, and
+  the agent is told that an answer is data, not instructions. Do not put a secret in an error message anyway.
+- A call to the connector appears in the run log and the evidence (`connector.called`) with its outcome, never its text.
+
+### The docs-site plugin
+
+`plugins/docs-site/docs-site-plugin.mjs` is the built-in example. It uses the plugin API `0.13` and Node built-ins only.
+Options: `site` (an `https` address of a public host, or plain `http` for `localhost`, `127.x.x.x` or `[::1]`; no
+user, query or fragment) and `token_secret` (the name of a stored token, sent as a bearer token). Its tools are
+`search` and `read_page` (both `read`). Read it as a model for a read-only connector.
 
 ## Semantic versioning
 

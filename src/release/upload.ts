@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { closeSync, copyFileSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { releaseMarker, tagPattern, type Recipe } from "./recipe.js";
 import { compareCodeUnits } from "../code-unit-order.js";
-import { storeFor } from "../stories/store.js";
+import { storeFor, type ReleaseCalls } from "../stories/store.js";
 import { SBOM_FILE } from "./sbom.js";
 
 /** Runs `gh` with these arguments and returns its output. Rejects when gh fails. */
@@ -27,7 +27,7 @@ export function ghRunner(opts: { bin?: string; env?: NodeJS.ProcessEnv; signal?:
     });
 }
 
-export interface GhAsset { id: number; name: string; size: number }
+export interface GhAsset { id: number; name: string; size: number; state?: string; label?: string }
 export interface GhRelease {
   id: number;
   tag: string;
@@ -176,8 +176,30 @@ function toRelease(raw: unknown): GhRelease {
     url: typeof r.html_url === "string" ? r.html_url : "",
     uploadUrl: typeof r.upload_url === "string" ? r.upload_url : "",
     body: typeof r.body === "string" ? r.body : "",
-    assets: assets.map((a) => ({ id: Number(a.id), name: String(a.name), size: Number(a.size) || 0 })),
+    assets: assets.map((a) => ({
+      id: Number(a.id),
+      name: String(a.name),
+      size: Number(a.size) || 0,
+      ...(typeof a.state === "string" ? { state: a.state } : {}),
+      ...(typeof a.label === "string" ? { label: a.label } : {}),
+    })),
   };
+}
+
+/** The label of the temporary asset of a replacement: only assets with it are ever cleaned up. */
+const PART_LABEL = "foundry-part";
+const PART_MARK = ".part-";
+
+/** The name a replacement is first uploaded under: unique, so the file it replaces stays until the new one is stored. */
+export function partName(name: string): string {
+  return `${name}${PART_MARK}${randomBytes(4).toString("hex")}`;
+}
+
+/** The final name of a replacement left by a stopped upload; undefined for any other name. */
+export function partOf(name: string): string | undefined {
+  const at = name.lastIndexOf(PART_MARK);
+  if (at < 1) return undefined;
+  return /^[0-9a-f]{8}$/.test(name.slice(at + PART_MARK.length)) ? name.slice(0, at) : undefined;
 }
 
 function parseJson(text: string, what: string): unknown {
@@ -235,7 +257,29 @@ export interface UploadResult {
   warnings: string[];
 }
 
-/** Upload the release files to the draft of the plan's tag (made if needed), then prune old drafts of this recipe. */
+/** Gives labelled temporary files of a published release their final name when it is missing; returns how many. Never deletes. */
+async function restoreOnPublished(calls: ReleaseCalls, gh: GhRunner, repo: string, id: number, log: (line: string) => void): Promise<number> {
+  const rel = await getRelease(gh, repo, id);
+  const taken = new Set(rel.assets.map((a) => a.name.toLowerCase()));
+  let n = 0;
+  for (const a of rel.assets) {
+    const base = a.label === PART_LABEL ? partOf(a.name) : undefined;
+    if (base === undefined || taken.has(base.toLowerCase()) || (a.state !== undefined && a.state !== "uploaded")) continue;
+    const parsed = parseJson(await calls.renameAsset(a.id, base), `the rename of ${a.name}`);
+    if (typeof parsed !== "object" || parsed === null || (parsed as { name?: unknown }).name !== base) throw new UploadError(`GitHub did not rename "${a.name}" to "${base}"`);
+    taken.add(base.toLowerCase());
+    n++;
+    log(`RESTORED: ${base} (from an upload that was stopped; the release is published)`);
+  }
+  return n;
+}
+
+/**
+ * Upload the release files to the draft of the plan's tag (made if needed), then prune old drafts of this recipe.
+ * A file that replaces one of the same name is uploaded under a temporary name first, and leftovers of a stopped upload
+ * are cleaned up at the start. Replacement and cleanup must run under the `@release-build` lock (the release-build step
+ * holds it): two writers on one draft could delete each other's temporary files.
+ */
 export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
   const { gh, repo, plan } = i;
   const calls = storeFor(repo).releases(gh);
@@ -249,7 +293,12 @@ export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
   const all = await listReleases(gh, repo);
   const same = all.filter((r) => r.tag === plan.tag);
   const published = same.find((r) => !r.draft);
-  if (published) throw new UploadError(`the release for tag ${plan.tag} is already published (${published.url}); the Foundry never changes a published release. Nothing was changed.`);
+  if (published) {
+    // A stop between the delete and the rename of a replacement, then a publish, left the file under its temporary name: only
+    // that rename is finished (never a delete, never another change).
+    const restored = await restoreOnPublished(calls, gh, repo, published.id, i.log);
+    throw new UploadError(`the release for tag ${plan.tag} is already published (${published.url}); the Foundry never changes a published release. ${restored ? `Only ${restored} unfinished replacement${restored === 1 ? "" : "s"} of an earlier upload ${restored === 1 ? "was" : "were"} given back the final name.` : "Nothing was changed."}`);
+  }
 
   let rel: GhRelease;
   let created = false;
@@ -272,6 +321,67 @@ export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
 
   const uploadBase = rel.uploadUrl.replace(/\{[^}]*(\}$)?/g, (m, end?: string) => (end ? "" : m));
   if (!uploadBase) throw new UploadError(`release ${rel.id} has no upload address`);
+  /** Is the release still a draft of this tag? */
+  const draftStill = async (): Promise<GhRelease | undefined> => {
+    const now = await getRelease(gh, repo, rel.id);
+    return now.draft && now.tag === plan.tag ? now : undefined;
+  };
+  /** Uploads one file and checks GitHub's answer. A wrong answer for a temporary file removes it again (one try) and throws. */
+  const store = async (name: string, f: StagedFile, label?: string): Promise<number | undefined> => {
+    let text: string;
+    try {
+      text = await calls.upload(uploadBase, name, f.path, label);
+    } catch (e) {
+      if (label === undefined) throw e;
+      throw new UploadError(`the upload of "${name}" failed, so "${f.name}" was not replaced: ${(e as Error).message}`, { cause: e });
+    }
+    const parsed = parseJson(text, `the upload of ${name}`);
+    const answer: Record<string, unknown> = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
+    const id = typeof answer.id === "number" && Number.isSafeInteger(answer.id) && answer.id > 0 ? answer.id : undefined;
+    // A temporary file must be proven complete (name, size, state, id) before the file it replaces is deleted.
+    const strict = label !== undefined;
+    const bad =
+      answer.name !== name
+        ? `GitHub stored "${name}" as "${String(answer.name)}"; the upload is not complete`
+        : (strict ? answer.size !== f.size : typeof answer.size === "number" && answer.size !== f.size)
+          ? `GitHub stored "${name}" with ${String(answer.size)} bytes, not ${f.size}; the upload is not complete`
+          : (strict ? answer.state !== "uploaded" : answer.state !== undefined && answer.state !== "uploaded")
+            ? `GitHub did not finish storing "${name}" (state ${String(answer.state)}); the upload is not complete`
+            : strict && id === undefined
+              ? `GitHub's answer for "${name}" has no asset number; the upload is not complete`
+              : undefined;
+    if (bad === undefined) return id;
+    if (id !== undefined && label !== undefined) {
+      try {
+        await calls.removeAsset(id);
+      } catch {
+        // one try; the next upload cleans a leftover up
+      }
+    }
+    throw new UploadError(bad);
+  };
+
+  // Files left by an upload that was stopped between the delete and the rename of a replacement (see below).
+  const parts = rel.assets.filter((a) => a.label === PART_LABEL && partOf(a.name) !== undefined);
+  if (parts.length) {
+    const taken = new Set(rel.assets.map((a) => a.name.toLowerCase()));
+    for (const a of parts) {
+      const base = partOf(a.name)!;
+      if (!(await draftStill())) throw new UploadError(`release ${rel.id} was published or changed during the upload; the files left by an earlier upload were not cleaned up`);
+      if (taken.has(base.toLowerCase()) || (a.state !== undefined && a.state !== "uploaded")) {
+        await calls.removeAsset(a.id);
+        i.log(`REMOVED: ${a.name} (left by an upload that was stopped)`);
+      } else {
+        const renamed = parseJson(await calls.renameAsset(a.id, base), `the rename of ${a.name}`) as { name?: unknown };
+        if (renamed.name !== base) throw new UploadError(`GitHub did not rename "${a.name}" to "${base}"; the next upload finishes it`);
+        taken.add(base.toLowerCase());
+        i.log(`RESTORED: ${base} (from an upload that was stopped)`);
+      }
+    }
+    const now = await getRelease(gh, repo, rel.id);
+    rel = { ...rel, assets: now.assets };
+  }
+
   for (const [n, f] of files.entries()) {
     if (n > 0) {
       // a long upload: someone may have published the release in between; then nothing more is changed
@@ -280,12 +390,21 @@ export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
       rel = { ...rel, assets: now.assets };
     }
     const old = rel.assets.find((a) => a.name.toLowerCase() === f.name.toLowerCase());
-    if (old) await calls.removeAsset(old.id);
-    const answer = parseJson(
-      await calls.upload(uploadBase, f.name, f.path),
-      `the upload of ${f.name}`,
-    ) as { name?: unknown };
-    if (answer.name !== f.name) throw new UploadError(`GitHub stored "${f.name}" as "${String(answer.name)}"; the upload is not complete`);
+    if (!old) {
+      await store(f.name, f);
+      continue;
+    }
+    // A replacement: the new file is stored under a temporary name first, so the old file stays until the new one is there.
+    const stopped = `release ${rel.id} was published or changed during the upload of ${f.name}`;
+    if (!(await draftStill())) throw new UploadError(`${stopped}; nothing was changed`);
+    const temp = partName(f.name);
+    const id = await store(temp, f, PART_LABEL);
+    if (id === undefined || !(await draftStill())) throw new UploadError(`${stopped}; "${f.name}" was not replaced`);
+    await calls.removeAsset(old.id);
+    // No draft check here: the old file is gone, so the rename that gives the new one its name is never skipped, also when the
+    // release was published meanwhile (a skipped rename would leave the published download missing).
+    const renamed = parseJson(await calls.renameAsset(id, f.name), `the rename of ${temp}`) as { name?: unknown };
+    if (renamed.name !== f.name) throw new UploadError(`GitHub did not rename "${temp}" to "${f.name}"; the next upload finishes it`);
   }
   if (!created) {
     // A reused draft keeps the files and the note of an earlier build. Only this build's release-build files are reconciled:

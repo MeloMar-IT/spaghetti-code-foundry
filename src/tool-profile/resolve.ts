@@ -264,7 +264,8 @@ const MAX_SHOWN = 10;
 /**
  * The connectors one step gets (#1739). A step gets a connector only when it names it, the connector is approved and the
  * workspace or the watcher allows it: none by default. Any refused id refuses the whole step. A `write` tool is granted
- * only under a declared profile that allows `mcp call` on it; a read tool needs the profile not to deny it.
+ * only under a declared profile that allows `mcp call` on it; a read tool needs the profile not to deny it. A plugin connector
+ * (#1942) never gets a write tool, nor one its plugin does not offer (`offered`).
  * Pure. `step` is the stored `connectors` value and is checked here: it may come from an old or edited run.
  */
 export function resolveStepConnectors(o: {
@@ -272,6 +273,8 @@ export function resolveStepConnectors(o: {
   approved: readonly Connector[];
   allowed: ConnectorAllowance;
   profile?: ToolProfile | undefined;
+  /** The tool names a plugin supplies for a connector (#1942); a plugin connector gets only tools that are offered and listed `read`. */
+  offered?: (c: Connector) => ReadonlySet<string> | undefined;
 }): StepConnectorResult {
   const empty: StepConnectorResult = { ok: true, grant: { connectors: [], mcp: [], withheld: [] } };
   if (o.step === undefined) return empty;
@@ -301,8 +304,13 @@ export function resolveStepConnectors(o: {
   const connectors: string[] = [];
   for (const id of named) {
     let any = false;
-    for (const tool of found.get(id)?.tools ?? []) {
-      const ok = o.profile ? checkToolCall(o.profile, { kind: "mcp", operation: "call", target: tool.name }).outcome !== "deny" : tool.access === "read";
+    const connector = found.get(id);
+    const plugin = connector?.transport.type === "plugin";
+    const offered = plugin && connector ? (o.offered?.(connector) ?? new Set<string>()) : undefined;
+    for (const tool of connector?.tools ?? []) {
+      // a plugin connector is read-only: a write tool, or one the plugin does not offer, is never granted, whatever the profile says
+      const reachable = !plugin || (tool.access === "read" && Boolean(offered?.has(tool.name.slice(tool.name.indexOf("/") + 1))));
+      const ok = reachable && (o.profile ? checkToolCall(o.profile, { kind: "mcp", operation: "call", target: tool.name }).outcome !== "deny" : tool.access === "read");
       if (ok) {
         mcp.add(tool.name);
         any = true;

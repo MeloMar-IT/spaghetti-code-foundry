@@ -15,7 +15,9 @@
 //   story pr-open --head <branch> [--base <branch>] --title <title> [--draft]   open a pull request with stdin as its text (live gh)
 //                                                              pr-find and pr-open take --timeout-sec <1-3600>: gh is stopped after it
 //   story pr-edit <pr> --title <title>                         change the title and text (stdin) of a pull request
-//   story pr-comment <pr>                                      post stdin as a comment on a pull request
+//   story pr-comment <pr> [--marker "<!-- claude-factory run=<id> [word] -->"]
+//                                                              post stdin as a comment on a pull request; with --marker:
+//                                                              update our comment that ends with it, or post it
 //   story pr-ready <pr> [--undo]                               mark a pull request ready, or back to a draft
 //   story pr-close <pr>                                        close a pull request without a merge (delivery, like pr-open)
 //   story login                                                print the login gh acts as
@@ -49,6 +51,7 @@ function fail(msg) {
 const PR = /^[1-9]\d{0,14}$/;
 const RUN = /^[1-9]\d{0,14}$/;
 const LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+const MARKER = /^<!-- claude-factory run=[A-Za-z0-9._-]{1,100}(?: [a-z][a-z-]{0,39})? -->$/;
 const branchOk =(v) => !v.startsWith("-") && !/\s/.test(v);
 
 // Per subcommand: arg (a positional: "pr" number or "branch"), values (flags with one value), repeats (flags that may repeat),
@@ -119,7 +122,14 @@ const COMMANDS = new Map([
     arg: "pr", stdin: true, values: ["--title"], required: ["--title"],
     run: async (c) => { await c.store.updateChange(Number(c.arg), { title: c.values.get("--title"), body: c.text }); },
   }],
-  ["pr-comment", { arg: "pr", stdin: true, run: (c) => c.store.stepCommentOnChange(Number(c.arg), c.text) }],
+  ["pr-comment", {
+    arg: "pr", stdin: true, values: ["--marker"], nonEmpty: ["--marker"],
+    run: (c) => {
+      if (!c.values.has("--marker")) return c.store.stepCommentOnChange(Number(c.arg), c.text);
+      if (!c.store.stepKeepCommentOnChange) return Promise.reject(new Error("story: comments by marker are not available for this store\n"));
+      return c.store.stepKeepCommentOnChange(Number(c.arg), c.text, c.values.get("--marker"));
+    },
+  }],
   ["pr-ready", { arg: "pr", switches: ["--undo"], run: (c) => c.store.stepSetReady(Number(c.arg), !c.switches.has("--undo")) }],
   ["pr-close", { arg: "pr", gated: true, run: async (c) => { await c.store.closeChange(Number(c.arg)); } }],
   ["login", { run: (c) => (c.store.stepLogin ? c.store.stepLogin() : Promise.reject(new Error("story: there is no login for this store\n"))) }],
@@ -184,6 +194,7 @@ for (const f of spec.required ?? []) if (!values.has(f) && !(allStories && f ===
 for (const f of spec.nonEmpty ?? []) if (values.get(f) === "" || (repeats.get(f) ?? []).includes("")) fail(`${sub} needs ${f} <value>`);
 for (const f of spec.branches ?? []) if (values.has(f) && !branchOk(values.get(f))) fail(`not a branch: ${values.get(f)}`);
 for (const [f, ok] of Object.entries(spec.oneOf ?? {})) if (!ok.includes(values.get(f))) fail(`${f} must be ${ok.join(" or ")}`);
+if (values.has("--marker") && !MARKER.test(values.get("--marker"))) fail("--marker must be a run marker: <!-- claude-factory run=<id> [word] -->");
 if (spec.anyOf && !spec.anyOf.some((f) => values.has(f) || repeats.has(f))) fail(`${sub} needs ${spec.anyOf.join(" or ")}`);
 const limitSec = values.get("--timeout-sec");
 if (limitSec !== undefined && !(/^[1-9]\d{0,3}$/.test(limitSec) && Number(limitSec) <= 3600)) fail("--timeout-sec must be 1 to 3600");

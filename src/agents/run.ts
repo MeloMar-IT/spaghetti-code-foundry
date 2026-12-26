@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, statSync } from "node:fs";
 import { basename, delimiter, dirname, join } from "node:path";
 import { admitSession, openSessionRoutes, type SessionRoutes } from "../connectors/broker.js";
+import { openPluginUpstreams } from "../connectors/plugin-endpoint.js";
 import { CONNECTOR_DATA_NOTE, claudeConnectorCalls, codexConnectorCalls, connectorCallSink, type ConnectorCallSink } from "../connectors/calls.js";
 import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
 import { noteSignInError } from "../auth/ai-sign-in.js";
@@ -168,12 +169,17 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
   let sandbox: StepSandbox | undefined;
   let commands: StepCommands | undefined;
   let routes: SessionRoutes | undefined;
+  let plugins: { close(): void } | undefined;
   let admitted: { release(): void } | undefined;
   let sessionDir: string | undefined;
   try {
     // Every agent session of a run is admitted before anything starts (#1741): one that could read a sibling's MCP config is refused.
     const granted = step.connectors?.length && gate.connectorGrant ? grantedServers(gate.connectorGrant, engine.config.connectors) : [];
-    const brokered = granted.some((s) => engine.config.connectors.find((c) => c.id === s.id)?.credential !== undefined);
+    // a plugin connector counts as brokered too (#1942): its address is in the session's MCP config
+    const brokered = granted.some((s) => {
+      const c = engine.config.connectors.find((x) => x.id === s.id);
+      return c?.credential !== undefined || c?.transport.type === "plugin";
+    });
     const admit = admitSession(engine.summary.runId, { sandboxed: boxed, brokered });
     if ("refused" in admit) {
       engine.log(`    ! ${admit.refused}`);
@@ -191,7 +197,15 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     const calls = granted.length ? connectorCallSink({ log: (l) => engine.log(l), record: (c) => engine.evidence?.connectorCalled(stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1), c) }) : undefined;
     // An `http` connector is reached through the run's broker: with a credential (#1741) and without one (#1742, so the broker sees its calls). The secret is read here, before anything starts: a missing or locked one stops the step.
     if (granted.length) {
-      const opened = await openSessionRoutes({ runId: engine.summary.runId, servers: granted, approved: engine.config.connectors, log: (m) => engine.log(`    · ${m}`), ...(calls ? { onCall: calls } : {}) });
+      // a plugin connector is served by the run's plugin endpoint; the broker forwards to it (#1942)
+      const ep = await openPluginUpstreams({ runId: engine.summary.runId, servers: granted, approved: engine.config.connectors, log: (m) => engine.log(`    · ${m}`) });
+      if ("refused" in ep) {
+        engine.log(`    ! ${ep.refused}`);
+        engine.accessFailed = true;
+        return { ok: false, output: ep.refused, error: ep.refused, final: true };
+      }
+      plugins = ep;
+      const opened = await openSessionRoutes({ runId: engine.summary.runId, servers: granted, approved: engine.config.connectors, log: (m) => engine.log(`    · ${m}`), pluginUpstreams: ep.upstreams, ...(calls ? { onCall: calls } : {}) });
       if ("refused" in opened) {
         engine.log(`    ! ${opened.refused}`);
         if (opened.busy) return { ok: false, output: opened.refused, error: opened.refused, busy: true };
@@ -345,6 +359,7 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
   } finally {
     // the step's routes end with its try: a later request with its address gets a 404
     routes?.close();
+    plugins?.close();
     admitted?.release();
     commands?.cleanup();
     const removed = await sandbox?.close();

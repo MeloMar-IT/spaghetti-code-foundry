@@ -1995,7 +1995,11 @@ steps:
       set -- -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by ${FACTORY_AGENT_OF_IMPLEMENT:-Claude}, reviewed by $rv, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"
       open=""; if [ -e "{{run.dir}}/security-open.txt" ]; then open=$(cat "{{run.dir}}/security-open.txt") || { echo "security review: the open findings cannot be read — nothing is committed"; exit 1; }; fi
       [ -n "$open" ] && set -- "$@" -m "$open"
-      git commit -q "$@"
+      if git diff --cached --quiet; then
+        if git log -1 --format=%B 2>/dev/null | grep -qF "Spaghetti Code Foundry run $FACTORY_RUN_ID"; then echo "already committed by this run:"; git log --oneline -1; exit 0; fi
+        echo "there is nothing to commit — nothing is committed or pushed"; exit 1
+      fi
+      git commit -q "$@" || { echo "the commit failed (a hook, the identity, the signing key or the disk) — nothing is committed or pushed; the work is kept"; exit 1; }
       git log --oneline -1
     routes:
       - if: "^RISKY_RECHECK:"
@@ -2003,10 +2007,32 @@ steps:
   - id: push
     type: shell
     repo_access: true
+    sign: true
+    description: Rebases onto the remote branch (signed when signing is on) and pushes; with signing on only well-signed commits go out.
     run: |-
+      if g=$(git rev-parse --git-path rebase-merge) && { [ -d "$g" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; }; then
+        git rebase --abort >/dev/null 2>&1 || { echo "a rebase left by an earlier attempt could not be aborted — nothing was pushed"; exit 1; }
+      fi
       branch=$(git branch --show-current)
-      if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then git pull -q --rebase origin "$branch"; fi
-      git push -q -u origin HEAD && echo "pushed $branch"
+      [ -n "$branch" ] || { echo "the workspace is on no branch — nothing was pushed"; exit 1; }
+      git fetch -q --prune origin "+refs/heads/*:refs/remotes/origin/*" || { echo "could not fetch from origin — nothing was pushed"; exit 1; }
+      git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; rc=$?
+      case "$rc" in
+        0) git rebase -q ${FACTORY_SIGNING:+-S} "origin/$branch" || { git rebase --abort >/dev/null 2>&1 || echo "the abort of the rebase failed too — check the workspace"; echo "the rebase onto origin/$branch failed (see above) — nothing was pushed; the commit is kept"; exit 1; } ;;
+        2) ;;
+        *) echo "could not ask the remote about $branch — nothing was pushed"; exit 1 ;;
+      esac
+      if [ "${FACTORY_SIGNING:-}" = on ]; then
+        sp_list=$(git rev-list HEAD --not --remotes=origin) || { echo "could not list the commits to push — nothing was pushed"; exit 1; }
+        sp_bad=""; sp_n=0
+        for sp_c in $sp_list; do
+          if [ "$(git log -1 --format=%G? "$sp_c" 2>/dev/null)" = G ] && git cat-file commit "$sp_c" | sed '/^$/q' | grep -q '^gpgsig -----BEGIN SSH SIGNATURE-----$'; then continue; fi
+          sp_n=$((sp_n + 1)); [ "$sp_n" -gt 20 ] || sp_bad="$sp_bad $(git rev-parse --short "$sp_c")"
+        done
+        [ "$sp_n" -eq 0 ] || { echo "UNSIGNED:$sp_bad"; echo "Nothing was pushed: signing is on for this repository, and the commits above have no good SSH signature of its key or of an allowed signer."; exit 1; }
+      fi
+      git push -q -u origin HEAD || { echo "the push of $branch failed — nothing was pushed"; exit 1; }
+      echo "pushed $branch"
   - id: report
     type: shell
     repo_access: true

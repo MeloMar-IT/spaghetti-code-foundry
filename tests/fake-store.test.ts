@@ -113,6 +113,9 @@ describe("FakeStore releases and tags", () => {
     const asset = JSON.parse(await rel.upload(made.upload_url, "a.bin", file));
     expect(asset).toMatchObject({ name: "a.bin", size: 5 });
     expect(JSON.parse(await rel.get(made.id)).assets).toEqual([asset]);
+    expect(JSON.parse(await rel.renameAsset(asset.id, "b.bin"))).toMatchObject({ id: asset.id, name: "b.bin" });
+    expect(JSON.parse(await rel.get(made.id)).assets[0].name).toBe("b.bin");
+    await expect(rel.renameAsset(999999, "c.bin")).rejects.toMatchObject({ stderr: expect.stringContaining("HTTP 404") });
     await rel.removeAsset(asset.id);
     expect(JSON.parse(await rel.get(made.id)).assets).toEqual([]);
   });
