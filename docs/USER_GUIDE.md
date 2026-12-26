@@ -95,6 +95,17 @@ groups decide your rights, on every visit and every action: a group you leave ta
 and a person with no matching group gets no access. Hand-set grants of such an account are kept aside and come
 back when the groups stop deciding. Without rows, the provider's `roles` and `workspace` are used as before.
 
+**With a directory (LDAP or Active Directory).** If an administrator installed the LDAP plugin (see
+[Directory sign-in](#directory-sign-in-ldap-and-active-directory)), you can sign in with your directory
+account: type your directory user name in the first field of the sign-in form (its label then reads
+**E-mail or directory user name**) and your directory password. Local accounts are checked first with
+their own password. Your roles and workspaces come only from the rows of **Identity provider groups**
+(`identity.group_roles`) that match your full group names; with no matching row you are refused with
+"your directory groups give no access here". While the directory does not answer, a directory sign-in
+is refused for a moment (503), and local accounts and the emergency local admin still sign in. A
+directory session is checked again every 5 minutes: a person who is removed or disabled, or who loses
+every matching group, is signed out at the next check.
+
 **Emergency sign-in.** One local admin can still sign in with a password while a provider is active,
 for when the account system is down. The sign-in page then says "Emergency sign-in (local admin)" and
 has no "Forgot password" text. An administrator marks that account on the machine with
@@ -11335,6 +11346,44 @@ you repeat the step. An answer larger than 10 MB, or one of the wrong shape, is 
 **Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
 `work source "jira": read() failed`. Nothing from Jira's answer or from the token is shown.
 
+### Directory sign-in (LDAP and Active Directory)
+
+The LDAP plugin (`plugins/ldap/`, #1708) checks passwords against an LDAP or Active Directory server and
+reads the groups of the person for the rows of `identity.group_roles`. It is installed like the Jira plugin
+above: copy `plugins/ldap/` to a folder outside the repository and list `ldap-plugin.js` in `config.yaml`:
+
+```yaml
+plugins:
+  - module: /opt/scf/plugins/ldap/ldap-plugin.js
+    options:
+      url: ldaps://ldap.example.invalid          # ldaps:// (TLS from the start) or ldap:// (StartTLS first)
+      bind_dn: "CN=scf,OU=Services,DC=example,DC=invalid"   # the service account that searches
+      base_dn: "DC=example,DC=invalid"           # where people are searched
+      bind_password_secret: ldap-bind-password   # the name of a stored token, not the password
+      user_attribute: sAMAccountName             # the user name people type (default uid)
+      id_attribute: objectGUID                   # entryUUID (default) or objectGUID for Active Directory
+      name_attribute: displayName                # default displayName
+      group_attribute: memberOf                  # default memberOf
+```
+
+- **The password.** Save the service account's password on the Credentials page as a token, and name that token in
+  `bind_password_secret`. The password is never an option in `config.yaml`, and it never appears on the Plugins
+  page, in a response or in a log. Until the token is saved, every directory sign-in fails.
+- **Certificates** are always checked; a plain `ldap://` address is upgraded with StartTLS, and a connection that
+  is not encrypted is refused. A company certificate authority must be trusted by the Node.js of the server (for
+  example through `NODE_EXTRA_CA_CERTS` in the environment of the server, or the container).
+- **Groups.** Write the full group name in the rows of **Identity provider groups**, as the directory gives it:
+  for example `CN=Foundry Admins,OU=Groups,DC=example,DC=invalid`. A short name such as `Foundry Admins` matches
+  nothing. An empty list of rows gives a directory person no access (unlike a provider, which keeps its own roles).
+- **Ambiguous names.** If a user name matches two or more entries, the sign-in fails (503), so a name never picks
+  one person by chance.
+- **Limits.** A directory call that takes longer than 10 seconds is stopped and the sign-in fails. A directory
+  reply with too much data (more than 2 entries for one search, or a reply over 256 KiB) is refused.
+- **Outage.** A directory that cannot be reached gives 503 on sign-in, and the sign-in form says the directory is
+  not answering. Local accounts and the emergency local admin keep working. A directory account gets no GitHub
+  login from the directory, so with `platform_access` it reaches repositories only through the administrator
+  exemption.
+
 ### Managed services
 
 A managed service is a companion program (for example an integration) that the Foundry starts, watches
@@ -15093,7 +15142,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 
 | Setting | What it does | Default | Values | Takes effect | Where |
 | --- | --- | --- | --- | --- | --- |
-| `identity.group_roles` | **Identity provider groups:** Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives. | none | list of `group`, `role`, `workspace`, `repo`, at most 200 | at once | Settings |
+| `identity.group_roles` | **Identity provider groups:** Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives; for directory accounts (LDAP/AD) an empty list or no matching row gives no access. | none | list of `group`, `role`, `workspace`, `repo`, at most 200 | at once | Settings |
 
 ### Lists of records
 

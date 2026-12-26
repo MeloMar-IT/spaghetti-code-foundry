@@ -158,7 +158,7 @@ const A = (label: string, help: string, effect: SettingEffect, control = "admin.
 const G = (label: string, help: string): Text => ({ label, help, effect: "now" });
 
 export const SETTING_TEXTS: Record<string, Text> = {
-  "identity.group_roles": G("Identity provider groups", "Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives."),
+  "identity.group_roles": G("Identity provider groups", "Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives; for directory accounts (LDAP/AD) an empty list or no matching row gives no access."),
   "ui.redesign": A("Redesigned pages", "Show the redesigned pages, which are still being built.", "now"),
   default_model: A("Default model", "The model of agent steps that name none in the step, the flow or a routing rule.", "new-runs", "models.js"),
   "router.fallback": A("Fallback models", "Models tried in order when an agent step hits a rate or usage limit, or a budget for free targets.", "new-runs", "models.js"),

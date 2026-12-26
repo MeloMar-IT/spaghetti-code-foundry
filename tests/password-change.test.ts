@@ -17,7 +17,7 @@ const PW = TEST_PASSWORD;
 const PW2 = "test-other-password-678";
 const COMMON = "password1234";
 const SHORT_PW = "test-pw-10";
-const WRONG = "wrong-password-123";
+const WRONG = "fake-test-value23";
 const INTERNAL = { error: "sign-in is not working; see the server log" };
 
 let home: string;
