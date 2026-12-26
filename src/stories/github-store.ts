@@ -745,7 +745,8 @@ export class GitHubStore implements StoryStore {
     return this.read(`actions/runs/${number(runId, "a run number")}`, timeoutMs);
   }
   async ciRunLog(runId: number, timeoutMs?: number): Promise<string> {
-    return this.read(`actions/runs/${number(runId, "a run number")}/logs`, timeoutMs);
+    // `actions/runs/<id>/logs` answers with a zip archive; `gh run view --log` prints the same logs as text
+    return gh(["run", "view", String(number(runId, "a run number")), "--repo", this.repo, "--log"], undefined, timeoutMs);
   }
   async ciLatestFailed(branch: string, timeoutMs?: number): Promise<string> {
     return this.read(`actions/runs?branch=${encodeURIComponent(nonEmptyBranch(branch))}&status=failure&per_page=1`, timeoutMs);
@@ -783,11 +784,13 @@ export class GitHubStore implements StoryStore {
       },
       remove: async (id) => run(["api", "-X", "DELETE", `repos/${repo}/releases/${number(id, "a release number")}`]),
       removeAsset: async (id) => run(["api", "-X", "DELETE", `repos/${repo}/releases/assets/${number(id, "an asset number")}`]),
+      renameAsset: async (id, name) => run(["api", "-X", "PATCH", `repos/${repo}/releases/assets/${number(id, "an asset number")}`, "-f", `name=${assetFileName(name)}`, "-f", "label="]),
       updateNotes: async (id, body) => run(["api", "-X", "PATCH", `repos/${repo}/releases/${number(id, "a release number")}`, "-f", `body=${body}`]),
-      upload: async (uploadUrl, name, file) => {
+      upload: async (uploadUrl, name, file, label) => {
         if (typeof uploadUrl !== "string" || !/^https:\/\/[^\s?#]+$/.test(uploadUrl)) throw new Error("not an upload address");
         if (typeof file !== "string" || !file) throw new Error("not a file");
-        return run(["api", "-X", "POST", `${uploadUrl}?name=${encodeURIComponent(name)}`, "-H", "Content-Type: application/octet-stream", "--input", file]);
+        const labelArg = label === undefined ? "" : `&label=${encodeURIComponent(label)}`;
+        return run(["api", "-X", "POST", `${uploadUrl}?name=${encodeURIComponent(name)}${labelArg}`, "-H", "Content-Type: application/octet-stream", "--input", file]);
       },
       tagObject: async (sha) => run(["api", `repos/${repo}/git/tags/${commitSha(sha)}`]),
       tagRefs: async (prefix) => run(["api", "--paginate", `repos/${repo}/git/matching-refs/tags/${pathOf(tagName(prefix, true))}`, "--jq", '.[] | "\\(.ref) \\(.object.type) \\(.object.sha)"']),
@@ -802,7 +805,13 @@ export class GitHubStore implements StoryStore {
 const LIST_JQ =
   ".[] | {id, tag_name, draft, prerelease, created_at, html_url, upload_url, body, assets: [.assets[] | {id, name, size}]} | tojson";
 
-const pathOf = (s: string): string => s.split("/").map(encodeURIComponent).join("/");
+/** The name of a release asset as it goes into a gh argument: no leading `-` or `.`, no spaces. */
+function assetFileName(n: unknown): string {
+  if (typeof n !== "string" || !/^\w[\w.-]{0,254}$/.test(n)) throw new Error("not an asset name");
+  return n;
+}
+
+const pathOf =(s: string): string => s.split("/").map(encodeURIComponent).join("/");
 
 function nonEmptyBranch(branch: string): string {
   if (!branchRef(branch)) throw new Error("not a branch");

@@ -1,3 +1,4 @@
+// test-budget: about 35 cases, each runs the fake gh (a shell and node process per GitHub call) through the real check; the file took about 55 s before #1777 too
 import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -368,6 +369,33 @@ describe("release tags", () => {
     await check();
     expect(tags()).toEqual(["release-2026-12-03-2"]);
     expect(readTagState("acme/app")?.pending).toBeUndefined();
+  });
+
+  it("a pending tag from an older Foundry (no saved record) still gets its draft release, without the latest flag (#1777)", async () => {
+    rmSync(releasesFile(), { force: true });
+    writeTagState("acme/app", { firstAt: "x", pending: { sha: B, name: "release-2026-12-03", day: "2026-12-03", pr: 7 }, notices: [] });
+    process.env.FAKE_GH_TAGS = JSON.stringify({ "release-2026-12-03": B });
+    await check();
+    expect(events[0]).toEqual({ kind: "found", sha: B, name: "release-2026-12-03", pr: 7 });
+    expect(readTagRelease("acme/app", B)).toMatchObject({ state: "wait", name: "release-2026-12-03", pr: 7, unknownAt: true, madeAt: "2026-12-03T10:00:00.000Z" });
+    expect(readTagRelease("acme/app", B)?.first).toBeUndefined();
+    await check();
+    expect(events).toContainEqual(expect.objectContaining({ kind: "released", sha: B, name: "release-2026-12-03", latest: false }));
+    expect(made()).toEqual([expect.objectContaining({ tag_name: "release-2026-12-03", draft: true })]);
+  });
+
+  it("the record made for a pending tag without one marks the first tag of the repository, and takes the merge time when it is listed (#1777)", async () => {
+    writeTagState("acme/app", { firstAt: "x", initial: B, pending: { sha: B, name: "release-2026-12-03", day: "2026-12-03" }, notices: [] });
+    process.env.FAKE_GH_TAGS = JSON.stringify({ "release-2026-12-03": B });
+    await check();
+    expect(readTagRelease("acme/app", B)).toMatchObject({ state: "wait", first: true, unknownAt: true });
+    writeTagState("acme/app", { firstAt: "x", pending: { sha: C, name: "release-2026-12-04", day: "2026-12-04", pr: 8 }, notices: [] });
+    process.env.FAKE_GH_TAGS = JSON.stringify({ "release-2026-12-04": C });
+    merged(pr(8, C));
+    await check();
+    const rec = readTagRelease("acme/app", C);
+    expect(rec).toMatchObject({ state: "wait", at: "2026-12-02T23:30:00.000Z" });
+    expect(rec?.unknownAt).toBeUndefined();
   });
 
   it("a check given up during a call creates nothing more, and a second watcher waits its turn", async () => {
