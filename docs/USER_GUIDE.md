@@ -6309,6 +6309,9 @@ flowchart LR
     step gets the list. The fix step either replaces or removes the package, or keeps it with a line
     in its answer: `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>`. Kept reasons are
     saved in `deps-new.json` in the run folder, next to the last verdict, and are shown in the output.
+    If that file cannot be saved (for example a full disk), the output has one line that says so, with
+    the error code, before the `dependency check:` line. The verdict does not change, but the kept
+    reasons may need to be given again as `DEPENDENCY_KEPT` lines in the next check.
     The check fails closed: a scan that fails or is incomplete, a manifest that cannot be read or is
     too large, a declaration the check does not understand, and a failure to find the changed files
     all fail the test step with the reason. Only a missing osv-scanner is not a failure: the log says
