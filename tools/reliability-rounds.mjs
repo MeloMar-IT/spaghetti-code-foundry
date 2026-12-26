@@ -313,3 +313,35 @@ export function passOver(state, io, { issue, runId, safeText = (t) => t, first =
   io.save();
   return { lines };
 }
+
+/** The last line of the run's follow-up story: it is how an earlier try is found again (#1898). */
+export const followUpStoryMarker = (runId) => `<!-- claude-factory run=${runId} reliability-followup-story -->`;
+
+/**
+ * Makes the run's one follow-up story. An issue that already ends with the run's marker (open or closed, authored by the story tool's
+ * login) is used instead of a new one. Throws on any failure; state.followup is set only once the address is saved. io:
+ *   login(), list()  as for passOver     create({ title, body })  the address of the new issue     save()  writes the state
+ */
+export function makeFollowUpStory(state, pending, io, { runId }) {
+  if (typeof state.followup === "string" && state.followup) return state.followup;
+  if (!/^[\w-]+$/.test(String(runId ?? ""))) throw new Error("FACTORY_RUN_ID is not set");
+  if (!pending?.title || typeof pending.body !== "string") throw new Error("the follow-up text is incomplete");
+  const marker = followUpStoryMarker(runId);
+  const login = io.login();
+  const l = io.list();
+  if (!l || l.complete !== true || !Array.isArray(l.issues)) throw new Error("the issues of the repository could not be listed completely: no follow-up story is made, so none is made twice");
+  const known = l.issues.find((i) => i && typeof i.body === "string" && typeof i.url === "string" && lastLineOf(i.body) === marker && (login === undefined || i.author === login));
+  let url = known?.url;
+  if (!url) {
+    url = String(io.create({ title: pending.title, body: `${pending.body.trimEnd()}\n\n${marker}\n` })).trim();
+    if (!/^\S{1,300}$/.test(url)) throw new Error("the new issue has no address");
+  }
+  state.followup = url;
+  try {
+    io.save();
+  } catch (e) {
+    delete state.followup;
+    throw e;
+  }
+  return url;
+}

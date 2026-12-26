@@ -73,12 +73,16 @@ describe("the sources", () => {
     expect(list[0]).toMatchObject({ sources: ["budget"], blocking: false });
   });
 
-  it("a code review: tagged lines, nothing for an approval, one finding for CHANGES without a line", () => {
+  it("a code review: tagged lines (also of an approval), nothing for a bare approval, one finding for CHANGES without a line", () => {
     const review = "- [high] src/a.ts:12 wrong result, fix it\n[low] a nit\nSEVERITY: high\nVERDICT: CHANGES";
     const list = found(reviewFindings(review));
     expect(list.map((f) => [f.severity, f.blocking, f.file, f.line])).toEqual([["high", false, "src/a.ts", 12], ["low", false, undefined, undefined]]);
     expect(reviewFindings("fine\nVERDICT: APPROVE")).toEqual([]);
-    expect(reviewFindings("[low] a nit\nVERDICT: APPROVE")).toEqual([]);
+    const kept = found(reviewFindings("[low] a nit\nVERDICT: APPROVE"));
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toMatchObject({ sources: ["review"], severity: "low", blocking: false });
+    const located = found(reviewFindings("[medium] src/a.ts:3 x\nVERDICT: APPROVE"));
+    expect([located[0]!.file, located[0]!.line, located[0]!.blocking]).toEqual(["src/a.ts", 3, false]);
     expect(reviewFindings("")).toEqual([]);
     const none = found(reviewFindings("Please change the loop.\nVERDICT: CHANGES"));
     expect(none).toHaveLength(1);
@@ -220,6 +224,14 @@ describe("the collect pass", () => {
   const ENV = (extra: Record<string, string> = {}) => ({
     FACTORY_RAN_RUN_TESTS: "1", FACTORY_RAN_TEST_BUDGET_1: "2", FACTORY_RAN_REVIEW_1: "3", FACTORY_OUT_RUN_TESTS: "result: PASSED", FACTORY_OUT_TEST_BUDGET_1: "ok  a.test.ts  1 s",
     FACTORY_OUT_REVIEW_1: "fine\nVERDICT: APPROVE", ...extra,
+  });
+
+  it("the tagged points of an approving code review reach the list, and do not block (#1898)", () => {
+    const r = collectFindings(ENV({ FACTORY_OUT_REVIEW_1: "[medium] src/a.ts:3 a missing check\nVERDICT: APPROVE" }), dir);
+    const list = found(r.findings);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ sources: ["review"], severity: "medium", blocking: false });
+    expect(r.text.trimEnd().endsWith("NEXT: fix")).toBe(true);
   });
 
   it("an empty list prints NEXT: none and writes the file", () => {
