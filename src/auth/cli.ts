@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import { listServiceAccounts, tokenState } from "./service-accounts.js";
+import { discardEntry, prepareDowngrade, undoDowngrade } from "./users-downgrade.js";
 import { AI_ASSIGNMENT_NOT_AUDITED, checkEmail, checkName, checkPassword, createUser, deleteUser, findUserByEmail, hasAdmin, listUsers, setBreakGlass, setPassword, setStatus, updateUser, type User } from "./users.js";
 
 /** Everything the commands need from the terminal; tests pass a fake. */
@@ -24,9 +25,11 @@ export const USER_USAGE = `usage: scf user create [--admin] [--name n] [--email 
        scf user block <e-mail> [--stop-work] | scf user unblock <e-mail>
                                                           --stop-work also cancels its running runs and runs that wait for approval
        scf user delete <e-mail>                           Delete an account and wipe its stored credentials
+       scf user downgrade                                 Prepare users.json for the version before grants; blocks the accounts that have grants
+       scf user downgrade-undo [--discard <id>]           Put the grants back after the downgrade (accounts stay blocked); --discard drops one entry that cannot be restored
 The password is asked twice on a terminal, or read from the first line of stdin.`;
 
-const ALLOWED: Record<string, string[]> = { create: ["admin", "name", "email"], list: [], password: [], role: [], "break-glass": [], block: ["stop-work"], unblock: [], delete: [] };
+const ALLOWED: Record<string, string[]> = { create: ["admin", "name", "email"], list: [], password: [], role: [], "break-glass": [], block: ["stop-work"], unblock: [], delete: [], downgrade: [], "downgrade-undo": ["discard"] };
 
 export function terminalIo(stdin: NodeJS.ReadStream = process.stdin, stderr: NodeJS.WriteStream = process.stderr): UserIo {
   const cancelled = () => new Error("cancelled");
@@ -150,7 +153,7 @@ export async function userCommand(args: { positionals: string[]; values: Record<
   for (const [k, v] of Object.entries(args.values)) {
     if (v !== undefined && !allowed.includes(k)) throw syntax(`scf user ${sub}: unexpected option --${k}`);
   }
-  const need = sub === "create" || sub === "list" ? 0 : sub === "role" || sub === "break-glass" ? 2 : 1;
+  const need = sub === "create" || sub === "list" || sub === "downgrade" || sub === "downgrade-undo" ? 0 : sub === "role" || sub === "break-glass" ? 2 : 1;
   if (operands.length !== need) {
     const two = sub === "role" ? "an e-mail address and a role (admin or user)" : "an e-mail address and on or off";
     throw syntax(`scf user ${sub}: ${need === 2 ? `expects ${two}` : need ? "expects one e-mail address" : "takes no operands"}`);
@@ -227,6 +230,40 @@ export async function userCommand(args: { positionals: string[]; values: Record<
       if (r.oldKeysLeft) io.out(`an old credential key is still in the Keychain; run: scf credential rotate-key`);
       if (r.aiAssignmentNotAudited) io.out(`the account was deleted, but ${AI_ASSIGNMENT_NOT_AUDITED}`);
       return r.oldKeysLeft || r.aiAssignmentNotAudited ? 1 : 0;
+    }
+    case "downgrade": {
+      const r = prepareDowngrade();
+      if (!r.stripped.length) {
+        io.out("no account has grants or group access: users.json is already readable by the older version; nothing was changed");
+        return 0;
+      }
+      for (const a of r.blocked) io.out(`blocked ${a.email}`);
+      const kept = r.stripped.filter((a) => !r.blocked.some((b) => b.id === a.id));
+      for (const a of kept) io.out(`took out the grants of ${a.email} (the account was not active, so its status is unchanged)`);
+      io.out("users.json can be read by the older version now. Do not unblock the blocked accounts on the older version: it does not know their grants and would give them the full role.");
+      io.out("When back on this version, run: scf user downgrade-undo, then unblock each account you have checked with: scf user unblock <e-mail>");
+      return 0;
+    }
+    case "downgrade-undo": {
+      const discard = args.values.discard;
+      if (discard !== undefined) {
+        if (typeof discard !== "string" || discard === "") throw syntax("scf user downgrade-undo: --discard needs an account id");
+        discardEntry(discard);
+        io.out(`discarded the entry of ${discard}`);
+        return 0;
+      }
+      const r = undoDowngrade();
+      if (r.none) {
+        io.out("no downgrade is prepared: nothing to undo");
+        return 0;
+      }
+      for (const a of r.restored) io.out(`restored the grants of ${a.email}`);
+      if (r.stillBlocked.length) {
+        io.out("still blocked (check each account, then unblock it):");
+        for (const a of r.stillBlocked) io.out(`  scf user unblock ${a.email}`);
+      }
+      for (const s of r.skipped) io.out(`skipped ${s.email ?? s.id}: ${s.why} (to give up this entry: scf user downgrade-undo --discard ${s.id})`);
+      return r.skipped.length || r.stillBlocked.length ? 1 : 0;
     }
     default:
       throw new Error(USER_USAGE);
