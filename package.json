@@ -1,6 +1,6 @@
 {
   "name": "@melomar-it/scf-core",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "AI coding factory: run custom YAML flows of headless Claude Code CLI and shell steps",
   "license": "FSL-1.1-MIT",
   "repository": {
@@ -56,7 +56,7 @@
     "test:ui": "playwright test --config tests/browser/playwright.config.ts",
     "website": "node website/build.mjs",
     "docs:settings": "tsx scripts/settings-reference.mjs",
-    "website:definitions":"tsx scripts/outcome-definitions.mjs",
+    "website:definitions": "tsx scripts/outcome-definitions.mjs",
     "collector": "tsc -p collector/tsconfig.json"
   },
   "engines": {
