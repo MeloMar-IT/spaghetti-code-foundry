@@ -1,7 +1,8 @@
+// test-budget: the file runs alone in about 43 s, mostly transforming the monitor's import graph (about 46% of the run) and building the shared fake GitHub once; the #1842 counter test is in-process and short.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { afterEach, beforeAll, afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
 import type { Redactor } from "../src/credentials/redact.js";
 import { monitorSpendFile, monitorSpentToday, reserveMonitorSpend, settleMonitorSpend, spentToday } from "../src/engine/state.js";
@@ -12,6 +13,7 @@ import type { LogEntry, Mute, Verdict } from "../src/monitor/guard.js";
 import { hashIn, markerHash } from "../src/monitor/story.js";
 import { cleanAnswer, investigateFinding, investigationPrompt, parseAnswer, type InvestigateDeps } from "../src/monitor/investigate.js";
 import { Reporter } from "../src/monitor/report.js";
+import { storeFor } from "../src/stories/store.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
@@ -464,6 +466,21 @@ describe("the reporter and a verdict", () => {
     verdict = { verdict: "one-off" };
     await run([1, 2, 3, 4, 5].map((n) => finding({ fingerprint: `restart-loop|${n}` })));
     expect(asked).toHaveLength(3);
+  });
+
+  it("tells how many investigations it started, for the share of the product faults (#1842)", async () => {
+    // The story store is stubbed in-process: this test only counts investigations, and reads no story from GitHub.
+    const store = storeFor(target);
+    const lists = vi.spyOn(store, "listOpenByLabelPages").mockResolvedValue({ pages: new Map(), next: 1 });
+    try {
+      verdict = { verdict: "one-off" };
+      const seenAt = (n: number) => [...Array(n).keys()].map((k) => ({ ...finding({ fingerprint: `restart-loop|${k}` }), lastSeen: NOW.toISOString() }));
+      expect((await reporter().report(seenAt(5), NOW, () => {})).investigated).toBe(3);
+      expect((await reporter().report(seenAt(1), NOW, () => {})).investigated).toBe(1);
+      expect((await reporter(false).report(seenAt(2), NOW, () => {})).investigated ?? 0).toBe(0);
+    } finally {
+      lists.mockRestore();
+    }
   });
 
   it("uses a stored verdict again, cleaned against the names and target of now", async () => {

@@ -170,6 +170,8 @@ export interface ReportResult {
   notes: string[];
   /** How many bug stories this check made. */
   made?: number;
+  /** The investigations this check started (a verdict came back); they count against MAX_INVESTIGATIONS_PER_CHECK. */
+  investigated?: number;
   /** The calls to GitHub this check has spent in all (the ones passed in and its own). */
   calls?: number;
 }
@@ -374,6 +376,7 @@ export class Reporter {
     const stamp = now.toISOString();
     let touched = false;
     let made = 0;
+    let investigated = 0;
     // The calls to GitHub of this check so far (the ones passed in, and the ones this check made): handed to the next steps.
     let calls = used;
     const commit = () => {
@@ -394,7 +397,7 @@ export class Reporter {
         if (!notes.includes(text)) notes.push(text); // once for a shared story
       }
       if (touched) commit();
-      return { findings, actions, notes, made, calls };
+      return { findings, actions, notes, made, calls, investigated };
     };
 
     const seenNow = (f: Finding) => !f.gone && f.lastSeen === stamp;
@@ -662,7 +665,6 @@ export class Reporter {
       let budgetOut = false;
       const names = queue.length ? this.d.names(target) : undefined;
       let slots = 0;
-      let investigated = 0;
       for (const f of queue) {
         // Joined just now, or the story it may join could not be asked about yet: none of its own is made.
         if (!f.due || open(f) || siblings(f).length) continue;

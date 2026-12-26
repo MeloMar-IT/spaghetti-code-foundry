@@ -361,8 +361,9 @@ export class WatcherManager {
       self: this.self ? { repo: this.self.repo, contains: (c) => selfContains(c), changed: (c) => changedFiles(c, selfDir()) } : undefined,
       reporter: identity ? withRepoSignIn(reporter, identity, (m) => this.o.log(`[${cfg.id}] ${m}`)) : reporter,
       ...(process.env.FACTORY_NO_MONITOR_MODEL ? {} : {
-        productFaults: async (now: Date, left: number) => {
+        productFaults: async (now: Date, left: number, investigations: number) => {
           const n = await investigateOpenFaults(now, {
+            max: investigations,
             config: this.o.config,
             names: (t) => collectNames(t, this.o.config()),
             runsDir: this.o.runsDir,
