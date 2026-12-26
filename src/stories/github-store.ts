@@ -46,6 +46,9 @@ const RESOLVE_QUERY = String.raw`mutation($id:ID!){resolveReviewThread(input:{th
 /** The most threads that are read; the rest are left alone. */
 const MAX_THREADS = 1000;
 /** A GraphQL node id: it is an argument of gh, so only plain characters pass. */
+const RUN_MARKER = /^<!-- claude-factory run=[A-Za-z0-9._-]{1,100}(?: [a-z][a-z-]{0,39})? -->$/;
+const KEEP_COMMENT_BUDGET_MS = 120_000;
+const lastLine = (s: string): string => (s.replace(/\r\n/g, "\n").trimEnd().split("\n").at(-1) ?? "").trim();
 const THREAD_ID = /^[A-Za-z0-9_=-]{1,200}$/;
 
 /** A branch as gh takes it: it must not become an option. Empty passes (a detached HEAD sends one today). */
@@ -313,6 +316,16 @@ export class GitHubStore implements StoryStore {
   }
   async stepCommentOnChange(pr: ChangeId, body: string, timeoutMs?: number): Promise<string> {
     return gh(["pr", "comment", changeRef(pr), "--repo", this.repo, "--body-file", "-"], undefined, timeoutMs, body);
+  }
+  /** Keeps one comment of ours on a pull request whose last line is `marker` (a run marker): updates it, or posts it when there is none.
+   *  A resume after a lost answer updates the comment GitHub took instead of posting a second one (#1701). Prints nothing. */
+  async stepKeepCommentOnChange(pr: number, body: string, marker: string, timeoutMs?: number): Promise<string> {
+    number(pr, "a pull request number");
+    if (!RUN_MARKER.test(marker)) throw new Error("not a run marker of the Foundry");
+    if (lastLine(body) !== marker) throw new Error("the text does not end with its marker, so it is not posted");
+    const budget = timeoutMs ?? KEEP_COMMENT_BUDGET_MS;
+    await github.upsertStatusComment(this.repo, pr, body, { create: true, on: "pr", match: (c) => lastLine(c.body) === marker, timeoutMs: budget, deadline: Date.now() + budget });
+    return "";
   }
   async stepSetReady(pr: ChangeId, ready: boolean, timeoutMs?: number): Promise<string> {
     return gh(["pr", "ready", changeRef(pr), "--repo", this.repo, ...(ready ? [] : ["--undo"])], undefined, timeoutMs);
