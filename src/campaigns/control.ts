@@ -57,9 +57,11 @@ export interface ControlDeps {
   filing: Omit<FilingDeps, "record">;
   /** The runs of a story; `unavailable` when the run information is not complete (nothing may be decided then). */
   runs: (name: string, issue: number) => StoryRuns | { unavailable: string };
+  /** The runs of a story read again now, just before its cancel (#1887); without it `runs` is used. */
+  liveRuns?: (name: string, issue: number) => StoryRuns | { unavailable: string };
   /** Cancels one run, whose status was read just before. */
   cancel: (runId: string) => boolean;
-  /** The live status of a run (`queued` for a job with no record); undefined when there is no such run. */
+  /** The live status of a run (`queued` for a job in the queue of a run that is not active, whatever its saved status); undefined when there is no such run. */
   runStatus: (runId: string) => { status: string; active: boolean } | undefined;
   store?: (name: string) => ControlStore;
 }
@@ -178,6 +180,24 @@ export function cancelWaiting(ids: readonly string[], d: ControlDeps): string[] 
   return done;
 }
 
+/**
+ * The runs to cancel for a story, read again from the live scheduler just before the cancel: the earlier list plus the runs that began to
+ * wait or joined the queue since. `started` is true when either read has a run record for the story (stop then leaves it alone, #1887).
+ * `complete` is false when the fresh read was not possible: the earlier list is used, and the caller must not mark the story as
+ * cleaned, so the sweep tries again.
+ */
+export function cancelCandidates(d: ControlDeps, name: string, issue: number, earlier: StoryRuns): { ids: string[]; complete: boolean; started: boolean } {
+  try {
+    const fresh = (d.liveRuns ?? d.runs)(name, issue);
+    if ("unavailable" in fresh) return { ids: [...earlier.cancel], complete: false, started: earlier.started };
+    return { ids: [...new Set([...earlier.cancel, ...fresh.cancel])].sort(byText), complete: true, started: earlier.started || fresh.started };
+  } catch {
+    return { ids: [...earlier.cancel], complete: false, started: earlier.started };
+  }
+}
+
+const NOT_REREAD = "the runs could not be read again before they were cancelled; the next pass tries again";
+
 export type LabelResult = { name: string; issue: number; label: "removed" | "started" | "failed" | "skipped"; reason?: string; cancelled: string[] };
 
 /** Stop: for each filed story with no saved outcome that has not started, cancels its waiting runs and takes the trigger label off. */
@@ -192,14 +212,18 @@ export async function removeTriggerLabels(c: Campaign, d: ControlDeps): Promise<
     const sr = runs.get(r.repoId)!;
     if (!d.filing.stillOwned(c.owner, r)) out.push({ ...base, label: "skipped", reason: "the repository is not the owner's any more" });
     else if (label === undefined) out.push({ ...base, label: "skipped", reason: "no enabled issues watcher follows this repository" });
-    else if (sr.started) out.push({ ...base, label: "started" });
     else {
-      const cancelled = cancelWaiting(sr.cancel, d);
-      try {
-        await d.filing.asOwner(c.owner, r.name, () => storeOf(d, r.name).setLabels(r.issue, undefined, [label], d.filing.timeoutMs, d.filing.guardFor?.(c.owner, r.name)));
-        out.push({ ...base, cancelled, label: "removed" });
-      } catch (e) {
-        out.push({ ...base, cancelled, label: "failed", reason: reasonOf(e) });
+      // read again just before the cancel: a story that started since the first lookup is left alone (#1887)
+      const cand = cancelCandidates(d, r.name, r.issue, sr);
+      if (cand.started) out.push({ ...base, label: "started" });
+      else {
+        const cancelled = cancelWaiting(cand.ids, d);
+        try {
+          await d.filing.asOwner(c.owner, r.name, () => storeOf(d, r.name).setLabels(r.issue, undefined, [label], d.filing.timeoutMs, d.filing.guardFor?.(c.owner, r.name)));
+          out.push(cand.complete ? { ...base, cancelled, label: "removed" } : { ...base, cancelled, label: "failed", reason: NOT_REREAD });
+        } catch (e) {
+          out.push({ ...base, cancelled, label: "failed", reason: reasonOf(e) });
+        }
       }
     }
   }
@@ -303,7 +327,12 @@ export async function takeBackStories(c: Campaign, d: ControlDeps): Promise<{ st
     }
     for (const p of pullRequests) if (p.state === "merged") merged.push(p.url);
     // the story is closed before its runs are cancelled, so the watcher sees a cancelled run of a closed issue
-    const cancelled = end.story === "failed" ? [] : cancelWaiting(sr.cancel, d);
+    let cancelled: string[] = [];
+    if (end.story !== "failed") {
+      const cand = cancelCandidates(d, r.name, r.issue, sr);
+      cancelled = cancelWaiting(cand.ids, d);
+      if (!cand.complete) end = { story: "failed", reason: NOT_REREAD };
+    }
     stories.push({ ...base, ...end, pullRequests, cancelled });
   }
   return { stories, merged };

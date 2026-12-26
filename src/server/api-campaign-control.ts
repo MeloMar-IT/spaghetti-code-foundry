@@ -2,7 +2,7 @@ import { auditAction, auditRequired } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
 import {
   markStopCleaned, markTakeBackCleaned, newlyFiled, planFingerprint, reconcileEnded, removeTriggerLabels, RunInfoUnavailable, settleUnknown, storyRunsOf, takeBackPlan, takeBackStories,
-  type ControlDeps, type LabelResult, type StoryOutcome, type TakeBackPlan,
+  type ControlDeps, type LabelResult, type QueuedFacts, type RunFacts, type StoryOutcome, type StoryRuns, type TakeBackPlan,
 } from "../campaigns/control.js";
 import {
   AWAITING_APPROVAL, CAP_REACHED, DRAFT, DRY_RUN, FINISHED, PAUSED, parseNoFields, parseTakeBackBody, RUNNING, STOPPED, TAKEN_BACK,
@@ -190,22 +190,33 @@ async function takeBackAll(c: Campaign, deps: ControlDeps): Promise<{ stories: S
   return { stories, merged, last: cur };
 }
 
-/** What stop and take-back read from the scheduler: one snapshot of the runs and the queue, and the live status at the time of each cancel. */
+/**
+ * What stop and take-back read from the scheduler: one snapshot of the runs and the queue for the plan, a fresh read just before each
+ * story's cancel (#1887), and the live status at the time of each cancel (queue membership first).
+ */
 export function controlDeps(ctx: ApiContext, user: Who): ControlDeps {
   const sch = ctx.scheduler;
   const text = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
-  const briefs = sch.briefs().map((b) => ({ runId: b.runId, status: String(b.status), githubRepo: b.githubRepo, issue: b.issue }));
-  const pending = sch.queue().pending.map((p) => ({ runId: p.runId, githubRepo: text(p.githubRepo), issue: text(p.issue) }));
+  const snapshot = (): { briefs: RunFacts[]; pending: QueuedFacts[] } => ({
+    briefs: sch.briefs().map((b) => ({ runId: b.runId, status: String(b.status), githubRepo: b.githubRepo, issue: b.issue })),
+    pending: sch.queue().pending.map((p) => ({ runId: p.runId, githubRepo: text(p.githubRepo), issue: text(p.issue) })),
+  });
+  const lookup = (s: { briefs: RunFacts[]; pending: QueuedFacts[] }, name: string, issue: number): StoryRuns | { unavailable: string } =>
+    sch.runIndexComplete()
+      ? storyRunsOf(name, issue, { ...s, active: (id) => sch.isActive(id), prLink: (id) => sch.slimOf(id)?.outputs?.pull_request })
+      : { unavailable: "run information is not available yet; try again in a moment" };
+  const first = snapshot();
   return {
     filing: startDeps(ctx),
-    runs: (name, issue) =>
-      sch.runIndexComplete()
-        ? storyRunsOf(name, issue, { briefs, pending, active: (id) => sch.isActive(id), prLink: (id) => sch.slimOf(id)?.outputs?.pull_request })
-        : { unavailable: "run information is not available yet; try again in a moment" },
+    runs: (name, issue) => lookup(first, name, issue),
+    liveRuns: (name, issue) => lookup(snapshot(), name, issue),
     cancel: (runId) => sch.cancel(runId, actorOf(undefined, user.id)),
     runStatus: (runId) => {
-      const status = sch.statusOf(runId) ?? (sch.isQueued(runId) ? "queued" : undefined);
-      return status === undefined ? undefined : { status, active: sch.isActive(runId) };
+      const active = sch.isActive(runId);
+      // a job in the queue of a run that is not active counts as queued, whatever the saved status (a resume of a failed run)
+      if (!active && sch.isQueued(runId)) return { status: "queued", active: false };
+      const status = sch.statusOf(runId);
+      return status === undefined ? undefined : { status, active };
     },
   };
 }
