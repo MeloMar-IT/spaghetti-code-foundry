@@ -489,10 +489,12 @@ function runStatic(runDir) {
 function runFollowups(runDir) {
   const accepted = readAccepted(runDir);
   if (!accepted || !accepted.rules.length) return 0;
+  // A follow-up story gets the watcher's trigger label, so it is picked up like any story.
+  const label = process.env.FACTORY_VAR_TRIGGER_LABEL ? ["--label", process.env.FACTORY_VAR_TRIGGER_LABEL] : [];
   const lines = fileFollowUps(
     // FACTORY_STANDING_QUEUE: the shared folder of the runs; a run without it keeps its queue in its own folder.
     { rules: accepted.rules, places: accepted.places, env: process.env, runDir, queueDir: process.env.FACTORY_STANDING_QUEUE || runDir },
-    { openStories: () => story(["open-stories", "--limit", "1000", "--state", "all", "--timeout-sec", "60"]), create: (title, body) => story(["create", "--title", title], body) },
+    { openStories: () => story(["open-stories", "--limit", "1000", "--state", "all", "--timeout-sec", "60"]), create: (title, body) => story(["create", "--title", title, ...label], body) },
   );
   for (const l of lines) console.log(l);
   return 0;

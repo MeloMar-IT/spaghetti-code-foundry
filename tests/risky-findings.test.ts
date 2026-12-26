@@ -46,10 +46,10 @@ afterAll(() => {
 });
 
 type Story = ReturnType<typeof story>;
-const step = (id: string, st: Story, outputs: Array<[string, string]>) =>
+const step = (id: string, st: Story, outputs: Array<[string, string]>, extra: Record<string, string> = {}) =>
   runShellStepAlone({
     flow, stepId: id, workspace: st.dir, runDir: st.runDir, runId: "r1", fakeTools: bin, outputs,
-    vars: { develop_branch: "develop", main_branch: "main", feature_prefix: "feature/", github_repo: "o/r", issue: "6", test_slots: "0" },
+    vars: { develop_branch: "develop", main_branch: "main", feature_prefix: "feature/", github_repo: "o/r", issue: "6", test_slots: "0", ...extra },
   });
 const issueFile = () => `${process.env.FAKE_GH_LOG}.cli-issues.json`;
 const issues = () => (existsSync(issueFile()) ? (JSON.parse(readFileSync(issueFile(), "utf8")) as Array<{ title: string; body: string; labels: unknown[] }>) : []);
@@ -115,6 +115,13 @@ describe("a loop that settles", () => {
     const record = JSON.parse(readFileSync(st.file("reliability-findings.json"), "utf8"));
     expect(record.rounds).toHaveLength(2);
     expect(record.followup).toMatch(/issues\//);
+  });
+
+  it("gives the follow-up story the watcher's trigger label, so it is picked up", async () => {
+    const st = story();
+    const r = await step("risky_approve", st, [["reliability_review", UNRELATED_MEDIUM]], { trigger_label: "Factory_go" });
+    expect(r.ok, r.output).toBe(true);
+    expect(issues().at(-1)!.labels).toEqual([{ name: "Factory_go" }]);
   });
 
   it("makes the follow-up once per run", async () => {
