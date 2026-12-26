@@ -81,6 +81,19 @@ describe("tools/story comment", () => {
     expect(r.stdout).toBe("");
     expect(r.stderr).toContain("gh exploded");
   });
+
+  it("--marker posts once: the same text again makes no second post and prints the same link", () => {
+    const marker = "<!-- claude-factory run=r-1 plan -->";
+    const text = `the plan\n\n${marker}\n`;
+    const env = { FAKE_GH_COMMENTS_FROM_LOG: "1" };
+    const a = run(["comment", "--marker", marker], { input: text, env });
+    const b = run(["comment", "--marker", marker], { input: text, env });
+    expect(a.status, a.stderr).toBe(0);
+    expect(b.status, b.stderr).toBe(0);
+    expect(a.stdout).toBe("https://github.com/owner/repo/issues/7#issuecomment-1\n");
+    expect(b.stdout).toBe(a.stdout);
+    expect(ghLog().split("--- comment on #7:").length - 1).toBe(1);
+  });
 });
 
 describe("tools/story create", () => {
@@ -111,6 +124,8 @@ describe("tools/story refuses bad input before gh runs", () => {
     [["nope"], {}],
     [["view", "extra"], {}],
     [["comment", "--body", "x"], {}],
+    [["comment", "--marker", "<!-- x -->"], {}],
+    [["comment", "--marker", ""], {}],
     [["view"], { FACTORY_VAR_GITHUB_REPO: "" }],
     [["view"], { FACTORY_VAR_GITHUB_REPO: "o" }],
     [["view"], { FACTORY_VAR_GITHUB_REPO: "--repo" }],

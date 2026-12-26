@@ -192,11 +192,13 @@ export type EvidenceReadStatus = "read" | "missing" | "refused";
  * Never throws, never follows a link, never reads past the size checked on the open file.
  * "missing": no file. "refused": a link, a file that is not plain, a file over the limit, or an I/O error.
  * `stats.skipped` counts the lines left out because they could not be read or were too long.
+ * `signal`: when it is aborted, the read stops at its next checkpoint, closes the file and gives "refused".
  */
-export async function readEvidenceEvents(runDir: string, runId: string, take: (e: EvidenceEvent) => void, maxBytes = MAX_EVIDENCE_BYTES, stats?: { skipped: number }): Promise<EvidenceReadStatus> {
+export async function readEvidenceEvents(runDir: string, runId: string, take: (e: EvidenceEvent) => void, maxBytes = MAX_EVIDENCE_BYTES, stats?: { skipped: number }, signal?: AbortSignal): Promise<EvidenceReadStatus> {
   let fh;
   try {
     fh = await open(join(runDir, EVIDENCE_EVENTS_FILE), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    if (signal?.aborted) return "refused";
     const st = await fh.stat();
     if (!st.isFile() || st.size > maxBytes) return "refused";
     const buf = Buffer.alloc(Math.min(CHUNK, Math.max(1, st.size)));
@@ -214,6 +216,7 @@ export async function readEvidenceEvents(runDir: string, runId: string, take: (e
       }
     };
     while (pos < st.size) {
+      if (signal?.aborted) return "refused";
       // never read past the size that was checked: a file that grows later is cut there
       const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, st.size - pos), pos);
       if (bytesRead === 0) break;
@@ -224,7 +227,10 @@ export async function readEvidenceEvents(runDir: string, runId: string, take: (e
         if (skipping) skipping = false;
         else if (p.length <= MAX_LINE_BYTES) line(p);
         else if (stats) stats.skipped++;
-        if (++lines % YIELD_LINES === 0) await nap();
+        if (++lines % YIELD_LINES === 0) {
+          await nap();
+          if (signal?.aborted) return "refused";
+        }
       }
       if (rest.length > MAX_LINE_BYTES) {
         rest = "";
@@ -232,6 +238,7 @@ export async function readEvidenceEvents(runDir: string, runId: string, take: (e
         if (stats) stats.skipped++;
       }
       await nap();
+      if (signal?.aborted) return "refused";
     }
     if (rest && !skipping && rest.length <= MAX_LINE_BYTES) line(rest);
     return "read";

@@ -695,6 +695,56 @@ describe("refusedCommandName", () => {
     }
   });
 
+  it("reads flags per program", () => {
+    const table: [string, string][] = [
+      ["git -p rm privatefile", "git rm"],
+      ["git -P log", "git log"],
+      ["git --paginate rm x", "git rm"],
+      ["npx -p private-pkg tsc", "npx tsc"],
+      ["npx -c tsc", "npx"],
+      ["pnpm -w add privatepkg", "pnpm add"],
+      ["npm -w privatews test", "npm test"],
+      ["gh -p pr", "gh"],
+    ];
+    for (const [command, name] of table) {
+      const got = refusedCommandName(command);
+      expect(got, command).toBe(name);
+      expect(got).not.toMatch(/private/);
+    }
+  });
+
+  it("reads flags written with = only when the program knows them", () => {
+    const table: [string, string][] = [
+      ["git --unknown=x privatecustomer", "git"],
+      ["git --paginate=x status", "git"],
+      ["git --git-dir=/x status", "git status"],
+      ["npm --registry=x test", "npm test"],
+    ];
+    for (const [command, name] of table) {
+      const got = refusedCommandName(command);
+      expect(got, command).toBe(name);
+      expect(got).not.toMatch(/privatecustomer/);
+    }
+  });
+
+  it("names the program before a quote that was cut", () => {
+    const table: [string, string][] = [
+      ['rm "/Users/Jane Roe/a very long', "rm"],
+      ['git commit -m "Jane Roe wrote', "git commit"],
+      ['git -C "private proj', "git"],
+      ['npx "private-pro', "npx"],
+      ['"/Users/Jane Roe/bin/to', "?"],
+      ['CI=1 npm test "unfin', "VAR=… npm test"],
+      ['git x"abc', "git"],
+      [('rm "' + "a".repeat(100)).slice(0, 80), "rm"],
+    ];
+    for (const [command, name] of table) {
+      const got = refusedCommandName(command);
+      expect(got, command).toBe(name);
+      expect(got).not.toMatch(/Jane|Roe|Users|private/);
+    }
+  });
+
   it("stays short", () => {
     expect(refusedCommandName(`${"x".repeat(200)} a; b`)).toBe("? + b");
     const long = ["git", "npm", "yarn"].map((p) => `${p} ${"s".repeat(30)}`).join("; ");

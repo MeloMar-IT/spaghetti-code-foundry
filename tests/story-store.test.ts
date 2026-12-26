@@ -754,4 +754,93 @@ describe("stepKeepCommentOnChange", () => {
   });
 });
 
+describe("stepKeepComment", () => {
+  const D = (id: string) => `<!-- claude-factory run=${id} plan -->`;
+  const text = (id: string, extra = "x") => `plan ${extra}\n\n${D(id)}\n`;
+  const env = { FAKE_GH_COMMENTS_FROM_LOG: "1" };
+  const keep = (issue: number, body: string, marker: string, ms?: number) => store.stepKeepComment!(issue, body, marker, ms);
+  const posts = (calls: string[], issue: number) => calls.filter((c) => c.startsWith(`gh issue comment ${issue} `));
+  const edits = (calls: string[]) => calls.filter((c) => c.includes("-X PATCH"));
+
+  it("posts when there is no comment of ours, and prints the link", async () => {
+    await withEnv(env, async () => {
+      let link = "";
+      const calls = await callsOf(async () => { link = await keep(41, text("r-0"), D("r-0")); });
+      expect(posts(calls, 41)).toEqual([`gh issue comment 41 --repo ${R} --body-file -`]);
+      expect(link).toMatch(/#issuecomment-\d+\s*$/);
+    });
+  });
+
+  it("makes no second post and no edit with the same text, and gives the same link", async () => {
+    await withEnv(env, async () => {
+      const first = await keep(42, text("r-0"), D("r-0"));
+      let again = "";
+      const calls = await callsOf(async () => { again = await keep(42, text("r-0"), D("r-0")); });
+      expect(posts(calls, 42)).toEqual([]);
+      expect(edits(calls)).toEqual([]);
+      expect(again.trim()).toBe(first.trim());
+    });
+  });
+
+  it("edits a changed text in place", async () => {
+    await withEnv(env, async () => {
+      const first = await keep(43, text("r-0"), D("r-0"));
+      let again = "";
+      const calls = await callsOf(async () => { again = await keep(43, text("r-0", "y"), D("r-0")); });
+      expect(posts(calls, 43)).toEqual([]);
+      expect(edits(calls)).toHaveLength(1);
+      expect(again.trim()).toBe(first.trim());
+    });
+  });
+
+  it("posts a new comment when ours ends with another run's marker", async () => {
+    await withEnv(env, async () => {
+      await keep(44, text("r-0"), D("r-0"));
+      const calls = await callsOf(() => keep(44, text("r-1"), D("r-1")));
+      expect(posts(calls, 44)).toHaveLength(1);
+      expect(edits(calls)).toEqual([]);
+    });
+  });
+
+  it("updates the comment GitHub took when the answer was lost, instead of posting twice", async () => {
+    await withEnv(env, async () => {
+      await withEnv({ FAKE_GH_COMMENT_THEN_FAIL: "1" }, async () => {
+        await expect(keep(45, text("r-0"), D("r-0"))).rejects.toThrow();
+      });
+      const calls = await callsOf(() => keep(45, text("r-0"), D("r-0")));
+      expect(posts(calls, 45)).toEqual([]);
+      expect(edits(calls)).toEqual([]);
+    });
+  });
+
+  it("rejects a bad marker, a text without its marker and a bad issue number, before any gh call", async () => {
+    const bad: Array<[number, string, string]> = [
+      [46, `t\n<!-- x -->\n`, "<!-- x -->"],
+      [46, `${D("r-0")}\nmore\n`, D("r-0")],
+      [46, "no marker\n", D("r-0")],
+      [0, text("r-0"), D("r-0")],
+    ];
+    for (const [issue, body, marker] of bad) {
+      expect(await callsOf(async () => {
+        await expect(keep(issue, body, marker)).rejects.toThrow();
+      })).toEqual([]);
+    }
+  });
+
+  it("rejects and posts nothing when the comments cannot be read", async () => {
+    await withEnv({ ...env, FAKE_GH_FAIL: "issue view" }, async () => {
+      const calls = await callsOf(async () => {
+        await expect(keep(47, text("r-0"), D("r-0"))).rejects.toThrow();
+      });
+      expect(posts(calls, 47)).toEqual([]);
+    });
+  });
+
+  it("rejects with a time budget of 0 before any gh call", async () => {
+    expect(await callsOf(async () => {
+      await expect(keep(48, text("r-0"), D("r-0"), 0)).rejects.toThrow("out of time");
+    })).toEqual([]);
+  });
+});
+
 // The store contract runs against the fake gh in tests/github-store-contract.test.ts.

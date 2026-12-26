@@ -361,6 +361,7 @@ async function main(argv: string[]): Promise<number> {
       signature: { type: "string" },
       artifact: { type: "string" },
       "stop-work": { type: "boolean" },
+      discard: { type: "string" },
       name: { type: "string" },
       owner: { type: "string" },
       reviewer: { type: "string" },
@@ -745,7 +746,9 @@ async function main(argv: string[]): Promise<number> {
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
       const { adminHint } = await import("./auth/cli.js");
       const hint = adminHint();
-      process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${factoryHome()}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n${hint ? `  ${hint}\n` : ""}`);
+      const { downgradeHint } = await import("./auth/users-downgrade.js");
+      const downgrade = downgradeHint();
+      process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${factoryHome()}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n${hint ? `  ${hint}\n` : ""}${downgrade ? `  ${downgrade}\n` : ""}`);
       if (cmd === "ui" && !values["no-open"] && !process.env.FACTORY_NO_OPEN && process.platform === "darwin") execFile("open", [url]);
       // While the server waits to restart nothing queued starts, so only the active runs are waited for (queued jobs are saved).
       const queueIdle = () => restartIdle(ctx.scheduler);

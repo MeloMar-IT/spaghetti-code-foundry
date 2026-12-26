@@ -49,8 +49,7 @@ const BUG: Label = { name: "bug", color: "d73a4a", description: "Something isn't
 const ENHANCEMENT: Label = { name: "enhancement", color: "a2eeef", description: "New feature or request" };
 
 /**
- * The detectors whose stories do not get `bug` and the build label, but exactly these labels: such a story is not built
- * until a person adds the build label. There is one story per thing (such as a test file), so before one is made all open
+ * The detectors whose stories do not get `bug`, but these labels and the build label. There is one story per thing (such as a test file), so before one is made all open
  * stories with its first label are searched for the marker.
  */
 const STORY_LABELS: Readonly<Record<string, readonly Label[]>> = { "slow-test-file": [ENHANCEMENT] };
@@ -59,8 +58,7 @@ const ownLabels = (detector: string): readonly Label[] | undefined => (Object.ha
 /** The labels of a new story of a detector. The story is looked up by the first one. */
 export function storyLabels(detector: string, buildLabel: string | undefined): Label[] {
   const own = ownLabels(detector);
-  if (own) return [...own];
-  return [BUG, ...(buildLabel ? [{ name: buildLabel, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
+  return [...(own ?? [BUG]), ...(buildLabel ? [{ name: buildLabel, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
 }
 
 export const GAP_LABEL: Label = { name: "postmortem-gap", color: "5319e7", description: "A story for a gap an incident showed" };
@@ -183,13 +181,13 @@ const slowFiles = (list: Finding["evidence"]["slowest"]): string[] =>
   (Array.isArray(list) ? list : []).filter((s) => safeTestFile(s?.file) && Number.isFinite(s.seconds) && s.seconds >= 0).map((s) => `${s.file} (${s.seconds} s)`);
 
 /** The cleaned log lines, test names and slow files of a finding for its story; undefined when they cannot be cleaned (or the finding is about another repository). */
-async function storyEvidence(f: Finding, target: string, names: Names, deps?: CleanDeps): Promise<{ lines: string[] | undefined; linesLeftOut: number; tests: string[] | undefined; slowest: string[] | undefined; localIssues: boolean }> {
+export async function storyEvidence(f: { detector: string; repo?: string; evidence?: Finding["evidence"] }, target: string, names: Names, deps?: CleanDeps): Promise<{ lines: string[] | undefined; linesLeftOut: number; tests: string[] | undefined; slowest: string[] | undefined; localIssues: boolean }> {
   const foreign = (f.repo !== undefined && !same(f.repo, target)) || (f.evidence?.repos ?? []).some((r) => !same(r, target));
   const localIssues = explicitlyOwn(f, target);
   const raw = f.evidence?.lines ?? [];
   const tests = f.evidence?.tests ?? [];
   const slow = slowFiles(f.evidence?.slowest);
-  const cleaned = raw.length === 0 ? { lines: [], leftOut: 0 } : foreign ? undefined : await cleanLines(raw, names, deps);
+  const cleaned = raw.length === 0 ? { lines: [], leftOut: 0 } : foreign ? undefined : await cleanLines(raw, names, deps, f.detector);
   return {
     localIssues,
     lines: cleaned?.lines,

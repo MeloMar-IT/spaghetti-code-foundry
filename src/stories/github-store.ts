@@ -318,6 +318,26 @@ export class GitHubStore implements StoryStore {
   async stepCommentOnChange(pr: ChangeId, body: string, timeoutMs?: number): Promise<string> {
     return gh(["pr", "comment", changeRef(pr), "--repo", this.repo, "--body-file", "-"], undefined, timeoutMs, body);
   }
+  /** Keeps one comment of ours on an issue whose last line is `marker` (a run marker): updates it, or posts it when there is none.
+   *  A rerun after a lost answer updates the comment GitHub took instead of posting it again (#1778). Prints the comment's link.
+   *  One time budget covers the read, the ownership check and the write. */
+  async stepKeepComment(issue: number, body: string, marker: string, timeoutMs?: number): Promise<string> {
+    number(issue, "an issue number");
+    if (!RUN_MARKER.test(marker)) throw new Error("not a run marker of the Foundry");
+    if (lastLine(body) !== marker) throw new Error("the text does not end with its marker, so it is not posted");
+    const deadline = Date.now() + (timeoutMs ?? KEEP_COMMENT_BUDGET_MS);
+    const left = () => {
+      const ms = deadline - Date.now();
+      if (ms <= 0) throw new Error("out of time");
+      return ms;
+    };
+    const ours = await github.findOwnComment(await this.comments(issue, left()), (c) => lastLine(c.body) === marker, left());
+    if (!ours) return this.stepComment(issue, body, left());
+    const id = github.commentId(ours.url);
+    if (!id || !ours.url) throw new Error("our comment has no link, so it cannot be updated");
+    if (!github.sameBody(ours.body, body)) await this.editCommentText(id, body, left());
+    return `${ours.url.trim()}\n`;
+  }
   /** Keeps one comment of ours on a pull request whose last line is `marker` (a run marker): updates it, or posts it when there is none.
    *  A resume after a lost answer updates the comment GitHub took instead of posting a second one (#1701). Prints nothing. */
   async stepKeepCommentOnChange(pr: number, body: string, marker: string, timeoutMs?: number): Promise<string> {

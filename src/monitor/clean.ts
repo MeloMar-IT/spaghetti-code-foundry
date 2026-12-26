@@ -290,6 +290,8 @@ export interface CleanedLines {
 
 const MAX_LINES = 5;
 
+/** Only the evidence of this detector may hold `command <name>: N refusals` lines (the `detector` argument of `cleanLines`). */
+const COMMAND_EVIDENCE_DETECTOR = "repeated-tool-denial";
 const COMMAND_LINE = /^command (.{1,100}): \d{1,5} refusals?$/;
 const NAME_PART = "(?:VAR=… )?(?:\\?|[A-Za-z0-9._+-]{1,40})(?: [a-z][a-z0-9:._-]{0,30})?";
 const COMMAND_NAME = new RegExp(`^${NAME_PART}(?: \\+ ${NAME_PART}){0,2}$`);
@@ -307,12 +309,13 @@ function commandLine(line: string, blocked: ReadonlySet<string>): boolean {
  * no line can be judged at all (names incomplete, credentials unreadable, the secret scan failed or changed the number
  * of lines, no input). Lines after the fifth are not read and not counted. Never throws.
  */
-export async function cleanLines(lines: string[] | undefined, names: Names, deps: CleanDeps = {}): Promise<CleanedLines | undefined> {
+export async function cleanLines(lines: string[] | undefined, names: Names, deps: CleanDeps = {}, detector?: string): Promise<CleanedLines | undefined> {
   try {
     if (!names.complete || !Array.isArray(lines) || !lines.length) return undefined;
     const redactor = (deps.redactor ?? liveRedactor)();
     if (redactor === BLOCKED) return undefined;
     let leftOut = 0;
+    const commands = detector === COMMAND_EVIDENCE_DETECTOR;
     const cut: string[] = [];
     for (const raw of lines.slice(0, MAX_LINES)) {
       // A key header would make the scan swallow the lines after it: such a line is dropped before the scan.
@@ -329,7 +332,7 @@ export async function cleanLines(lines: string[] | undefined, names: Names, deps
       const l = raw.replace(/\[removed\]/g, "<token>");
       // Nothing may be left after the first passes: a leftover means a pass missed something, so the line is dropped.
       if (LEFTOVER.some((re) => re.test(l.replace(/<url>/g, ""))) || EXTRA_PATHS.some((re) => re.test(l)) || /npm_[A-Za-z0-9]{8,}/.test(l) || cleanText(l, names) !== l) { leftOut++; continue; }
-      const w = commandLine(l, blocked) ? l : safeWords(l, blocked);
+      const w = commands && commandLine(l, blocked) ? l : safeWords(l, blocked);
       if (!w || LEFTOVER.some((re) => re.test(w)) || cleanText(w, names) !== w || redactor.redact(w) !== w) { leftOut++; continue; }
       out.push(w);
     }

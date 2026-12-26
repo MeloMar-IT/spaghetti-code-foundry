@@ -747,7 +747,14 @@ steps:
       out=$(printf '%s\n' "$out" | sed '/^SKILL_REQUEST:/d')
       score() { printf '%s\n' "$1" | sed -n 's/^RISK_SCORE: *\([0-9][0-9]*\).*/\1/p' | tail -1; }
       p=$(score "$out"); [ -n "$p" ] || p=$(score "$FACTORY_OUT_PLAN"); c=$(score "$FACTORY_OUT_PLAN_REVIEW")
-      sec=$(printf '%s\n%s\n' "$out" "$skill_line" | node "$FACTORY_TOOLS/plan-security.mjs" 2>/dev/null) || sec=""
+      res=$( { printf '%s\n%s\n' "$out" "$skill_line" | node "$FACTORY_TOOLS/plan-security.mjs" 2>&1; sec_r=$?; echo; echo "SEC_RC=$sec_r"; } | tail -c 4000 )
+      sec_rc=$(printf '%s\n' "$res" | sed -n 's/^SEC_RC=\([0-9][0-9]*\)$/\1/p' | tail -1)
+      sec=$(printf '%s\n' "$res" | grep -m1 '^\*\*Security:\*\*' || true)
+      if [ "$sec_rc" != 0 ] || [ -z "$sec" ]; then
+        sec_msg=$(printf '%s\n' "$res" | grep -v '^SEC_RC=' | tr -c '[:print:]' ' ' | head -c 300)
+        echo "security summary: unavailable (exit ${sec_rc:-?}): $sec_msg" >&2
+        sec='**Security summary unavailable** — the reason is in the log of this step.'
+      fi
       reason=$(printf '%s\n' "$out" | sed -n 's/^RISK_REASON: *//p' | tail -1)
       if [ -z "$p" ]; then risk=100; reason="the plan has no risk score"; else risk=$p; fi
       rn="${FACTORY_AGENT_OF_PLAN_REVIEW:-the reviewer}"
@@ -766,7 +773,8 @@ steps:
       printf '%s\n' "$FACTORY_OUT_REVISE_GATE" | grep -q "^SKIPPED" && reviewed=" (checked against the code by $rn — low risk, so the coder works in $rn's notes below)"
       [ -n "$unchecked" ] && reviewed=" (not checked against the code: the reviewer could not run)"
       if [ "$gate" = yes ]; then first="$FACTORY_FIRST_APPROVE_PLAN"; else first="$FACTORY_FIRST_NOTHING"; fi
-      { echo "$first"; echo
+      if [ "$gate" = yes ]; then marker="<!-- claude-factory run=$FACTORY_RUN_ID approval -->"; else marker="<!-- claude-factory run=$FACTORY_RUN_ID plan -->"; fi
+      body=$( { echo "$first"; echo
         echo "🤖 **Spaghetti Code Foundry plan**$reviewed"; echo; echo "**Risk: $risk/100**${reason:+ — $reason}"; echo
         [ -n "$sec" ] && { echo "$sec"; echo; }
         [ -n "$size_note" ] && { echo "**Size:** $size_note"; echo; }
@@ -777,11 +785,11 @@ steps:
         if [ "$gate" = yes ]; then
           echo "✋ **A human decides before coding starts:** $why."
           echo; echo "_${FACTORY_NEXT_APPROVE_PLAN}_"
-          echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID approval -->"
         else
           echo "_Coding starts now; the result goes into the Foundry pull request, where you review it._"
-          echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID plan -->"
-        fi; } | node "$FACTORY_TOOLS/story" comment >/dev/null
+        fi
+        echo; echo "$marker"; } )
+      posted=$(printf '%s\n' "$body" | node "$FACTORY_TOOLS/story" comment --marker "$marker") || { printf '%s\n' "$posted"; exit 1; }
       printf '%s\n' "$plan"
       [ -n "$notes" ] && { echo; echo "## Review notes to work in"; printf '%s\n' "$notes" | sed '/^VERDICT:/d; /^RISK_SCORE:/d; /^SKILL_REQUEST:/d; /^MECHANICAL:/d'; }
       echo; echo "RISK: $risk"; echo "GATE: $gate"; printf '%s\n' "$skill_line"
@@ -2300,8 +2308,7 @@ steps:
     max_visits: 8
     description: "The chain tests and the reliability review passed: record this code as approved, and go back to where a recheck came from"
     run: |-
-      node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"
-      node "$FACTORY_TOOLS/risky-findings.mjs" follow-up "{{run.dir}}" || echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"
+      if node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}"; then node "$FACTORY_TOOLS/risky-findings.mjs" follow-up "{{run.dir}}" || echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; else echo "reliability findings: no follow-up story was made, because the findings were not recorded"; fi
       node "$FACTORY_TOOLS/risky-approval.mjs" approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }
       next=$(cat "{{run.dir}}/risky-return" 2>/dev/null); rm -f "{{run.dir}}/risky-return"
       case "$next" in final_guard|merge_develop|push_back) echo "NEXT: $next" ;; *) echo "NEXT: docs" ;; esac

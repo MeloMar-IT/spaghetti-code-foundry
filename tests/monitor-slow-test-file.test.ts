@@ -163,8 +163,9 @@ describe("the story of a heavy test file", () => {
     expect(story({ detector: "restart-loop" }).body).toContain("- [ ] The symptom no longer occurs.\n- [ ] A test covers the situation.");
   });
 
-  it("gets only the enhancement label", () => {
-    expect(storyLabels("slow-test-file", "Factory_go").map((l) => l.name)).toEqual(["enhancement"]);
+  it("gets the enhancement and the build label, never bug", () => {
+    expect(storyLabels("slow-test-file", "Factory_go").map((l) => l.name)).toEqual(["enhancement", "Factory_go"]);
+    expect(storyLabels("slow-test-file", undefined).map((l) => l.name)).toEqual(["enhancement"]);
     expect(storyLabels("restart-loop", "Factory_go").map((l) => l.name)).toEqual(["bug", "Factory_go"]);
     expect(storyLabels("restart-loop", "bug").map((l) => l.name)).toEqual(["bug"]);
     expect(storyLabels("constructor", undefined).map((l) => l.name)).toEqual(["bug"]);

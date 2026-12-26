@@ -3,7 +3,9 @@
 // Usage (run it with node):
 //   story view | body | text | comments | foundry-comments     print what the store answers, unchanged (no other arguments)
 //   story title | labels | comments-labels | plain-text | authors   the same, for the issue in FACTORY_VAR_ISSUE
-//   story comment                                              post stdin as a comment; prints what gh prints (the link)
+//   story comment [--marker "<!-- claude-factory run=<id> [word] -->"]
+//                                                              post stdin as a comment; prints the link. With --marker:
+//                                                              update our comment that ends with it, or post it
 //   story create --title <title> [--label <label>]...          create a story from stdin; prints its address
 //   story close --reason <completed|"not planned">             close the issue
 //   story label [--add <label>] [--remove <label>]...          change the labels of the issue
@@ -90,7 +92,10 @@ const COMMANDS = new Map([
   ["comments-labels", read("stepCommentsAndLabels")],
   ["plain-text", read("stepPlainText")],
   ["authors", read("stepAuthors")],
-  ["comment", { issue: true, stdin: true, run: (c) => c.store.stepComment(c.issue, c.text) }],
+  ["comment", {
+    issue: true, stdin: true, values: ["--marker"], nonEmpty: ["--marker"],
+    run: (c) => (c.values.has("--marker") && c.store.stepKeepComment ? c.store.stepKeepComment(c.issue, c.text, c.values.get("--marker")) : c.store.stepComment(c.issue, c.text)),
+  }],
   ["create", {
     stdin: true, values: ["--title"], repeats: ["--label"], required: ["--title"], nonEmpty: ["--title"],
     run: (c) => c.store.stepCreate({ title: c.values.get("--title"), body: c.text, labels: c.repeats.get("--label") ?? [] }),

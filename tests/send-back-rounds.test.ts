@@ -81,6 +81,76 @@ describe("sendBackRounds", () => {
     expect(sendBackRounds(run(["implement", "plan"]), [started("implement"), resumed("plan"), started("plan")])).toMatchObject({ other: 0, replan: 1 });
     expect(sendBackRounds(run(["implement", "baseline_failed"]), [started("implement"), resumed("pull_ticket"), started("baseline_tests")])).toMatchObject({ other: 1, baseline: 1 });
   });
+
+  describe("steps cut off by a restart (#1784)", () => {
+    it("counts a started repair that has no record, resumed elsewhere or never resumed", () => {
+      expect(sendBackRounds(run(["implement", "review_1"]), [started("implement"), started("fix_tests"), resumed("review_1")])).toMatchObject({ tests: 1, other: 1 });
+      expect(sendBackRounds(run(["implement"]), [started("implement"), started("fix_tests")])).toMatchObject({ tests: 1, other: 0 });
+    });
+
+    it("does not count a repair twice when the resume ran it again", () => {
+      const evs = [started("implement"), started("fix_tests"), resumed("fix_tests"), started("fix_tests"), ended("fix_tests")];
+      expect(sendBackRounds(run(["implement", "fix_tests"]), evs)).toMatchObject({ tests: 1 });
+    });
+
+    it("does not count a record saved without its end event twice", () => {
+      expect(sendBackRounds(run(["implement", "fix_tests"]), [started("implement"), started("fix_tests"), resumed("review_1")])).toMatchObject({ tests: 1 });
+    });
+
+    it("counts a repair that the resume named but never ran again", () => {
+      expect(sendBackRounds(run(["implement"]), [started("implement"), started("fix_tests"), resumed("fix_tests")])).toMatchObject({ tests: 1 });
+      expect(sendBackRounds(run(["implement"]), [started("implement"), started("fix_tests_2", "build"), resumed("build"), started("build")])).toMatchObject({ tests: 1 });
+      expect(sendBackRounds(run(["implement"]), [started("implement"), started("fix_tests_2", "build"), resumed("build"), started("build"), started("fix_tests_2", "build"), ev("step.completed", { step: { id: "fix_tests_2", parent: "build", visit: 1, type: "claude" } })])).toMatchObject({ tests: 1 });
+    });
+
+    it("keeps the count of a retry (start, failed, start, completed)", () => {
+      const failed = ev("step.failed", { step: { id: "fix_tests", visit: 1, type: "claude" } });
+      const evs = [started("implement"), started("fix_tests"), failed, started("fix_tests"), ended("fix_tests")];
+      expect(sendBackRounds(run(["implement", "fix_tests", "fix_tests"]), evs)).toMatchObject({ tests: 2 });
+    });
+
+    it("gives an interrupted fix_findings the cause that was newest when it started", () => {
+      const r = run(["implement", "findings_list"]);
+      r.history[1].output = "ROUND_CAUSE: tests\nNEXT: fix";
+      const evs = [started("implement"), ended("implement"), started("findings_list"), ended("findings_list"), started("fix_findings"), resumed("x")];
+      expect(sendBackRounds(r, evs)).toMatchObject({ tests: 1, review: 0 });
+    });
+
+    it("gives an interrupted tests-fix the tests cause when a later review fix completed", () => {
+      const r = run(["implement", "findings_list", "findings_list", "fix_findings"]);
+      r.history[1].output = "ROUND_CAUSE: tests\nNEXT: fix";
+      r.history[2].output = "ROUND_CAUSE: review\nNEXT: fix";
+      const evs = [
+        started("implement"), ended("implement"),
+        started("findings_list"), ended("findings_list"),
+        started("fix_findings"), // killed: no record, no end
+        resumed("findings_list"),
+        started("findings_list"), ended("findings_list"),
+        started("fix_findings"), ended("fix_findings"),
+      ];
+      expect(sendBackRounds(r, evs)).toMatchObject({ tests: 1, review: 1, other: 1 });
+    });
+
+    it("gives an interrupted fix_findings the cause of the findings list whose end event was lost", () => {
+      const r = run(["implement", "findings_list"]);
+      r.history[1].output = "ROUND_CAUSE: tests\nNEXT: fix";
+      // findings_list was saved, then killed before its end event; the next fix was killed too
+      const evs = [started("implement"), ended("implement"), started("findings_list"), resumed("fix_findings"), started("fix_findings")];
+      expect(sendBackRounds(r, evs)).toMatchObject({ tests: 1, review: 0 });
+    });
+
+    it("does not count a repair before the first build, and ignores odd events", () => {
+      expect(sendBackRounds(run(["implement"]), [started("fix_tests"), started("implement")])).toMatchObject({ tests: 0 });
+      expect(sendBackRounds(run(["implement"]), [started("implement"), ev("step.started"), null, ev("step.completed", { step: 3 })] as never)).toMatchObject({ tests: 0 });
+    });
+
+    it("counts a replan that was cut off, and a resume from plan only when a replan is counted", () => {
+      const a = [started("implement"), resumed("plan"), started("plan"), resumed("implement")];
+      expect(sendBackRounds(run(["implement"]), a)).toMatchObject({ replan: 1, other: 1 });
+      const b = [started("implement"), resumed("plan"), started("plan"), resumed("plan"), started("plan"), ended("plan")];
+      expect(sendBackRounds(run(["implement", "plan"]), b)).toMatchObject({ replan: 1, other: 1 });
+    });
+  });
 });
 
 describe("personWaits", () => {
