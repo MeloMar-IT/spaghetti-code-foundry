@@ -22,6 +22,7 @@ export type { OutsideGateContractSubject } from "./plugins/outside-gates-suite.j
 export type { AlertSource, PluginAlert } from "./alert-sources/contract.js";
 export { alertSourceContract } from "./alert-sources/contract-suite.js";
 export type { AlertSourceContractSubject } from "./alert-sources/contract-suite.js";
+export type { PluginConnector, PluginConnectorTool } from "./connectors/plugin-contract.js";
 export { startServer } from "./server/server.js";
 export type { ServerOptions } from "./server/server.js";
 export { ConfigSchema, ConfigIssuesError, loadConfig, parseConfigText } from "./config.js";

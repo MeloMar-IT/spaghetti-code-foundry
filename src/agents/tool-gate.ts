@@ -214,7 +214,10 @@ export function connectorTargetRefusal(o: {
   hosts?: ConnectorListing;
 }): string | undefined {
   if (o.requested.length === 0) return undefined;
-  if (o.via) return "connectors: the API runner cannot load connectors [connector-api]";
+  // a connector a plugin supplies cannot be reached yet (#1941): refused first, so no session starts
+  const plugin = o.requested.filter((id) => o.approved.find((c) => c.id === id)?.transport.type === "plugin");
+  if (plugin.length) return `connectors: ${plugin.slice(0, 10).join(", ")}${plugin.length > 10 ? ` (+${plugin.length - 10} more)` : ""} is supplied by a plugin and cannot be reached yet [connector-plugin]`;
+  if (o.via)return "connectors: the API runner cannot load connectors [connector-api]";
   if (o.container && o.hosts) {
     const listed = o.hosts.listed;
     const off = o.grant.connectors.filter((id) => !listed.includes(id));

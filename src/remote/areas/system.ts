@@ -41,7 +41,7 @@ function servicesText(d: unknown): string {
 
 interface ConnectorRow {
   id: string; title: string; hosts: string[]; credential?: string;
-  transport: { type: "stdio"; command: string; arg_count: number } | { type: "http"; origin: string };
+  transport: { type: "stdio"; command: string; arg_count: number } | { type: "http"; origin: string } | { type: "plugin"; plugin: string };
   tools: { name: string; access: string }[];
 }
 
@@ -59,6 +59,7 @@ export function connectorRows(d: unknown): ConnectorRow[] {
     let transport: ConnectorRow["transport"];
     if (t.type === "stdio" && typeof t.command === "string" && typeof t.arg_count === "number") transport = { type: "stdio", command: t.command, arg_count: t.arg_count };
     else if (t.type === "http" && typeof t.origin === "string") transport = { type: "http", origin: t.origin };
+    else if (t.type === "plugin" && typeof t.plugin === "string") transport = { type: "plugin", plugin: t.plugin };
     else throw new Error("the server sent a connector the CLI does not understand");
     if (!Array.isArray(c.tools) || !c.tools.every((x: unknown) => isRecord(x) && typeof x.name === "string" && typeof x.access === "string")) {
       throw new Error("the server sent a connector the CLI does not understand");
@@ -71,7 +72,7 @@ export function connectorRows(d: unknown): ConnectorRow[] {
 function connectorsText(d: unknown): string {
   return table(connectorRows(d).map((c) => ({
     id: c.id, title: c.title,
-    transport: c.transport.type === "stdio" ? `stdio ${c.transport.command} (+${c.transport.arg_count} args)` : `http ${c.transport.origin}`,
+    transport: c.transport.type === "stdio" ? `stdio ${c.transport.command} (+${c.transport.arg_count} args)` : c.transport.type === "http" ? `http ${c.transport.origin}` : `plugin ${c.transport.plugin}`,
     tools: c.tools.map((t) => `${t.name} (${t.access})`).join(", "),
     hosts: c.hosts.length ? c.hosts.join(", ") : "none",
     credential: c.credential ?? "",

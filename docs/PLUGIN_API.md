@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.12`):
+The public names are (plugin API `0.13`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.12"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.13"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -59,6 +59,7 @@ The public names are (plugin API `0.12`):
 | `OutsideGate`, `OutsideGateRequest`, `OutsideGateAnswer`, `OutsideCheckResult` | types | An outside gate a plugin supplies, and the request, answer and check results it works with (see [Outside gates](#outside-gates)) |
 | `outsideGateContract(make, options?)` | function | The contract tests of an outside gate, as cases for your test runner (see [Outside gates](#outside-gates)) |
 | `OutsideGateContractSubject` | type | What `make()` returns for the outside gate contract tests |
+| `PluginConnector`, `PluginConnectorTool` | types | A read-only connector a plugin supplies, and one of its tools (see [Connectors](#connectors)) |
 
 Plugin points are added to this list and this file when they ship, and the plugin API version rises
 with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events)). Version `0.3` added
@@ -79,6 +80,8 @@ the `alertSourceContract` test suite. Version `0.12` added the optional `redirec
 for sign-in at another site (see [Redirect sign-in](#redirect-sign-in)); the built-in OIDC plugin
 (`plugins/oidc`, #1706) uses it. Version `0.12` also added `api.directory(directory)`, a directory that checks
 a user name and password for sign-in and says which groups the person is in (see [Directory](#directory)).
+Version `0.13` added `api.connector(server)`, a read-only connector a
+plugin supplies (see [Connectors](#connectors)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -102,12 +105,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.12") throw new Error("needs plugin API 0.12");
+  if (api.version !== "0.13") throw new Error("needs plugin API 0.13");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.12"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.13"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -121,6 +124,7 @@ export function register(api) {
 - `api.outsideGate(gate)` supplies a named gate that answers an `approval` step with `outside:`. See [Outside gates](#outside-gates).
 - `api.noticeChannel(channel)` supplies a channel that gets the notices, next to desktop and Slack. See [Notice channels](#notice-channels).
 - `api.codePlatform(platform)` supplies a code platform (pull requests, checks, reviews, comments). See [Code platforms](#code-platforms).
+- `api.connector(server)` supplies a read-only connector that a config entry with `transport: { type: plugin }` names. See [Connectors](#connectors).
 - `export const needs = { settings, secrets, hosts }` (optional) declares what the plugin gets and what it may reach. The Foundry gives it only that. See [Declared needs](#declared-needs).
 - `export const apiVersion = "0.5"` (named, or on the default export) declares the plugin API version
   the plugin needs, written `x.y`. Before `register` runs, the Foundry refuses a plugin whose major part
@@ -193,7 +197,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.12"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.13"` in this release.
 
 ## Usage events
 
@@ -957,6 +961,51 @@ describe("scanner outside gate", () => {
   }
 });
 ```
+
+## Connectors
+
+`api.connector(server)` supplies a read-only connector: an MCP-style server a plugin runs for the
+Foundry (#1941, part 1 of #1937). It may be called once, and only while `register(api)` runs. Detect it
+with `typeof api.connector === "function"`.
+
+The config names the connector with the `plugin` transport. The `name` of the connector must equal its `id`:
+
+```yaml
+connectors:
+  - id: docs-site
+    title: Docs site
+    transport: { type: plugin, plugin: "@your-org/scf-plugin-docs" }   # the plugin's package name or file name
+    tools:
+      - name: docs-site/search
+        access: read
+```
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.connector({
+    name: "docs-site",                                    // the id in config.yaml
+    tools: [
+      { name: "search", access: "read", description: "Search the docs", inputSchema: { type: "object" } },
+    ],
+    async call(tool, args, signal) {                      // returns the answer as text
+      return await myDocs.search(args.query, signal);     // your own lookup
+    },
+  });
+}
+```
+
+- Every tool has `access: "read"`. A tool that writes is refused, and so is a connector with no tool.
+  A tool name is 1 to 100 letters, digits, `.`, `_` or `-`; a name may be listed once.
+- The name is a connector id: 1 to 100 lower-case letters, digits, `.`, `_` or `-`, starting with a letter or a digit.
+- `description` is at most 1000 characters without control characters. `inputSchema` is a JSON object of at
+  most 16 KB. The Foundry keeps its own copy of the connector; later changes to the plugin's object have no effect.
+- A second call, a call after `register(api)` ended, or an invalid connector stops the start, with the
+  plugin named in the message.
+- Two plugins that supply the same name: the first keeps it, and the second is listed as a plugin problem.
+- `api.version` is `"0.13"` in this release. The Foundry does not call `call()` yet: a step that names
+  the connector is refused with `[connector-plugin]` (see [Approved connectors](USER_GUIDE.md#approved-connectors)).
+  The health page lists a config entry whose plugin is missing, supplies another name, or does not offer its tool.
 
 ## Semantic versioning
 

@@ -53,7 +53,7 @@ describe("connector schema", () => {
   });
 
   it("checks the transport", () => {
-    expect(fails([stdio({ transport: { type: "ftp" } })])![0]!.message).toContain("stdio or http");
+    expect(fails([stdio({ transport: { type: "ftp" } })])![0]!.message).toContain("stdio, http or plugin");
     for (const url of ["http://mcp.example.invalid/x", "https://u:p@mcp.example.invalid/", "https://mcp.example.invalid/?t=1", "https://mcp.example.invalid/#a"]) {
       expect(isConnectorUrl(url), url).toBe(false);
     }
@@ -70,6 +70,29 @@ describe("connector schema", () => {
     const many = Array.from({ length: 51 }, (_, i) => stdio({ id: `c${i}`, tools: [{ name: `c${i}/t`, access: "read" }] }));
     expect(fails(many)).toBeDefined();
     expect(ConnectorSchema.safeParse(stdio({ id: "Bad Id" })).success).toBe(false);
+  });
+});
+
+describe("the plugin transport (#1941)", () => {
+  const plug = (over: Record<string, unknown> = {}, plugin = "docs.mjs") => ({
+    id: "docs", title: "Docs", transport: { type: "plugin", plugin }, hosts: [], tools: [{ name: "docs/search", access: "read" }], ...over,
+  });
+  it("parses, and refuses a credential or a host at its own path", () => {
+    expect(ConnectorListSchema.parse([plug()])[0]!.transport).toEqual({ type: "plugin", plugin: "docs.mjs" });
+    expect(fails([plug({ credential: "x" })])![0]!.path).toEqual([0, "credential"]);
+    expect(fails([plug({ hosts: ["a.example.invalid"] })])![0]!.path).toEqual([0, "hosts"]);
+  });
+  it("takes a plugin name, never a path", () => {
+    for (const bad of ["/abs/p.mjs", "a\\b", "a/b", "", "a\u0001b"]) expect(fails([plug({}, bad)]), JSON.stringify(bad)).toBeDefined();
+    for (const good of ["@acme/docs", "docs.mjs"]) expect(fails([plug({}, good)]), good).toBeUndefined();
+  });
+  it("shows the plugin name in the view and the CLI table, and refuses a row without it", () => {
+    const list = ConnectorListSchema.parse([plug()]);
+    const view = connectorsView(list);
+    expect(view.connectors[0]!.transport).toEqual({ type: "plugin", plugin: "docs.mjs" });
+    const show = SYSTEM.find((c) => c.area === "connectors")!.show!;
+    expect(show(view)).toContain("plugin docs.mjs");
+    expect(() => show({ connectors: [{ ...view.connectors[0], transport: { type: "plugin" } }] })).toThrow("does not understand");
   });
 });
 
