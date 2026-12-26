@@ -13,8 +13,8 @@ import { budgetTargetOf } from "../src/monitor/budget-story.js";
 import { buildStory } from "../src/monitor/story.js";
 import { loadFindings, mergeFindings, type FindingInput } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
-import { BUDGET_READING_MS, errorBudgetResolved, median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
-import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, shellFreeStep, SloInputCache, stoppedTestRun, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
+import { BUDGET_READING_MS, errorBudgetResolved, median, p95, SLO_DETECTORS, TIME_LIMIT_MARGIN_MS } from "../src/monitor/slo-detectors.js";
+import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, shellFreeStep, stepLimitMs, SloInputCache, stoppedTestRun, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
 import { ALL_DETECTORS, detectorInfo } from "../src/monitor/work-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { emitRunMeasured } from "../src/monitor/measures.js";
@@ -91,6 +91,50 @@ describe("evidence-finalization", () => {
   it("makes nothing from missing data", () => {
     expect(find("evidence-finalization")).toEqual([]);
     expect(find("evidence-finalization", { evidence: [evid({ finishedAt: "nonsense" })] })).toEqual([]);
+  });
+});
+
+describe("step-latency-p95: own time limit (#1939)", () => {
+  const base = { step: "implement", type: "claude" as const };
+  const ok = (mins: number, n: number) => Array.from({ length: n }, () => visit({ ...base, durationMs: mins * MIN }));
+  const stop = (over: Partial<StepVisit> = {}) => visit({ ...base, failed: true, timedOut: true, limitMs: 60 * MIN, durationMs: 60.2 * MIN, ...over });
+  const run = (visits: StepVisit[], cfg = config) => find("step-latency-p95", { measures: [measured({ visits })], config: cfg });
+  const stops = (over: Partial<StepVisit> = {}) => [stop(over), stop(over)];
+
+  it("leaves two stops at the step's own limit out", () => {
+    expect(run([...ok(20, 17), ...stops()])).toEqual([]);
+  });
+  it("counts stops whose limit is above the monitor's", () => {
+    const f = run([...ok(20, 17), ...stops({ limitMs: 90 * MIN, durationMs: 90.2 * MIN })]);
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ visits: 19, slow_visits: 2, p95_minutes: 90, slowest_minutes: 90, failed_slow_visits: 2 });
+  });
+  it("still counts a stop with an unknown limit", () => {
+    expect(run([...ok(20, 17), ...stops({ limitMs: undefined })])).toHaveLength(1);
+  });
+  it("still counts a failed visit that did not time out", () => {
+    expect(run([...ok(20, 17), ...stops({ timedOut: undefined })])).toHaveLength(1);
+  });
+  it("still counts a stop that ran more than 5 minutes past its limit", () => {
+    expect(run([...ok(20, 17), ...stops({ durationMs: 85 * MIN })])).toHaveLength(1);
+    expect(run([...ok(20, 17), ...stops({ durationMs: 60 * MIN + TIME_LIMIT_MARGIN_MS })])).toEqual([]);
+    expect(run([...ok(20, 17), ...stops({ durationMs: 60 * MIN + TIME_LIMIT_MARGIN_MS + 1 })])).toHaveLength(1);
+  });
+  it("still counts stops when the monitor's limit is below the step's", () => {
+    expect(run([...ok(20, 17), ...stops()], withConfig({ step_latency_p95: { minutes: 30 } }))).toHaveLength(1);
+  });
+  it("reports left-out stops next to real slow visits", () => {
+    const f = run([...ok(20, 15), ...stops(), ...ok(61, 2)]);
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ visits: 17, slow_visits: 2, p95_minutes: 61, slowest_minutes: 61, time_limit_visits: 2 });
+  });
+  it("does not count left-out stops as visits", () => {
+    expect(run([...ok(20, 3), ...stops()])).toEqual([]);
+  });
+  it("says what does not count in the threshold", () => {
+    const info = detectorInfo(config).find((d) => d.name === "step-latency-p95")!;
+    expect(info.slo?.threshold).toContain("own time limit");
+    expect(info.slo?.threshold).toContain("with at least 2 above it");
   });
 });
 
@@ -635,6 +679,49 @@ describe("files", () => {
       for (const turns of [0, -1, 1.5, "12", Number.NaN, Number.POSITIVE_INFINITY]) expect(await measure({ type: "claude", tokens, agentTime: time(turns) }), `turns ${String(turns)}`).not.toHaveProperty("turns");
       for (const agentTime of [undefined, "x", []]) expect(await measure({ type: "claude", tokens, agentTime }), `agentTime ${JSON.stringify(agentTime)}`).not.toHaveProperty("turns");
       expect(await measure({ type: "claude", agentTime: { turns: 12 } })).not.toHaveProperty("turns");
+    });
+
+    describe("time limit of a visit (#1939)", () => {
+      const flowDef = (step: object = {}, defaults?: unknown) => ({ name: "f", ...(defaults !== undefined ? { defaults } : {}), steps: [{ id: "implement", type: "claude", ...step }] });
+      const lim = async (over: object, def: unknown) => {
+        const r = makeRun({ history: [rec({ id: "implement", type: "claude", ...over })] as never, flowDef: def as never }, []);
+        return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures[0]!.visits[0]!;
+      };
+      it("marks a failed time-out and takes the limit from the step", async () => {
+        expect(await lim({ ok: false, error: "timed out" }, flowDef({ timeout_sec: 3600 }))).toMatchObject({ failed: true, timedOut: true, limitMs: 3_600_000 });
+        expect(await lim({ ok: false, error: "timed out (waited 3 min for a test slot, which did not count)" }, flowDef({ timeout_sec: 3600 }))).toMatchObject({ timedOut: true });
+      });
+      it("takes the limit from the flow defaults when the step has none", async () => {
+        expect(await lim({}, flowDef({}, { timeout_sec: 1200 }))).toMatchObject({ limitMs: 1_200_000 });
+      });
+      it("sets each field on its own", async () => {
+        const ended = await lim({ ok: true, error: "timed out" }, flowDef({ timeout_sec: 60 }));
+        expect(ended).not.toHaveProperty("timedOut");
+        expect(ended).toMatchObject({ limitMs: 60_000 });
+        const boom = await lim({ ok: false, error: "boom" }, flowDef({ timeout_sec: 60 }));
+        expect(boom).not.toHaveProperty("timedOut");
+        expect(boom).toMatchObject({ limitMs: 60_000 });
+        const none = await lim({ ok: false, error: "timed out" }, undefined);
+        expect(none).toMatchObject({ timedOut: true });
+        expect(none).not.toHaveProperty("limitMs");
+        expect(await lim({ parent: "build" }, flowDef({ timeout_sec: 60 }))).not.toHaveProperty("limitMs");
+        expect(await lim({ id: "other" }, flowDef({ timeout_sec: 60 }))).not.toHaveProperty("limitMs");
+      });
+      it("gives no limit for bad data", () => {
+        for (const bad of [0, -5, "3600", Number.NaN, null, {}]) expect(stepLimitMs(flowDef({ timeout_sec: bad }), { id: "implement" }), `timeout_sec ${JSON.stringify(bad)}`).toBeUndefined();
+        for (const def of [undefined, null, "x", { steps: "x" }, { steps: [null, 3] }]) expect(stepLimitMs(def, { id: "implement" })).toBeUndefined();
+        expect(stepLimitMs(flowDef({}, "x"), { id: "implement" })).toBeUndefined();
+        expect(stepLimitMs(flowDef({ timeout_sec: 60 }), { id: "implement/x" })).toBeUndefined();
+        expect(stepLimitMs(flowDef({ timeout_sec: 1.5 }), { id: "implement" })).toBe(1500);
+      });
+      it("end to end: two stops among 19 visits give no finding", async () => {
+        const history = Array.from({ length: 19 }, (_, i) => rec({ id: "implement", type: "claude", visit: i + 1, startedAt: iso(at((200 + i) * MIN)), ...(i < 2 ? { ok: false, error: "timed out", durationMs: 60.2 * MIN } : { durationMs: 20 * MIN }) }));
+        const withFlow = makeRun({ history: history as never, flowDef: flowDef({ timeout_sec: 3600 }) as never }, []);
+        const without = makeRun({ history: history as never }, []);
+        const out = await new SloInputCache().build([withFlow, without], stamps([withFlow, without]), NOW, config);
+        expect(find("step-latency-p95", { measures: [out.measures[0]!] })).toEqual([]);
+        expect(find("step-latency-p95", { measures: [out.measures[1]!] })).toHaveLength(1);
+      });
     });
 
     it("measures a visit without its slot wait and pauses, and keeps its real end", async () => {

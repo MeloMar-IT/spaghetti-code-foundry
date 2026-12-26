@@ -110,13 +110,21 @@ function groupVisits(input: DetectorInput, hours: number, keep: (v: StepVisit) =
 /** With fewer than 20 visits the nearest-rank p95 is the slowest visit: one slow visit alone is not reported. `min_visits: 1` reports it. */
 const MIN_SLOW_VISITS = 2;
 
+/** Room above a step's own time limit for the kill and the save: a visit past it also had other tries. */
+export const TIME_LIMIT_MARGIN_MS = 5 * MIN;
+
+/** A visit stopped at its step's own time limit, when that limit is not above the monitor's, and it ran at most the margin past it: it measures the limit, not the step's speed. */
+export function stoppedAtOwnLimit(v: StepVisit, limitMinutes: number): boolean {
+  return v.timedOut === true && v.limitMs !== undefined && v.limitMs <= limitMinutes * MIN && v.durationMs !== undefined && v.durationMs <= v.limitMs + TIME_LIMIT_MARGIN_MS;
+}
+
 const stepLatencyP95: Detector = {
   name: "step-latency-p95",
   repair: "auto",
-  description: "At least 2 visits of a step and its p95 are above the limit, without slot waits and pauses, per full test run (failed visits too, unless a test run was stopped). Something may be slow, such as a tool, a model or the machine.",
+  description: "At least 2 visits of a step and its p95 are above the limit, without slot waits and pauses. A visit stopped at its step's own time limit does not count, unless that limit is above this one or the run went over it by 5 minutes.",
   slo: {
     owner: "admin",
-    threshold: (c) => `p95 above ${c.step_latency_p95.minutes} minutes of working time per full test run, from at least ${plural(c.step_latency_p95.min_visits, "visit")}, with at least ${Math.min(MIN_SLOW_VISITS, c.step_latency_p95.min_visits)} above it`,
+    threshold: (c) => `p95 above ${c.step_latency_p95.minutes} minutes of working time per full test run, from at least ${plural(c.step_latency_p95.min_visits, "visit")}, with at least ${Math.min(MIN_SLOW_VISITS, c.step_latency_p95.min_visits)} above it (a visit stopped at its step's own time limit of at most ${c.step_latency_p95.minutes} minutes does not count)`,
     window: (c) => hours(c.step_latency_p95.within_hours),
     action: "Look at the slowest visits of the step, then speed up its tool, model or machine, or give it a longer timeout.",
   },
@@ -126,19 +134,21 @@ const stepLatencyP95: Detector = {
     const groups = groupVisits(input, within_hours, (v) => v.type !== "approval" && v.type !== "flow" && v.durationMs !== undefined, true);
     const out: FindingInput[] = [];
     for (const [key, g] of groups) {
-      const times = g.visits.map((v) => v.durationMs!);
+      const judged = g.visits.filter((v) => !stoppedAtOwnLimit(v, minutes));
+      const cut = g.visits.length - judged.length;
+      const times = judged.map((v) => v.durationMs!);
       if (times.length < min_visits) continue;
       const p = p95(times);
       if (p <= minutes * MIN) continue;
       const slow = times.filter((t) => t > minutes * MIN).length;
       if (slow < Math.min(MIN_SLOW_VISITS, min_visits)) continue;
-      const failedSlow = g.visits.filter((v) => v.failed && v.durationMs! > minutes * MIN).length;
+      const failedSlow = judged.filter((v) => v.failed && v.durationMs! > minutes * MIN).length;
       out.push({
         detector: "step-latency-p95",
         fingerprint: `step-latency-p95|${key}`,
         severity: "minor",
         summary: `Step ${g.step} of flow ${g.flow} has a p95 of ${minutesOf(p)} minutes over ${plural(times.length, "visit")}, above ${minutes}; ${plural(slow, "visit")} above the limit.`,
-        evidence: { counts: { visits: times.length, slow_visits: slow, p95_minutes: Math.round(p / MIN), slowest_minutes: Math.round(Math.max(...times) / MIN), ...(failedSlow ? { failed_slow_visits: failedSlow } : {}) }, times: latest(g.visits.map((v) => v.at)), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
+        evidence: { counts: { visits: times.length, slow_visits: slow, p95_minutes: Math.round(p / MIN), slowest_minutes: Math.round(Math.max(...times) / MIN), ...(failedSlow ? { failed_slow_visits: failedSlow } : {}), ...(cut ? { time_limit_visits: cut } : {}) }, times: latest(judged.map((v) => v.at)), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
         about: "foundry",
         ...(g.repo ? { repo: g.repo } : {}),
       });
