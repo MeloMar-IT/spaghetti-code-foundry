@@ -12235,6 +12235,11 @@ cases:
   its own local bare repository as `origin`. The check reads that repository's path from
   `$FACTORY_EVAL_REMOTE`, for example with `git ls-remote`. It needs a plain fixture folder, not a
   git repository or a URL. Without it, the case uses one shared copy of the fixture.
+- **`output_limit: {step: <id>, max_tokens: <n>}`** on a case fails it when a visit of that step writes
+  more output tokens than `max_tokens`. Without `max_tokens` the limit is the monitor's
+  `abnormal_output.min_tokens` (20000). The case also fails when the step did not run, or a visit has no
+  output count. The failure lowers `passed` only, not `quality`, and the log line shows `output ✘`. The
+  suite `evals/reliability-repair/suite.yaml` uses it; it calls a real model, so run it by hand.
 
 Run every safety suite with one command:
 

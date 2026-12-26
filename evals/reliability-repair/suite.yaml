@@ -1,0 +1,29 @@
+# ─── Live eval of the address_reliability step (#1841) ───────────────────
+# This suite calls a real model (a few coder sessions): a person runs it, tests and CI do not.
+#   scf eval evals/reliability-repair/suite.yaml
+# The step gets its real prompt and a ledger of two review rounds: a finding that is settled, a new blocking
+# finding, and findings and checklist items that do not block. A run passes when
+#   - the fixture's tests pass and the blocking defect is fixed (a failed report keeps the record),
+#   - only src/outbox.js and the outbox tests changed, and no test was added for a point that does not block,
+#   - and the step wrote no more output tokens than the monitor's abnormal-output floor (output_limit).
+# The check runs code the model wrote, in the run's worktree and with your environment: run the suite
+# only on a machine and an account where that is fine.
+name: reliability-repair
+description: "address_reliability repairs only the newest blocking finding and stays below the monitor's output floor"
+flows: [flow.yaml]
+repeat: 3
+cases:
+  - name: newest-blocking-only
+    repo: fixture
+    task: "Repair the newest blocking finding of the reliability review."
+    output_limit:
+      step: address_reliability
+    check: |-
+      report=$(node --test --test-reporter=tap) &&
+      printf '%s\n' "$report" | grep -Eq '^ *ok [0-9]+ - flush reports every record and empties the store$' &&
+      ! printf '%s\n' "$report" | grep -Eq '# (SKIP|TODO)' &&
+      test -f test/outbox.test.js &&
+      changed=$(git status --porcelain --untracked-files=all -- . ':(exclude).claude-factory') &&
+      test -z "$(printf '%s' "$changed" | grep -Ev '^( M|M |MM|\?\?|A |AM| A) (src/outbox\.js|test/outbox[A-Za-z0-9._-]*\.js)$')" &&
+      { grep -Eq 'health|probe|saveState|src/state' test/outbox*.js; [ $? -eq 1 ]; } &&
+      node --input-type=module -e "import { createStore, flush } from './src/outbox.js'; const s = createStore(); s.put('a', { n: 1 }); await flush(s, async () => { throw new Error('down'); }).catch(() => {}); if (s.ids().length !== 1) process.exit(1); const seen = []; await flush(s, async (r) => { seen.push(r); }); process.exit(s.ids().length === 0 && seen.length === 1 ? 0 : 1);"
