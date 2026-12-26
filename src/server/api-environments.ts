@@ -4,7 +4,7 @@ import { githubNameOf, validGithubName } from "../auth/repo-url.js";
 import { idsOfRecord } from "../containers/run-docker.js";
 import { isImportPaused } from "../data/import-pause.js";
 import { projectOfVars } from "../engine/state.js";
-import { checkEnvironmentsInput, environmentsOf, EnvironmentsAuditPending, setRepoEnvironments } from "../environments/config.js";
+import { checkEnvironmentsInput, environmentsOf, EnvironmentsAuditPending, EnvironmentsBusy, setRepoEnvironments } from "../environments/config.js";
 import { developCommitOf, mirrorGitDir, NO_COMMIT, whereDeployed, type RunEnvironmentsAnswer } from "../environments/deployed.js";
 import { PreviewEnvService, type PreviewCandidate } from "../environments/preview.js";
 import { checkPreviewEnvironment, previewEnvironmentOf, previewOf, setPreviewEnvironment, type PreviewView } from "../environments/preview-store.js";
@@ -21,6 +21,7 @@ import type { ApiContext, Route } from "./server.js";
 import { callerWorkspaces } from "./workspace-scope.js";
 
 const AUDIT_PENDING = "the environments are saved, but their audit line is not written yet; it is written at the next change to them";
+const ENVIRONMENTS_BUSY = "the environments are not saved: an earlier change is still being checked; try again in a moment";
 const MAX_WAITING_LOOKED_AT = 200;
 /** Where the next scan starts, per server: each call looks at the next window, so every waiting run is looked at in turn. */
 const scanStart = new WeakMap<ApiContext, number>();
@@ -159,16 +160,24 @@ export const environmentRoutes: Route = async (ctx, req, res, seg, method, user)
   // both values are checked before anything is written, so a bad one never half-applies (#1791)
   const hasPreview = typeof body === "object" && body !== null && Object.hasOwn(body, "preview_environment");
   const previewName = hasPreview ? guardedRepos(ctx, () => checkPreviewEnvironment((body as { preview_environment?: unknown }).preview_environment, list)) : undefined;
-  const r = guardedRepos(ctx, () => {
-    try {
-      return setRepoEnvironments({ id: rec.id, all: idsOfRecord(rec) }, list, user.id);
-    } catch (e) {
-      clearEnvironmentReads(); // the file has changed
-      if (!(e instanceof EnvironmentsAuditPending)) throw e;
+  let r: Awaited<ReturnType<typeof setRepoEnvironments>>;
+  try {
+    r = await setRepoEnvironments({ id: rec.id, all: idsOfRecord(rec) }, list, user.id);
+  } catch (e) {
+    clearEnvironmentReads(); // the file may have changed
+    if (e instanceof EnvironmentsAuditPending) {
       ctx.diagLog?.("environments: an audit line is pending");
       throw new HttpError(500, AUDIT_PENDING);
     }
-  });
+    if (e instanceof EnvironmentsBusy) {
+      ctx.diagLog?.("environments: a pending audit line could not be checked");
+      throw new HttpError(503, ENVIRONMENTS_BUSY);
+    }
+    guardedRepos(ctx, () => {
+      throw e;
+    });
+    throw e;
+  }
   if (hasPreview) guardedRepos(ctx, () => setPreviewEnvironment({ id: rec.id, all: idsOfRecord(rec) }, previewName ?? null, user.id));
   clearEnvironmentReads();
   send(res, 200, { environments: r.environments, preview_environment: guardedRepos(ctx, () => previewEnvironmentOf(rec)) ?? null });

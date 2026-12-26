@@ -24,6 +24,7 @@ import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
 import { startCopilotTokenRecovery } from "../auth/copilot-token-recovery.js";
 import { deployPurgeKeeperLocked, hideDeployToken, hideStoredDeployToken, startDeployTokenRecovery } from "../auth/deploy-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
+import { environmentsPurgeKeeperLocked } from "../environments/config.js";
 import { startDependencySweep } from "./dependency-sweep.js";
 import { startHealthSweep } from "./health-sweep.js";
 import { healthChecksOf, repoChecksPaused } from "../product-faults/health.js";
@@ -801,7 +802,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, () => {
       const copilot = copilotPurgeKeeperLocked();
       const deploy = deployPurgeKeeperLocked();
-      return (r: AuditRecord) => copilot(r) || deploy(r);
+      const environments = environmentsPurgeKeeperLocked();
+      return (r: AuditRecord) => copilot(r) || deploy(r) || environments(r);
     }));
     // before the clean-up, so it sees the lines a removal that stopped partway left behind
     resolvePendingAiAudit(ctx.diagLog);
