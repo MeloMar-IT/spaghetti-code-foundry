@@ -8,6 +8,7 @@
 //        FACTORY_VAR_DEVELOP_BRANCH (default develop), FACTORY_TOOLS.
 //   Exit 0 for none and ok, 1 for missing, 3 for cannot-check, 2 for bad usage.
 //
+// Each chain test run is recorded as `alone` in the step's test-runs record, so the monitor compares the time per test file (#1936).
 // A test passes only when a report written by its own run names it with a passed case and no failed one. The exit code
 // alone is never proof. The report flags are added here, so the repository's own config is not relied on. File names come
 // from the repository: only focusedCommand (strict patterns, quoted) puts one into a command.
@@ -213,6 +214,7 @@ function inSlot({ slotsDir, command, dir, left, log }) {
   const env = {
     ...process.env,
     FACTORY_TEST_SLOT_STRICT: "1",
+    FACTORY_TEST_SLOT_KIND: "alone",
     FACTORY_TEST_SLOT_WAIT_SEC: String(left),
     FACTORY_TEST_SLOT_LIMIT_SEC: String(left),
     FACTORY_TEST_SLOT_PGID_FILE: pgidFile,

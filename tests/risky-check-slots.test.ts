@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { readTestRuns } from "../src/steps/slot-waits.js";
 import { cleanup, project } from "./helpers/risky.js";
 
 afterAll(cleanup);
@@ -27,7 +28,11 @@ describe.concurrent("risky-check: slots and the deadline", () => {
   it("waits for a slot and reports that none came free, apart from a failed test", async () => {
     const p = project({ ...two, runner: ["vitest", 'touch "$CALLED"'] });
     hold(p.slots);
-    const r = await p.run("npx vitest run", { env: env("3") });
+    const waits = join(p.root, "waits");
+    mkdirSync(waits);
+    const r = await p.run("npx vitest run", { env: { ...env("3"), FACTORY_TEST_SLOT_WAIT_DIR: waits } });
+    // neither test started, so nothing is recorded (known zero runs, not missing evidence)
+    expect(readTestRuns(waits)).toEqual({});
     expect(readFileSync(join(p.runDir, "risky-check", "0", "output.log"), "utf8")).toContain("waiting for a free slot");
     expect(r.out).toContain("NO SLOT  a.test.js");
     expect(r.out).toContain("TIMEOUT  b.test.js");
