@@ -876,7 +876,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     costUsd: local ? 0 : r.costUsd,
     agent: t.label,
     ...(effort ? { effort } : {}),
-    tokens: r.inputTokens !== undefined ? { input: r.inputTokens, output: r.outputTokens ?? 0, ...(r.cachedTokens !== undefined ? { cached: r.cachedTokens } : {}) } : undefined,
+    tokens: r.inputTokens !== undefined ? { input: r.inputTokens, output: r.outputTokens ?? 0, ...(r.outputTokens === undefined ? { outputMissing: true as const } : {}), ...(r.cachedTokens !== undefined ? { cached: r.cachedTokens } : {}) } : undefined,
     ...(r.tools ? { tools: r.tools } : {}),
     ...(r.contextTokens !== undefined ? { contextTokens: r.contextTokens } : {}),
     ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}),

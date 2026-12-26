@@ -202,6 +202,14 @@ describe("the health fault file", () => {
     expect(recordHealthPass(f.repo, f.url, AT, file).changed).toBe(false);
     expect(recordHealthFailure(f, AT, file).fault).toMatchObject({ state: "open", count: 2 });
   });
+  it("a broken health file is reset: partial, a mark, and the list reports it", () => {
+    const file = fresh();
+    const alerts = fresh();
+    writeFileSync(file, "not json");
+    expect(recordHealthFailure(f, AT, file)).toMatchObject({ partial: true, created: true });
+    expect(existsSync(`${file}.lost`)).toBe(true);
+    expect(listProductFaults("acme/shop", alerts, file, AT).lostAt).toBe(AT.toISOString());
+  });
   it("writes nothing for a pass without an open fault", () => {
     const file = fresh();
     expect(recordHealthPass(f.repo, f.url, AT, file)).toEqual({ changed: false });

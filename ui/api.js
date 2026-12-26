@@ -277,7 +277,7 @@ export const api = {
   // Campaigns (#1764). Every call has a bound. A call that times out gives no answer: the page then reads the state again and never sends the POST twice.
   campaigns: () => req("GET", "/api/campaigns", undefined, false, false, undefined, AbortSignal.timeout(CAMPAIGN_READ_MS)),
   campaign: (id) => req("GET", `/api/campaigns/${enc(id)}`, undefined, false, false, undefined, AbortSignal.timeout(CAMPAIGN_READ_MS)),
-  createCampaign: (body) => req("POST", "/api/campaigns", body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),
+  createCampaign: (body, key) => req("POST", "/api/campaigns", body, false, false, key ? { "idempotency-key": key } : undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),
   // A start files one story per repository of the dry run, each with GitHub calls of up to 15 s: 10 minutes is above the worst case.
   startCampaign: (id, body) => req("POST", `/api/campaigns/${enc(id)}/start`, body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_START_MS)),
   approveCampaign: (id, body) => req("POST", `/api/campaigns/${enc(id)}/approve`, body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),

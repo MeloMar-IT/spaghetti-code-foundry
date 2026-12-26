@@ -30,7 +30,8 @@ import {
   type Pick_,
 } from "../campaigns/model.js";
 import { progressOf, pullRequestOf, type RepoProgress } from "../campaigns/progress.js";
-import { approveCampaign, beginDryRun, createCampaign, deleteCampaign, listCampaigns, MAX_CAMPAIGNS_PER_OWNER, readCampaign, recordFiling, updateCampaign } from "../campaigns/store.js";
+import { requestFingerprint } from "../campaigns/request-keys.js";
+import { approveCampaign, beginDryRun, campaignRecord, createCampaign, deleteCampaign, listCampaigns, MAX_CAMPAIGNS_PER_OWNER, readCampaign, recordFiling, scanCampaigns, updateCampaign, type DamagedFile } from "../campaigns/store.js";
 import type { NextStep } from "../next-step.js";
 import { isBot } from "../github.js";
 import { knownWorkspace } from "../workspaces/index.js";
@@ -104,10 +105,42 @@ function pickResolver(owner: Who, pick: Pick_): () => CampaignRepo[] {
 
 export const unlockLogger = (log: Log) => (e: StoreError) => log?.(`campaigns: unlock ${e.kind}`);
 
-export function visibleCampaign(user: Who, id: string, need: Need = "read"): Campaign {
-  const c = readCampaign(id);
-  if (!c || !canSeeCampaign(user, c, need)) throw new HttpError(404, NO_CAMPAIGN);
-  return c;
+/** What an admin is told about a damaged campaign file: no path; the server log names the id and the reason. */
+export const DAMAGED_CAMPAIGN = "this campaign's file is damaged; it is kept as it is; see the server log";
+
+const REPORTED_MAX = 1000;
+const reportedDamage = new Set<string>();
+let reportedAll = false;
+
+/** Logs a damaged file once per process, by id and reason only (never the path). At the cap one notice is logged and no more. */
+function reportDamage(log: Log, f: DamagedFile): void {
+  if (reportedDamage.has(f.id)) return;
+  if (reportedDamage.size >= REPORTED_MAX) {
+    if (!reportedAll) log?.(`campaigns: more than ${REPORTED_MAX} damaged files; the rest are not named`);
+    reportedAll = true;
+    return;
+  }
+  reportedDamage.add(f.id);
+  log?.(`campaigns: damaged file ${f.id} (${f.why}), kept as it is`);
+}
+
+export function visibleCampaign(user: Who, id: string, need: Need = "read", log?: Log): Campaign {
+  const r = campaignRecord(id);
+  if (r.kind === "damaged") {
+    reportDamage(log, { id, why: r.why });
+    // the owner of a damaged file cannot be trusted: a user gets the answer of an unknown campaign
+    throw user.role === "admin" ? new HttpError(500, DAMAGED_CAMPAIGN) : new HttpError(404, NO_CAMPAIGN);
+  }
+  if (r.kind !== "ok" || !canSeeCampaign(user, r.campaign, need)) throw new HttpError(404, NO_CAMPAIGN);
+  return r.campaign;
+}
+
+/** A valid `Idempotency-Key` header (#1781): undefined when it is missing; 8 to 200 visible ASCII characters, sent once. */
+export function idempotencyKeyOf(v: string | string[] | undefined): string | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v !== "string") throw new HttpError(400, "send the Idempotency-Key header once");
+  if (!/^[\x21-\x7e]{8,200}$/.test(v)) throw new HttpError(400, "the Idempotency-Key header must be 8 to 200 visible ASCII characters");
+  return v;
 }
 
 /** A campaign answer (#1764): the rows the caller may see, `hiddenRepos` when some were dropped, `spentUsd` when a cap is set and the spend can be read. */
@@ -157,18 +190,23 @@ function answerFor(user: Who, c: Campaign, progress?: Map<string, RepoProgress>,
   };
 }
 
-export function listFor(user: Who): { campaigns: CampaignListItem[] } {
+/** The campaigns the caller sees. An admin also gets `damaged`: how many campaign files cannot be read (named in the server log). */
+export function listFor(user: Who, log?: Log): { campaigns: CampaignListItem[]; damaged?: number } {
   const ids = visibleRepoIds(user);
+  const admin = user.role === "admin";
+  const found = admin ? scanCampaigns() : scanCampaigns({ owner: user.id });
+  for (const f of found.damaged) reportDamage(log, f);
   return {
-    campaigns: listCampaigns().filter((c) => canSeeCampaign(user, c)).map((c) => {
+    campaigns: found.campaigns.filter((c) => canSeeCampaign(user, c)).map((c) => {
       const { rows, hidden } = rowsFor(ids, c.repos);
       return { ...summaryOf({ ...c, repos: rows }), ...(hidden > 0 ? { hiddenRepos: hidden } : {}) };
     }),
+    ...(admin && found.damaged.length > 0 ? { damaged: found.damaged.length } : {}),
   };
 }
 
-export function getFor(user: Who, id: string, progress?: ProgressOf, stillOwned?: FilingDeps["stillOwned"], spend?: (c: Campaign) => number | undefined): CampaignAnswer {
-  const c = visibleCampaign(user, id);
+export function getFor(user: Who, id: string, progress?: ProgressOf, stillOwned?: FilingDeps["stillOwned"], spend?: (c: Campaign) => number | undefined, log?: Log): CampaignAnswer {
+  const c = visibleCampaign(user, id, "read", log);
   return answerFor(user, c, progress && c.repos.some((r) => r.filing === "filed") ? progress(c) : undefined, spend?.(c), stillOwned);
 }
 
@@ -188,16 +226,25 @@ function workspaceFor(user: Who, given: string | undefined): string {
   return first;
 }
 
-export function createFor(user: Who, body: Record<string, unknown>, log?: Log): CampaignAnswer {
+export function createFor(user: Who, body: Record<string, unknown>, log?: Log, key?: string): CampaignAnswer {
   const input = parseCampaignBody(body, "create");
   const workspace = workspaceFor(user, input.workspace);
-  const made = createCampaign({ title: input.title!, text: input.text!, owner: user.id, workspace }, pickResolver(user, input.pick!), { onUnlockFailed: unlockLogger(log) });
-  if (!made.ok) throw new HttpError(409, `you have ${MAX_CAMPAIGNS_PER_OWNER} campaigns; delete one first`);
+  const request = requestFingerprint({ title: input.title, text: input.text, pick: input.pick, workspace: input.workspace ?? null });
+  const made = createCampaign({ title: input.title!, text: input.text!, owner: user.id, workspace }, pickResolver(user, input.pick!), {
+    onUnlockFailed: unlockLogger(log),
+    ...(key !== undefined ? { key: { key, request } } : {}),
+  });
+  if (!made.ok) {
+    if (made.why === "key-reused") throw new HttpError(422, "this Idempotency-Key was used for another request; use a new one");
+    throw new HttpError(409, `you have ${MAX_CAMPAIGNS_PER_OWNER} campaigns; delete one first`);
+  }
+  // a repeat the caller can no longer see (a workspace change) is an unknown campaign
+  if (made.replayed && !canSeeCampaign(user, made.campaign)) throw new HttpError(404, NO_CAMPAIGN);
   return answerFor(user, made.campaign);
 }
 
 export function editFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignAnswer {
-  visibleCampaign(user, id, "write");
+  visibleCampaign(user, id, "write", log);
   const input = parseCampaignBody(body, "edit");
   const pick = input.pick;
   // The repositories are checked against the owner, so a campaign only ever holds repositories its owner owns.
@@ -209,7 +256,7 @@ export function editFor(user: Who, id: string, body: Record<string, unknown>, lo
 }
 
 export function deleteFor(user: Who, id: string, log?: Log): { deleted: string } {
-  visibleCampaign(user, id, "write");
+  visibleCampaign(user, id, "write", log);
   const done = deleteCampaign(id, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw refusal(done.why, "deleted");
   return { deleted: id };
@@ -220,7 +267,7 @@ const refusal = (why: "missing" | "not-draft", verb: string): HttpError =>
 
 /** What a start does, in order: the claim (a draft becomes `dry_run`), then one story per target, each result saved as it is known. */
 export async function startFor(user: Who, id: string, body: Record<string, unknown>, deps: Omit<FilingDeps, "record">, log?: Log): Promise<CampaignAnswer> {
-  const first = visibleCampaign(user, id, "write");
+  const first = visibleCampaign(user, id, "write", log);
   const input = parseStartBody(body);
   // A marker in the text could be taken for the Foundry's own, in the story and in the lookup.
   if (isBot({ body: first.text })) throw new HttpError(400, "the text of the campaign holds a Foundry marker; remove it before starting");
@@ -237,7 +284,7 @@ export async function startFor(user: Who, id: string, body: Record<string, unkno
  * higher cap lets a campaign that reached its cap go on). The sweep acts on it at its next tick.
  */
 export function approveFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignAnswer {
-  visibleCampaign(user, id, "write");
+  visibleCampaign(user, id, "write", log);
   const input = parseApproveBody(body);
   const done = approveCampaign(id, input, user.id, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw done.why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, "only a campaign that waits for approval, runs or reached its cap can be approved");
@@ -404,15 +451,15 @@ export const campaignRoutes: Route = async (ctx, req, res, seg, method, user) =>
     return send(res, 200, await guardedCampaignsAsync(log, () => startFor(user, seg[1]!, body, startDeps(ctx), log))), true;
   }
   if (seg.length === 1) {
-    if (method === "GET") return send(res, 200, guardedCampaigns(log, () => listFor(user))), true;
+    if (method === "GET") return send(res, 200, guardedCampaigns(log, () => listFor(user, log))), true;
     if (method !== "POST") return false;
     const body = await readJson(req);
-    return send(res, 201, guardedCampaigns(log, () => createFor(user, body, log))), true;
+    return send(res, 201, guardedCampaigns(log, () => createFor(user, body, log, idempotencyKeyOf(req.headers["idempotency-key"])))), true;
   }
   const id = seg[1]!;
   if (method === "GET") {
     await ctx.scheduler.whenIndexReady();
-    return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c), startDeps(ctx, false).stillOwned, (c) => spendFor(ctx.opts.runsDir, c)))), true;
+    return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c), startDeps(ctx, false).stillOwned, (c) => spendFor(ctx.opts.runsDir, c), log))), true;
   }
   if (method === "DELETE") return send(res, 200, guardedCampaigns(log, () => deleteFor(user, id, log))), true;
   if (method !== "PATCH") return false;

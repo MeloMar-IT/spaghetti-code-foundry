@@ -26,6 +26,11 @@ function repoRow(r) {
     h("td", {}, r.reason || "—"));
 }
 
+/** A new key for one create request: 16 random bytes as 32 hex characters. */
+function newKey() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /** A labelled text field with its error under it. `state` holds the value and the error of each key. */
 function textField(state, key, label, opts) {
   const { area = false, hint, rows, type } = opts ?? {};
@@ -44,15 +49,20 @@ export async function renderCampaigns(box, opts) {
   let notice = null;
   let bodyOf = () => loadingState("Loading campaigns", { shape: "table", rows: 4 });
   const form = { values: { title: "", text: "", repos: "", search: "" }, errors: {}, error: null, busy: false };
+  let pending = null;
 
   const listNode = () => {
     const rows = listRows(list);
-    if (!rows.length) return emptyState("No campaigns yet.");
-    return table(["Campaign", "State", "Repositories", "Created"], rows.map((r) => h("tr", {},
+    const damaged = Number(list?.damaged) > 0
+      ? h("p", { class: "muted", role: "status" }, `${list.damaged} campaign ${list.damaged === 1 ? "file is" : "files are"} damaged and not shown. They are kept as they are; see the server log.`)
+      : null;
+    if (!rows.length) return damaged ? h("div", {}, damaged, emptyState("No campaigns yet.")) : emptyState("No campaigns yet.");
+    const tbl = table(["Campaign", "State", "Repositories", "Created"], rows.map((r) => h("tr", {},
       h("td", {}, h("a", { href: r.href }, h("strong", {}, r.title))),
       h("td", {}, statusPill(r.state.semantic, r.state.word)),
       h("td", {}, r.hidden > 0 ? `${r.repos} (${r.hidden} not shown)` : String(r.repos)),
       h("td", {}, r.created))), { cards: true, caption: "Campaigns" });
+    return damaged ? h("div", {}, damaged, tbl) : tbl;
   };
 
   const formNode = () => section("new", "New campaign",
@@ -110,8 +120,12 @@ export async function renderCampaigns(box, opts) {
     form.errors = {};
     form.busy = true;
     draw();
+    // The same request keeps its key, so pressing Create again after a lost answer cannot make a second campaign.
+    const sent = JSON.stringify(parsed.body);
+    if (!pending || pending.sent !== sent) pending = { key: newKey(), sent };
     try {
-      const made = await a.createCampaign(parsed.body);
+      const made = await a.createCampaign(parsed.body, pending.key);
+      pending = null;
       form.busy = false;
       if (closed) return;
       if (made?.id) nav(campaignHref(made.id));
@@ -120,9 +134,8 @@ export async function renderCampaigns(box, opts) {
       form.busy = false;
       if (closed) return;
       if (noAnswer(e)) {
-        // The answer was lost: the campaign may exist. Do not send again; show the list as it is now.
-        form.values = { title: "", text: "", repos: "", search: "" };
-        form.error = h("p", { class: "muted", role: "status" }, "The campaign may have been created. Check the list before you try again.");
+        // The answer was lost: the campaign may exist. The form and the key stay: the same request again is safe.
+        form.error = h("p", { class: "muted", role: "status" }, "The campaign may have been created. Press Create campaign again: the same request does not make a second one.");
         await load();
       } else {
         form.error = errorState(explainError(e, { what: "Could not create the campaign." }));

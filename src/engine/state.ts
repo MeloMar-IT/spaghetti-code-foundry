@@ -44,7 +44,8 @@ export interface StepRecord {
   agent?: string;
   /** The effort the agent step ran with, when one was set (by the flow or by the analyst). Absent on older runs. */
   effort?: string;
-  tokens?: { input: number; output: number; cached?: number };
+  /** `outputMissing`: the agent reported input usage but no output count, so `output` is a stand-in 0 and not a measurement. */
+  tokens?: { input: number; output: number; cached?: number; outputMissing?: true };
   /** The cost (USD) of earlier tries of this step (paid retries and fallbacks); it is already in the run's total. Absent when there were none. */
   earlierCostUsd?: number;
   /** The same earlier cost by the account of the try that spent it (#1379): "" is the owner's setup. Sums to earlierCostUsd. Absent on older runs. */

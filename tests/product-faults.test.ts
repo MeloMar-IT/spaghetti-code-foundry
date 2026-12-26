@@ -1,6 +1,6 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -11,7 +11,7 @@ import {
   AlertInputError, FaultsFullError, MAX_FAULT_TEXT, faultDue, faultFingerprint, faultSummary, faultsToInvestigate, firstFrame, mergeAlert, parseAlert, signatureOk,
   type FaultAlert, type FaultInvestigation, type ProductFault,
 } from "../src/product-faults/model.js";
-import { RedactionUnavailableError, investigationsFile, readProductFaults, recordAlert, saveFaultInvestigation } from "../src/product-faults/store.js";
+import { RedactionUnavailableError, investigationsFile, readProductFaults, recentLoss, recordAlert, saveFaultInvestigation } from "../src/product-faults/store.js";
 import { listProductFaults } from "../src/product-faults/story-files.js";
 import { SecretCache, WindowLimiter, readRawBody, recordUnder, type LockFn } from "../src/server/api-product-faults.js";
 import { HttpError } from "../src/server/http.js";
@@ -197,6 +197,51 @@ describe("the fault file", () => {
     expect(listProductFaults("acme/shop", f).faults).toHaveLength(2);
     expect(recordAlert(alert({ title: "Third" }), LATER, f).partial).toBe(false);
     expect(backups(f)).toHaveLength(1);
+    expect(existsSync(`${f}.lost`)).toBe(true);
+    expect(r.reset).toBe(false);
+  });
+
+  it("a sound file leaves no mark and no reset", () => {
+    const f = fresh();
+    const r = recordAlert(alert(), AT, f);
+    expect(r).toMatchObject({ partial: false, reset: false });
+    expect(existsSync(`${f}.lost`)).toBe(false);
+    expect(listProductFaults("acme/shop", f, AT)).not.toHaveProperty("lostAt");
+  });
+
+  it("a record that is not JSON is reset: the answer says so, a mark is left and the lists report it for 7 days", () => {
+    const f = fresh();
+    writeFileSync(f, "not json");
+    expect(recordAlert(alert(), AT, f)).toMatchObject({ partial: true, reset: true });
+    expect(backups(f)).toHaveLength(1);
+    expect(statSync(`${f}.lost`).mtimeMs).toBe(AT.getTime());
+    expect(listProductFaults("acme/shop", f, AT)).toMatchObject({ partial: true, lostAt: AT.toISOString() });
+    const later = listProductFaults("acme/shop", f, new Date(AT.getTime() + 8 * 86_400_000));
+    expect(later.partial).toBe(false);
+    expect(later).not.toHaveProperty("lostAt");
+  });
+
+  it("a mark with no record file (a restart between the move and the write) is still reported", () => {
+    const f = fresh();
+    writeFileSync(`${f}.lost`, "");
+    utimesSync(`${f}.lost`, AT, AT);
+    expect(listProductFaults("acme/shop", f, LATER)).toMatchObject({ partial: true, lostAt: AT.toISOString() });
+  });
+
+  it("an unreadable mark makes the list partial", () => {
+    const f = fresh();
+    writeFileSync(f, "x");
+    expect(recentLoss(`${f}/x`, AT)).toEqual({ unsure: true }); // ENOTDIR, not ENOENT
+    expect(recentLoss(f, AT)).toEqual({ unsure: false });
+  });
+
+  it("moves nothing when the mark cannot be written", () => {
+    const f = fresh();
+    writeFileSync(f, "not json");
+    mkdirSync(`${f}.lost`);
+    expect(() => recordAlert(alert(), AT, f)).toThrow();
+    expect(readFileSync(f, "utf8")).toBe("not json");
+    expect(backups(f)).toEqual([]);
   });
 
   it("keeps the damaged file and the earlier copy when the new copy cannot be made", () => {

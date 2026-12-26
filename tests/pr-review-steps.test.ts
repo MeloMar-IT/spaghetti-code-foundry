@@ -583,7 +583,7 @@ describe("with the fake gh", () => {
       expect(r.exitCode).toBe(1);
       expect(r.stderr).toContain("only an open one is reviewed");
     });
-    it("says ALREADY_REVIEWED for a trusted marker, and not for a forged one or an unknown login", async () => {
+    it("says ALREADY_REVIEWED for a trusted marker, and not for a forged one, or when neither the login nor the own reviews can be read", async () => {
       view();
       gh.setPrReviews([{ body: reviewMarker("r-0", HEAD), commitId: HEAD, login: "someone-else" }]);
       expect((await step("read_pr")).output).not.toContain("ALREADY_REVIEWED");
@@ -592,6 +592,7 @@ describe("with the fake gh", () => {
       gh.setPrReviews([{ body: reviewMarker("r-0", HEAD), commitId: HEAD, login: "foundry-owner" }]);
       expect((await step("read_pr")).output).toContain("ALREADY_REVIEWED: yes");
       process.env.FAKE_GH_NO_USER = "1";
+      process.env.FAKE_GH_FAIL_API = "own-reviews";
       expect((await step("read_pr")).output).not.toContain("ALREADY_REVIEWED");
     });
     it("refuses a head that moved since the run was queued for it, and reads the queued one", async () => {
@@ -635,11 +636,12 @@ describe("with the fake gh", () => {
         expect(comments()).toEqual([]);
         expect(JSON.parse(readFileSync(join(home, "pr.json"), "utf8")).reviewed).toEqual([OTHER]);
       });
-      it("gives a full review with no comments when the login is not known", async () => {
+      it("gives a full review with no comments when neither the login nor the own reviews can be read", async () => {
         view();
         gh.setPrReviews([ours(13)]);
         gh.setPrThreads([fakeThread("T1", { reviewId: 13 })]);
         process.env.FAKE_GH_NO_USER = "1";
+        process.env.FAKE_GH_FAIL_API = "own-reviews";
         expect((await step("read_pr")).ok).toBe(true);
         expect(JSON.parse(readFileSync(join(home, "pr.json"), "utf8")).reviewed).toEqual([]);
         expect(comments()).toEqual([]);
@@ -859,9 +861,10 @@ describe("with the fake gh", () => {
       expect(r.output).toContain("has a review of the Foundry already");
       expect(posts()).toBe(1);
     });
-    it("fails and posts nothing when the login cannot be read", async () => {
+    it("fails and posts nothing when neither the login nor the own reviews can be read", async () => {
       plant();
       process.env.FAKE_GH_NO_USER = "1";
+      process.env.FAKE_GH_FAIL_API = "own-reviews";
       const r = await step("post_review");
       expect(r.exitCode).toBe(1);
       expect(r.stderr).toContain("nothing was posted");
@@ -1121,6 +1124,92 @@ describe("with the fake gh", () => {
         gh.setPrThreads([ours("T2")]);
         expect((await step("post_review")).ok).toBe(true);
         expect(resolves()).toEqual([]);
+      });
+    });
+  });
+
+  describe("with a GitHub App token (no gh api user, #1835)", () => {
+    const APP = "foundry-app[bot]";
+    const appReview = (id: number, head = OTHER, login = APP) => ({ body: reviewMarker("r-0", head), commitId: head, login, id });
+    const comments = () => (JSON.parse(readFileSync(join(home, "threads.json"), "utf8")) as { comments: { id: string; thread: string }[] }).comments;
+    beforeEach(() => {
+      process.env.FAKE_GH_NO_USER = "1";
+      process.env.FAKE_GH_LOGIN = APP;
+      view();
+    });
+
+    it("posts once, and finds its own review on GitHub when the receipts are gone", async () => {
+      plant();
+      const first = await step("post_review");
+      expect(first.ok, first.stderr).toBe(true);
+      expect(posts()).toBe(1);
+      rmSync(join(home, "posted.json"));
+      rmSync(join(home, "posting.json"));
+      const again = await step("post_review");
+      expect(again.ok, again.stderr).toBe(true);
+      expect(again.output).toContain("has a review of the Foundry already");
+      expect(posts()).toBe(1);
+    });
+    it("says ALREADY_REVIEWED for a marked review of the App, and not for the same marker by someone else", async () => {
+      gh.setPrReviews([appReview(5, HEAD, "someone-else")]);
+      expect((await step("read_pr")).output).not.toContain("ALREADY_REVIEWED");
+      gh.setPrReviews([appReview(5, HEAD)]);
+      expect((await step("read_pr")).output).toContain("ALREADY_REVIEWED: yes");
+    });
+    it("writes the commits the App reviewed and offers only its own open comment", async () => {
+      gh.setPrReviews([appReview(13)]);
+      gh.setPrThreads([fakeThread("T1", { reviewId: 13, author: "foundry-app", mine: true }), fakeThread("T2", { reviewId: 13, author: "alice", mine: false })]);
+      const r = await step("read_pr");
+      expect(r.ok, r.stderr).toBe(true);
+      expect(JSON.parse(readFileSync(join(home, "pr.json"), "utf8")).reviewed).toEqual([OTHER]);
+      expect(comments().map((c) => [c.id, c.thread])).toEqual([["C1", "T1"]]);
+    });
+    it("resolves its own fixed comment after posting", async () => {
+      plant();
+      put("threads.json", { comments: [{ id: "C1", thread: "T1", path: "src/a.ts", line: 3, outdated: false, text: "t" }] });
+      put("review.json", { findings: [finding("F1")], fixed: [{ comment: "C1", reason: "r" }] });
+      put("verified.json", { confirmed: [{ finding: "F1", reason: "r" }], dropped: [], fixed: [{ comment: "C1", reason: "r" }] });
+      gh.setPrReviews([appReview(13)]);
+      gh.setPrThreads([fakeThread("T1", { reviewId: 13, author: "foundry-app", mine: true })]);
+      const r = await step("post_review");
+      expect(r.ok, r.stderr).toBe(true);
+      expect(posts()).toBe(1);
+      expect(resolves()).toEqual(["T1"]);
+    });
+    it("fails and posts nothing when GitHub cannot say which reviews are its own", async () => {
+      plant();
+      process.env.FAKE_GH_FAIL_API = "own-reviews";
+      const r = await step("post_review");
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain("nothing was posted");
+      expect(posts()).toBe(0);
+    });
+    describe("the merge check", () => {
+      const ON = { review_status: "high" };
+      let sbase = 0;
+      beforeEach(() => {
+        sbase = gh.commitStatuses().length;
+      });
+      const statuses = () => gh.commitStatuses().slice(sbase);
+      const counted = (high: number) => ({ body: `x\n\n${countsMarker({ critical: 0, high, medium: 0, low: 0 })}\n${reviewMarker("r-0", HEAD)}`, commitId: HEAD, login: APP });
+
+      it("recovers the counts of the App's review for a receipt without counts, and posts no second review", async () => {
+        plant();
+        put("posted.json", { head: HEAD, url: "" });
+        gh.setPrReviews([counted(2)]);
+        const r = await step("post_review", { vars: ON });
+        expect(r.ok, r.stderr).toBe(true);
+        expect(posts()).toBe(0);
+        expect(statuses().map((s) => s.state)).toEqual(["failure"]);
+      });
+      it("sets the final status, not error, for a pending status with a completed App review", async () => {
+        put("pr.json", { number: 7, head: HEAD, base: "main" });
+        put("status.json", { head: HEAD, state: "intent", target: "failure" });
+        gh.setPrReviews([counted(1)]);
+        const r = await step("status_error", { vars: ON });
+        expect(r.ok, r.output).toBe(true);
+        expect(statuses().map((s) => s.state)).toEqual(["failure"]);
+        expect(posts()).toBe(0);
       });
     });
   });
