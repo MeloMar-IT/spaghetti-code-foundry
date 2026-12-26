@@ -1919,6 +1919,8 @@ The **Evidence** section of a run's page says whether the run's change is in eac
 
 The check uses the local copy of the repository that the run owner's sign-in makes, and it is only made when the live commit differs from the run's. The server remembers the true and false answers (up to 1,000), so a repeated check makes no new git call; an unknown answer is asked again. A run whose owner has no record of its repository shows no environments.
 
+If the environments do not arrive within 60 seconds, the section shows "The environments did not load in time. Try again." with **Retry**. Retry asks the server again.
+
 ### Preview environments
 
 A preview environment lets you look at a change on a real server before you approve it. An admin names one environment of a repository for previews; when a story run waits for your check, the Foundry starts that environment's deploy workflow for the run's branch. Nothing changes for a repository that names none.
