@@ -304,8 +304,11 @@ export const tokenRefusedScan = (): LineScan => {
 export const ROUND_CHECK_MAX_OUTPUT = 150_000;
 /** The plan gate of the code flows prints the whole plan, the review notes and the skill request line (up to 8,000 bytes) as the coder's plan: none of it may be cut. */
 export const PLAN_GATE_MAX_OUTPUT = 60_000;
+/** The Jira ticket step prints the whole ticket text (the watcher cuts it at 90,000 bytes): the beginning must not be dropped (#1745). */
+export const TICKET_MAX_OUTPUT = 100_000;
 export const stepMaxOutput = (step: Pick<Step, "id">, depth: number, flowName: string): number | undefined => {
   if (depth !== 0) return undefined;
+  if (flowName === "jira-story" && step.id === "pull_ticket") return TICKET_MAX_OUTPUT;
   if (flowName === "refine-round" && step.id === "check_round") return ROUND_CHECK_MAX_OUTPUT;
   if ((flowName === "issue-deliver" || flowName === "issue-gitflow") && step.id === "risk_gate") return PLAN_GATE_MAX_OUTPUT;
   return undefined;

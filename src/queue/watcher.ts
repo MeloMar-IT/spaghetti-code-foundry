@@ -64,6 +64,8 @@ import { releasedLater, retainedSuccesses, SUPERSEDED_BY } from "../release/supe
 import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { checkFixCommands } from "./pr-fix-watch.js";
+import { JIRA_SOURCE_NAME, JiraPostLog, checkJira, jiraLockKey, jiraPostsFile, jiraRunSource, jiraRuns, jiraTrigger } from "./jira-watch.js";
+import { suppliedWorkSource } from "../work-sources/contract.js";
 import { fixSource } from "../review/pr-fix.js";
 import { headNeedsRun, reviewCandidate, reviewLimitReason, reviewSource, reviewsToday, shouldReview, type ReviewHistoryEntry } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
@@ -112,6 +114,7 @@ export const DEFAULT_FLOWS: Partial<Record<WatcherConfig["source"], string>> = {
   issues: "issue-gitflow",
   schedule: "release-daily",
   "pr-review": "pr-review",
+  jira: "jira-story",
   // pr-feedback and ci-failures have no shipped flow any more: such a watcher names its own.
 };
 
@@ -628,6 +631,7 @@ export class Watcher {
     else if (this.cfg.source === "pr-feedback") await this.tickPrs();
     else if (this.cfg.source === "ci-failures") await this.tickCi();
     else if (this.cfg.source === "pr-review") await this.tickPrReviews(token);
+    else if (this.cfg.source === "jira") await this.tickJira(token);
     else await this.tickSchedule(token);
   }
 
@@ -3597,6 +3601,46 @@ export class Watcher {
     } catch (e) {
       once(`/fix commands could not be looked for: ${String(e instanceof Error ? e.message : e).split("\n")[0]!.slice(0, 200)}`);
     }
+  }
+
+  /** What the posts of this watcher's Jira runs already delivered (read at the first check; see jira-watch.ts). */
+  private jiraSeen = new Map<string, string>();
+  private jiraRetry = new Map<string, { n: number; until: number }>();
+  private jiraPosts?: JiraPostLog;
+
+  /** One check of a Jira watcher (#1745): the posts that are due, then new `jira-story` runs for the tickets with the label or assignee. */
+  private async tickJira(token: number) {
+    const source = suppliedWorkSource(JIRA_SOURCE_NAME);
+    if (!source) throw new Error(`no plugin supplies the work source "${JIRA_SOURCE_NAME}": load the Jira plugin (see the user guide, "Jira watcher")`);
+    const posts = (this.jiraPosts ??= new JiraPostLog(jiraPostsFile(this.cfg.id)));
+    const sch = this.d.scheduler;
+    const once = (msg: string) => {
+      if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+    };
+    await checkJira({
+      source, watcherId: this.cfg.id, repo: this.repo, trigger: jiraTrigger(this.cfg), excludeLabels: this.cfg.exclude_labels, maxPerTick: this.cfg.max_per_tick,
+      ...(this.cfg.jira_transitions ? { transitions: this.cfg.jira_transitions } : {}),
+      runs: () => jiraRuns(sch),
+      getRun: (id) => sch.get(id),
+      isLocked: (key) => sch.isLocked(key),
+      holdReason: () => {
+        const { flow } = loadFlow(this.flowName(), this.d.repo);
+        return reviewLimitReason({ today: 0, repoLeft: this.projectLeftNow(), ownerLeft: this.ownerBudgetLeft(), budgetLeft: this.budgetLeft() })
+          ?? (refusalFor(this.refusals(), this.repo, flow.name) ? "a run of this flow would be refused (see Your turn)" : undefined);
+      },
+      start: ({ ticketId, ticket, task }) => {
+        const { flow } = loadFlow(this.flowName(), this.d.repo);
+        return this.queue({
+          kind: "run", flow, repo: this.d.repo, task,
+          vars: { ...this.cfg.vars, github_repo: this.repo, jira_issue: String(ticketId), ticket },
+        }, { lockKey: jiraLockKey(this.repo, ticketId), source: jiraRunSource(this.cfg.id, ticketId) });
+      },
+      posts, seen: this.jiraSeen, retry: this.jiraRetry,
+      act: (m) => this.act(m), actOnce: once,
+      runLink: (id) => appLink(this.d.publicUrl?.(), `#/runs/${id}`),
+      alive: () => token === this.tickToken && !this.retired,
+      now: () => Date.now(),
+    });
   }
 
   private async tickPrs() {

@@ -18,6 +18,8 @@ export interface FakeIssue {
   category?: "new" | "indeterminate" | "done";
   created?: string;
   comments?: FakeComment[];
+  /** The Jira account id the issue is assigned to. */
+  assignee?: string;
 }
 export interface FakeRequest {
   method: string;
@@ -51,6 +53,8 @@ const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { sta
 
 export function fakeJira(o: FakeJiraOptions) {
   const requests: FakeRequest[] = [];
+  /** The JQL of every search. */
+  const searches: string[] = [];
   const issues = o.issues;
   const accountId = o.accountId ?? "acct-me";
   const failures: number[] = [];
@@ -64,6 +68,7 @@ export function fakeJira(o: FakeJiraOptions) {
       status: { name: i.status, statusCategory: { key: i.category ?? "new" } },
       created: i.created ?? "2026-01-01T10:00:00.000+0000",
       updated: "2026-01-02T10:00:00.000+0000",
+      assignee: i.assignee ? { accountId: i.assignee } : null,
     };
     return Object.fromEntries(fields.filter((f) => f in all).map((f) => [f, all[f]]));
   };
@@ -98,11 +103,13 @@ export function fakeJira(o: FakeJiraOptions) {
     if (p === "/myself") return json({ accountId });
     if (p === "/search/jql" && method === "POST") {
       const b = body as { jql: string; fields?: string[]; maxResults: number; nextPageToken?: string };
-      const m = /\b(labels|status) = "((?:[^"\\]|\\.)*)"/.exec(b.jql);
+      searches.push(b.jql);
+      const m = /\b(labels|status|assignee) = "((?:[^"\\]|\\.)*)"/.exec(b.jql);
       const hits = issues.filter((i) => {
         if ((i.category ?? "new") === "done") return false;
         if (!m) return true;
         const v = decode(m[2]!);
+        if (m[1] === "assignee") return i.assignee === v;
         return m[1] === "labels" ? i.labels.includes(v) : i.status === v;
       });
       const from = b.nextPageToken ? Number.parseInt(b.nextPageToken, 10) : 0;
@@ -168,6 +175,7 @@ export function fakeJira(o: FakeJiraOptions) {
   return {
     fetch: fetchFake as typeof fetch,
     requests,
+    searches,
     issues,
     /** The next request (after the sign-in check) answers with this status. */
     failNext: (status: number) => void failures.push(status),
