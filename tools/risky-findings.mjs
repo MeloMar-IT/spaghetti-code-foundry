@@ -463,7 +463,8 @@ function passOverCommand(dir) {
       return login;
     },
     list: () => listAllIssues(repo),
-    create: ({ title, body }) => storyCall(["create", "--title", title], body),
+    // A follow-up story gets the watcher's trigger label (FACTORY_VAR_TRIGGER_LABEL), so it is picked up like any story.
+    create: ({ title, body }) => storyCall(["create", "--title", title, ...(process.env.FACTORY_VAR_TRIGGER_LABEL ? ["--label", process.env.FACTORY_VAR_TRIGGER_LABEL] : [])], body),
     comments: () => {
       const view = JSON.parse(storyCall(["comments-labels"]));
       if (!view || !Array.isArray(view.comments)) throw new Error("the comments of the issue could not be read");

@@ -303,7 +303,7 @@ describe("the follow-up chain with story and the fake gh", () => {
     const log = join(dir, "gh.log");
     const gh = resolve("tests/fixtures/fake-gh.sh");
     chmodSync(gh, 0o755);
-    const e = { PATH: process.env.PATH ?? "", FACTORY_GH_BIN: gh, FAKE_GH_LOG: log, FAKE_GH_CLI_ISSUES: "1", FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_VAR_ISSUE: "5", FACTORY_RUN_ID: "r-1" };
+    const e = { PATH: process.env.PATH ?? "", FACTORY_GH_BIN: gh, FAKE_GH_LOG: log, FAKE_GH_CLI_ISSUES: "1", FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_VAR_ISSUE: "5", FACTORY_RUN_ID: "r-1", FACTORY_VAR_TRIGGER_LABEL: "Factory_go" };
     const call = (runDir: string) => {
       mkdirSync(runDir, { recursive: true });
       writeFileSync(join(runDir, "static-accepted.json"), JSON.stringify({ version: 1, rules: [{ rule: "eslint:semi", count: 2, until: UNTIL, at: AT }], places: [{ file: "src/a.js", line: 1, rule: "eslint:semi" }] }));
@@ -311,8 +311,9 @@ describe("the follow-up chain with story and the fake gh", () => {
     };
     expect(call(join(dir, "run1"))).toContain("follow-up story #101");
     expect(call(join(dir, "run2"))).toContain("#101 exists");
-    const stored = JSON.parse(readFileSync(`${log}.cli-issues.json`, "utf8")) as { state: string; body: string; title: string }[];
+    const stored = JSON.parse(readFileSync(`${log}.cli-issues.json`, "utf8")) as { state: string; body: string; title: string; labels: unknown[] }[];
     expect(stored).toHaveLength(1);
+    expect(stored[0]!.labels).toEqual([{ name: "Factory_go" }]);
     expect(stored[0]!.body).toContain(`decision=${AT}`);
     writeFileSync(`${log}.cli-issues.json`, JSON.stringify(stored.map((s) => ({ ...s, state: "CLOSED" }))));
     expect(call(join(dir, "run3"))).toContain("#101 exists");

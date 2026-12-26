@@ -5879,7 +5879,7 @@ a limited time: 14 days by default, or 1 to 30 days when you give `days`.
 - **Follow-up stories.** While a decision is valid, each accepted rule files one follow-up story per
   repository and decision, not one per story. The story is found again by a hidden marker
   (`<!-- claude-factory standing-decision rule=… decision=… -->`), so a second run does not file it
-  twice. A failed filing is tried again within the same run, at most three attempts in all.
+  twice. It gets the trigger label of the run's issues watcher, so it is picked up like any story. A failed filing is tried again within the same run, at most three attempts in all.
 - **Fail closed.** When the list cannot be read, or the decision file is broken, nothing is accepted
   and the static check blocks as before.
 
@@ -8957,8 +8957,9 @@ the code reviews and before `docs`. Where it goes next:
 - Only a `[high]` `[changed]` finding returns `VERDICT: CHANGES` and starts a fix round. A `[medium]` or `[low]`
   finding, and a `[high]` one in untouched code, never blocks.
 - When the review approves, the findings that did not block are written to **one follow-up story for the run**: a GitHub
-  issue titled "Follow-up: findings of the reliability review of #N", made with the story tool and **without** the
-  `Factory_go` label, so a person decides if and when it is built.
+  issue titled "Follow-up: findings of the reliability review of #N", made with the story tool. It gets the trigger label
+  of the run's issues watcher (the flow variable `trigger_label`, for example `Factory_go`), so the watcher picks it up
+  like any story. To keep one out of the queue, remove the label. A run without a trigger label makes it unlabelled.
 - The run records this in `reliability-findings.json` in its folder, and the step `risky_approve` prints a line such as
   `RELIABILITY_FINDINGS: 1 fixed, 2 to a follow-up story, 2 review round(s), the review loop cost $0.45` and
   `FOLLOW_UP_STORY: <address>`. The cost is left out when the run has not recorded one.
@@ -8970,7 +8971,7 @@ blocks, the run asks the owner on the issue and stops. In `issue-gitflow` this i
 changed: the first pass has its one fix step (see "One fix pass for all findings").
 
 - **A** (or `/defaults`): one more fix round.
-- **B**: go on without the fix. Each open finding becomes a follow-up issue, named in a comment on the story.
+- **B**: go on without the fix. Each open finding becomes a follow-up issue with the trigger label, named in a comment on the story.
 - **C**: stop the story. The work stays on its branch.
 
 Only an answer from a person with write access counts. When the watcher has taken the recommendation twice in a run,

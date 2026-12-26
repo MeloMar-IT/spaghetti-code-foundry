@@ -2303,7 +2303,7 @@ steps:
       node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"
       f="{{run.dir}}/reliability-followup.md"
       if [ -s "$f" ]; then
-        if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")"); then
+        if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")" ${FACTORY_VAR_TRIGGER_LABEL:+--label "$FACTORY_VAR_TRIGGER_LABEL"}); then
           node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"
         else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi
       fi
