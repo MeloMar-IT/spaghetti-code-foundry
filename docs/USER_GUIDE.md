@@ -74,6 +74,19 @@ re-read on every action, so a change in the account system applies at once. A bl
 account cannot use the Foundry, and a provider that does not answer stops your session for that call (the page shows that sign-in is not working for now). Passwords,
 links and profile edits of such accounts are changed in the account system only. Such an account has no **Change password** in its account menu.
 
+**Sign in with a company OIDC provider (#1706).** An administrator can connect an OIDC identity provider
+(Entra ID, Okta or another) without writing a plugin: list the built-in plugin in `config.yaml` by its
+absolute path (`plugins/oidc/oidc-plugin.js` in the Foundry's folder; a relative path is refused) with the
+options `issuer`, `client_id`,
+`client_secret_name` (the name of a stored token on the Credentials page, never the secret itself),
+`redirect_url` (ending in `/api/identity/callback`), and optionally `groups_claim`, `scopes` and
+`session_hours` (1 to 24, default 8). The sign-in page then shows **Sign in with your company account**.
+The plugin checks the ID token (issuer, audience, expiry, nonce and the signature against the provider's
+keys) and the provider's answers. A wrong signature, a wrong audience, an expired token or a provider that
+cannot be reached signs nobody in. Sessions live in memory: a restart of the Foundry signs everyone out.
+Signing out also ends the provider's session where the provider supports it. Without the plugin, the sign-in
+works as before. See [PLUGIN_API.md](PLUGIN_API.md#redirect-sign-in).
+
 **Groups from the account system.** An administrator can map the groups your provider gives (Entra ID,
 Okta or another) to roles, per workspace or per repository, on the Settings page under **Identity provider
 groups** (setting `identity.group_roles`). Rows give a group, a role (`admin` names no place; any other role
@@ -8446,6 +8459,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/next` | yes | no | summary | what happens next, for all runs |
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |
 | `GET /api/live` | yes | yes | summary | liveness check of a container (`scf live` calls it): needs no session, answers only `{"ok":true}`; a service token is refused |
+| `GET /api/identity/start` | yes | yes | summary | start an identity provider sign-in (#1706): needs no session; 404 without a provider that redirects; 503 when the provider fails; a service token is refused |
+| `GET /api/identity/callback` | yes | yes | summary | finish an identity provider sign-in (#1706): the provider sends the browser back here; needs no session; 404 without a provider that redirects; 503 when the provider fails; a service token is refused |
 | `POST /api/forgot-password` | yes | yes | summary | ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused |
 | `POST /api/product-signals/:owner/:name` | yes | yes | summary | a product's signed alert for the repository `owner/name` (#1799): needs no session; JSON with `title` (and optional `text`, `stack`), or a health result `{ "kind": "health", "ok": false }` (#1806; a failed one is noted, `ok: true` stores nothing; 200 `{ ok, health }`), and the header `X-Signature: sha256=<hex>`, the HMAC-SHA256 of the body with the token the repository's `product_signals` setting names; 200 `{ ok, id, count, created }`; 400 for a body that is not an object with a `title`; 401 for a bad or missing signature or a repository without the setting (one text for all); 413 over 64 KB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret or the data folder cannot be used; 507 when the fault record is full (a new fault is refused, known faults still count); a service token is refused |
 | `GET /api/board` | yes | no | summary | the board of all work |
@@ -11217,7 +11232,7 @@ plugins:
   finish `register` within 30 seconds stops the start. The message names the plugin. Nothing runs
   half-started. A change needs a restart.
 - **What `register` gets.** `register(api)` (sync or async) receives `api.version` (the plugin API
-  version, `0.8`) and `api.options`. A plugin can also get the usage events with `api.onUsage`. A plugin that does not support this version can throw with a
+  version, `0.12`) and `api.options`. A plugin can also get the usage events with `api.onUsage`. A plugin that does not support this version can throw with a
   message; that stops the start like any other failure. See [PLUGIN_API.md](PLUGIN_API.md).
 - **What is refused.** A relative path, a URL, a built-in Node module, and a module inside a runs
   folder or a repository the Foundry works on. At most 20 plugins; no name twice.

@@ -12,7 +12,7 @@ export type { ChangeCheck, ChangeEdit, CodePlatform, MergeOptions, MergeOutcome,
 export type { ChannelNotice, NoticeChannel } from "./notice-channels/contract.js";
 export { noticeChannelContract } from "./notice-channels/contract-suite.js";
 export type { NoticeChannelContractSubject } from "./notice-channels/contract-suite.js";
-export type { IdentityAnswer, IdentityProvider, IdentityRequest } from "./auth/identity.js";
+export type { IdentityAnswer, IdentityCookie, IdentityProvider, IdentityRedirect, IdentityRequest, RedirectStep } from "./auth/identity.js";
 export type { Directory, DirectoryAnswer, DirectoryCredentials } from "./auth/directory.js";
 export { identityProviderContract } from "./auth/identity-contract.js";
 export type { IdentityProviderContractSubject } from "./auth/identity-contract.js";

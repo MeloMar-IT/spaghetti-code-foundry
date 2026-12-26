@@ -112,7 +112,7 @@ describe("api.codePlatform", () => {
     expect(suppliedWorkSource("fake")).toBeDefined();
     expect(suppliedCodePlatform("fake")).toBeDefined();
   });
-  it("reports the api version 0.11", async () => {
+  it("reports the api version 0.12", async () => {
     let version = "";
     await load([
       (api) => {

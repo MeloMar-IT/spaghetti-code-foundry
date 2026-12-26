@@ -75,7 +75,9 @@ with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events))
 [Contract tests](#code-platform-contract-tests)). Version `0.11` added `api.outsideGate(gate)`, the
 gate an `approval` step with `outside:` waits for (see [Outside gates](#outside-gates)), and `api.alertSource(source)` (`source.poll(signal)` answers the
 alerts that fire now; the Foundry sends each new key once through the channels of its own alerts) with
-the `alertSourceContract` test suite. Version `0.12` added `api.directory(directory)`, a directory that checks
+the `alertSourceContract` test suite. Version `0.12` added the optional `redirect` of `api.identityProvider`
+for sign-in at another site (see [Redirect sign-in](#redirect-sign-in)); the built-in OIDC plugin
+(`plugins/oidc`, #1706) uses it. Version `0.12` also added `api.directory(directory)`, a directory that checks
 a user name and password for sign-in and says which groups the person is in (see [Directory](#directory)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
@@ -377,6 +379,42 @@ and password and profile changes of provider accounts answer 409. Blocking and d
 provider user sees only its one workspace (or `default`) and cannot read `GET /api/info`; an admin can.
 Each sign-in is audited as `sign-in` with `target: "identity-provider"`, and later actions carry the
 account's id as `by`.
+
+### Redirect sign-in
+
+A provider that signs people in at another site (OIDC, SAML) adds an optional `redirect` to the same
+`api.identityProvider` call (#1706; plugin API `0.12`). The built-in OIDC plugin in `plugins/oidc` is an
+example: it uses this with the authorization-code flow and PKCE, and needs no code of your own.
+
+```js
+api.identityProvider({
+  resolve(request, signal) { /* as above */ },
+  redirect(step, request, signal) {                  // step: "start" | "callback" | "logout"
+    if (step === "start") return { location: "https://idp.example.com/authorize?…", cookies: [{ name: "scf_idp_flow_ab12cd34", value: "…", maxAgeSeconds: 600 }] };
+    if (step === "callback") return { location: "/", cookies: [{ name: "scf_idp_session_ab12cd34", value: "…", maxAgeSeconds: 28800 }] };
+    return { location: "https://idp.example.com/logout", cookies: [{ name: "scf_idp_session_ab12cd34", value: "", maxAgeSeconds: 0 }] };
+  },
+});
+```
+
+- **Routes.** `GET /api/identity/start` calls `redirect("start")` and `GET /api/identity/callback` calls
+  `redirect("callback")`; both need no session. `DELETE /api/session` ends the local session and calls
+  `redirect("logout")`. The browser is not sent anywhere on sign-out: the answer is `200 {"ok":true}`, the
+  cookies of the logout answer are set, and the `location` of that answer is checked but not used. A failure
+  answers 503, and the local session is still ended. Without a `redirect` function, the three routes answer
+  404 and nothing changes.
+- **The answer** is `{ location, cookies? }`. `location` is a path that starts with one `/` (not `//` or `/\`),
+  or an `https:` address, or an `http:` address to `localhost`, `127.0.0.1` or `[::1]`; no user information,
+  no spaces or control characters, at most 2048 characters. `cookies` is at most 4 entries of `name`,
+  `value` and `maxAgeSeconds` (0 to 86400). A cookie name must match `scf_idp_` plus 1 to 32 letters, digits
+  or `_`; the session cookie name can never match. Any other shape is refused and nobody is signed in.
+- **Cookies.** The Foundry sets each one with `HttpOnly`, `SameSite=Lax`, `Path=/` and `Secure` on https.
+  A good answer is a 302 with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+- **Limits.** `redirect` has 5 seconds. At most 8 calls can wait at once (`logout` has 4 more places, so a
+  waiting sign-in can never stop a sign-out). A throw, a timeout or an invalid answer gives a fixed 503 text
+  that names no provider detail; nothing of your provider's text reaches responses, logs or problems.
+- **Sign-in.** After the callback, the browser's next `GET /api/session` calls `resolve` as usual, so the
+  identity rules above (groups, roles, workspace, the mirror record) apply unchanged.
 
 ### Identity contract tests
 

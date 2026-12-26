@@ -108,7 +108,7 @@ describe("api.workSource", () => {
     expect(err).toBeInstanceOf(PluginLoadError);
     expect(suppliedWorkSource("fake")).toBeUndefined();
   });
-  it("reports the api version 0.11", async () => {
+  it("reports the api version 0.12", async () => {
     let version = "";
     await load([
       (api) => {

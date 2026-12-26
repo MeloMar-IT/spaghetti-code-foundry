@@ -59,6 +59,9 @@ export interface PluginApi {
    * come from your own account system). One provider for the whole install, once, and only while register(api) runs; a second
    * call, a call after register ended, or a provider without resolve() stops the start. Detect it with `typeof api.identityProvider === "function"`.
    * This is the access-system contract; test a provider with `identityProviderContract()`.
+   * An optional `redirect(step, request, signal)` (#1706) lets a provider that signs in at another site (OIDC) answer a redirect:
+   * `step` is "start" (GET /api/identity/start), "callback" (GET /api/identity/callback) or "logout" (DELETE /api/session). It returns
+   * `{ location, cookies? }`; the cookies are named `scf_idp_<name>`, and the core sets them HttpOnly, SameSite=Lax. A throw gives a fixed 503.
    */
   readonly identityProvider: (provider: IdentityProvider) => void;
   /**
@@ -419,6 +422,9 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         if (!provider || typeof provider !== "object" || typeof provider.resolve !== "function") {
           throw new TypeError(failIdentity(spec, "identityProvider(provider): the provider needs a resolve() function"));
+        }
+        if (provider.redirect !== undefined && typeof provider.redirect !== "function") {
+          throw new TypeError(failIdentity(spec, "identityProvider(provider): redirect must be a function"));
         }
         if (suppliesIdentity) throw new Error(failIdentity(spec, "identityProvider(provider) can only be called once"));
         const r = supplyIdentity({

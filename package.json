@@ -35,6 +35,7 @@
     "starters",
     "tools",
     "images/local",
+    "plugins/oidc",
     "evals",
     "docs/FLOW_AUTHORING.md",
     "docs/PLUGIN_API.md",

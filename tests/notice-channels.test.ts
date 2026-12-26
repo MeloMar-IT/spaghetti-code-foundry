@@ -301,7 +301,7 @@ describe("api.noticeChannel", () => {
   };
   const invalid = (c: unknown): NoticeChannel => c as NoticeChannel;
 
-  it("registers, lists and disposes; the api version is 0.11", async () => {
+  it("registers, lists and disposes; the api version is 0.12", async () => {
     let version = "";
     const reg = await load([
       (api) => {
