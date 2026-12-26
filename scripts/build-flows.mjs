@@ -1706,12 +1706,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // Then the code of the working tree is recorded as approved.
   const RISKY_APPROVE_LINES = [
     'node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"',
-    'f="{{run.dir}}/reliability-followup.md"',
-    'if [ -s "$f" ]; then',
-    '  if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")" ${FACTORY_VAR_TRIGGER_LABEL:+--label "$FACTORY_VAR_TRIGGER_LABEL"}); then',
-    '    node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"',
-    '  else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi',
-    "fi",
+    // The story ends with a run marker: a story an earlier try made is found again, not made twice (#1898).
+    'node "$FACTORY_TOOLS/risky-findings.mjs" follow-up "{{run.dir}}" || echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"',
     RISKY_APPROVAL + ' approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }',
   ];
   const riskyApprove = {

@@ -34,3 +34,11 @@ export function mayWrite(text: string | undefined): boolean;
 export function applyChoice(state: RoundsState, q: { review: number; findings: Finding[] }, c: { choice: "A" | "B" | "C"; by: "auto" | "owner" }): void;
 export function followUpIssue(f: Finding, o: { issue?: string; runId?: string }, safeText?: (t: string) => string): { title: string; body: string; marker: string };
 export function passOver(state: RoundsState, io: RoundsIo, o: { issue?: string; runId?: string; safeText?: (t: string) => string; first?: string }): { lines: string[] };
+export interface FollowUpIo {
+  login(): string | undefined;
+  list(): ReturnType<RoundsIo["list"]>;
+  create(a: { title: string; body: string }): string;
+  save(): void;
+}
+export function followUpStoryMarker(runId: string): string;
+export function makeFollowUpStory(state: { followup?: unknown }, pending: { title: string; body: string }, io: FollowUpIo, o: { runId?: string }): string;

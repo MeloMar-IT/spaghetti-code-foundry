@@ -113,9 +113,9 @@ const approves = (text) => /^VERDICT: APPROVE\s*$/.test(lastVerdict(text) ?? "")
 
 /** A code review: its tagged points (never blocking). One finding when it asks for changes (or says nothing clear) with no tagged line. */
 export function reviewFindings(text) {
-  if (!String(text ?? "").trim() || approves(text)) return [];
+  if (!String(text ?? "").trim()) return [];
   const found = tagged(text, "review");
-  if (found.length) return found;
+  if (found.length || approves(text)) return found;
   return [make(["review"], "medium", "the code review asked for changes (or gave no clear verdict) but listed no point; read the review", false)];
 }
 

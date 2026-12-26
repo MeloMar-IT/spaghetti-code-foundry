@@ -2,7 +2,7 @@
 // process, no repository and injected input/output. The steps that use them are in reliability-rounds-steps.test.ts.
 import { describe, expect, it } from "vitest";
 import {
-  applyChoice, AUTO_DEFAULTS_MARK, AUTO_MAX, cleanFixRounds, countRound, fixRoundsOf, followUpIssue, grantAfterDispute, mayWrite, passOver, placeOf,
+  applyChoice, AUTO_DEFAULTS_MARK, AUTO_MAX, cleanFixRounds, countRound, fixRoundsOf, followUpIssue, followUpStoryMarker, grantAfterDispute, makeFollowUpStory, mayWrite, passOver, placeOf,
   readChoice, roundsComment, roundsQuestion, roundsUsedUp,
 } from "../tools/reliability-rounds.mjs";
 import type { RoundsIo } from "../tools/reliability-rounds.mjs";
@@ -331,5 +331,106 @@ describe("passing findings over", () => {
     passOver(s, f.io, ctx);
     expect(f.notes).toHaveLength(1);
     expect(f.made).toHaveLength(1);
+  });
+});
+
+describe("the run's follow-up story (#1898)", () => {
+  const pending = { title: "Follow-up: findings", body: "- a point\n" };
+  const io = (f: ReturnType<typeof fakeIo>, calls = { n: 0 }) => ({
+    login: () => { calls.n++; return f.io.login(); },
+    list: () => { calls.n++; return f.io.list(); },
+    create: f.io.create,
+    save: f.io.save,
+  });
+
+  it("creates once, ends the body with the run's marker, records the address and saves", () => {
+    const f = fakeIo();
+    const s: { followup?: unknown } = {};
+    const url = makeFollowUpStory(s, pending, io(f), { runId: "run-1" });
+    expect(url).toBe("https://example.invalid/new/1");
+    expect(f.made).toHaveLength(1);
+    expect(f.made[0]!.title).toBe(pending.title);
+    expect(f.made[0]!.body.trim().split("\n").at(-1)).toBe(followUpStoryMarker("run-1"));
+    expect(s.followup).toBe(url);
+    expect(f.saves()).toBe(1);
+  });
+
+  it("a second call returns the same address without listing or creating", () => {
+    const f = fakeIo();
+    const calls = { n: 0 };
+    const s: { followup?: unknown } = {};
+    const url = makeFollowUpStory(s, pending, io(f, calls), { runId: "run-1" });
+    const before = calls.n;
+    expect(makeFollowUpStory(s, pending, io(f, calls), { runId: "run-1" })).toBe(url);
+    expect(calls.n).toBe(before);
+    expect(f.made).toHaveLength(1);
+  });
+
+  it("finds the story of an earlier try (also a closed one) and makes none", () => {
+    const marker = followUpStoryMarker("run-1");
+    const f = fakeIo({ issues: [{ url: "https://example.invalid/old/9", body: `text\n\n${marker}\n`, state: "CLOSED", author: "foundry" }] });
+    const s: { followup?: unknown } = {};
+    expect(makeFollowUpStory(s, pending, io(f), { runId: "run-1" })).toBe("https://example.invalid/old/9");
+    expect(f.made).toEqual([]);
+    expect(s.followup).toBe("https://example.invalid/old/9");
+  });
+
+  it("does not use a copied marker of another author, or one that is not the last line", () => {
+    const marker = followUpStoryMarker("run-1");
+    const f = fakeIo({
+      issues: [
+        { url: "https://example.invalid/old/1", body: `x\n${marker}`, state: "OPEN", author: "someone-else" },
+        { url: "https://example.invalid/old/2", body: `${marker}\nmore text`, state: "OPEN", author: "foundry" },
+      ],
+    });
+    makeFollowUpStory({}, pending, io(f), { runId: "run-1" });
+    expect(f.made).toHaveLength(1);
+  });
+
+  it("an incomplete issue list makes nothing and records nothing", () => {
+    const f = fakeIo({ complete: false });
+    const s: { followup?: unknown } = {};
+    expect(() => makeFollowUpStory(s, pending, io(f), { runId: "run-1" })).toThrow(/listed completely/);
+    expect(f.made).toEqual([]);
+    expect(s.followup).toBeUndefined();
+  });
+
+  it("a failing create records nothing, and a retry makes one story", () => {
+    const f = fakeIo({ failCreate: 1 });
+    const s: { followup?: unknown } = {};
+    expect(() => makeFollowUpStory(s, pending, io(f), { runId: "run-1" })).toThrow(/gh failed/);
+    expect(s.followup).toBeUndefined();
+    makeFollowUpStory(s, pending, io(f), { runId: "run-1" });
+    expect(f.made).toHaveLength(1);
+  });
+
+  it("a failing save forgets the address in memory, and a retry finds the story again", () => {
+    const f = fakeIo();
+    let fail = true;
+    const failing = { ...io(f), save: () => { if (fail) throw new Error("disk full"); } };
+    const s: { followup?: unknown } = {};
+    expect(() => makeFollowUpStory(s, pending, failing, { runId: "run-1" })).toThrow(/disk full/);
+    expect(s.followup).toBeUndefined();
+    fail = false;
+    const url = makeFollowUpStory(s, pending, failing, { runId: "run-1" });
+    expect(f.made).toHaveLength(1);
+    expect(s.followup).toBe(url);
+  });
+
+  it("a bad run id throws before anything is asked", () => {
+    const f = fakeIo();
+    const calls = { n: 0 };
+    for (const runId of ["", "a b", undefined as unknown as string]) {
+      expect(() => makeFollowUpStory({}, pending, io(f, calls), { runId })).toThrow(/FACTORY_RUN_ID/);
+    }
+    expect(calls.n).toBe(0);
+  });
+
+  it("a create without an address throws", () => {
+    const f = fakeIo();
+    const blank = { ...io(f), create: () => "  " };
+    const s: { followup?: unknown } = {};
+    expect(() => makeFollowUpStory(s, pending, blank, { runId: "run-1" })).toThrow(/no address/);
+    expect(s.followup).toBeUndefined();
   });
 });
