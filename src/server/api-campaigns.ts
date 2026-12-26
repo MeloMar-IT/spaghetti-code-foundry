@@ -5,7 +5,10 @@ import { StoreError } from "../auth/store.js";
 import { getUser, type User } from "../auth/users.js";
 import { platformAllows, preparePlatformAccess, type Need, type PlatformTarget } from "./platform-access.js";
 import { stepProgress } from "../board.js";
+import { storyRunsOf } from "../campaigns/control.js";
 import { fileDryRun, type FilingDeps } from "../campaigns/filing.js";
+import { flowRetired } from "../run-gate.js";
+import { storeFor } from "../stories/store.js";
 import { reportNoteOf } from "../campaigns/notes.js";
 import { campaignNext, campaignSpend, storyKey, type CampaignSweepDeps, type SweepProgress } from "../campaigns/sweep.js";
 import { existsSync } from "node:fs";
@@ -293,7 +296,7 @@ export function approveFor(user: Who, id: string, body: Record<string, unknown>,
 
 /**
  * Does the watcher still restart the failed run `runId` by itself (the network failed, it failed before the work, or it hit a usage limit,
- * with tries left, and its workspace is there)? Then the story is not over. A run that cannot be read counts as still restarting: the slot
+ * with tries left, its flow is not retired, and its workspace is there)? Then the story is not over. A run that cannot be read counts as still restarting: the slot
  * is kept rather than freed on a guess.
  */
 function restartPending(runsDir: string, story: string, runId: string, watchers: readonly WatcherConfig[], now: number): boolean {
@@ -307,6 +310,8 @@ function restartPending(runsDir: string, story: string, runId: string, watchers:
     // environment-restart flag says. Open until that one retry has been made (dependencyRetriedAt).
     if (dependencyRetryDue(run)) return true;
     if (!tracking.some((w) => w.restart_on_environment_failure)) return false;
+    // The watcher refuses to restart a run whose flow is retired (its envPlan), so the story is over (#1848).
+    if (flowRetired(run)) return false;
     const plan = envRestart(run, now);
     if (plan.kind !== "wait" && plan.kind !== "due") return false;
     return restartCause(run) === "setup" || (!!run.workdir && existsSync(run.workdir));
@@ -352,7 +357,26 @@ export function campaignSweepDeps(ctx: ApiContext, off: () => boolean, log: (m: 
     log,
     off,
     ready: () => ctx.scheduler.whenIndexReady(),
+    // the live state of a filed story's issue, read with the owner's sign-in (#1848)
+    issueState: (c, r, issue) => {
+      const f = startDeps(ctx, false);
+      return f.asOwner(c.owner, r.name, () => storeFor(r.name).state(issue, { timeoutMs: f.timeoutMs }));
+    },
+    storyHasRuns: (name, issue) => storyHasRunsIn(ctx.scheduler, name, issue),
   };
+}
+
+/** Does the scheduler know a run or a queued job of the story? True also when its run index is not complete (no verdict). */
+function storyHasRunsIn(sch: ApiContext["scheduler"], name: string, issue: number): boolean {
+  if (!sch.runIndexComplete()) return true;
+  const text = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+  const s = storyRunsOf(name, issue, {
+    briefs: sch.briefs().map((b) => ({ runId: b.runId, status: String(b.status), githubRepo: b.githubRepo, issue: b.issue })),
+    pending: sch.queue().pending.map((p) => ({ runId: p.runId, githubRepo: text(p.githubRepo), issue: text(p.issue) })),
+    active: (id) => sch.isActive(id),
+    prLink: () => undefined,
+  });
+  return s.started || s.cancel.length > 0 || s.running.length > 0;
 }
 
 /** The role of an account; "user" when it cannot be read (the narrower one). */

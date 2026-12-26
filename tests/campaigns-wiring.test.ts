@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { campaignMarker, type FilingDeps } from "../src/campaigns/filing.js";
 import type { Campaign, CampaignRepo } from "../src/campaigns/model.js";
 import { campaignsDir, readCampaign } from "../src/campaigns/store.js";
@@ -64,6 +64,40 @@ const deps = (): CampaignSweepDeps => ({
       commitCreated: async () => {},
     }),
   }),
+});
+
+type Sched = { runIndexComplete: () => boolean; briefs: () => unknown[]; queue: () => { pending: unknown[] }; isActive: () => boolean };
+const withScheduler = (over: Partial<Sched> = {}): ApiContext => {
+  const sch: Sched = { runIndexComplete: () => true, briefs: () => [], queue: () => ({ pending: [] }), isActive: () => false, ...over };
+  return { opts: { runsDir: runs }, config: () => ({ watchers }), scheduler: { whenIndexReady: async () => {}, ...sch } } as unknown as ApiContext;
+};
+
+describe("closed before a run (#1848): the production wiring", () => {
+  const has = (c: ApiContext): boolean => campaignSweepDeps(c, () => false, () => {}).storyHasRuns!("acme/a", 1);
+  it("storyHasRuns is false with no run, and true for a brief, a queued job (any case) or an incomplete index", () => {
+    expect(has(withScheduler())).toBe(false);
+    expect(has(withScheduler({ briefs: () => [{ runId: "r1", status: "waiting", githubRepo: "acme/a", issue: "1" }] }))).toBe(true);
+    expect(has(withScheduler({ queue: () => ({ pending: [{ runId: "r2", githubRepo: "Acme/A", issue: "1" }] }) }))).toBe(true);
+    expect(has(withScheduler({ runIndexComplete: () => false }))).toBe(true);
+    expect(has(withScheduler({ briefs: () => [{ runId: "r3", status: "done", githubRepo: "acme/a", issue: "2" }] }))).toBe(false);
+  });
+  it("a sweep with the real storyHasRuns ends a closed story with no run, and files the next one", async () => {
+    putCampaign(repoList());
+    const issueState = vi.fn(async () => "closed" as const);
+    await sweepCampaigns({ ...deps(), ...campaignSweepDeps(withScheduler(), () => false, () => {}), issueState, now: () => NOW, token: "tok-a", filing: deps().filing });
+    const [a, b] = readCampaign(ID)!.repos;
+    expect(a).toMatchObject({ outcome: "failed", reason: "the issue was closed before a run started" });
+    expect(b?.filing).toBe("filed");
+    expect(issueState).toHaveBeenCalledTimes(1);
+  });
+  it("a queued job keeps the story: no lookup", async () => {
+    putCampaign(repoList());
+    const issueState = vi.fn(async () => "closed" as const);
+    const sch = withScheduler({ queue: () => ({ pending: [{ runId: "r2", githubRepo: "acme/a", issue: "1" }] }) });
+    await sweepCampaigns({ ...deps(), ...campaignSweepDeps(sch, () => false, () => {}), issueState, now: () => NOW, token: "tok-a", filing: deps().filing });
+    expect(issueState).not.toHaveBeenCalled();
+    expect(readCampaign(ID)!.repos[0]!.outcome).toBeUndefined();
+  });
 });
 
 describe("campaign notes: the production wiring", () => {

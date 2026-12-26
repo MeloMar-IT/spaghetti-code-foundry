@@ -403,6 +403,15 @@ describe("campaignStoryProgress: a failed run the watcher restarts by itself is 
     expect(state(wd({ restart_on_environment_failure: false }))).toBe("failed");
     expect(state([])).toBe("failed");
   });
+  it("is failed for an environment failure when the flow of the run is retired: the watcher refuses that restart (#1848)", () => {
+    put("20300101-000000-0001", { flow: "retired-flow-1848", repo: base });
+    expect(state()).toBe("failed");
+    put("20300101-000000-0001", { flow: "issue-gitflow", repo: base });
+    expect(state()).toBe("open");
+    const down = { reason: 'step "work" failed: the run container service did not answer', failureNote: undefined, state: { next: "work" } };
+    put("20300101-000000-0001", { ...down, flow: "retired-flow-1848", repo: base });
+    expect(state()).toBe("open");
+  });
   it("follows the run that restarted: a running or succeeded newer run replaces the failure", () => {
     put("20300101-000000-0001");
     put("20300101-010000-0002", { status: "running", startedAt: "2030-01-01T01:00:00.000Z", finishedAt: undefined, failureNote: undefined, reason: undefined });
