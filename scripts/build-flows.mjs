@@ -4166,8 +4166,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   };
   // One pass of the checks and reviews, one fix, one confirm pass (#1755), for issue-gitflow only (the shared list `s` keeps its loops).
   // Collect: run_tests → test_budget_1 → review_1 → security review → risky check → reliability review → risky_collect → findings_list.
-  // Fix: fix_findings, once, with the whole list. Confirm: the same checks again → findings_confirm, which fails the run when a
-  // blocking finding is left. The shell steps tell the passes apart by FACTORY_RAN_FIX_FINDINGS (see tools/findings-list.mjs).
+  // Fix: fix_findings with the whole list. Confirm: the same checks again → findings_confirm. A blocking finding that is left gets
+  // one more fix round; after the second one it fails the run. The shell steps tell the passes apart by FACTORY_RAN_FIX_FINDINGS (see tools/findings-list.mjs).
   // review_twice_above_risk stays a declared variable, but has no effect here: the confirm review runs after every fix pass.
   const ONE_PASS_DROP = new Set(["fix_tests", "address_review_1", "fix_tests_1", "address_review_2", "run_tests_2", "fix_tests_2", "address_security", "run_tests_security", "fix_tests_security"]);
   const FIX_STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
@@ -4185,7 +4185,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     const review1 = find("review_1");
     delete review1.routes;
     review1.on_success = "security_gate";
-    review1.prompt = swap(review1.prompt, "Code review, round 1 of 2.", "Code review, first pass (the findings of all checks go into one list; one fix step follows).");
+    review1.prompt = swap(review1.prompt, "Code review, round 1 of 2.", "Code review, first pass (the findings of all checks go into one list; a fix step follows).");
     // The security gate decides afresh in the first pass; after the fix pass it keeps the findings of the first review.
     const gate = find("security_gate");
     gate.run = [
@@ -4294,12 +4294,12 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       type: "claude",
       resume: "implement",
       jump_only: true,
-      max_visits: 1,
+      max_visits: 2,
       timeout_sec: 3600,
       prompt: [
         "The checks and reviews of your change are done. Everything they found is in ONE list, the file {{run.dir}}/findings.json",
-        "(read it; the key `collect.findings` has every finding, with id, sources, severity, file, line, text and `blocking`). This is the",
-        "only fix round. After it, every check and review runs again, and a blocking finding that is left stops the story.",
+        "(read it: `collect.findings` has every finding, with its `blocking` flag). This is the",
+        "first of two fix rounds at most; a blocker left after the last stops the story.",
         "- Fix every point marked BLOCKS (failing tests or static checks, a chain test without proof, a [high] [changed] reliability point).",
         "- Fix every code-review point you agree with; for each one you do not fix, say why in one line.",
         "- Fix every [high] and [medium] security point; a [low] one may stay.",
@@ -4317,9 +4317,12 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         "The list, blocking points first (the file has all of it):",
         "{{steps.findings_list.output}}",
         "",
+        "Second round only (else empty), fix what is still left:",
+        "{{steps.findings_confirm.output}}",
+        "",
         "A fixed rule (formatter, version bump) may already have fixed some points: they are under `collect.fixedByRule`",
         "in the file and named below; do not fix them again. A point marked `appliedByRule` is a version bump that a rule already applied to the",
-        "file: do not apply it again, and leave it be.",
+        "file: leave it be.",
         "{{steps.rule_fix.output}}",
         "",
         "The tests of the first pass:",
@@ -4334,16 +4337,20 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       id: "findings_confirm",
       type: "shell",
       ...FINDINGS_STEP,
-      description: "After the fix pass: what is left of the findings. A blocking one stops the run with the list; there is no second fix pass",
+      max_visits: 2,
+      description: "After a fix pass: what is left of the findings. A blocking one gets one more fix pass; after that it stops the run with the list",
       run: [
-        'out=$(node "$FACTORY_TOOLS/findings-list.mjs" confirm "{{run.dir}}"); code=$?',
+        'out=$(node "$FACTORY_TOOLS/findings-list.mjs" confirm "{{run.dir}}" --second-round); code=$?',
         'printf \'%s\\n\' "$out"',
         '[ "$code" -eq 0 ] || exit 1',
+        // another fix pass follows: nothing is approved yet
+        "if printf '%s\\n' \"$out\" | grep -q '^NEXT: fix$'; then exit 0; fi",
         ...approveHere('[ "${FACTORY_RAN_RISKY_COLLECT:-0}" -gt "${FACTORY_RAN_FIX_FINDINGS:-0}" ]'),
       ].join("\n"),
+      routes: [{ if: "^NEXT: fix$", goto: "fix_findings" }],
       on_success: "docs",
     };
-    // The confirm pass: the same checks again, after the fix. Nothing in it goes back to a fix step.
+    // The confirm pass: the same checks again, after the fix. Only findings_confirm, at its end, goes back to the fix step.
     const confirm = ["run_tests_1", "test_budget_2", "review_2"].map(find);
     find("run_tests_1").on_failure = "test_budget_2";
     find("run_tests_1").on_success = "test_budget_2";
@@ -4351,7 +4358,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     const review2 = find("review_2");
     delete review2.routes;
     review2.on_success = "security_gate";
-    review2.prompt = swap(review2.prompt, "Code review, round 2 of 2.", "Code review, confirm pass after the one fix step. The list of findings that was fixed is the file {{run.dir}}/findings.json (read it): check that its points are fixed and that the fixes broke nothing. A point marked `appliedByRule` was applied by a rule, not by an agent (a version bump): check the file for it like any other point. Report every point that is still open and every new problem.");
+    review2.prompt = swap(review2.prompt, "Code review, round 2 of 2.", "Code review, confirm pass after a fix step. The list of findings that was fixed is the file {{run.dir}}/findings.json (read it): check that its points are fixed and that the fixes broke nothing. A point marked `appliedByRule` was applied by a rule, not by an agent (a version bump): check the file for it like any other point. Report every point that is still open and every new problem.");
     const out = [];
     for (const x of keep.filter((y) => !confirm.includes(y))) {
       out.push(x);
@@ -4508,7 +4515,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         '[ "$code" -eq 0 ] || exit "$code"',
         `if [ -n "$(printf '%s' "$FACTORY_VAR_SCAN_CMDS" | tr -d ' \\t\\r\\n')" ]; then`,
         `  scan_left=$(( ${x.timeout_sec} - 300 - ($(date +%s) - scan_t0) ))`,
-        `  node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" ${x.id} ${fix.id} ${fix.max_visits} "$scan_left"; scode=$?`,
+        // The scanners are advisory: one round with fix_findings, also now that a blocker can give it a second one.
+        `  node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" ${x.id} ${fix.id} ${fix.id === "fix_findings" ? 1 : fix.max_visits} "$scan_left"; scode=$?`,
         '  case "$scode" in 0) ;; 1) exit 1 ;; *) echo "scanners: the check stopped with an error (exit $scode) — skipped" ;; esac',
         "fi",
         "exit 0",
@@ -4558,8 +4566,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       "  → one pass of every check and review: tests → review → security review (when a risk is named)",
       "      → chain tests (risky areas) → reliability review; all findings go into one list (findings.json)",
       "  → fixed rules first, no model (the repository's formatter, a simple version bump); an empty list goes on",
-      "  → else ONE fix step gets what is left, then every check and review runs again (confirm):",
-      "      a blocking finding that is left stops the story with the list (no second fix pass)",
+      "  → else one fix step gets what is left, then every check and review runs again (confirm):",
+      "      a blocking finding that is left gets one more fix round; after that it stops the story with the list",
       "  → docs → commit → push the feature branch",
       "  → merge into develop (one at a time; changelog merges keep both sides; conflicts → agent resolves)",
       "  → tests on the merged develop ⟲ (red: develop is freed, fixed on the feature branch, merged again) → push develop ⟲ (moved 3 times: wait for a quiet moment, try once more, then stop and ask) → report on the issue",

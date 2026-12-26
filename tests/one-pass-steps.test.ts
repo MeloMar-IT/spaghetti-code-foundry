@@ -90,14 +90,33 @@ describe("findings_confirm", () => {
   ];
   const collectFirst = () => run("findings_list", first(FAILED, HIGH), { FACTORY_FAILED_RUN_TESTS: "1" });
 
-  it("fails the run and prints the tests finding when the tests still fail", async () => {
+  /** The history of a story whose first fix round left a blocker. */
+  const third = (tests: string, review: string): Outputs => [
+    ...second(FAILED, APPROVE), ["findings_confirm", "NEXT: fix"], ["fix_findings", "fixed"], ["run_tests_1", tests], ["test_budget_2", "ok"], ["review_2", review],
+  ];
+
+  it("goes back to the fix step once when the tests still fail after the first fix", async () => {
     await collectFirst();
     const r = await run("findings_confirm", second(FAILED, APPROVE), { FACTORY_FAILED_RUN_TESTS_1: "1" });
+    expect(r.ok).toBe(true);
+    expect(r.next).toBe("fix_findings");
+  });
+
+  it("goes on to docs when the second fix repaired the blocker", async () => {
+    await collectFirst();
+    const r = await run("findings_confirm", third("result: PASSED", APPROVE));
+    expect(r.output).toContain("FINDINGS_LEFT: 0 (0 block)");
+    expect(r.next).toBe("docs");
+  });
+
+  it("fails the run and prints the tests finding when the tests still fail after the second fix", async () => {
+    await collectFirst();
+    const r = await run("findings_confirm", third(FAILED, APPROVE), { FACTORY_FAILED_RUN_TESTS_1: "1" });
     expect(r.ok).toBe(false);
     expect(r.exitCode).toBe(1);
     expect(r.output).toContain("FINDINGS_LEFT: 1 (1 block)");
     expect(r.output).toContain("BLOCKS");
-    expect(r.output).toContain("no second fix pass");
+    expect(r.output).toContain("after the last fix round");
     expect(r.next).toBeUndefined();
   });
 
@@ -109,12 +128,12 @@ describe("findings_confirm", () => {
     expect(r.next).toBe("docs");
   });
 
-  it("fails the run when a reliability blocker is still there after the fix", async () => {
+  it("fails the run when a reliability blocker is still there after the second fix", async () => {
     await collectFirst();
     // the findings come from the ledger file (round 10 = the reliability review's place in this history), not from what risky_collect printed
-    writeFileSync(join(home, "reliability-findings.json"), JSON.stringify({ reviews: 10, rounds: [{ review: 10, findings: [LEDGER_ENTRY] }] }));
+    writeFileSync(join(home, "reliability-findings.json"), JSON.stringify({ reviews: 11, rounds: [{ review: 11, findings: [LEDGER_ENTRY] }] }));
     const review = "[high] [changed] src/queue.ts:10 a crash loses the queue\nVERDICT: CHANGES";
-    const r = await run("findings_confirm", second("result: PASSED", APPROVE, [["risky_check", "RISKY: ok"], ["reliability_review", review], ["risky_collect", "cut"]]));
+    const r = await run("findings_confirm", second("result: PASSED", APPROVE, [["findings_confirm", "NEXT: fix"], ["risky_check", "RISKY: ok"], ["reliability_review", review], ["risky_collect", "cut"]]));
     expect(r.ok).toBe(false);
     expect(r.output).toContain("(F1)");
   });
@@ -254,27 +273,29 @@ describe("the wiring of the generated flow", () => {
     expect(ids(flow)).not.toContain("review_gate");
   });
 
-  it("fix_findings is the only fix step between the two passes: it continues the coding session, runs once, and reads the file", () => {
+  it("fix_findings is the only fix step between the passes: it continues the coding session, runs at most twice, and reads the file", () => {
     const fix = stepOf(flow, "fix_findings");
-    expect(fix).toMatchObject({ type: "claude", resume: "implement", max_visits: 1, on_success: "run_tests_1" });
+    expect(fix).toMatchObject({ type: "claude", resume: "implement", max_visits: 2, on_success: "run_tests_1" });
     const prompt = (fix as { prompt: string }).prompt;
     expect(prompt).toContain("{{run.dir}}/findings.json");
     expect(prompt).toContain("{{steps.findings_list.output}}");
     expect(prompt).toContain("DISAGREE F<n>");
     expect(prompt).toContain("{{steps.rule_fix.output}}");
+    expect(prompt).toContain("{{steps.findings_confirm.output}}");
     expect(edges(flow, "findings_list").sort((a, b) => a.localeCompare(b))).toEqual(["docs", "fail", "rule_fix"]);
     expect(edges(flow, "rule_fix").sort((a, b) => a.localeCompare(b))).toEqual(["docs", "fail", "fix_findings"]);
     expect(stepOf(flow, "rule_fix")).toMatchObject({ jump_only: true, max_visits: 1 });
     expect(ids(flow).filter((id) => /^(fix_|address_)/.test(id) && id !== "fix_findings" && !["fix_guard", "fix_chain", "address_reliability", "fix_tests_3", "fix_fixed_tests", "fix_develop", "fix_back", "fix_scan_gate"].includes(id))).toEqual([]);
   });
 
-  it("nothing in the confirm pass leads back to a fix step", () => {
-    for (const id of ["run_tests_1", "test_budget_2", "review_2", "findings_confirm"]) {
+  it("only the end of the confirm pass leads back to the fix step", () => {
+    for (const id of ["run_tests_1", "test_budget_2", "review_2"]) {
       for (const to of edges(flow, id)) expect(to, `${id} → ${to}`).not.toMatch(/^(fix_findings|fix_tests|address_)/);
     }
     expect(edges(flow, "run_tests_1")).toEqual(["test_budget_2", "test_budget_2"]);
     expect(edges(flow, "review_2")).toEqual(["security_gate"]);
-    expect(edges(flow, "findings_confirm")).toEqual(["docs", "fail"]);
+    expect(edges(flow, "findings_confirm")).toEqual(["fix_findings", "docs", "fail"]);
+    expect(stepOf(flow, "findings_confirm")).toMatchObject({ max_visits: 2 });
   });
 
   it("a static-check marker that cannot be written, and a ledger that cannot be recorded, stop the run", () => {

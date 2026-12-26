@@ -5840,9 +5840,11 @@ file of each finding. A finding that two checks report is listed once. If the li
 step runs.
 
 If there are findings, one fix step (`fix_findings`) gets the whole list. Then the same checks run
-again to confirm. A blocking finding that is still there stops the story, and the run log shows the
-list. The story does not go through a second fix pass. A failed static check is recorded as a
-finding, and the tests still run. The round counts as one send-back in the Outcomes measures.
+again to confirm. A blocking finding that is still there gets one more fix round: the fix step gets
+what is left, and the checks run again. A blocking finding that is left after the second round stops
+the story, and the run log shows the list. There is no third round. A failed static check is recorded
+as a finding, and the tests still run. Each fix round counts as one send-back in the Outcomes measures.
+A run where nothing blocks has no extra step.
 
 `issue-code-daily` keeps its earlier steps (`fix_tests`, `address_review_1`, `address_review_2`
 and the others). A run started before this change keeps its own steps when it is resumed.
@@ -7324,7 +7326,7 @@ stops as soon as the disk has room again. A run stopped at `reliability_question
 `monitor.disk_low.percent` (default 10, 0 turns it off) it reports `disk-low`, with the free space, the size of
 the data folder, the space used outside it (an estimate), `runs/` with its workspace, home and temp folders, the number of run
 folders that still have a workspace, `runs-archive/` and the biggest folders (only names and sizes). When a size cannot be read the
-finding says so (`sizes_unknown`) and gives no number for it. The workspace clean-up does not touch `runs-archive/` or space outside the data folder. Under `limits.min_free_gb` (default 3, 0 turns it off) no
+finding says so (`sizes_unknown`) and gives no number for it. The size of the data folder counts only its own disk: a disk mounted inside the data folder is not counted, so the space used outside it is not understated. `runs-archive/` that cannot be looked at (for example a permission error) is reported as unknown, never as empty. The workspace clean-up does not touch `runs-archive/` or space outside the data folder. Under `limits.min_free_gb` (default 3, 0 turns it off) no
 new run starts: it waits in the queue with "waiting — the disk is nearly full" and a line in the server log; runs
 that already work, and resumes, go on. The queue looks again every minute, so the run starts by itself when space is
 free again.
@@ -9002,7 +9004,7 @@ The hotfix recheck (`reliability_review_back`) keeps its stricter rule: there a 
 
 A story starts with two fix rounds, chain rounds and review rounds together. When they are used up and the review still
 blocks, the run asks the owner on the issue and stops. In `issue-gitflow` this is about the rechecks after the code
-changed: the first pass has its one fix step (see "One fix pass for all findings").
+changed: the first pass has its own fix step (see "One fix pass for all findings").
 
 - **A** (or `/defaults`): one more fix round.
 - **B**: go on without the fix. Each open finding becomes a follow-up issue with the trigger label, named in a comment on the story.

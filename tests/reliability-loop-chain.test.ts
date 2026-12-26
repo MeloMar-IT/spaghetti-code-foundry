@@ -635,7 +635,7 @@ describe("reliability_question and reliability_reread alone", () => {
 });
 
 describe("the one pass of issue-gitflow (#1755)", () => {
-  it("tests fail and the reviews find a [high] point: one fix step, every check again, and the run stops with the list when a blocker is left", async () => {
+  it("tests fail and the reviews find a [high] point: two fix rounds, every check again after each, and the run stops with the list when a blocker is still left", async () => {
     const p = project({
       runner: ["vitest", `printf '%s' '{"testResults":[{"name":"a.test.js","status":"passed","assertionResults":[{"status":"passed"}]}]}' > "$FACTORY_TEST_REPORT_DIR/test-report.json"`],
     });
@@ -667,30 +667,34 @@ describe("the one pass of issue-gitflow (#1755)", () => {
     expect(s.history.map((h) => h.id), String(s.reason)).toEqual([
       "implement", "run_tests", "test_budget_1", "review_1", "risky_check", "reliability_review", "risky_collect", "findings_list", "rule_fix", "fix_findings",
       "run_tests_1", "test_budget_2", "review_2", "risky_check", "reliability_review", "risky_collect", "findings_confirm",
+      "fix_findings", "run_tests_1", "test_budget_2", "review_2", "risky_check", "reliability_review", "risky_collect", "findings_confirm",
     ]);
-    expect(s.history.filter((h) => h.id === "fix_findings")).toHaveLength(1);
     const list = s.history.find((h) => h.id === "findings_list")!;
     expect(list.output).toContain("FINDINGS: 3 (2 block)");
     expect(list.output).toContain("ROUND_CAUSE: tests");
     expect(list.output).toContain("NEXT: fix");
-    const confirm = s.history.find((h) => h.id === "findings_confirm")!;
+    const [asked, confirm] = s.history.filter((h) => h.id === "findings_confirm") as [(typeof s.history)[number], (typeof s.history)[number]];
+    expect(asked.ok).toBe(true);
+    expect(asked.output).toContain("NEXT: fix");
     expect(confirm.ok).toBe(false);
     expect(confirm.output).toContain("FINDINGS_LEFT: 1 (1 block)");
-    expect(confirm.output).toContain("no second fix pass");
-    // the file of the run folder has both passes, and the coder was given the file and the list once
+    expect(confirm.output).toContain("after the last fix round");
+    // the file of the run folder has both passes, and the coder was given the file and the list in each round
     const saved = JSON.parse(readFileSync(join(s.runDir, "findings.json"), "utf8")) as { collect: { findings: unknown[] }; confirm: { findings: Array<{ ref?: string }> } };
     expect(saved.collect.findings).toHaveLength(3);
     expect(saved.confirm.findings.map((f) => f.ref)).toEqual(["F1"]);
     const coder = readFileSync(fixes, "utf8").trim().split("\n").map((l) => String(JSON.parse(l).prompt));
-    expect(coder).toHaveLength(1);
+    expect(coder).toHaveLength(2);
+    expect(coder[0]).not.toContain("FINDINGS_LEFT");
+    expect(coder[1]).toContain("FINDINGS_LEFT: 1 (1 block)");
     expect(coder[0]).toContain(`${s.runDir}/findings.json`);
     expect(coder[0]).toContain("BLOCKS");
     // the reliability review of the confirm pass is told which findings came before, and the coder's answer
     const prompts = readFileSync(reviews, "utf8").trim().split("\n").map((l) => String(JSON.parse(l).prompt));
-    expect(prompts).toHaveLength(2);
+    expect(prompts).toHaveLength(3);
     expect(prompts[1]).toContain("Round 1:");
     expect(prompts[1]).toContain("- fixed the findings of the list");
-  }, 90_000);
+  }, 120_000);
 
   it("a long ledger: the engine keeps only the tail of what risky_collect prints, and the list still has every blocker (#1755)", async () => {
     const p = project({
