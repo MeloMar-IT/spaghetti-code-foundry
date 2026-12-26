@@ -9200,7 +9200,7 @@ A run container reaches only the hosts on its proxy's list: GitHub, the package 
 A connector that needs a login names its secret with `credential` in `config.yaml`. The secret is kept by the Foundry, and the agent never sees it.
 
 - Store the secret under the name the connector gives: `scf credential connector-set <name>` asks for it on a terminal, or reads the first line of stdin. Nothing is printed back.
-- `scf credential connector-list` shows the stored names with a fingerprint and the last use, never the secret. `scf credential connector-remove <name>` removes one.
+- `scf credential connector-list` shows the stored names with a fingerprint and the last use, never the secret. `scf credential connector-remove <name>` removes one. If the Keychain refuses to delete an old key, the command says how many are left and exits 1. Running it again retries that cleanup, even when the named credential is already gone; it exits 0 once no old key is left.
 - The admin list (`GET /api/admin/credentials`) shows these entries as owned by `connectors (Foundry)`.
 - For an `http` connector, a step's agent talks to a broker on the Foundry's own computer (127.0.0.1). The broker adds the secret to each request, and only for the tools the step was granted. The broker stops when the run ends.
 - A step stops before any agent starts when the secret is missing (`[connector-credential]`) or the credential store cannot be read (`[connector-credential-locked]`). A busy store is retried.
