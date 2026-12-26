@@ -66,7 +66,7 @@ const FAMILIES: Readonly<Record<string, Permission | readonly [Permission, Permi
   help: "ask-foundry",
   watchers: "manage-watchers", "admin/repos/:id/watchers": "manage-watchers", "admin/setting-backups": "manage-watchers",
   "admin/repos": "manage-repos",
-  password: "own-account", me: "own-account", account: "own-account", credentials: "own-account", "onboarding/progress": "own-account", "forgot-password": "own-account", live: "own-account",
+  password: "own-account", me: "own-account", account: "own-account", credentials: "own-account", "onboarding/progress": "own-account", "forgot-password": "own-account", live: "own-account", identity: "own-account",
   users: "manage-accounts", "service-accounts": "manage-accounts", roles: "manage-accounts", audit: "manage-accounts", "access-report": "manage-accounts",
   "admin/view-as": "manage-accounts", "admin/credentials": "manage-accounts", "admin/ai-accounts": "manage-accounts",
   config: "manage-install", settings: "manage-install", restart: "manage-install", governor: "manage-install", busy: "manage-install", monitor: "manage-install",
