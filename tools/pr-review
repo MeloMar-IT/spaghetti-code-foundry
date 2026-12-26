@@ -159,7 +159,8 @@ async function info() {
   // With review_status on, the status is set under the lock @pr-review. The current read_pr step does that after this command, in
   // `status start` (FACTORY_PR_REVIEW_STATUS_START=1). A saved run of an older flow calls only `info`: this command takes the lock
   // itself and does the same, so no status is ever written without it.
-  const statusLater = env.FACTORY_PR_REVIEW_STATUS_START === "1";
+  // With review_status off, nothing runs later, so info itself says ALREADY_REVIEWED.
+  const statusLater = env.FACTORY_PR_REVIEW_STATUS_START === "1" && level !== undefined;
   if (!statusLater) {
     const found = level === undefined
       ? Boolean(reviews && P.alreadyReviewed(reviews, head, login))
