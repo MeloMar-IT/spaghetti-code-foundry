@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.10`):
+The public names are (plugin API `0.13`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.10"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.13"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -52,9 +52,14 @@ The public names are (plugin API `0.10`):
 | `identityProviderContract(make, options?)` | function | The contract tests of an identity provider (the access-system contract), as cases for your test runner (see [Identity provider](#identity-provider)) |
 | `IdentityProvider`, `IdentityRequest`, `IdentityAnswer` | types | The `resolve` a plugin supplies, the request it gets and the answer it returns |
 | `IdentityProviderContractSubject` | type | What `make()` returns for the identity contract tests |
+| `Directory`, `DirectoryAnswer`, `DirectoryCredentials` | types | The directory a plugin supplies with `api.directory`, the answer it returns and the credentials it gets (see [Directory](#directory)) |
 | `CodePlatform`, `NewChange`, `OpenedChange`, `ChangeEdit`, `MergeOptions`, `MergeOutcome`, `ChangeCheck`, `PlatformReview` | types | The code platform a plugin supplies, and the values its functions take and return (see [Code platforms](#code-platforms)) |
 | `codePlatformContract(make, options?)` | function | The contract tests of a code platform, as cases for your test runner (see [Contract tests](#code-platform-contract-tests)) |
 | `CodePlatformContractSubject` | type | What `make()` returns for the code platform contract tests |
+| `OutsideGate`, `OutsideGateRequest`, `OutsideGateAnswer`, `OutsideCheckResult` | types | An outside gate a plugin supplies, and the request, answer and check results it works with (see [Outside gates](#outside-gates)) |
+| `outsideGateContract(make, options?)` | function | The contract tests of an outside gate, as cases for your test runner (see [Outside gates](#outside-gates)) |
+| `OutsideGateContractSubject` | type | What `make()` returns for the outside gate contract tests |
+| `PluginConnector`, `PluginConnectorTool` | types | A read-only connector a plugin supplies, and one of its tools (see [Connectors](#connectors)) |
 
 Plugin points are added to this list and this file when they ship, and the plugin API version rises
 with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events)). Version `0.3` added
@@ -68,7 +73,15 @@ with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events))
 [Identity provider](#identity-provider)). Version `0.8` added the `needs` export (see
 [Declared needs](#declared-needs)). Version `0.9` added `api.codePlatform(platform)` (see
 [Code platforms](#code-platforms)). Version `0.10` added the contract tests for code platforms (see
-[Contract tests](#code-platform-contract-tests)).
+[Contract tests](#code-platform-contract-tests)). Version `0.11` added `api.outsideGate(gate)`, the
+gate an `approval` step with `outside:` waits for (see [Outside gates](#outside-gates)), and `api.alertSource(source)` (`source.poll(signal)` answers the
+alerts that fire now; the Foundry sends each new key once through the channels of its own alerts) with
+the `alertSourceContract` test suite. Version `0.12` added the optional `redirect` of `api.identityProvider`
+for sign-in at another site (see [Redirect sign-in](#redirect-sign-in)); the built-in OIDC plugin
+(`plugins/oidc`, #1706) uses it. Version `0.12` also added `api.directory(directory)`, a directory that checks
+a user name and password for sign-in and says which groups the person is in (see [Directory](#directory)).
+Version `0.13` added `api.connector(server)`, a read-only connector a
+plugin supplies (see [Connectors](#connectors)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -92,12 +105,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.10") throw new Error("needs plugin API 0.10");
+  if (api.version !== "0.13") throw new Error("needs plugin API 0.13");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.10"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.13"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -106,9 +119,12 @@ export function register(api) {
 - `api.workspaces(store)` supplies the list of workspaces. See [Workspaces](#workspaces).
 - `api.check(point, fn)` adds a check before a run or a step. See [Checks before a run or a step](#checks-before-a-run-or-a-step).
 - `api.identityProvider({ resolve })` supplies the identity provider: who signs in, with their role and workspace. See [Identity provider](#identity-provider).
+- `api.directory(directory)` supplies a directory (LDAP, Active Directory) that checks a password for sign-in. See [Directory](#directory).
 - `api.workSource(source)` supplies a named source of work items. See [Work sources](#work-sources).
+- `api.outsideGate(gate)` supplies a named gate that answers an `approval` step with `outside:`. See [Outside gates](#outside-gates).
 - `api.noticeChannel(channel)` supplies a channel that gets the notices, next to desktop and Slack. See [Notice channels](#notice-channels).
 - `api.codePlatform(platform)` supplies a code platform (pull requests, checks, reviews, comments). See [Code platforms](#code-platforms).
+- `api.connector(server)` supplies a read-only connector that a config entry with `transport: { type: plugin }` names. See [Connectors](#connectors).
 - `export const needs = { settings, secrets, hosts }` (optional) declares what the plugin gets and what it may reach. The Foundry gives it only that. See [Declared needs](#declared-needs).
 - `export const apiVersion = "0.5"` (named, or on the default export) declares the plugin API version
   the plugin needs, written `x.y`. Before `register` runs, the Foundry refuses a plugin whose major part
@@ -181,7 +197,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.10"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.13"` in this release.
 
 ## Usage events
 
@@ -368,6 +384,42 @@ provider user sees only its one workspace (or `default`) and cannot read `GET /a
 Each sign-in is audited as `sign-in` with `target: "identity-provider"`, and later actions carry the
 account's id as `by`.
 
+### Redirect sign-in
+
+A provider that signs people in at another site (OIDC, SAML) adds an optional `redirect` to the same
+`api.identityProvider` call (#1706; plugin API `0.12`). The built-in OIDC plugin in `plugins/oidc` is an
+example: it uses this with the authorization-code flow and PKCE, and needs no code of your own.
+
+```js
+api.identityProvider({
+  resolve(request, signal) { /* as above */ },
+  redirect(step, request, signal) {                  // step: "start" | "callback" | "logout"
+    if (step === "start") return { location: "https://idp.example.com/authorize?…", cookies: [{ name: "scf_idp_flow_ab12cd34", value: "…", maxAgeSeconds: 600 }] };
+    if (step === "callback") return { location: "/", cookies: [{ name: "scf_idp_session_ab12cd34", value: "…", maxAgeSeconds: 28800 }] };
+    return { location: "https://idp.example.com/logout", cookies: [{ name: "scf_idp_session_ab12cd34", value: "", maxAgeSeconds: 0 }] };
+  },
+});
+```
+
+- **Routes.** `GET /api/identity/start` calls `redirect("start")` and `GET /api/identity/callback` calls
+  `redirect("callback")`; both need no session. `DELETE /api/session` ends the local session and calls
+  `redirect("logout")`. The browser is not sent anywhere on sign-out: the answer is `200 {"ok":true}`, the
+  cookies of the logout answer are set, and the `location` of that answer is checked but not used. A failure
+  answers 503, and the local session is still ended. Without a `redirect` function, the three routes answer
+  404 and nothing changes.
+- **The answer** is `{ location, cookies? }`. `location` is a path that starts with one `/` (not `//` or `/\`),
+  or an `https:` address, or an `http:` address to `localhost`, `127.0.0.1` or `[::1]`; no user information,
+  no spaces or control characters, at most 2048 characters. `cookies` is at most 4 entries of `name`,
+  `value` and `maxAgeSeconds` (0 to 86400). A cookie name must match `scf_idp_` plus 1 to 32 letters, digits
+  or `_`; the session cookie name can never match. Any other shape is refused and nobody is signed in.
+- **Cookies.** The Foundry sets each one with `HttpOnly`, `SameSite=Lax`, `Path=/` and `Secure` on https.
+  A good answer is a 302 with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+- **Limits.** `redirect` has 5 seconds. At most 8 calls can wait at once (`logout` has 4 more places, so a
+  waiting sign-in can never stop a sign-out). A throw, a timeout or an invalid answer gives a fixed 503 text
+  that names no provider detail; nothing of your provider's text reaches responses, logs or problems.
+- **Sign-in.** After the callback, the browser's next `GET /api/session` calls `resolve` as usual, so the
+  identity rules above (groups, roles, workspace, the mirror record) apply unchanged.
+
 ### Identity contract tests
 
 `identityProviderContract(make, options?)` turns the rules above into test cases. It is exported from
@@ -415,6 +467,42 @@ describe("accounts identity provider", () => {
 
 The Foundry's own tests run these cases against an in-file fake provider, so a provider that passes
 them meets the same rules as the runtime check.
+
+## Directory
+
+`api.directory(directory)` supplies a directory (LDAP, Active Directory; #1708): it checks a user name and a
+password for sign-in, and reads a person again later. It may be called once, and only while `register(api)`
+runs. Detect it with `typeof api.directory === "function"`. The directory is a plugin's job: the Foundry ships
+one in `plugins/ldap/`, and the hand-written LDAP client there is an example of a directory that works.
+
+- **`signIn({ username, password }, signal)`** gets the user name as typed (trimmed, case kept, 1 to 256
+  characters, no control characters) and the password (1 to 200 characters). It answers `null` when the person
+  is unknown or the password is wrong, or an answer. It may throw when the directory cannot say.
+- **`lookup(id, signal)`** reads a person again by the `id` that `signIn` gave. It answers `null` when the
+  person is gone or disabled.
+- **The answer** is `null` or an object with exactly these keys: `id` (a UUID; it is lower-cased), `name`
+  (1 to 100 characters), and `groups` (the groups of the person, as the directory names them; for LDAP the full
+  DNs, at most 1000 groups, each 1 to 1024 characters, no control characters). Any other shape is refused.
+  The role is always `user`: the roles come only from the `identity.group_roles` rows (see
+  [Identity provider](#identity-provider) for the rows). No matching row means no access.
+- **`signal`** is an `AbortSignal` aborted at the deadline of 10 seconds. Stop your work when it fires.
+- **Limits.** At most 8 calls can be waiting at once; a call beyond that is refused without asking. A sign-in
+  with an empty or over-long name or password is refused without reaching the plugin.
+- **Failure.** A throw, a rejection, a timeout, an invalid answer or a person matched more than once signs
+  nobody in. The problem is listed once, in fixed words (`scf plugins`, `GET /api/plugins`). No text from the
+  directory, and no password, reaches logs, problems or responses.
+- **Order.** The directory is asked only after the Foundry's own password check of a local account failed, so
+  a local account always wins with its own password. It is not asked while an identity provider is active.
+- **Rechecks.** A directory session is asked again at most every 5 minutes. A person who is gone, has no
+  matching group, or has a different id ends the session. A directory that does not answer gives 503 and keeps
+  the session; the next call asks again.
+- **Wrong use stops the start.** A second `directory` call (in this plugin or another), or a call after
+  `register(api)` has ended, gives a `PluginLoadError` that names the plugin, as for the identity provider. A
+  plugin that does not support API `0.12` can check `api.version` and throw, like any other plugin.
+
+Groups and roles are read the same way for an identity provider and a directory: see the rows of
+`identity.group_roles` in [Identity provider](#identity-provider). The directory is not a source of
+`platformLogin`: the answer has no such key, so a directory account gets no GitHub login from the directory.
 
 ## Work sources
 
@@ -786,6 +874,138 @@ The cases check the name and the `send` function, a notice with a link, one with
 markup characters, a message of 600 characters, and a failing delivery that answers `false` without
 throwing. `timeoutMs` (default 4000, up to 30000) is the deadline of one whole case. A broken rule
 rejects with `ContractFailure`. Foundry's own tests run the same cases against a fake channel.
+
+## Outside gates
+
+`api.outsideGate(gate)` supplies a named gate: a system outside the Foundry (a scanner, a change board)
+that answers the check results or the approval that an `approval` step with `outside:` waits for (#1772,
+part 6 of #1644). It may be called once, and only while `register(api)` runs. Detect it with
+`typeof api.outsideGate === "function"`.
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.outsideGate({
+    name: "scanner",                                   // 1 to 40 lower-case letters, digits or dashes, starting with a letter
+    async ask(request, signal) {
+      const scan = await myScanner.latest(request.repository, request.branch, signal);   // your own lookup
+      if (!scan) return { state: "pending", reason: "the scan has not run yet" };
+      if (scan.clean) return { state: "passed", reason: "no findings" };
+      return { state: "refused", reason: `${scan.count} findings`, checks: [{ name: "sast", state: "failed" }] };
+    },
+  });
+}
+```
+
+- **`request`** is a frozen copy of: `wait` (`"checks"` or `"approval"`, as the step says), `runId`, `flow`,
+  `workspace`, `step`, `visit`, `attempt` (1 for the first ask, then 2, 3 ...), and, when known, `repository`,
+  `issue` and `branch`. It has no text of the task, the prompt, the output or any path.
+- **The answer** is `{ state, reason?, checks? }`. `state` is `"pending"` (keep waiting), `"passed"` or
+  `"refused"`. `reason` is one line, cut to 200 characters; a missing reason shows as `no reason given`.
+  `checks` is a list of up to 50 results, each with `name` (1 to 100 characters), `state` (`"passed"`,
+  `"failed"` or `"pending"`) and an optional `summary`.
+- **Limits.** Each call has 10 seconds. The `signal` is aborted at the deadline; stop your work when it fires.
+  At most 8 calls may be waiting at once; a call beyond that is refused without asking.
+- **What the step does.** The Foundry asks at once, then every `every_sec` of the step (default 30 s, 5 to 3600),
+  until `wait_sec` (default 3600 s, 10 to 86400) is over. `passed` lets the step succeed; the `approval.consume`
+  policy check still applies to it and can refuse it. `refused` goes to `on_failure` when the step has one.
+  Without `on_failure` the run stops with `stopped by plugin <name>: <reason>`. `pending` means keep waiting.
+- **Fails closed.** A missing gate, three failed calls in a row (a throw, a timeout, or an answer that is not
+  valid), or no decision within `wait_sec` stops the run. A resume asks the gate again. A cancel ends the wait,
+  and the step runs again when the run goes on.
+- **Failure.** A failed call is listed once in the problem list (`scf plugins`, `GET /api/plugins`) in fixed
+  words, such as `outside gate "scanner": ask() failed`. The text of your error is not passed on.
+- **Wrong use stops the start.** A second `outsideGate` call (in this plugin or another), a call after
+  `register(api)` has ended, or a gate without a valid `name` or `ask` gives a `PluginLoadError` that names the plugin.
+- **Names.** A second plugin with a name that is already supplied is not used; the problem list says which
+  plugin holds the name, and the first one stays.
+- **Removal.** When the plugin is disposed, or the start fails after this plugin, its gate is removed, and any
+  handle kept from before refuses every call.
+
+### Outside gate contract tests
+
+`outsideGateContract(make, options?)` gives the contract of a gate as test cases, in the same style as
+[`workSourceContract`](#contract-tests). It imports no test framework. Each case is `{ name, run() }`, and
+`run()` rejects with a `ContractFailure` when the gate breaks a rule.
+
+`make()` builds a fresh subject for each case and returns `{ gate, passed, refused, pending }`: your gate, and
+what to change in the default request so that the gate passes it, refuses it, or still waits for it. The
+cases run in this order:
+
+1. has a valid name and an ask function
+2. passes the request it should pass
+3. refuses the request it should refuse, with a reason
+4. answers pending for a request that still waits
+5. keeps a settled answer when asked again
+
+`timeoutMs` (option) is the deadline of one whole case, the making of the subject included: a whole number from
+1 to 30000, default 4000.
+
+```ts
+// scanner.contract.test.ts (vitest)
+import { describe, it } from "vitest";
+import { outsideGateContract } from "@melomar-it/scf-core";
+import { createScanner } from "./scanner.js";
+
+describe("scanner outside gate", () => {
+  for (const c of outsideGateContract(async () => {
+    const scanner = await createScanner({ fixture: "contract" });   // a disposable fixture, never real work
+    return {
+      gate: scanner.gate,
+      passed: { repository: "scf-contract/clean" },
+      refused: { repository: "scf-contract/findings" },
+      pending: { repository: "scf-contract/new" },
+    };
+  })) {
+    it(c.name, () => c.run());
+  }
+});
+```
+
+## Connectors
+
+`api.connector(server)` supplies a read-only connector: an MCP-style server a plugin runs for the
+Foundry (#1941, part 1 of #1937). It may be called once, and only while `register(api)` runs. Detect it
+with `typeof api.connector === "function"`.
+
+The config names the connector with the `plugin` transport. The `name` of the connector must equal its `id`:
+
+```yaml
+connectors:
+  - id: docs-site
+    title: Docs site
+    transport: { type: plugin, plugin: "@your-org/scf-plugin-docs" }   # the plugin's package name or file name
+    tools:
+      - name: docs-site/search
+        access: read
+```
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.connector({
+    name: "docs-site",                                    // the id in config.yaml
+    tools: [
+      { name: "search", access: "read", description: "Search the docs", inputSchema: { type: "object" } },
+    ],
+    async call(tool, args, signal) {                      // returns the answer as text
+      return await myDocs.search(args.query, signal);     // your own lookup
+    },
+  });
+}
+```
+
+- Every tool has `access: "read"`. A tool that writes is refused, and so is a connector with no tool.
+  A tool name is 1 to 100 letters, digits, `.`, `_` or `-`; a name may be listed once.
+- The name is a connector id: 1 to 100 lower-case letters, digits, `.`, `_` or `-`, starting with a letter or a digit.
+- `description` is at most 1000 characters without control characters. `inputSchema` is a JSON object of at
+  most 16 KB. The Foundry keeps its own copy of the connector; later changes to the plugin's object have no effect.
+- A second call, a call after `register(api)` ended, or an invalid connector stops the start, with the
+  plugin named in the message.
+- Two plugins that supply the same name: the first keeps it, and the second is listed as a plugin problem.
+- `api.version` is `"0.13"` in this release. The Foundry does not call `call()` yet: a step that names
+  the connector is refused with `[connector-plugin]` (see [Approved connectors](USER_GUIDE.md#approved-connectors)).
+  The health page lists a config entry whose plugin is missing, supplies another name, or does not offer its tool.
 
 ## Semantic versioning
 

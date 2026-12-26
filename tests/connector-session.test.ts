@@ -103,6 +103,20 @@ describe("connectorTargetRefusal", () => {
     }
   });
 
+  it("refuses a plugin connector on every agent, also with the API runner or a container, before any session starts (#1941)", () => {
+    const plug = ConnectorSchema.parse({ id: "docs", title: "Docs", transport: { type: "plugin", plugin: "docs.mjs" }, hosts: [], tools: [{ name: "docs/search", access: "read" }] });
+    const grant: StepConnectorGrant = { connectors: ["docs"], mcp: ["docs/search"], withheld: [] };
+    const p = { ...o, requested: ["docs"], grant, approved: [...approved, plug] };
+    for (const agent of ["claude", "codex", "copilot"] as const) {
+      const r = connectorTargetRefusal({ ...p, agent });
+      expect(r, agent).toContain("[connector-plugin]");
+      expect(r, agent).toContain("cannot be reached yet");
+    }
+    expect(connectorTargetRefusal({ ...p, via: true })).toContain("[connector-plugin]");
+    expect(connectorTargetRefusal({ ...p, container: true })).toContain("[connector-plugin]");
+    expect(connectorTargetRefusal({ ...o, requested: [] })).toBeUndefined();
+  });
+
   it("refuses a named connector with no granted tool", () => {
     expect(connectorTargetRefusal({ ...o, grant: { connectors: [], mcp: [], withheld: ["jira/search"] } })).toContain("[connector-none]");
   });

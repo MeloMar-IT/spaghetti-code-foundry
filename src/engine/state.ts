@@ -1,4 +1,4 @@
-import { storedFlowDef, unpinRoleTargets, type RolePin } from "../agents/role-target.js";
+import { storedFlowDef, unpinRoleTargets, type RolePin, hasOutsideGate, type GatedFlow } from "../agents/role-target.js";
 import type { DependencyFolder } from "../containers/deps-volume.js";
 import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
@@ -752,19 +752,29 @@ function briefFrom(s: RunSummary, id: string, mtimeMs: number): RunBrief {
 export const runFile = (runDir: string) => join(runDir, "run.json");
 export const liveLogFile = (runDir: string) => join(runDir, "live.log");
 
-/** The run as run.json holds it: the roles of its steps written out, and listed in `rolePins`. `s` is not changed. */
+/**
+ * The run as run.json holds it: the roles of its steps written out, and listed in `rolePins`. A flow with an outside gate
+ * is kept under `gatedFlow` (#1772, see GatedFlow). `s` is not changed.
+ */
 function toStoredRun(s: RunSummary): RunSummary {
   const { flowDef, pins } = storedFlowDef(s);
-  if (!pins.length && s.rolePins === undefined) return s;
+  const gated = hasOutsideGate(flowDef);
+  if (!gated && !pins.length && s.rolePins === undefined) return s;
   const { rolePins: _old, ...run } = s;
-  return { ...run, flowDef, ...(pins.length ? { rolePins: pins } : {}) };
+  const flow: GatedFlow = { flowDef, ...(pins.length ? { rolePins: pins } : {}) };
+  if (!gated) return { ...run, ...flow };
+  const { flowDef: _plain, ...rest } = run;
+  return { ...rest, gatedFlow: flow } as unknown as RunSummary;
 }
 
 /** A parsed run.json as the engine works on it: without the fields toStoredRun wrote. Never throws. */
 function fromStoredRun(s: RunSummary): RunSummary {
-  if (!s || typeof s !== "object" || s.rolePins === undefined) return s;
-  const { rolePins, ...run } = s;
-  return { ...run, flowDef: unpinRoleTargets(s.flowDef, rolePins, s.roles) };
+  if (!s || typeof s !== "object") return s;
+  const { gatedFlow, ...rest } = s as RunSummary & { gatedFlow?: GatedFlow };
+  const stored: RunSummary = gatedFlow ? { ...rest, ...gatedFlow } : s;
+  if (stored.rolePins === undefined) return stored;
+  const { rolePins, ...run } = stored;
+  return { ...run, flowDef: unpinRoleTargets(stored.flowDef, rolePins, stored.roles) };
 }
 
 /** Is the run paused for an update? Run files are data: the field counts only with its two strings. */

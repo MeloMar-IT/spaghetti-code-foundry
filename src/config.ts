@@ -26,6 +26,8 @@ import { RESOLVE_DEFAULTS, RESOLVE_RANGE } from "./skills/resolve-rules.js";
 import { decodeBase64Exact, MAX_RELEASE_KEYS } from "./skills/release-signature.js";
 import { artifactPathProblem, relativePathProblem, REVIEW_DEFAULTS, REVIEW_RANGE, SKILL_DIGEST_RE, SkillIdSchema, SkillVersionSchema, ToolPolicySchema, UnresolvedPolicySchema } from "./skills/schema.js";
 
+const JiraStatusName = z.string().min(1).max(100).regex(/^[^\u0000-\u001f\u007f-\u009f]+$/, "no control characters");
+
 const watcherShape = {
     id: z.string().regex(/^[\w-]+$/),
     enabled: z.boolean().default(true),
@@ -34,7 +36,7 @@ const watcherShape = {
      * ci-failures: CI red on the default branch → ci-fix. schedule: run a chore every `every`.
      * pr-review: every open pull request a person opened → pr-review (one run per head commit).
      */
-    source: z.enum(["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "pr-review"]).default("issues"),
+    source: z.enum(["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "pr-review", "jira"]).default("issues"),
     /** "default": the flow for the source (issues → issue-gitflow, schedule → release-daily). */
     flow: z.string().default("default"),
     /** Empty for a monitor (source "monitor": checks the Foundry itself, only one allowed). */
@@ -106,6 +108,10 @@ const watcherShape = {
     reference_private_ok: z.boolean().optional(),
     /** Approved connector ids (#1739) the runs of this watcher may use when their steps name them. Only an admin can set it. */
     connectors: ConnectorIdListSchema.optional(),
+    /** jira: start a story for the tickets assigned to this Jira account id (instead of those with `label`). config.yaml only (#1745). */
+    jira_assignee: z.string().regex(/^[A-Za-z0-9:_-]{1,90}$/, "a Jira account id").optional(),
+    /** jira: move the ticket to these workflow statuses (the Jira plugin's status_in_progress / status_done) when a run starts and when it succeeds. */
+    jira_transitions: z.object({ started: JiraStatusName.optional(), done: JiraStatusName.optional() }).strict().optional(),
 };
 
 /** The folder of a reference copy under `<run folder>/reference`: "Acme/Lib" → "acme-lib". */
@@ -133,13 +139,14 @@ const scheduleNeedsTask = (w: { source: string; task?: string }) => w.source !==
 const releaseNeedsSchedule = (w: { source: string; release_build?: boolean }) => !w.release_build || w.source === "schedule";
 const zoneKnown = (w: { timezone?: string }) => !w.timezone || validTimeZone(w.timezone);
 const reviewsNeedPrReview = (w: { source: string; max_reviews_per_day?: number }) => w.max_reviews_per_day === undefined || w.source === "pr-review";
+const jiraOnly = (key: "jira_assignee" | "jira_transitions") => ({ message: `only a jira watcher has ${key}`, path: [key] });
 const REVIEWS_ISSUE = { message: "only a pr-review watcher has max_reviews_per_day", path: ["max_reviews_per_day"] };
 
 /**
  * The options of a watcher that belongs to a repository (stored in repo-watchers.json): the same as in config.yaml,
  * except `github_repo` and `owner`, which come from the repository record, and without source "monitor".
  */
-const { github_repo: _repo, owner: _owner, ...repoWatcherShape } = watcherShape;
+const { github_repo: _repo, owner: _owner, jira_assignee: _jiraAssignee, jira_transitions: _jiraTransitions, ...repoWatcherShape } = watcherShape;
 const RepoWatcherSchema = z
   .object({ ...repoWatcherShape, source: z.enum(["issues", "pr-feedback", "ci-failures", "schedule", "pr-review"]).default("issues") })
   .strict()
@@ -156,7 +163,12 @@ const WatcherSchema = z
   .refine(zoneKnown, { message: "unknown time zone (use e.g. Europe/Berlin)", path: ["timezone"] })
   .refine(releaseNeedsSchedule, { message: "only a schedule watcher builds release files", path: ["release_build"] })
   .refine(reviewsNeedPrReview, REVIEWS_ISSUE)
+  .refine((w) => w.jira_assignee === undefined || w.source === "jira", jiraOnly("jira_assignee"))
+  .refine((w) => w.jira_transitions === undefined || w.source === "jira", jiraOnly("jira_transitions"))
   .superRefine((w, ctx) => {
+    if (w.source === "jira" && w.jira_assignee === undefined && (w.label === "" || /\s/.test(w.label))) {
+      ctx.addIssue({ code: "custom", message: "a Jira label has no spaces", path: ["label"] });
+    }
     if (w.source !== "monitor") {
       if (!/^[\w.-]+\/[\w.-]+$/.test(w.github_repo)) ctx.addIssue({ code: "custom", message: "owner/repo", path: ["github_repo"] });
       referencesOk(w, ctx);

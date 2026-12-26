@@ -6,7 +6,9 @@ const MAX_ANSWER = 10 * 1024 * 1024;
 const MAX_TEXT = 100_000;
 const PAGE = 100;
 const MAX_COMMENTS = 5000;
-const FIELDS = ["summary", "labels", "status", "created", "updated"];
+const FIELDS = ["summary", "labels", "status", "created", "updated", "assignee"];
+/** A status name `assignee:<accountId>`: the issues assigned to that Jira account (listed by JQL, never added or removed). */
+const ASSIGNEE = /^assignee:([A-Za-z0-9:_-]{1,90})$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL_G = /[\u0000-\u001f\u007f-\u009f]/g;
 // eslint-disable-next-line no-control-regex
@@ -131,7 +133,9 @@ export function createJiraSource(opts, deps) {
     if (!Number.isSafeInteger(id) || id < 1 || String(id) !== issue.id) return undefined;
     const statusName = clean(f.status.name, 100);
     const labels = f.labels.map((l) => clean(l, 100)).filter(Boolean);
-    const statuses = [...new Set([...labels, ...(statusName ? [statusName] : [])])].slice(0, 100);
+    // any other assignee value (none, a user without an account id) is ignored, not a bad answer
+    const who = typeof f.assignee?.accountId === "string" && ASSIGNEE.test(`assignee:${f.assignee.accountId}`) ? [`assignee:${f.assignee.accountId}`] : [];
+    const statuses = [...new Set([...who, ...labels, ...(statusName ? [statusName] : [])])].slice(0, 100);
     const closed = f.status?.statusCategory?.key === "done" || (statusName !== "" && same(statusName, opts.done));
     const key = clean(issue?.key, 60);
     const created = isoDate(f.created);
@@ -150,7 +154,8 @@ export function createJiraSource(opts, deps) {
   const path = (id) => `/issue/${encodeURIComponent(String(id))}`;
 
   async function listOpen(status, limit, signal) {
-    const clause = configured(status) ? `status = ${jqlQuote(status)}` : `labels = ${jqlQuote(status)}`;
+    const who = ASSIGNEE.exec(status);
+    const clause = who ? `assignee = ${jqlQuote(who[1])}` : configured(status) ? `status = ${jqlQuote(status)}` : `labels = ${jqlQuote(status)}`;
     const jql = `(${base}) AND ${clause} AND statusCategory != Done AND status != ${jqlQuote(opts.done)} ORDER BY created ASC`;
     const api = begin(signal);
     const items = [];
@@ -231,6 +236,7 @@ export function createJiraSource(opts, deps) {
   }
 
   async function addStatus(id, status, signal) {
+    if (ASSIGNEE.test(status)) throw new Error("the Foundry does not change the assignee of a Jira issue");
     if (!configured(status)) {
       if (/\s/.test(status)) throw new Error("a Jira label must not contain spaces");
       await begin(signal).write("PUT", path(id), { update: { labels: [{ add: status }] } });
@@ -250,6 +256,7 @@ export function createJiraSource(opts, deps) {
   }
 
   async function removeStatus(id, status, signal) {
+    if (ASSIGNEE.test(status)) throw new Error("the Foundry does not change the assignee of a Jira issue");
     if (configured(status)) return true; // a workflow status is left by a transition, not removed
     if (/\s/.test(status)) throw new Error("a Jira label must not contain spaces");
     await begin(signal).write("PUT", path(id), { update: { labels: [{ remove: status }] } });

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { FLOW_PLUGIN_NAME } from "../plugins/rules.js";
 import { isTarget } from "../tool-profile/schema.js";
 import { CONNECTOR_ID_RE, HostEntry } from "../workspaces/list.js";
 
@@ -60,8 +61,21 @@ const HttpTransport = z
   })
   .strict();
 
-export const ConnectorTransportSchema = z.discriminatedUnion("type", [StdioTransport, HttpTransport], {
-  error: "must be a transport of type stdio or http",
+/** A plugin label as `scf plugins` shows it: a package name or a file name, never a path (no `\`, a `/` only in `@scope/name`). */
+function isPluginLabel(s: string): boolean {
+  if (!FLOW_PLUGIN_NAME.test(s) || s.includes("\\")) return false;
+  return !s.includes("/") || /^@[^/]+\/[^/]+$/.test(s);
+}
+
+const PluginTransport = z
+  .object({
+    type: z.literal("plugin"),
+    plugin: z.string().refine(isPluginLabel, "must be a plugin name as scf plugins shows it (the package name or the file name), not a path"),
+  })
+  .strict();
+
+export const ConnectorTransportSchema = z.discriminatedUnion("type", [StdioTransport, HttpTransport, PluginTransport], {
+  error: "must be a transport of type stdio, http or plugin",
 });
 
 export const ConnectorSchema = z
@@ -78,6 +92,10 @@ export const ConnectorSchema = z
   })
   .strict()
   .superRefine((c, ctx) => {
+    if (c.transport.type === "plugin") {
+      if (c.credential !== undefined) ctx.addIssue({ code: "custom", message: "a plugin connector has no credential", path: ["credential"] });
+      if (c.hosts.length) ctx.addIssue({ code: "custom", message: "a plugin connector has no hosts: leave the list empty", path: ["hosts"] });
+    }
     const seen = new Set<string>();
     c.tools.forEach((t, j) => {
       if (t.name.split("/")[0] !== c.id) {

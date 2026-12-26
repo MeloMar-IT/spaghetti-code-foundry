@@ -240,6 +240,8 @@ const EXAMPLES: Record<string, Example> = {
   "GET next": no("next", 200),
   "GET health": no("health", 200),
   "GET live": { path: "live", user: 200, admin: 200 },
+  "GET identity/start": { path: "identity/start", user: 404, admin: 404 },
+  "GET identity/callback": { path: "identity/callback", user: 404, admin: 404 },
   "POST forgot-password": { path: "forgot-password", body: { email: "nobody@example.invalid" }, user: 404, admin: 404 },
   "GET governor": no("governor", 200),
   "GET board": no("board", 200),
@@ -1393,7 +1395,7 @@ describe("the environments of a repository over HTTP (#1812)", () => {
       expect((await call(ann, "PUT", path, { environments: list })).status).toBe(403);
       const before = audits().length;
       const put = await call(admin, "PUT", path, { environments: list });
-      expect([put.status, put.json()]).toEqual([200, { environments: list }]);
+      expect([put.status, put.json()]).toEqual([200, { environments: list, preview_environment: null }]);
       expect(audits()).toHaveLength(before + 1);
       expect(audits()[before]).toContain("environments: staging, prod");
       expect((await call(admin, "PUT", path, { environments: list })).status).toBe(200);
@@ -1405,7 +1407,34 @@ describe("the environments of a repository over HTTP (#1812)", () => {
       expect([yaml.status, (yaml.json() as { environments: unknown[] }).environments]).toEqual([200, [{ name: "staging", github_environment: "staging" }]]);
     } finally {
       const cleared = await call(admin, "PUT", path, { environments: null });
-      expect([cleared.status, cleared.json()]).toEqual([200, { environments: [] }]);
+      expect([cleared.status, cleared.json()]).toEqual([200, { environments: [], preview_environment: null }]);
+    }
+  });
+
+  it("take the preview environment (#1791): saved and read back, an unknown name saves nothing, null clears, a body without the key leaves it", async () => {
+    const mine = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    const path = `/api/admin/repos/${mine}/environments`;
+    const list = [{ name: "preview", github_environment: "Preview", workflow: "preview.yml" }, { name: "bare", github_environment: "Bare" }];
+    const setting = async () => ((await call(admin, "GET", `/api/repos/${mine}/environments`)).json() as { preview_environment: string | null }).preview_environment;
+    try {
+      expect((await call(ann, "PUT", path, { environments: list, preview_environment: "preview" })).status).toBe(403);
+      const put = await call(admin, "PUT", path, { environments: list, preview_environment: "preview" });
+      expect([put.status, (put.json() as { preview_environment: string }).preview_environment]).toEqual([200, "preview"]);
+      expect(await setting()).toBe("preview");
+      // a bad value is a 400 and nothing is saved: neither the setting nor the list
+      for (const bad of ["nope", "bare"]) {
+        const r = await call(admin, "PUT", path, { environments: [], preview_environment: bad });
+        expect([r.status, (r.json() as { error: string }).error.startsWith("preview_environment:")]).toEqual([400, true]);
+      }
+      expect(await setting()).toBe("preview");
+      // no key: unchanged
+      expect((await call(admin, "PUT", path, { environments: list })).status).toBe(200);
+      expect(await setting()).toBe("preview");
+      const cleared = await call(admin, "PUT", path, { environments: list, preview_environment: null });
+      expect([cleared.status, (cleared.json() as { preview_environment: null }).preview_environment]).toEqual([200, null]);
+      expect(await setting()).toBeNull();
+    } finally {
+      await call(admin, "PUT", path, { environments: null, preview_environment: null });
     }
   });
 });
@@ -1419,7 +1448,7 @@ describe("the environments of a repository read over HTTP (#1813)", () => {
     try {
       for (const who of [ann, admin]) {
         const r = await call(who, "GET", get);
-        expect([r.status, r.json()]).toEqual([200, { environments: [], list: [] }]);
+        expect([r.status, r.json()]).toEqual([200, { environments: [], list: [], preview_environment: null }]);
       }
       expect((await call(bob, "GET", get)).status).toBe(404);
       expect((await call(admin, "PUT", put, { environments: list })).status).toBe(200);

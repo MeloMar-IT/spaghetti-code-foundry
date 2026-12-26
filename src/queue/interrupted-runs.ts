@@ -16,6 +16,7 @@ export function interruptedLockKey(watcherId: string, repo: string, run: Pick<Ru
     case "pr-fix": return vars.pr ? `${repo}#${vars.pr}` : undefined;
     case "pr": return vars.pr ? `${repo}#${vars.pr}` : undefined;
     case "release-build": return vars.ref ? releaseBuildLock(repo, vars.ref) : undefined;
+    case "jira": return /^\d+$/.test(vars.jira_issue ?? "") ? `${repo}#jira:${vars.jira_issue}` : undefined;
     default: return undefined;
   }
 }

@@ -193,7 +193,7 @@ describe("api.onUsage", () => {
     });
 
   it("reports version 0.2 and lists the handlers in `registered`", async () => {
-    expect(PLUGIN_API_VERSION).toBe("0.10");
+    expect(PLUGIN_API_VERSION).toBe("0.13");
     const reg = await load([(api) => (api.onUsage(() => {}), api.onUsage(() => {}))]);
     expect(reg.plugins[0]!.registered).toEqual([{ point: "usage", name: "onUsage" }, { point: "usage", name: "onUsage" }]);
     reg.dispose!();
@@ -285,7 +285,7 @@ describe("the declared plugin API version and kind", () => {
   const noop = () => {};
 
   it("refuses a plugin that needs a newer plugin API before register(api) runs, and loads no later plugin", async () => {
-    for (const apiVersion of ["0.11", "1.0"]) {
+    for (const apiVersion of ["0.14", "1.0"]) {
       const calls: string[] = [];
       const err = await failure(loadMods([{ apiVersion, register: noop }, { register: noop }], calls));
       expect(err).toBeInstanceOf(PluginLoadError);
@@ -298,8 +298,8 @@ describe("the declared plugin API version and kind", () => {
 
   it("refuses a declaration on the default export too", async () => {
     const calls: string[] = [];
-    const err = await failure(loadMods([{ default: { apiVersion: "0.11", register: noop } }], calls));
-    expect(err.message).toContain("needs plugin API 0.11");
+    const err = await failure(loadMods([{ default: { apiVersion: "0.14", register: noop } }], calls));
+    expect(err.message).toContain("needs plugin API 0.14");
     expect(calls).toEqual([]);
   });
 
@@ -322,7 +322,7 @@ describe("the declared plugin API version and kind", () => {
 
   it("refuses a malformed apiVersion or an invalid kind and names the plugin", async () => {
     const a = await failure(loadMods([{ apiVersion: 0.5, register: noop }]));
-    expect(a.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares an apiVersion that is not a version like "0\.10"/);
+    expect(a.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares an apiVersion that is not a version like "0\.13"/);
     const k = await failure(loadMods([{ kind: "Not Valid", register: noop }]));
     expect(k.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares a kind that is not/);
     expect(k.message).not.toContain("Not Valid");

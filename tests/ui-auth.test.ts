@@ -94,6 +94,17 @@ describe("the sign-in decisions", () => {
     expect(auth.formKind({ user: null, setupNeeded: false })).toBe("signin");
   });
 
+  it("names the first field by what the server offers", () => {
+    expect(auth.signInLabel({})).toBe("E-mail");
+    expect(auth.signInLabel({ directory: true })).toBe("E-mail or directory user name");
+    expect(auth.signInLabel({ directory: true, identityProvider: true })).toBe("E-mail");
+  });
+
+  it("shows an alert on the plain form while the directory does not answer", () => {
+    expect(auth.signInCopy({ directory: true, directoryError: true })).toMatchObject({ heading: "Sign in", alert: auth.DIRECTORY_DOWN_TEXT, forgot: true });
+    expect(auth.signInCopy({ directory: true }).alert).toBe("");
+  });
+
   it("names what is wrong with the input", () => {
     expect(auth.formProblem("signin", { email: "", password: "x" })).toBe("Fill in your e-mail and password.");
     expect(auth.formProblem("signin", { email: "a@example.com", password: "" })).toBe("Fill in your e-mail and password.");
@@ -375,9 +386,12 @@ describe("ensureSignedIn on the fake DOM", () => {
   });
 
   it("signInCopy: plain while no provider, the emergency form with a provider, an alert when it fails", () => {
-    expect(auth.signInCopy({})).toEqual({ heading: "Sign in", note: "", alert: "", forgot: true, reset: false });
+    expect(auth.signInCopy({})).toEqual({ heading: "Sign in", note: "", alert: "", forgot: true, reset: false, providerLink: false });
     expect(auth.signInCopy({ passwordReset: true })).toMatchObject({ forgot: true, reset: true });
-    expect(auth.signInCopy({ identityProvider: true })).toEqual({ heading: auth.EMERGENCY_HEADING, note: auth.PROVIDER_NOTE, alert: "", forgot: false, reset: false });
+    expect(auth.signInCopy({ identityProvider: true })).toEqual({ heading: auth.EMERGENCY_HEADING, note: auth.PROVIDER_NOTE, alert: "", forgot: false, reset: false, providerLink: false });
+    // a provider that signs in at another site (#1706) gets the link; the flag alone, without a provider, does not
+    expect(auth.signInCopy({ identityProvider: true, identitySignIn: true }).providerLink).toBe(true);
+    expect(auth.signInCopy({ identitySignIn: true }).providerLink).toBe(false);
     expect(auth.signInCopy({ identityProvider: true, passwordReset: true }).reset).toBe(false);
     expect(auth.signInCopy({ identityProvider: true, identityError: true }).alert).toBe(auth.IDENTITY_DOWN_TEXT);
   });

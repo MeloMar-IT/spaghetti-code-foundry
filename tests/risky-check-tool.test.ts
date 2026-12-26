@@ -1,9 +1,10 @@
 // test-budget: about 22 s on a busy machine; the cases that run the tool start real processes in temporary repositories.
-import { existsSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 // @ts-expect-error a plain .mjs tool without types
 import { classify, deadlineOf, goTestsIn, javaReportDir, proofOf, reportCommand } from "../tools/risky-check.mjs";
+import { readTestRuns } from "../src/steps/slot-waits.js";
 import { cleanup, project, temp } from "./helpers/risky.js";
 
 afterAll(cleanup);
@@ -121,6 +122,34 @@ describe.concurrent("risky-check: the tool with fake runners", () => {
     expect(r.out).toContain(`${line}  a.test.js`);
     expect(r.lines.at(-1)).toBe(`RISKY: ${status}`);
     expect(r.status).toBe(code);
+  });
+
+  it("records each chain test run as one `alone` test run (#1936)", async () => {
+    // one repository, three runs of the tool
+    const both = `touch "$CALLED"; if [ -n "$FAIL" ]; then exit 1; fi; printf '%s' '{"testResults":[{"name":"a.test.js","status":"passed","assertionResults":[{"status":"passed"}]},{"name":"b.test.js","status":"passed","assertionResults":[{"status":"passed"}]}]}' > "$FACTORY_TEST_REPORT_DIR/test-report.json"`;
+    const p = project({ tests: ["a.test.js", "b.test.js"], files: { "b.test.js": "" }, runner: ["vitest", both] });
+
+    // a file where the wait folder should be: nothing can be recorded, so no test starts
+    const blocked = join(p.root, "blocked");
+    writeFileSync(blocked, "x");
+    const c = await p.run("npx vitest run", { env: { FACTORY_TEST_SLOT_WAIT_DIR: blocked } });
+    expect(existsSync(p.called)).toBe(false);
+    expect(c.lines.at(-1)).toBe("RISKY: cannot-check");
+    expect(c.status).toBe(3);
+
+    const waits = join(p.root, "waits");
+    mkdirSync(waits);
+    const r = await p.run("npx vitest run", { env: { FACTORY_TEST_SLOT_WAIT_DIR: waits } });
+    expect(r.lines.at(-1)).toBe("RISKY: ok");
+    expect(readFileSync(join(waits, "test-runs"), "utf8")).toBe("alone\nalone\n");
+    expect(readTestRuns(waits)).toEqual({ alone: 2 });
+
+    // a test that started counts, whatever its result
+    const failWaits = join(p.root, "fail-waits");
+    mkdirSync(failWaits);
+    const s = await p.run("npx vitest run", { env: { FACTORY_TEST_SLOT_WAIT_DIR: failWaits, FAIL: "1" } });
+    expect(s.lines.at(-1)).toBe("RISKY: missing");
+    expect(readTestRuns(failWaits)).toEqual({ alone: 2 });
   });
 
   it("says missing for a chain test that does not exist", async () => {

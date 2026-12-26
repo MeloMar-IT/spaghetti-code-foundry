@@ -82,6 +82,18 @@ describe("stuck run", () => {
     expect(find("stuck-run", { active: [at(60 * MIN + 11 * MIN)] })).toHaveLength(1);
   });
 
+  it("lets an outside gate step stay quiet for its wait_sec (#1772), and finds it past that", () => {
+    const gate = (outside: object) => flowDef([{ id: "gate", type: "approval", message: "m", timeout_sec: 600, outside }]);
+    const at = (quiet: number, outside: object) => stuck(quiet, { state: { next: "gate", steps: {}, visits: {} } }, gate(outside));
+    const own = { gate: "scanner", wait_for: "checks", wait_sec: 7200 };
+    expect(find("stuck-run", { active: [at(120 * MIN + 10 * MIN, own)] })).toEqual([]);
+    expect(find("stuck-run", { active: [at(120 * MIN + 11 * MIN, own)] })).toHaveLength(1);
+    // without wait_sec the wait is 3600 s: quiet for longer than the ordinary 600 s timeout is still fine
+    const dflt = { gate: "scanner", wait_for: "checks" };
+    expect(find("stuck-run", { active: [at(60 * MIN + 10 * MIN, dflt)] })).toEqual([]);
+    expect(find("stuck-run", { active: [at(60 * MIN + 11 * MIN, dflt)] })).toHaveLength(1);
+  });
+
   it("leaves out a run whose step waits for a local model, not one that stopped waiting", () => {
     const modelWait = { step: "build", provider: "ollama", target: "claude:ollama:q", since: ago(5 * HOUR) };
     expect(find("stuck-run", { active: [stuck(5 * HOUR, { modelWait })] })).toEqual([]);
@@ -985,6 +997,41 @@ describe("slow step", () => {
 
     it("leaves a visit under 2 minutes alone, also with one slow file among fast ones", () => {
       expect(find("slow-step", { runs: seven(76, 5), history: buildHistory(usual(20, 5)) })).toEqual([]);
+    });
+  });
+
+  describe("risky check (#1936)", () => {
+    // Made-up figures from the evidence of the issue: 4 of 23 visits slow, usual 0 min, slowest 16 min.
+    const riskyFlow = flowDef([{ id: "a", type: "shell", run: "x" }, { id: "risky_check", type: "shell", run: "x" }]);
+    const visit = (sec: number, testRuns: object, endedMinAgo = 40) =>
+      done(0, { flowDef: riskyFlow, testRecording: 1, history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "risky_check", durationMs: sec * 1000, testRuns, startedAt: ago(endedMinAgo * MIN + sec * 1000) })] });
+    const noTests = (count: number) => Array.from({ length: count }, () => visit(0.1, {}));
+    const chain = (minutes: number[], testRuns: object) => minutes.map((m, i) => visit(m * 60, testRuns, 10 + 10 * i));
+    const slowFinding = (runs: ReturnType<typeof visit>[], history: ReturnType<typeof visit>[]) => find("slow-step", { runs, history: buildHistory(history) });
+
+    it("does not report chain-test visits against visits that ran no test (warm-up: too few per-file samples)", () => {
+      const history = [...noTests(30), ...chain([6, 6, 6], { alone: 3 })];
+      expect(slowFinding([...noTests(19), ...chain([10, 12, 14, 16], { alone: 3 })], history)).toEqual([]);
+    });
+
+    it("judges ordinary chain-test visits per file once there are enough, mixed with no-test visits", () => {
+      const history = [...noTests(30), ...chain(Array.from({ length: 12 }, () => 6), { alone: 3 })];
+      // 2 min per file, as usual: not slow, though far above the whole-visit time of the no-test visits
+      expect(slowFinding([...noTests(19), ...chain([6, 6, 7, 6], { alone: 3 })], history)).toEqual([]);
+    });
+
+    it("the same visits without the records are reported (the old behaviour)", () => {
+      const f = slowFinding([...noTests(19), ...chain([10, 12, 14, 16], {})], noTests(30));
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|risky_check");
+      expect(f[0]!.evidence.counts).toMatchObject({ slow_visits: 4, visits: 23, usual_minutes: 0 });
+    });
+
+    it("still reports chain tests that really got slower", () => {
+      const history = Array.from({ length: 10 }, () => visit(6 * 60, { alone: 3 }));
+      const f = slowFinding(chain([20, 20, 20], { alone: 1 }), history);
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|risky_check");
     });
   });
 

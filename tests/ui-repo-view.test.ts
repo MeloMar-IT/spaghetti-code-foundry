@@ -857,7 +857,7 @@ describe("the Environments section (#1813)", () => {
     const before = envGets;
     press(button(section("environments"), "Save"));
     await settle();
-    expect(envSent.map((b) => JSON.parse(b))).toEqual([{ environments: "- name: x\n  github_environment: x" }]);
+    expect(envSent.map((b) => JSON.parse(b))).toEqual([{ environments: "- name: x\n  github_environment: x", preview_environment: null }]);
     expect(envGets).toBe(before + 1);
   });
 

@@ -74,6 +74,19 @@ re-read on every action, so a change in the account system applies at once. A bl
 account cannot use the Foundry, and a provider that does not answer stops your session for that call (the page shows that sign-in is not working for now). Passwords,
 links and profile edits of such accounts are changed in the account system only. Such an account has no **Change password** in its account menu.
 
+**Sign in with a company OIDC provider (#1706).** An administrator can connect an OIDC identity provider
+(Entra ID, Okta or another) without writing a plugin: list the built-in plugin in `config.yaml` by its
+absolute path (`plugins/oidc/oidc-plugin.js` in the Foundry's folder; a relative path is refused) with the
+options `issuer`, `client_id`,
+`client_secret_name` (the name of a stored token on the Credentials page, never the secret itself),
+`redirect_url` (ending in `/api/identity/callback`), and optionally `groups_claim`, `scopes` and
+`session_hours` (1 to 24, default 8). The sign-in page then shows **Sign in with your company account**.
+The plugin checks the ID token (issuer, audience, expiry, nonce and the signature against the provider's
+keys) and the provider's answers. A wrong signature, a wrong audience, an expired token or a provider that
+cannot be reached signs nobody in. Sessions live in memory: a restart of the Foundry signs everyone out.
+Signing out also ends the provider's session where the provider supports it. Without the plugin, the sign-in
+works as before. See [PLUGIN_API.md](PLUGIN_API.md#redirect-sign-in).
+
 **Groups from the account system.** An administrator can map the groups your provider gives (Entra ID,
 Okta or another) to roles, per workspace or per repository, on the Settings page under **Identity provider
 groups** (setting `identity.group_roles`). Rows give a group, a role (`admin` names no place; any other role
@@ -81,6 +94,17 @@ names one workspace or one repository) and the place. Once rows are set and the 
 groups decide your rights, on every visit and every action: a group you leave takes its rights away at once,
 and a person with no matching group gets no access. Hand-set grants of such an account are kept aside and come
 back when the groups stop deciding. Without rows, the provider's `roles` and `workspace` are used as before.
+
+**With a directory (LDAP or Active Directory).** If an administrator installed the LDAP plugin (see
+[Directory sign-in](#directory-sign-in-ldap-and-active-directory)), you can sign in with your directory
+account: type your directory user name in the first field of the sign-in form (its label then reads
+**E-mail or directory user name**) and your directory password. Local accounts are checked first with
+their own password. Your roles and workspaces come only from the rows of **Identity provider groups**
+(`identity.group_roles`) that match your full group names; with no matching row you are refused with
+"your directory groups give no access here". While the directory does not answer, a directory sign-in
+is refused for a moment (503), and local accounts and the emergency local admin still sign in. A
+directory session is checked again every 5 minutes: a person who is removed or disabled, or who loses
+every matching group, is signed out at the next check.
 
 **Emergency sign-in.** One local admin can still sign in with a password while a provider is active,
 for when the account system is down. The sign-in page then says "Emergency sign-in (local admin)" and
@@ -1894,6 +1918,24 @@ The **Evidence** section of a run's page says whether the run's change is in eac
 
 The check uses the local copy of the repository that the run owner's sign-in makes, and it is only made when the live commit differs from the run's. The server remembers the true and false answers (up to 1,000), so a repeated check makes no new git call; an unknown answer is asked again. A run whose owner has no record of its repository shows no environments.
 
+### Preview environments
+
+A preview environment lets you look at a change on a real server before you approve it. An admin names one environment of a repository for previews; when a story run waits for your check, the Foundry starts that environment's deploy workflow for the run's branch. Nothing changes for a repository that names none.
+
+**Set it.** An admin picks the **Preview environment** in the admin editor of the repository, or sends `preview_environment` with `PUT /api/admin/repos/:id/environments` next to the `environments` list (`"preview_environment": "staging"`, or `null` to clear it). The name must be an environment of the list that has a `workflow`; any other value gets 400 and nothing is saved. The setting is audited like the list.
+
+**What starts.** A run is a candidate when it waits for a person (a question or an approval), its branch is a feature branch that is on GitHub (not `develop` or `main`), and the repository names a preview environment with a workflow. The Foundry then dispatches that workflow for the branch with two inputs: `ref` (the branch's commit) and `environment` (`preview-<issue>`, for example `preview-1791`). It uses the repository's deploy token, as for **Deploy**. Starting a preview needs no extra approval: it is the run's own check. Each start is audited as `preview-start` with the text "preview started by the Foundry", the run, the environment, the branch and the commit.
+
+**How it is followed.** The Foundry checks every 30 seconds and handles at most 10 runs a tick, three at a time. A commit is started once per story, so a check that comes round again does not start it again. It keeps the newest 20 previews of each story. Each preview shows one of these states:
+
+- **Starting / queued** — the workflow has been started, or the deployment is not there yet. Nothing is shown except the state, and the status comment is not edited for it.
+- **Ready** — the deployment's `environment_url` serves the commit. The link is shown on the run page, on the story's row of the epic page and in the Foundry status comment (`- **Preview:** preview-<issue>`). Only an `https://` address is shown; any other address gives "not ready" with the reason that it has no `https://` link.
+- **Not ready** — the workflow failed, or the preview was not ready after 20 minutes. The reason is shown in plain words ("the preview workflow failed; check the Actions page of the repository", or "the preview was not ready after 20 minutes; …"). The run keeps waiting for you and is never blocked by a preview.
+
+**Pause and stop.** The import pause and a stop of the Foundry hold new starts. Previews that are already running are still followed.
+
+**Limits.** The Foundry never deletes a preview. GitHub keeps the preview's deployment environment until your own workflow removes it, for example when the pull request closes. The run page shows the newest preview of its branch, which is the commit the last check saw on that branch. The local preview (**Try it** and `.factory/preview.yaml`, see above) is unchanged and does not use the environment list.
+
 ### Safe points
 
 A safe point is a recent version of a project that a successful run or a release left green. The Advanced repository page has a **Safe points** section that lists the last 10 of them, newest first. Each line shows the time, the change titles that the version includes, who started it ("you", "the Foundry" or "someone else"; an admin also sees the name), and the short commit id with its branch.
@@ -2268,6 +2310,11 @@ An **approval** step pauses the run until a person decides. Approve or reject on
 a **What happens next** block with **You** as who and the approval message as the reason.
 
 **A second person approves (four-eyes rule, #1703).** With **Settings → Approvals → A second person approves** on, nobody may approve a change they started (a run or a story), and a service account may not approve at all. Approve is then greyed out for your own waiting change, with the reason shown under the header; Reject still works. The server refuses the approval too (403 with the same reason), so a direct API call or `scf approve` gets the same answer. In Your turn, the proposal of your own plan has no Approve button, only Reject. Another person can approve the change as usual. With the setting off (the default), approvals work as before.
+
+An approval step with `outside:` is decided by a plugin's gate instead of a person (see
+[PLUGIN_API.md](PLUGIN_API.md#outside-gates)). The run waits in the step and asks the gate until it passes,
+refuses or the wait time is over. A person's approval does not stand in for the gate. A refusal stops the run
+with the plugin's reason, unless the step has `on_failure`; a resume asks the gate again.
 
 ![A change waiting for a decision, with Approve and Reject in its header](images/run-waiting.png)
 
@@ -4459,6 +4506,7 @@ then the repository) has a **Watchers** section too.
 | *Review comments* | someone comments on a Foundry PR (branch `factory/*`) | none shipped — name your own flow |
 | *CI failures* | the latest CI run of a workflow on the default branch failed | none shipped — name your own flow |
 | **Pull request review** | an open pull request that a person opened has a head commit that has no review run yet | `pr-review` (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)) |
+| **Jira** | an open Jira ticket has the watcher's label, or is assigned to the watcher's Jira account | `jira-story` (see [Jira watcher](#jira-watcher)) |
 
 ![The form of + Add watcher: repository, flow, label and the option groups](images/watcher-form.png)
 
@@ -4531,6 +4579,58 @@ On a pull request that a watcher of source `pr-review` reviewed, you can ask the
 - **Local projects** cannot use this: a local project has no pull requests.
 
 Nothing is pushed to a fork.
+
+### Jira watcher
+
+A **Jira** watcher (source `jira`) starts a story for each open Jira ticket that has its label, or that
+is assigned to its Jira account. What the run does goes back to the ticket as comments. It needs the Jira
+plugin and its work source, set up as in [Jira Cloud work source](#jira-cloud-work-source). A Jira watcher
+is written in `config.yaml` by hand; the repository store does not take it.
+
+```yaml
+watchers:
+  - id: jira-stories
+    source: jira
+    github_repo: owner/app          # the repository the pull requests are opened in
+    flow: default                   # jira-story
+    every: 5m
+    label: claude-factory           # the Jira label to watch (the default)
+    max_per_tick: 1                 # new runs per check (the default)
+    jira_transitions:               # optional: workflow statuses to move the ticket to
+      started: In Progress
+      done: Done
+```
+
+- **Which tickets.** `label` names a Jira label; it has no spaces. Or set `jira_assignee` to a Jira account
+  id instead of `label`: the watcher then reads the tickets assigned to that account. The Foundry never
+  adds or removes an assignee. A check reads at most 100 open tickets, oldest first; when all of them already
+  have a run, it reads more, up to 800.
+- **Each check.** First the watcher posts what its runs still owe the tickets (see below). Then it starts
+  one run for each ticket that has no run yet, up to `max_per_tick`.
+- **One run per ticket.** A ticket gets no second run while a run for it is queued, running, or finished
+  and not archived. The runs are read again after every restart, so a restart starts no second run. If a
+  run record cannot be read, no new run starts until it can. Archiving a finished run means that ticket can
+  start a new run.
+- **What the run reads.** The ticket's title, its description and its comments, except the Foundry's own.
+  The text is kept to 90,000 bytes; a longer text is cut, and the run says so. The text reaches the steps
+  only as the run's task (`$FACTORY_TASK`), never inside a shell command.
+- **What goes back to the ticket.** Each message is a comment, posted once:
+  - **started**, when the run starts, with a link to the run;
+  - **the plan**, once per planning round (its `PLAN_STATUS` and `ROUTE` lines are left out);
+  - **needs more information**, with the questions. Answer them on the run page, then resume the run;
+  - **finished**, with the pull request link and the summary of the work;
+  - **could not finish**, with the reason of the failure.
+
+  A cancelled run posts nothing. Each comment ends with a marker, `<!-- claude-factory run=… jira=… post=… -->`.
+  Before it posts, the watcher looks for that marker in the ticket's comments, so a repeat after a restart
+  posts nothing twice. A comment that fails is tried again at a later check, with a longer wait each time,
+  up to an hour.
+- **Status changes.** With `jira_transitions`, the ticket moves to `started` after the started comment, and
+  to `done` after the finished comment. The names are the status names of your Jira workflow. If Jira has no
+  such status, the ticket does not move: the watcher says so in the log and tries again at later checks.
+- **After a restart.** The comments already posted are kept in `jira-posts/` in the data folder, one file
+  for each watcher, written through a temporary file and a rename. If that file is missing or cannot be
+  read, the markers on the tickets still prevent a second comment.
 
 ### Reference repositories
 
@@ -4706,7 +4806,7 @@ log; none calls an AI or GitHub.
 | Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded, counted per full test run for a shell step, and over the whole working time for an agent step, which is also slow only when its time per model turn or per tool call is that much longer (the times kept for estimates; needs 3 earlier runs and more than 2 minutes; the turn and tool rule needs 10 usual visits with timing figures) | minor | more than 3 times, 3 times in 24 hours |
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
-| Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. A visit that ran the full test suite several times is counted per full test run. A failed visit is counted too, unless its test run was stopped (hung and cut by the watchdog, or at a time limit); a failed visit with no stop and no test counts gives no time. Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
+| Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. A visit that ran the full test suite several times is counted per full test run. A failed visit is counted too, unless its test run was stopped (hung and cut by the watchdog, or at a time limit); a failed visit with no stop and no test counts gives no time. A visit stopped at its step's own time limit is left out when that limit is not above the limit here, unless it ran more than 5 minutes past its limit (such visits are shown as `time_limit_visits` in the evidence). Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
 | Repeated tool denial | the same tool was refused again and again in one repository, in at least 2 runs (a refused `Bash` command counts only in some cases, see the notes below) | minor | 3 times in at least 2 runs, in the last 24 hours (with `times: 1`, one run is enough) |
 | Abnormal output | at least 2 visits of a step in one repository have output tokens above 5 times the median of that flow and step on the same model and effort, and above 20000 tokens (the median needs 5 visits of that model and effort). Visits on different models or efforts are not compared with each other. One visit with far more output is not reported, because it is often a large task and not a loop. When the model turns of the visits are known, the finding also shows the turns and the output per model turn of the largest visit, to tell a long task from a runaway one; the alert itself does not change | minor | in the last 24 hours |
 | Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed try of one commit, one finding per commit (major). When the last try failed in the tests, the self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it. A set-up, install or build failure files no story by itself | major / critical | always (only when a self-update was tried) |
@@ -6518,7 +6618,7 @@ flowchart LR
 - **The time limit of the daily checks.** The full tests and build of `release-daily` and `daily-pr` may work for `verify_timeout_min` minutes (flow variable, 1 to 720, default `180`). The wait for a test slot does not count: the limit starts when the tests start, and the build gets the time that is left. A check never fails just for waiting. `release-daily` waits up to 90 minutes for a slot by default (`FACTORY_TEST_SLOT_WAIT_SEC`, `5400`) and never runs its tests without one; if none comes free, the check is postponed to the next daily run. The wait does not count against the time limit, and the wait is capped at 6 hours in all. When the limit runs out, the processes are stopped, the run still succeeds, and the pull request is a draft with the line `⏱ **Checks did not finish in time** — the time limit of … (verify_timeout_min) ran out before …`. A time-out writes no `tested-v2/` record, so [self-update](#self-update) runs its tests again. Set another limit in the watcher's `vars` (see the watcher examples in [6. Automate with watchers](#6-automate-with-watchers)). The server environment variable `FACTORY_CHECK_LIMIT_SEC` (1 to 43200 seconds) replaces the limit of these checks; a value that is not a whole number is ignored with a message.
 - **Reuse of test results.** `release-daily` skips the full tests when this exact code already passed them in a story run or in an earlier daily check: the same clean tree and the same test command. The log and the checks then say `not run again: this exact code already passed these tests (run <id>, <time>)`. The build still runs. The reused result is still passed on: the run writes the release record in the data folder for this tree, naming the run that tested it, so [self-update](#self-update) can skip its own tests. A story result written before this change is reused but not passed on. The key of a test record uses SHA-256 now (it used SHA-1 before), so after the update each code version is tested once more: the older records are not found, and the first daily check or self-update on a tree runs its tests again. Set the flow variable `reuse_test_results` to `no` to run the tests every day. `daily-pr` always runs its tests. [Self-update](#self-update) still runs its own tests unless the daily check recorded them, as described there.
 - **The release gate.** Right after it sees that `develop` is ahead of `main`, and before the tests, `release-daily` (the daily run and a run you start by hand) checks two things on the `develop` commit it would release: (1) the Foundry's own test result, that is the [red base](#a-red-base-branch) record, when it is red for exactly this commit; (2) the newest completed GitHub CI run of every workflow on `develop`. `failure`, `timed_out` and `startup_failure` are red. `cancelled`, `skipped`, `neutral` and runs that are still going are not. Runs that a pull request started (`pull_request`, `pull_request_target`, `pull_request_review`) are left out too: they check that pull request, not `develop`, so a failed check on a pull request does not hold the release. A repository with no completed CI run, and a local project, skip the CI check. If CI cannot be read (a GitHub error), the release is held too, and the output says so. When a check is red the release is **held**: no pull request is opened, an open release pull request gets a "Release held" comment and becomes a draft, nothing is merged into `main`, and no test slot is used. The run output and the comment name each red check ("Tests on develop", "CI on develop") with a link: the fix story or the commit for tests, the Actions run for CI. A held run still ends as succeeded, and the next daily run looks again. The Foundry files **one fix story per red check and red commit** with the build label of the repository's issues watcher, and never a second one for the same commit (it looks for the story's marker among all issues, open and closed). For tests it uses the red base fix story, so the watcher adopts it. It logs one `release-held` line in the [repair log](#13-self-repair-for-admins) per red check and commit. The label comes from the flow variable `trigger_label`, which the schedule watcher fills in from the issues watcher of the same repository. Start `release-daily` by hand with `--var trigger_label=<your build label>` to get a story too; without it, the release is still held but no story is filed, and the output says so. A green `develop` releases exactly as before.
-- **The version of the release.** Before the checks, `release-daily` raises the version on `develop` above the version on `main`, so every release pull request carries a higher version than `main`. The tag `v<version>` that `publish.yml` needs must match it. The raise is minor when the `Unreleased` part of `docs/CHANGELOG.md` has a line that starts with `Added`, and patch otherwise. A major raise stays a manual change. It changes `version` in `package.json`, the two version fields at the top of `package-lock.json`, and the changelog: `## Unreleased` becomes `## <version> — <date>`, and an empty `## Unreleased` is put above it. The change is delivered to `develop` like a story's change. No tag is pushed; the owner pushes `v<version>`. A repeated run finds the version already raised and does nothing. A version that is missing or damaged, or a `develop` version that is not higher than `main`'s, holds the release (the output names the stage that failed). The flow variable `raise_version` sets this: `auto` (default: only the Foundry's own repository, and never when pushing is off), `yes`, or `no`. The pull request check `owner-pr-policy` in `.github/workflows/pr-policy.yml` runs on each pull request into `main`. It fails when the version in `package.json` is not higher than the one on `main` (compared number by number, so `0.10.0` is higher than `0.9.9`), and its message names both versions. It only blocks a merge once you mark it as a required status check on `main` in branch protection.
+- **The version of the release.** Before the checks, `release-daily` raises the version on `develop` above the version on `main`, so every release pull request carries a higher version than `main`. The tag `v<version>` that `publish.yml` needs must match it. The raise is minor when the `Unreleased` part of `docs/CHANGELOG.md` has a line that starts with `Added`, and patch otherwise. A major raise stays a manual change. It changes `version` in `package.json`, the two version fields at the top of `package-lock.json`, and the changelog: `## Unreleased` becomes `## <version> — <date>`, and an empty `## Unreleased` is put above it. The change is delivered to `develop` like a story's change. When the repository has `scripts/make-bundle-fixture.ts`, the data fixture of the new version is made and added to the same commit; if that fails, the release is held. No tag is pushed; the owner pushes `v<version>`. A repeated run finds the version already raised and does nothing. A version that is missing or damaged, or a `develop` version that is not higher than `main`'s, holds the release (the output names the stage that failed). The flow variable `raise_version` sets this: `auto` (default: only the Foundry's own repository, and never when pushing is off), `yes`, or `no`. The pull request check `owner-pr-policy` in `.github/workflows/pr-policy.yml` runs on each pull request into `main`. It fails when the version in `package.json` is not higher than the one on `main` (compared number by number, so `0.10.0` is higher than `0.9.9`), and its message names both versions. It only blocks a merge once you mark it as a required status check on `main` in branch protection.
 - **Update rehearsal before the release (optional).** Set the flow variable `rehearsal_cmd` (for example `npm ci && npm run test:large`) and `release-daily` runs it after the checks pass and before the release pull request. It takes a test slot, like the tests, and stops at the same time limit (`verify_timeout_min`). If it fails, the release stops: the run output names the failing scenarios, no pull request is opened or made ready, and an open release pull request becomes a draft (GitHub repositories). The next daily run tries again. If no test slot comes free, the release is postponed to the next daily run, as for the tests. Empty (the default) or `off`: no rehearsal, and the release runs as before.
 - `develop` is created from `main` the first time, and kept up to date with `main` (for example
   after a hotfix) before new work starts. `develop` must not be in *Protected branches*
@@ -6571,7 +6671,7 @@ request to `main` at 17:00, and no new coding starts while it is open.
 
 Two delivery pipelines, what supports them, and the standalone refinement flow: `epic-questions`,
 `issue-gitflow` and `release-daily` (gitflow), `issue-plan`, `issue-code-daily` and `daily-pr`
-(human in the loop), and `refine-brief` (the architect's context brief, see
+(human in the loop), `jira-story` (started by a Jira watcher, see [Jira watcher](#jira-watcher)), and `refine-brief` (the architect's context brief, see
 [Refinement](#12-ideas-refinement); it can't be deleted, because Refinement uses it) and `refine-round`
 (the architect's question round, same section). There are also flows for single jobs: `release-build`,
 `repo-review`, `nightly-slow-tests`, `deps-weekly`, `contracts-nightly` (see [Check the fakes every
@@ -8314,7 +8414,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 |---|---|---|---|---|
 | `GET /api/info` | yes | no | admin | server settings and today's cost |
 | `GET /api/config` | yes | no | secret | read the settings from `config.yaml`; the `X-Config-Version` header names this version of the file. The Slack webhook is not returned: `notify.slack_webhook_set` says whether one is set. `plugins`, `services` and `connectors` are not returned |
-| `GET /api/connectors` | yes | no | secret | the approved MCP connectors from `config.yaml` (#1738): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; nothing is connected yet |
+| `GET /api/connectors` | yes | no | secret | the approved MCP connectors from `config.yaml` (#1738): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path; `plugin`: the plugin's label), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; nothing is connected yet |
 | `GET /api/plugins` | yes | no | secret | the plugins loaded at server start, in order (label, module, version, kind, the plugin API version it declared and what each registered, and the settings, secret names and hosts it declared), and plugin problems; never their options or a secret value |
 | `GET /api/plugins/ui` | yes | yes | secret | the pages and menu items that plugins added and your role may see (`pages`: plugin, id, title, module address, roles; `menu`: plugin, page, label); never a folder, a file path or a plugin option. With `?as=` the role of the viewed user |
 | `PUT /api/config` | yes | no | secret | change the settings (not `plugins`, `services` or `connectors`: a body with one of these keys is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
@@ -8412,6 +8512,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/next` | yes | no | summary | what happens next, for all runs |
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |
 | `GET /api/live` | yes | yes | summary | liveness check of a container (`scf live` calls it): needs no session, answers only `{"ok":true}`; a service token is refused |
+| `GET /api/identity/start` | yes | yes | summary | start an identity provider sign-in (#1706): needs no session; 404 without a provider that redirects; 503 when the provider fails; a service token is refused |
+| `GET /api/identity/callback` | yes | yes | summary | finish an identity provider sign-in (#1706): the provider sends the browser back here; needs no session; 404 without a provider that redirects; 503 when the provider fails; a service token is refused |
 | `POST /api/forgot-password` | yes | yes | summary | ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused |
 | `POST /api/product-signals/:owner/:name` | yes | yes | summary | a product's signed alert for the repository `owner/name` (#1799): needs no session; JSON with `title` (and optional `text`, `stack`), or a health result `{ "kind": "health", "ok": false }` (#1806; a failed one is noted, `ok: true` stores nothing; 200 `{ ok, health }`), and the header `X-Signature: sha256=<hex>`, the HMAC-SHA256 of the body with the token the repository's `product_signals` setting names; 200 `{ ok, id, count, created }`; 400 for a body that is not an object with a `title`; 401 for a bad or missing signature or a repository without the setting (one text for all); 413 over 64 KB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret or the data folder cannot be used; 507 when the fault record is full (a new fault is refused, known faults still count); a service token is refused |
 | `GET /api/board` | yes | no | summary | the board of all work |
@@ -8521,7 +8623,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/admin/repos/:id/settings` | yes | no | secret | set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`), the release tag pattern (`release_tag`, e.g. `release-{date}`; `{date}` and `{n}`; no v1.2.3-like names) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work |
 | `PUT /api/admin/repos/:id/review-rules` | yes | no | admin | set (text up to 8000 characters) or clear (`{ reviewRules: null }`) the review rules of a repository, which the pr-review flow gives its agents; writes an audit line without the text |
 | `PUT /api/admin/repos/:id/run-docker` | yes | no | admin | allow or forbid Docker for tests in the run containers of one repository (`{ on: boolean }`); on, its run containers get a rootless Docker of their own with a loosened sandbox; the host's Docker is never shared; writes an audit line |
-| `PUT /api/admin/repos/:id/environments` | yes | no | admin | set the environments of a repository (`{ environments: [...] }`, or YAML or JSON text of the list; `null`, `[]` or empty text clears it): at most 10, each with `name` and `github_environment`, optional `production` (one at most), `workflow`, `watch_minutes` and `smoke`; covers every record of the same GitHub repository; a bad list gets 400 starting with the field path; writes an audit line |
+| `PUT /api/admin/repos/:id/environments` | yes | no | admin | set the environments of a repository (`{ environments: [...] }`, or YAML or JSON text of the list; `null`, `[]` or empty text clears it; optional `preview_environment`: the name of a listed environment with a `workflow`, or `null` to clear it, #1791): at most 10, each with `name` and `github_environment`, optional `production` (one at most), `workflow`, `watch_minutes` and `smoke`; covers every record of the same GitHub repository; a bad list gets 400 starting with the field path; writes an audit line |
 | `PUT /api/admin/repos/:id/controller` | yes | no | admin | turn the controller on or off for one repository (`{ on: boolean }`); off, it changes, offers, approves and rolls back nothing there; writes an audit line |
 | `GET /api/admin/repos/:id/budget` | yes | no | admin | the daily spending cap of a repository, the Simple default, the cap in effect and today's spend |
 | `PUT /api/admin/repos/:id/budget` | yes | no | admin | set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line |
@@ -8949,7 +9051,7 @@ connectors:
   - id: jira                       # a slug: lower case letters, digits, . _ -
     title: Jira
     transport:
-      type: http                   # or: type: stdio, command: npx, args: [-y, "@example/jira-mcp"]
+      type: http                   # or: type: stdio, command: npx, args: [-y, "@example/jira-mcp"]; or type: plugin, plugin: <label> (#1941)
       url: https://jira.example.com/mcp
     hosts: [jira.example.com]      # the hosts it reaches
     tools:
@@ -8970,7 +9072,25 @@ Rules, checked when the file loads:
 
 A config without `connectors` loads as before: the list is empty.
 
-To see the list, use `scf connectors` (or `scf connectors list`). It prints each connector with its transport, tools, hosts and credential name. For a `stdio` connector it shows the command and the number of arguments, never the arguments. `GET /api/connectors` (admin only) gives the same data. No secret value is ever shown.
+To see the list, use `scf connectors` (or `scf connectors list`). It prints each connector with its transport, tools, hosts and credential name. For a `stdio` connector it shows the command and the number of arguments, never the arguments. A `plugin` connector shows `plugin <label>`. `GET /api/connectors` (admin only) gives the same data. No secret value is ever shown.
+
+#### Plugin connectors (#1941)
+
+A plugin can supply a read-only connector: it calls `api.connector(server)` in its `register` (plugin API `0.13`, see [PLUGIN_API.md](PLUGIN_API.md#connectors)). The config names it with the `plugin` transport, and the `name` the plugin gives must equal the `id`:
+
+```yaml
+connectors:
+  - id: docs-site
+    title: Docs site
+    transport: { type: plugin, plugin: "@your-org/scf-plugin-docs" }   # the plugin's label, as scf plugins shows it
+    tools:
+      - name: docs-site/search
+        access: read
+```
+
+- A plugin connector has no `credential` and no `hosts`: either one is a config error. Its tools are read-only; a tool listed as `write` is a health problem.
+- `GET /api/health` and the health page list a problem for each plugin connector whose plugin is not loaded, whose plugin supplies another name, or which does not offer one of its tools. They are shown with the other plugin problems.
+- **A step cannot use it yet.** Calls are not made yet, so a step that names a plugin connector is refused before any agent starts, with `[connector-plugin]` and the reason in the log. It is not retried.
 
 A granted connector is loaded into the step's agent session, and no other MCP server is (#1740):
 
@@ -11183,7 +11303,7 @@ plugins:
   finish `register` within 30 seconds stops the start. The message names the plugin. Nothing runs
   half-started. A change needs a restart.
 - **What `register` gets.** `register(api)` (sync or async) receives `api.version` (the plugin API
-  version, `0.8`) and `api.options`. A plugin can also get the usage events with `api.onUsage`. A plugin that does not support this version can throw with a
+  version, `0.13`) and `api.options`. A plugin can also get the usage events with `api.onUsage`. A plugin that does not support this version can throw with a
   message; that stops the start like any other failure. See [PLUGIN_API.md](PLUGIN_API.md).
 - **What is refused.** A relative path, a URL, a built-in Node module, and a module inside a runs
   folder or a repository the Foundry works on. At most 20 plugins; no name twice.
@@ -11247,8 +11367,8 @@ The Jira plugin lets the Foundry use a Jira Cloud site as a source of work items
 at `plugins/jira/`, and it is not published to a package registry yet, so you load it by its path.
 
 **What it does in this release.** It checks its settings, signs in with your email and an API token, and
-supplies a work source named `jira`. **No watcher reads a Jira site yet**, so a Jira ticket does not start
-a run in this release. Watchers that read a plugin source come in a later part of the epic.
+supplies a work source named `jira`. A Jira watcher reads that source and starts a run for each ticket with
+its label or assignee; see [Jira watcher](#jira-watcher).
 
 1. **Create an API token** in your Atlassian account (its security settings). Note the email address of
    that account; the token belongs to it.
@@ -11296,6 +11416,44 @@ you repeat the step. An answer larger than 10 MB, or one of the wrong shape, is 
 
 **Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
 `work source "jira": read() failed`. Nothing from Jira's answer or from the token is shown.
+
+### Directory sign-in (LDAP and Active Directory)
+
+The LDAP plugin (`plugins/ldap/`, #1708) checks passwords against an LDAP or Active Directory server and
+reads the groups of the person for the rows of `identity.group_roles`. It is installed like the Jira plugin
+above: copy `plugins/ldap/` to a folder outside the repository and list `ldap-plugin.js` in `config.yaml`:
+
+```yaml
+plugins:
+  - module: /opt/scf/plugins/ldap/ldap-plugin.js
+    options:
+      url: ldaps://ldap.example.invalid          # ldaps:// (TLS from the start) or ldap:// (StartTLS first)
+      bind_dn: "CN=scf,OU=Services,DC=example,DC=invalid"   # the service account that searches
+      base_dn: "DC=example,DC=invalid"           # where people are searched
+      bind_password_secret: ldap-bind-password   # the name of a stored token, not the password
+      user_attribute: sAMAccountName             # the user name people type (default uid)
+      id_attribute: objectGUID                   # entryUUID (default) or objectGUID for Active Directory
+      name_attribute: displayName                # default displayName
+      group_attribute: memberOf                  # default memberOf
+```
+
+- **The password.** Save the service account's password on the Credentials page as a token, and name that token in
+  `bind_password_secret`. The password is never an option in `config.yaml`, and it never appears on the Plugins
+  page, in a response or in a log. Until the token is saved, every directory sign-in fails.
+- **Certificates** are always checked; a plain `ldap://` address is upgraded with StartTLS, and a connection that
+  is not encrypted is refused. A company certificate authority must be trusted by the Node.js of the server (for
+  example through `NODE_EXTRA_CA_CERTS` in the environment of the server, or the container).
+- **Groups.** Write the full group name in the rows of **Identity provider groups**, as the directory gives it:
+  for example `CN=Foundry Admins,OU=Groups,DC=example,DC=invalid`. A short name such as `Foundry Admins` matches
+  nothing. An empty list of rows gives a directory person no access (unlike a provider, which keeps its own roles).
+- **Ambiguous names.** If a user name matches two or more entries, the sign-in fails (503), so a name never picks
+  one person by chance.
+- **Limits.** A directory call that takes longer than 10 seconds is stopped and the sign-in fails. A directory
+  reply with too much data (more than 2 entries for one search, or a reply over 256 KiB) is refused.
+- **Outage.** A directory that cannot be reached gives 503 on sign-in, and the sign-in form says the directory is
+  not answering. Local accounts and the emergency local admin keep working. A directory account gets no GitHub
+  login from the directory, so with `platform_access` it reaches repositories only through the administrator
+  exemption.
 
 ### Managed services
 
@@ -11676,7 +11834,10 @@ alert in `FACTORY_MESSAGE`):
 
 Each alert says what happened and what the Foundry already does about it (for example that it went back to the working version, or
 builds reliability work first, and that it writes a postmortem). An alert is sent at most once for each incident (for the budget: once for each
-period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. Quiet hours and the throttle
+period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. An alert that a channel did not get
+(Slack or the desktop failed, or the notify command ended with an error) is tried again on that channel only, when the server starts or
+the alert is raised again, at most 3 times in all. In rare cases, such as a full disk, a channel can get an alert twice. A record that
+cannot be read or is damaged is left as it is: no alert is sent until you fix or remove the file, and the server log names it. Quiet hours and the throttle
 for other notices do not hold an alert back. With `FACTORY_NO_NOTIFY=1` nothing is sent. A rollback or restart that is more than
 24 hours old when it is first recorded is not sent. The first three come from the incident record, so they need the monitor to be
 on (and a restart needs the watchdog); the server tells you after it is up again.
@@ -13207,7 +13368,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `test-leftovers` | asks you first | the tests of a repository left processes running in 3 runs in a row; fix the tests so they end what they start (minor) |
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
-| `step-latency-p95` | fixes alone | the p95 of a step's working time (without the wait for a test slot, waits for a lock of another run and overload pauses, per full test run) is above the limit, and at least 2 visits are above it (1 when the least visits is 1) (minor) |
+| `step-latency-p95` | fixes alone | the p95 of a step's working time (without the wait for a test slot, waits for a lock of another run and overload pauses, per full test run, and without a visit stopped at its step's own time limit when that limit is not above this one, unless it ran more than 5 minutes past it) is above the limit, and at least 2 visits are above it (1 when the least visits is 1) (minor) |
 | `repeated-tool-denial` | asks you first | the same tool was refused again and again (refused `Bash` commands do not count, see the notes under the detector table in [The monitor](#the-monitor-the-foundry-checks-itself)); the fix is a change to `allowed_tools`, or allowing only the one command (minor) |
 | `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step on the same model and effort, in at least 2 visits in one repository (minor). A single large visit is not reported |
 | `error-budget-low` | fixes alone | a reliability target of a watched repository used at least 75% of its 7-day error budget (minor), or all of it (major); it names the target, its bad events and what is allowed. The finding ends only when the target was read again, in full, and is below 75% (see "The error budget changes what is built first") |
@@ -14918,7 +15079,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `monitor.policy_service_failure.within_hours` | **Policy service failure window (hours):** The time in which policy decisions that failed are counted. | `1` | whole number from 1 to 720 | at once | Problems |
 | `monitor.evidence_finalization.runs` | **Evidence not finalized: runs:** A report is made when this many ended runs have no evidence manifest or an incomplete evidence stream. | `1` | whole number from 1 to 1000 | at once | Problems |
 | `monitor.evidence_finalization.within_hours` | **Evidence not finalized window (hours):** How far back ended runs are checked for a missing evidence manifest. | `24` | whole number from 1 to 720 | at once | Problems |
-| `monitor.step_latency_p95.minutes` | **Step latency p95 (minutes):** A report is made when the p95 of a step's working time, counted per full test run, is above this many minutes and at least 2 visits (1 when least visits is 1) are above it (waits for a test slot and overload pauses do not count). | `60` | number from 1 to 10080 | at once | Problems |
+| `monitor.step_latency_p95.minutes` | **Step latency p95 (minutes):** A report is made when the p95 of a step's working time, counted per full test run, is above this many minutes and at least 2 visits (1 when least visits is 1) are above it (waits for a test slot and overload pauses do not count, and neither does a visit stopped at its step's own time limit when that limit is not above this one, unless it ran more than 5 minutes past the limit). | `60` | number from 1 to 10080 | at once | Problems |
 | `monitor.step_latency_p95.min_visits` | **Step latency: least visits:** The fewest visits of a step needed before its p95 is judged. | `5` | whole number from 1 to 1000 | at once | Problems |
 | `monitor.step_latency_p95.within_hours` | **Step latency window (hours):** The time in which step visits are counted. | `24` | whole number from 1 to 720 | at once | Problems |
 | `monitor.repeated_tool_denial.times` | **Repeated tool denial: times:** A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported); a refused shell command counts only in a step that failed or whose outcome is unknown, in a read-only step (such as a reviewer) with no Bash rule a command that only reads or searches does not count either, and git push and Keychain reads and deletes never count. | `3` | whole number from 1 to 1000 | at once | Problems |
@@ -15052,7 +15213,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 
 | Setting | What it does | Default | Values | Takes effect | Where |
 | --- | --- | --- | --- | --- | --- |
-| `identity.group_roles` | **Identity provider groups:** Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives. | none | list of `group`, `role`, `workspace`, `repo`, at most 200 | at once | Settings |
+| `identity.group_roles` | **Identity provider groups:** Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives; for directory accounts (LDAP/AD) an empty list or no matching row gives no access. | none | list of `group`, `role`, `workspace`, `repo`, at most 200 | at once | Settings |
 
 ### Lists of records
 
@@ -15137,6 +15298,9 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `workspaces.*.limits.monthly_budget_usd` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.connectors` | Connectors reach company systems: an admin allows them in config.yaml or the repository-watcher API only (#1739). |
 | `watchers.*.connectors` | Connectors reach company systems: an admin allows them in config.yaml or the repository-watcher API only (#1739). |
+| `watchers.*.jira_assignee` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
+| `watchers.*.jira_transitions.started` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
+| `watchers.*.jira_transitions.done` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
 | `plugin_settings` | The settings of a plugin are drawn from the fields the plugin registers (#787), so there is no fixed control for them. |
 | `usage.prices.*.input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
 | `usage.prices.*.cached_input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |

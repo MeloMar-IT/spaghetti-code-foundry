@@ -64,6 +64,17 @@ describe("readPluginNeeds", () => {
     expect(problem({ secrets: [{ option: "tok" }] }, { tok: "repo:x" })).toBe("needs.secrets: tok must be the name of a stored token");
   });
 
+  it("skips an { option } host that is a plain-http address of this computer, and refuses the others (#1941)", () => {
+    for (const v of ["http://localhost:8080", "http://127.0.0.1/x", "http://[::1]:3000"]) {
+      expect(ok({ hosts: [{ option: "url" }] }, { url: v }), v).toEqual({ secrets: [], hosts: [] });
+    }
+    for (const v of ["https://localhost", "http://x.example.invalid", "http://10.0.0.1"]) {
+      expect(problem({ hosts: [{ option: "url" }] }, { url: v }), v).toBeTruthy();
+    }
+    for (const h of ["localhost", "127.0.0.1:80"]) expect(problem({ hosts: [h] }), h).toBeTruthy();
+    expect(ok({ hosts: ["a.example.invalid", { option: "url" }] }, { url: "http://localhost" })!.hosts).toEqual(["a.example.invalid"]);
+  });
+
   it("enforces the limits", () => {
     const hosts = Array.from({ length: MAX_NEED_HOSTS + 1 }, (_, i) => `h${i}.example.invalid`);
     expect(problem({ hosts })).toContain("at most");

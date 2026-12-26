@@ -47,11 +47,15 @@ function hostEntry(raw: string, where: string): { host: string } | { problem: st
   return { host: h };
 }
 
-/** The host (and port) of an https address, or a problem. */
-function hostOfAddress(value: unknown, key: string): { host: string } | { problem: string } {
+// mirrors LOOPBACK in connectors/schema.ts (not imported: that module pulls in the flow schema)
+const LOOPBACK = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
+
+/** The host (and port) of an https address, `{ skip }` for a plain-http address of this computer, or a problem. */
+function hostOfAddress(value: unknown, key: string): { host: string } | { problem: string } | { skip: true } {
   const bad = { problem: `needs.hosts: option ${key} is not an https address` };
   if (typeof value !== "string" || !URL.canParse(value)) return bad;
   const u = new URL(value);
+  if (u.protocol === "http:" && LOOPBACK.test(u.hostname)) return { skip: true };
   if (u.protocol !== "https:" || u.hostname === "") return bad;
   const port = u.port === "" || u.port === "443" ? "" : `:${u.port}`;
   return hostEntry(`${u.hostname}${port}`, `needs.hosts: option ${key}`);
@@ -107,7 +111,7 @@ export function readPluginNeeds(raw: unknown, options: Readonly<Record<string, u
   const hostList = (raw.hosts ?? []) as unknown[];
   if (hostList.length > MAX_NEED_HOSTS) return { problem: `needs.hosts: at most ${MAX_NEED_HOSTS} entries` };
   for (const [i, e] of hostList.entries()) {
-    let r: { host: string } | { problem: string } | undefined;
+    let r: { host: string } | { problem: string } | { skip: true } | undefined;
     if (typeof e === "string") r = hostEntry(e, `needs.hosts: entry ${i + 1}`);
     else {
       const k = optionKey(e, `needs.hosts: entry ${i + 1}`, settings);
@@ -115,6 +119,7 @@ export function readPluginNeeds(raw: unknown, options: Readonly<Record<string, u
       if (options[k.key] === undefined) continue;
       r = hostOfAddress(options[k.key], k.key);
     }
+    if ("skip" in r) continue;
     if ("problem" in r) return r;
     if (!hosts.includes(r.host)) hosts.push(r.host);
   }

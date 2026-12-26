@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -10,7 +10,7 @@ import { runShellStepAlone } from "../src/flow/step-harness.js";
 // The version raise of release-daily (#1845): the shape of the steps, and the steps run alone on real git repositories (a bare remote
 // and a clone of it): the raise, a repeated run, nothing to release, a push that was refused, and the whole chain raise → tests → push → end.
 // test-budget: git repositories are made once (a template); every case clones it.
-const IDS = ["version_raise", "version_risky", "version_tests", "version_push", "version_end"];
+const IDS = ["version_raise", "version_fixture", "version_commit", "version_risky", "version_tests", "version_push", "version_end"];
 let root: string, template: string, release: Flow, story: Flow;
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8" }).trim();
 
@@ -55,12 +55,12 @@ const runOf = (flow: Flow, id: string): string => {
 };
 
 describe("the version steps in the flow", () => {
-  it("five steps sit between release_gate and verify, and every jump stays inside the flow", () => {
+  it("the version steps sit between release_gate and verify, and every jump stays inside the flow", () => {
     const ids = release.steps.map((s) => s.id);
     const first = ids.indexOf("version_raise");
     expect(ids[first - 1]).toBe("release_gate");
-    expect(ids.slice(first, first + 5)).toEqual(IDS);
-    expect(ids[first + 5]).toBe("verify");
+    expect(ids.slice(first, first + IDS.length)).toEqual(IDS);
+    expect(ids[first + IDS.length]).toBe("verify");
     for (const id of IDS) {
       const s = stepOf(release, id);
       expect(s.jump_only === true).toBe(id !== "version_raise");
@@ -291,5 +291,65 @@ describe("the version steps run alone on git repositories", () => {
     const again = await step("version_raise", { outputs });
     expect(again.output).toContain("VERSION: settled — develop has 0.5.0, main has 0.4.0");
     expect(git(work, "rev-parse", "HEAD")).toBe(commit);
+  });
+});
+
+describe("the data fixture of the new version", () => {
+  let dir: string, work: string, runDir: string, bin: string;
+  const FIXTURE = "tests/fixtures/bundles/0.5.0-current.tar.enc";
+  const step = (stepId: string) =>
+    runShellStepAlone({ flow: release, stepId, workspace: work, runDir, runId: "r1", outputs: [], vars: { github_repo: "acme/app" }, env: { PATH: `${bin}:${process.env.PATH}` }, timeoutMs: 60_000 });
+  const fake = (name: string, body: string) => {
+    writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(bin, name), 0o755);
+  };
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(root, "fixture-"));
+    work = join(dir, "work");
+    runDir = join(dir, "run");
+    bin = join(dir, "bin");
+    for (const d of [join(work, "scripts"), join(work, "tests/fixtures/bundles"), join(runDir, "version"), bin]) mkdirSync(d, { recursive: true });
+    git(work, "init", "-q", "-b", "develop");
+    git(work, "config", "user.name", "t");
+    git(work, "config", "user.email", "t@example.invalid");
+    writeFileSync(join(work, "package.json"), PKG("0.5.0"));
+    writeFileSync(join(work, "scripts/make-bundle-fixture.ts"), "// made by the fake npx\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-q", "-m", "Release 0.5.0: raise the version");
+    fake("npm", "echo installed > package.json.lock-noise; exit 0");
+    fake("npx", `echo changed >> scripts/make-bundle-fixture.ts; echo bundle > ${FIXTURE}`);
+  });
+
+  it("is made and put into the version commit, and nothing else is", async () => {
+    expect((await step("version_fixture")).output).toContain("VERSION FIXTURE: made for 0.5.0");
+    expect((await step("version_commit")).output).toContain("VERSION FIXTURE: committed");
+    expect(git(work, "rev-list", "--count", "HEAD")).toBe("1");
+    expect(git(work, "show", "--name-only", "--format=", "HEAD").split("\n")).toContain(FIXTURE);
+    expect(git(work, "show", "HEAD:scripts/make-bundle-fixture.ts")).toBe("// made by the fake npx");
+  });
+
+  it("is not needed without the script", async () => {
+    git(work, "rm", "-q", "scripts/make-bundle-fixture.ts");
+    fake("npm", "exit 1");
+    expect((await step("version_fixture")).output).toContain("VERSION FIXTURE: none needed");
+    expect((await step("version_commit")).output).toContain("VERSION FIXTURE: nothing to add");
+  });
+
+  it("fails the step when the script fails or makes nothing", async () => {
+    fake("npx", "exit 1");
+    const failed = await step("version_fixture");
+    expect(failed.exitCode).not.toBe(0);
+    expect(failed.output).toContain("VERSION FIXTURE: failed");
+    fake("npx", "exit 0");
+    expect((await step("version_fixture")).output).toContain("made no fixture for 0.5.0");
+  });
+
+  it("is not put into a commit that is not the version commit", async () => {
+    await step("version_fixture");
+    git(work, "commit", "-q", "--amend", "-m", "something else");
+    const r = await step("version_commit");
+    expect(r.exitCode).not.toBe(0);
+    expect(git(work, "show", "--name-only", "--format=", "HEAD").split("\n")).not.toContain(FIXTURE);
   });
 });

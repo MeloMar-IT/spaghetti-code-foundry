@@ -43,6 +43,7 @@ import { RunIndex } from "../engine/run-index.js";
 import { steppedAsideFor } from "../queue/watcher.js";
 import { WatcherManager } from "../queue/watchers.js";
 import { RESET_DRAIN_MS, closeResets, resumeResetMails } from "./forgot-password.js";
+import { hasDirectory } from "../auth/directory.js";
 import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive, sessionUserFresh } from "./api-auth.js";
 import { replayPlatformLoginAudits } from "../auth/platform-logins.js";
 import { disposePlatformAccess, ghPermissionReader, platformAccessOn, platformRoutes, preparePlatformAccess, refreshStream, usePlatformAccess, type PlatformTarget } from "./platform-access.js";
@@ -57,7 +58,9 @@ import { deployTokenRoutes } from "./api-deploy-token.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
-import { alertsOfIncidents, sendAlerts } from "./alert-service.js";
+import { suppliedAlertSources } from "../alert-sources/contract.js";
+import { alertsOfIncidents, resumeAlerts, sendAlerts } from "./alert-service.js";
+import { startAlertSourceSweep } from "./alert-source-sweep.js";
 import { startSendBackProposals } from "./send-back-service.js";
 import { startWeekReport } from "./week-report-service.js";
 import { startBackups } from "./backup-service.js";
@@ -87,7 +90,7 @@ import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
 import { agentRoleRoutes } from "./api-agent-roles.js";
-import { environmentRoutes } from "./api-environments.js";
+import { environmentRoutes, previewServiceOf } from "./api-environments.js";
 import { deployRoutes, deploysOf } from "./api-deploy.js";
 import { onboardingRoutes } from "./api-onboarding.js";
 import { stopSignIns } from "../onboarding.js";
@@ -202,6 +205,8 @@ export interface ServerOptions {
   campaignSweepMs?: number;
   /** How often runs that stopped for the AI sign-in are looked at again, in ms (default 60000). */
   signInSweepMs?: number;
+  /** How often the alert sources that plugins supply are polled, in ms (#1774; default 60000). */
+  alertSourceSweepMs?: number;
   /** The clock of the sign-in waits and locks, in ms (default Date.now). A test moves it. */
   signInClock?: () => number;
   /** The clock of the "view as user" previews, in ms (default Date.now). A test moves it. */
@@ -715,6 +720,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
   let stopHealthSweep: () => void = () => {};
+  let stopAlertSourceSweep: () => Promise<void> = () => Promise.resolve();
+  const alertResume = new AbortController();
+  let alertsResumed: Promise<unknown> = Promise.resolve();
   let stopCopilotRecovery: () => void = () => {};
   let stopDeployRecovery: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
@@ -777,6 +785,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // a held start (a new version not yet confirmed) holds the watchers too: no call and no write until it is confirmed
       off: () => retired() || importWaits() || !!ctx.startHeld || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
     }).stop;
+    // Urgent alerts that an earlier server did not finish are sent now.
+    if (!retired()) alertsResumed = resumeAlerts(ctx, alertResume.signal);
+    // Alert sources that plugins supply are polled every minute; their alerts go through sendAlerts like the built-in ones (#1774).
+    stopAlertSourceSweep = startAlertSourceSweep({ sources: () => suppliedAlertSources(), send: (a, signal) => sendAlerts(ctx, a, new Date(), signal), log: sink, off: retired }, opts.alertSourceSweepMs).stop;
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, () => {
@@ -790,6 +802,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     stopDeployRecovery = startDeployTokenRecovery({ log: ctx.diagLog, off: retired });
     // deploys of environments (#1790): a start that was cut off is finished, open runs are followed again
     if (!retired()) deploysOf(ctx, retired).resume();
+    // previews of waiting stories (#1791): started and followed by one sweep; a start waits while the install is import-paused
+    if (!retired()) previewServiceOf(ctx, retired).start();
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     replayRoleAudits(ctx.diagLog);
@@ -915,6 +929,17 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
           .then((ok) => {
             if (!ok) res.destroy();
           }, () => res.destroy())
+          .finally(() => {
+            checking = false;
+          });
+      } else if (!call && hasDirectory() && !checking) {
+        // a directory session (#1708) is rechecked on an open stream too, whether or not platform access is on; a refusal or an error ends the stream
+        checking = true;
+        void sessionUserFresh(ctx, req)
+          .then(
+            () => undefined,
+            () => res.destroy(),
+          )
           .finally(() => {
             checking = false;
           });
@@ -1272,9 +1297,13 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopSignInSweep();
       stopDependencySweep();
       stopHealthSweep();
+      // deliveries in progress are cancelled; the close waits (at most 5 s) until they gave back their attempt
+      alertResume.abort();
+      const alertsIdle = Promise.race([Promise.all([stopAlertSourceSweep(), alertsResumed]), new Promise<void>((resolve) => setTimeout(resolve, 5000).unref())]);
       stopCopilotRecovery();
       stopDeployRecovery();
       deploysOf(ctx).stop();
+      void previewServiceOf(ctx).stop();
       clearInterval(helpTimer);
       runWatches?.stop();
       selfHeal?.stop();
@@ -1315,7 +1344,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       plugins.dispose?.();
       void usageIdle(2000);
       // the listener is closed and the reads of platform access are settled (their sign-ins disposed) before this resolves
-      return Promise.all([listenerClosed, disposePlatformAccess(), sendBackStopped]).then(() => undefined);
+      return Promise.all([listenerClosed, disposePlatformAccess(), sendBackStopped, alertsIdle]).then(() => undefined);
     },
   };
   if (warming) result.begin = begin;

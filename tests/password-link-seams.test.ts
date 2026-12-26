@@ -90,7 +90,7 @@ describe("exactly one scrypt", () => {
     await createUserWithLink(newcomer());
     probe.calls.length = 0;
     const sets: unknown[] = [];
-    for (const [email, password] of [["nobody@example.com", PW], ["bob@example.com", "wrong-password-123"], ["new@example.com", PW]] as const) {
+    for (const [email, password] of [["nobody@example.com", PW], ["bob@example.com", "fake-test-value23"], ["new@example.com", PW]] as const) {
       probe.calls.length = 0;
       expect(await checkSignIn(email, password)).toBeUndefined();
       expect(probe.calls).toHaveLength(1);

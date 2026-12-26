@@ -1,6 +1,6 @@
 {
   "name": "@melomar-it/scf-core",
-  "version": "0.11.0",
+  "version": "0.13.0",
   "description": "AI coding factory: run custom YAML flows of headless Claude Code CLI and shell steps",
   "license": "FSL-1.1-MIT",
   "repository": {
@@ -35,6 +35,7 @@
     "starters",
     "tools",
     "images/local",
+    "plugins/oidc",
     "evals",
     "docs/FLOW_AUTHORING.md",
     "docs/PLUGIN_API.md",
