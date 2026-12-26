@@ -41,8 +41,38 @@ const REVIEWS = String.raw`
   (.comments[] | select(.body | (contains("claude-factory") or contains("spaghetti-code-foundry")) | not) | "--- \(.author.login):\n\(.body)\n")`;
 
 // The review threads of a pull request: one page of 100, `$endCursor` and `pageInfo` as `gh api --paginate` needs them; only the first comment of a thread.
-const THREADS_QUERY = String.raw`query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line originalLine comments(first:1){totalCount nodes{author{login} body pullRequestReview{databaseId}}}}}}}}`;
-const THREADS_JQ = String.raw`.data.repository.pullRequest.reviewThreads.nodes[] | {id, isResolved, isOutdated, path: (.path // ""), line: (.line // .originalLine // 0), comments: .comments.totalCount, author: (.comments.nodes[0].author.login // ""), body: (.comments.nodes[0].body // ""), reviewId: (.comments.nodes[0].pullRequestReview.databaseId // 0)}`;
+const THREADS_QUERY = String.raw`query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line originalLine comments(first:1){totalCount nodes{author{login} viewerDidAuthor body pullRequestReview{fullDatabaseId}}}}}}}}`;
+const THREADS_JQ = String.raw`.data.repository.pullRequest.reviewThreads.nodes[] | {id, isResolved, isOutdated, path: (.path // ""), line: (.line // .originalLine // 0), comments: .comments.totalCount, author: (.comments.nodes[0].author.login // ""), body: (.comments.nodes[0].body // ""), reviewId: ((.comments.nodes[0].pullRequestReview.fullDatabaseId // "0") | tonumber), mine: (.comments.nodes[0].viewerDidAuthor == true)}`;
+/** The reviews the viewer wrote: GitHub's answer for a token with no login (a GitHub App). A null id prints `null`, which the parser rejects. */
+const OWN_REVIEWS_QUERY = String.raw`query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviews(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{fullDatabaseId viewerDidAuthor}}}}}`;
+/** One JSON object per review of each page; the viewer's own are picked by `parseOwnReviewLines`, which checks every id. */
+const OWN_REVIEWS_JQ = String.raw`.data.repository.pullRequest.reviews.nodes[] | {fullDatabaseId, viewerDidAuthor}`;
+
+/**
+ * The ids of the reviews the viewer wrote, from the lines gh prints for OWN_REVIEWS_QUERY (one JSON object per review, every page).
+ * Strict: a line that is not an object, or a review whose id is null or not a safe positive integer, throws. Blank lines are skipped.
+ */
+export function parseOwnReviewLines(out: string): number[] {
+  const bad = (): never => {
+    throw new Error("gh gave no usable list of the own reviews");
+  };
+  const ids: number[] = [];
+  for (const l of out.split("\n")) {
+    if (l.trim() === "") continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(l);
+    } catch {
+      return bad();
+    }
+    if (typeof parsed !== "object" || parsed === null) return bad();
+    const review = parsed as { fullDatabaseId?: unknown; viewerDidAuthor?: unknown };
+    const digits = typeof review.fullDatabaseId === "string" && /^[1-9]\d{0,15}$/.test(review.fullDatabaseId) ? Number(review.fullDatabaseId) : Number.NaN;
+    if (!Number.isSafeInteger(digits)) return bad();
+    if (review.viewerDidAuthor === true) ids.push(digits);
+  }
+  return ids;
+}
 const RESOLVE_QUERY = String.raw`mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}`;
 /** The most threads that are read; the rest are left alone. */
 const MAX_THREADS = 1000;
@@ -600,12 +630,26 @@ export class GitHubStore implements StoryStore {
     }
     return list;
   }
-  async reviewThreads(pr: number, timeoutMs: number): Promise<ReviewThread[]> {
-    number(pr, "a pull request number");
+  private ownerAndName(): { owner: string; name: string } {
     const slash = this.repo.indexOf("/");
     const owner = this.repo.slice(0, slash);
     const name = this.repo.slice(slash + 1);
     if (slash < 1 || name === "") throw new Error("not a repository");
+    return { owner, name };
+  }
+  async ownReviewIds(pr: number, timeoutMs?: number): Promise<number[]> {
+    number(pr, "a pull request number");
+    const { owner, name } = this.ownerAndName();
+    const out = await gh(
+      ["api", "graphql", "--paginate", "-F", `pr=${pr}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `query=${OWN_REVIEWS_QUERY}`, "--jq", OWN_REVIEWS_JQ],
+      undefined,
+      timeoutMs,
+    );
+    return parseOwnReviewLines(out);
+  }
+  async reviewThreads(pr: number, timeoutMs: number): Promise<ReviewThread[]> {
+    number(pr, "a pull request number");
+    const { owner, name } = this.ownerAndName();
     const out = await gh(
       ["api", "graphql", "--paginate", "-F", `pr=${pr}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `query=${THREADS_QUERY}`, "--jq", THREADS_JQ],
       undefined,
@@ -622,12 +666,12 @@ export class GitHubStore implements StoryStore {
         continue;
       }
       if (!r || typeof r !== "object") continue;
-      const { id, isResolved, isOutdated, path, line, comments, author, body, reviewId } = r;
+      const { id, isResolved, isOutdated, path, line, comments, author, body, reviewId, mine } = r;
       if (typeof id !== "string" || !THREAD_ID.test(id) || typeof isResolved !== "boolean" || typeof isOutdated !== "boolean") continue;
       if (typeof path !== "string" || typeof line !== "number" || !Number.isSafeInteger(line) || line < 0) continue;
       if (typeof comments !== "number" || !Number.isSafeInteger(comments) || comments < 0) continue;
       if (typeof author !== "string" || typeof body !== "string" || typeof reviewId !== "number" || !Number.isSafeInteger(reviewId) || reviewId < 0) continue;
-      list.push({ id, isResolved, isOutdated, path, line, comments, author, body, reviewId });
+      list.push({ id, isResolved, isOutdated, path, line, comments, author, body, reviewId, mine: mine === true });
     }
     return list;
   }
