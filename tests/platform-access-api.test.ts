@@ -1,19 +1,21 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { auditPath } from "../src/auth/audit.js";
 import { addRepo } from "../src/auth/repos.js";
-import { NO_ACCESS, READ_ONLY } from "../src/server/platform-access.js";
+import { CALL_MS, MAX_AT_ONCE, NO_ACCESS, READ_ONLY } from "../src/server/platform-access.js";
 import { startTestServer } from "./helpers/port.js";
 import { signInAs, type TestSession } from "./helpers/session.js";
 
+// test-budget: one real server for the file; on this machine the import and transform of the server take most of the ~30 s, the tests about 3 s.
 // Platform access (#1711) through a real server: the fake gh answers the permission of each login (see fake-gh.sh).
 // One server for the file; the logins pick the answer: ann-gh writes, ann-ro only reads, ann-none has no access.
 
 let base: string;
 let tmp: string;
 let log: string;
+let pidLog: string;
 let saved: string | undefined;
 let snapshot: NodeJS.ProcessEnv;
 let close: () => Promise<void>;
@@ -38,7 +40,9 @@ beforeAll(async () => {
   writeFileSync(log, "");
   process.env.FACTORY_HOME = join(tmp, "home");
   const wrap = join(tmp, "gh-wrap");
-  writeFileSync(wrap, `#!/bin/sh\nexec "${resolve("tests/fixtures/fake-gh.sh")}" "$@"\n`);
+  pidLog = join(tmp, "permission-pids");
+  // a permission call writes its pid and sign-in folder first (exec keeps the pid), so a test can check both after shutdown
+  writeFileSync(wrap, `#!/bin/sh\ncase "$*" in */permission*) printf '%s\\t%s\\n' "$$" "$GH_CONFIG_DIR" >> "${pidLog}" ;; esac\nexec "${resolve("tests/fixtures/fake-gh.sh")}" "$@"\n`);
   chmodSync(wrap, 0o755);
   Object.assign(process.env, { FACTORY_GH_BIN: wrap, FAKE_GH_LOG: log, FAKE_GH_READONLY: "ann-ro", FAKE_GH_NOACCESS: "ann-none" });
   const started = await startTestServer({ repo: tmp, runsDir: join(tmp, "runs"), claudeBin: resolve("tests/fixtures/fake-claude.mjs"), watchers: false, log: () => {} });
@@ -140,7 +144,39 @@ describe("the setting", () => {
 });
 
 describe("shutdown", () => {
-  it("resolves close() after the reads have settled", async () => {
-    await expect(close()).resolves.toBeUndefined();
+  it("kills the held permission calls, removes their sign-in folders, starts no queued read and closes in bounded time", async () => {
+    const fakeToken = ["github", "pat", ""].join("_") + "placeholder_not_a_secret_123456";
+    // more reads than MAX_AT_ONCE, all stale: four start and are held, the rest wait in the queue
+    for (let i = 0; i < MAX_AT_ONCE + 1; i++) addRepo(ann.user.id, { url: `https://github.com/acme/queued-${i}`, method: "github-token", token: fakeToken }, { ownerOk: () => true });
+    expect((await link("ann-gh")).status).toBe(200);
+    const hold = join(tmp, "hold");
+    writeFileSync(hold, "");
+    Object.assign(process.env, { FAKE_GH_HOLD: hold, FAKE_GH_HOLD_ON: "/permission" });
+    rmSync(pidLog, { force: true });
+    const lines = () => (existsSync(pidLog) ? readFileSync(pidLog, "utf8").split("\n").filter(Boolean) : []);
+    const pending = call(ann, "GET", "/api/repos").catch(() => undefined);
+    try {
+      await vi.waitFor(() => expect(lines()).toHaveLength(MAX_AT_ONCE), { timeout: 5000 });
+      const started = lines().map((l) => {
+        const [pid, dir] = l.split("\t");
+        return { pid: Number(pid), dir: dir ?? "" };
+      });
+      for (const s of started) {
+        expect(() => process.kill(s.pid, 0)).not.toThrow();
+        expect(existsSync(s.dir)).toBe(true);
+      }
+      const t0 = Date.now();
+      await close();
+      expect(Date.now() - t0).toBeLessThan(CALL_MS / 2);
+      for (const s of started) {
+        expect(() => process.kill(s.pid, 0)).toThrow();
+        expect(existsSync(s.dir)).toBe(false);
+      }
+      expect(lines()).toHaveLength(MAX_AT_ONCE); // the queued read started no process
+      expect(existsSync(hold)).toBe(true); // the calls were killed, not released
+    } finally {
+      rmSync(hold, { force: true });
+      await pending;
+    }
   });
 });

@@ -47,7 +47,7 @@ import { RESET_DRAIN_MS, closeResets, resumeResetMails } from "./forgot-password
 import { hasDirectory } from "../auth/directory.js";
 import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive, sessionUserFresh } from "./api-auth.js";
 import { replayPlatformLoginAudits } from "../auth/platform-logins.js";
-import { disposePlatformAccess, ghPermissionReader, platformAccessOn, platformRoutes, preparePlatformAccess, refreshStream, usePlatformAccess, type PlatformTarget } from "./platform-access.js";
+import { disposePlatformAccess, platformAccessOn, platformRoutes, preparePlatformAccess, refreshStream, usePlatformAccess, type PlatformTarget } from "./platform-access.js";
 import { platformWatchTarget } from "./workspace-scope.js";
 import { metricsShareRoutes } from "./api-metrics-share.js";
 import { mailNotifyRoutes } from "./api-mail-notify.js";
@@ -701,7 +701,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (!warming && !retired()) repairs.observe(health.entries());
   }
   // platform access (#1711): a cache of GitHub permissions per account; it reads nothing while the setting is off
-  usePlatformAccess({ config: ctx.config, reader: ghPermissionReader(ctx.config), log: (m) => log(m) });
+  usePlatformAccess({ config: ctx.config, log: (m) => log(m) }); // the default reader logs through this log too
   ctx.importConfirmed = () => {
     syncStored();
     scheduler.kick();

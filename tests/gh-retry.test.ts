@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ghReadOnly, ghRetryDelays, retryableGhError } from "../src/gh-retry.js";
-import { gh, ghJson, withGhEnv, type GhSession } from "../src/github.js";
+import { gh, ghJson, withGhEnv, withGhSignal, type GhSession } from "../src/github.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
 const Q = JSON.stringify({ query: "query($o:String!){ repository(owner:$o){ id } }" });
@@ -159,6 +159,52 @@ describe("gh() retries", () => {
     Object.assign(process.env, { FAKE_GH_FAIL: "api rate_limit", FAKE_GH_FAIL_TEXT: "gh: HTTP 502" });
     await expect(gh(["api", "rate_limit"], undefined, 700)).rejects.toBeDefined();
     expect(calls("api rate_limit")).toBe(2); // the second wait (600 ms) does not fit in what is left
+  });
+
+  it("a call is killed when the stop signal fires, rejects with killed, and is not tried again", async () => {
+    process.env.FAKE_GH_SLEEP = "5";
+    const ac = new AbortController();
+    const running = withGhSignal(ac.signal, () => gh(["api", "rate_limit"], undefined, 10_000));
+    const outcome = running.catch((e: unknown) => e);
+    await vi.waitFor(() => expect(calls("api rate_limit")).toBe(1), { timeout: 5000 });
+    ac.abort();
+    expect(await outcome).toMatchObject({ killed: true });
+    expect(calls("api rate_limit")).toBe(1);
+  });
+
+  it("no call starts once the stop signal has fired", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    await expect(withGhSignal(ac.signal, () => gh(["api", "rate_limit"], undefined, 1000))).rejects.toMatchObject({ killed: true });
+    expect(calls("api rate_limit")).toBe(0);
+  });
+
+  it("the wait before a retry ends when the stop signal fires", async () => {
+    // Only setTimeout is faked, and this call has no time limit (so no timer of its own): the only timer that can exist is the
+    // retry wait, which is set after the first attempt has failed (HTTP 502). Its appearance proves the wait has begun.
+    // Then the abort must end the wait at once, and no second attempt starts.
+    process.env.FACTORY_GH_RETRY_MS = "5000,5000";
+    Object.assign(process.env, { FAKE_GH_FAIL: "api rate_limit", FAKE_GH_FAIL_TEXT: "gh: HTTP 502" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const ac = new AbortController();
+      const outcome = withGhSignal(ac.signal, () => gh(["api", "rate_limit"])).catch((e: unknown) => e);
+      const until = Date.now() + 5000;
+      while (vi.getTimerCount() < 1 && Date.now() < until) await new Promise((r) => setImmediate(r));
+      expect(vi.getTimerCount()).toBe(1);
+      expect(calls("api rate_limit")).toBe(1);
+      ac.abort();
+      expect(await outcome).toMatchObject({ killed: true, code: "ABORT_ERR" });
+      expect(vi.getTimerCount()).toBe(0);
+      expect(calls("api rate_limit")).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a time limit that is used up starts no process", async () => {
+    await expect(gh(["api", "rate_limit"], undefined, 0)).rejects.toMatchObject({ killed: true });
+    expect(calls("api rate_limit")).toBe(0);
   });
 
   it("the token is still cleaned from the last error", async () => {

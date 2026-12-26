@@ -7,7 +7,7 @@ import { getRepo, listAllRepos, type RepoRecord } from "../auth/repos.js";
 import { getUser, listUsers, type User } from "../auth/users.js";
 import type { Config } from "../config.js";
 import { warmCredentialKey, withWarmKeyOnly } from "../credentials/store.js";
-import { withGhEnv } from "../github.js";
+import { withGhEnv, withGhSignal } from "../github.js";
 import { repoGhIdentity } from "../queue/gh-identity.js";
 import { storeFor } from "../stories/store.js";
 import { failUsers, refuseSlashInPath } from "./api-users.js";
@@ -28,7 +28,13 @@ export interface PlatformTarget {
   /** The GitHub name of a repository that has no record: it gives no access. */
   name?: string;
 }
-export type PermissionReader = (rec: RepoRecord, repo: string, login: string) => Promise<string>;
+export interface ReadOptions {
+  /** Fires at shutdown: the read stops, kills its `gh` process and removes its sign-in folder. */
+  signal?: AbortSignal;
+  /** The one time limit of the read (warm-up, preparation and the GitHub call). */
+  ms?: number;
+}
+export type PermissionReader = (rec: RepoRecord, repo: string, login: string, o?: ReadOptions) => Promise<string>;
 type Who = Pick<User, "id" | "role">;
 
 export const GOOD_MS = 5 * 60_000;
@@ -37,6 +43,8 @@ export const CALL_MS = 10_000;
 export const PREPARE_MS = 8_000;
 export const QUEUE_MS = 10_000;
 export const MAX_AT_ONCE = 4;
+/** Time at shutdown, on top of `callMs`, for a stopped read to kill its process and remove its sign-in folder. */
+export const CLOSE_GRACE_MS = 1_000;
 export const MAX_WAITING = 100;
 export const MAX_CACHED = 5_000;
 export const NO_ACCESS = "Your GitHub login has no access to this repository.";
@@ -62,20 +70,37 @@ export function levelOf(perm: string): Level {
 }
 
 /** The reader that asks GitHub through the story store, with the sign-in of the repository. Checks the login and the name first. */
-export function ghPermissionReader(config: () => Config): PermissionReader {
-  return async (rec, repo, login) => {
+export function ghPermissionReader(config: () => Config, log: (m: string) => void = () => undefined): PermissionReader {
+  return async (rec, repo, login, o?: ReadOptions) => {
     if (!GITHUB_LOGIN_RE.test(login) || !validGithubName(repo)) throw new Error("not a valid login or repository name");
+    // One time limit for the warm-up, the preparation and the GitHub call. The real clock: `now` of the state is a test clock.
+    const ms = o?.ms ?? CALL_MS;
+    const deadline = Date.now() + ms;
+    const left = (): number => {
+      if (o?.signal?.aborted) throw new Error("stopped");
+      const n = deadline - Date.now();
+      if (n <= 0) throw new Error("no time left");
+      return n;
+    };
+    left();
     const id = repoGhIdentity(rec.id, { config });
     try {
-      // The key is fetched first, without blocking the event loop and within the call time. prepare() then may use only that key:
+      // The key is fetched first, without blocking the event loop and within the time left. prepare() then may use only that key:
       // a locked Keychain, a missing key or a key that changed in between fails this read (closed), never a blocking call.
       // prepare() reads the current record, which may have changed since this one was queued: the current method decides the
       // warm-up, and prepare() always runs guarded, so no method change opens a blocking path.
-      if ((getRepo(rec.id) ?? rec).method === "github-token") await warmCredentialKey(CALL_MS);
+      if ((getRepo(rec.id) ?? rec).method === "github-token") await warmCredentialKey(left());
+      left();
+      // No await between this check and prepare(): an app token has no time limit, so a record that is now a GitHub App is not read.
+      if ((getRepo(rec.id) ?? rec).method === "github-app") throw new Error("not checked");
       const session = await withWarmKeyOnly(() => id.prepare());
-      return await withGhEnv(session, () => storeFor(repo).permission(login, CALL_MS));
+      return await withGhSignal(o?.signal, () => withGhEnv(session, () => storeFor(repo).permission(login, left())));
     } finally {
-      id.dispose();
+      try {
+        id.dispose();
+      } catch {
+        log("platform access: cleanup incomplete"); // fixed words: no path, no text from the error
+      }
     }
   };
 }
@@ -102,6 +127,8 @@ interface State {
   active: number;
   generation: number;
   closed: boolean;
+  closing?: Promise<void>;
+  abort: AbortController;
   logged: Set<string>;
 }
 let state: State | undefined;
@@ -110,11 +137,12 @@ let state: State | undefined;
 export function usePlatformAccess(o: { config: () => Config; reader?: PermissionReader; now?: () => number; log?: (m: string) => void; limits?: Partial<Limits> }): void {
   const old = state;
   if (old) void closeState(old);
+  const log = o.log ?? (() => undefined);
   state = {
     config: o.config,
-    reader: o.reader ?? ghPermissionReader(o.config),
+    reader: o.reader ?? ghPermissionReader(o.config, log),
     now: o.now ?? Date.now,
-    log: o.log ?? (() => undefined),
+    log,
     limits: { ...DEFAULT_LIMITS, ...o.limits },
     cache: new Map(),
     inflight: new Map(),
@@ -123,6 +151,7 @@ export function usePlatformAccess(o: { config: () => Config; reader?: Permission
     active: 0,
     generation: 0,
     closed: false,
+    abort: new AbortController(),
     logged: new Set(),
   };
 }
@@ -151,15 +180,22 @@ async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
   }
 }
 
-async function closeState(s: State): Promise<void> {
+function closeState(s: State): Promise<void> {
+  s.closing ??= doClose(s); // one close per state: a second call waits for the first
+  return s.closing;
+}
+
+async function doClose(s: State): Promise<void> {
   s.closed = true;
   s.generation++;
+  s.abort.abort(); // a read in flight kills its gh process; none that has not started one starts it
   for (const w of s.waiting.splice(0)) {
     clearTimeout(w.timer);
     w.reject(new Error("closed"));
   }
-  // reads in flight dispose their own sign-in when they settle; each is bounded by callMs
-  await within(Promise.allSettled([...s.reads]), s.limits.callMs);
+  // reads in flight dispose their own sign-in when they settle; each is bounded by callMs from its start, plus the time to kill
+  const r = await within(Promise.allSettled([...s.reads]), s.limits.callMs + CLOSE_GRACE_MS);
+  if (r === "timeout") s.log("platform access: cleanup incomplete");
   s.cache.clear();
   s.inflight.clear();
 }
@@ -229,7 +265,7 @@ function fetchOnce(s: State, who: string, login: string, rec: RepoRecord, repo: 
       held = true;
       let read: Promise<string>;
       try {
-        read = s.reader(rec, repo, login);
+        read = s.reader(rec, repo, login, { signal: s.abort.signal, ms: s.limits.callMs });
       } catch (e) {
         read = Promise.reject(e instanceof Error ? e : new Error("failed"));
       }
@@ -246,7 +282,7 @@ function fetchOnce(s: State, who: string, login: string, rec: RepoRecord, repo: 
       }
     } catch {
       // fixed words only: GitHub's text never reaches a log
-      s.log("platform access: a read failed");
+      if (!s.closed) s.log("platform access: a read failed");
     } finally {
       if (held) release(s);
     }

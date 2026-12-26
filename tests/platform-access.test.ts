@@ -8,12 +8,30 @@ import { withAuthLock } from "../src/auth/store.js";
 import { writeUsersFileLocked } from "../src/auth/users.js";
 import {
   FAILED_MS, GOOD_MS, NO_ACCESS, READ_ONLY, disposePlatformAccess, ghPermissionReader, levelOf, platformAllows, platformRefusal, preparePlatformAccess, refreshStream, usePlatformAccess,
-  type PermissionReader,
+  type PermissionReader, type ReadOptions,
 } from "../src/server/platform-access.js";
 
 // The repositories of the store are these; the rest (users, links) is the real code on a real folder.
-const fake = vi.hoisted(() => ({ repos: [] as unknown[] }));
+// The overrides are off unless a test sets them: warm-up, the store's permission call and the sign-in identity (its prepare and dispose).
+const fake = vi.hoisted(() => ({
+  repos: [] as unknown[],
+  warm: undefined as undefined | ((ms: number) => Promise<void>),
+  store: undefined as undefined | { permission: (login: string, ms: number) => Promise<string> },
+  identity: undefined as undefined | { prepare: () => Promise<{ stamp: string }>; dispose: () => void },
+}));
 vi.mock("../src/auth/repos.js", async (orig) => ({ ...(await orig<object>()), listAllRepos: () => fake.repos }));
+vi.mock("../src/credentials/store.js", async (orig) => {
+  const real = await orig<typeof import("../src/credentials/store.js")>();
+  return { ...real, warmCredentialKey: (ms?: number) => (fake.warm ? fake.warm(ms ?? 0) : real.warmCredentialKey(ms)) };
+});
+vi.mock("../src/stories/store.js", async (orig) => {
+  const real = await orig<typeof import("../src/stories/store.js")>();
+  return { ...real, storeFor: (repo: string) => (fake.store ? { ...real.storeFor(repo), ...fake.store } : real.storeFor(repo)) };
+});
+vi.mock("../src/queue/gh-identity.js", async (orig) => {
+  const real = await orig<typeof import("../src/queue/gh-identity.js")>();
+  return { ...real, repoGhIdentity: (...a: Parameters<typeof real.repoGhIdentity>) => (fake.identity ? { ...real.repoGhIdentity(...a), ...fake.identity } : real.repoGhIdentity(...a)) };
+});
 
 const ANN = "11111111-1111-4111-8111-111111111111";
 const ADM = "99999999-9999-4999-8999-999999999999";
@@ -55,6 +73,9 @@ beforeEach(() => {
   clock = 1_000_000;
   logs = [];
   fake.repos = [];
+  fake.warm = undefined;
+  fake.store = undefined;
+  fake.identity = undefined;
   withAuthLock(() =>
     writeUsersFileLocked({
       version: 1,
@@ -349,6 +370,51 @@ describe("shutdown", () => {
     expect(platformRefusal(ann, { rec: a }, "read")).toBe(NO_ACCESS);
     expect(platformRefusal(ann, { rec: b }, "read")).toBe(NO_ACCESS);
   });
+
+  it("gives the reader the call limit and a stop signal", async () => {
+    let seen: ReadOptions | undefined;
+    use(async (_r, _n, _l, o) => ((seen = o), "write"), { callMs: 4_321 });
+    fake.repos = [repo()];
+    await preparePlatformAccess(ann);
+    expect(seen?.ms).toBe(4_321);
+    expect(seen?.signal?.aborted).toBe(false);
+  });
+
+  it("aborts the signal of a read in flight and waits until it has cleaned up", async () => {
+    let signal: AbortSignal | undefined;
+    let cleaned = false;
+    const reader: PermissionReader = (_r, _n, _l, o) =>
+      new Promise<string>((_resolve, reject) => {
+        signal = o?.signal;
+        signal?.addEventListener("abort", () => {
+          void Promise.resolve().then(() => {
+            cleaned = true;
+            reject(new Error("stopped"));
+          });
+        });
+      });
+    use(reader, { callMs: 5_000, prepareMs: 5_000 });
+    fake.repos = [repo()];
+    const prep = preparePlatformAccess(ann);
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    await disposePlatformAccess();
+    expect(signal?.aborted).toBe(true);
+    expect(cleaned).toBe(true);
+    await prep;
+    expect(logs).not.toContain("platform access: a read failed");
+  });
+
+  it("logs one fixed line when a read does not end within the close time, and still returns", async () => {
+    const d = deferred(); // a reader that ignores the stop signal
+    use(() => d.p, { callMs: 20, prepareMs: 5_000 });
+    fake.repos = [repo()];
+    const prep = preparePlatformAccess(ann);
+    await vi.waitFor(() => expect(logs).toContain("platform access: a read timed out"));
+    await prep;
+    await disposePlatformAccess(); // waits callMs + CLOSE_GRACE_MS at most
+    expect(logs.filter((m) => m === "platform access: cleanup incomplete")).toHaveLength(1);
+    d.resolve("read");
+  });
 });
 
 describe("ghPermissionReader", () => {
@@ -357,5 +423,60 @@ describe("ghPermissionReader", () => {
     await expect(read(repo(), "acme/app", "-bad")).rejects.toThrow();
     await expect(read(repo(), "not a name", "ann-gh")).rejects.toThrow();
     await expect(read(repo(), "acme/app", "a b")).rejects.toThrow();
+  });
+
+  it("fails a record that is now a GitHub App without asking for an app token", async () => {
+    const config = vi.fn(() => ({}) as never);
+    const read = ghPermissionReader(config);
+    await expect(read(repo({ method: "github-app", installationId: "1" }), "acme/app", "ann-gh")).rejects.toThrow("not checked");
+    expect(config).not.toHaveBeenCalled();
+  });
+
+  it("fails before any sign-in once the stop signal has fired or no time is left", async () => {
+    const config = vi.fn(() => ({}) as never);
+    const read = ghPermissionReader(config);
+    const ac = new AbortController();
+    ac.abort();
+    await expect(read(repo({ method: "none" }), "acme/app", "ann-gh", { signal: ac.signal })).rejects.toThrow("stopped");
+    await expect(read(repo({ method: "none" }), "acme/app", "ann-gh", { ms: 0 })).rejects.toThrow("no time left");
+    expect(config).not.toHaveBeenCalled();
+  });
+
+  it("shares one time limit: a slow warm-up leaves the GitHub call only the rest, and the sign-in is cleaned before the read ends", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      fake.warm = async (ms) => {
+        expect(ms).toBe(10_000);
+        vi.setSystemTime(Date.now() + 7_000); // the warm-up is slow: 7 s of the 10 s limit go
+      };
+      const dispose = vi.fn();
+      fake.identity = { prepare: async () => ({ stamp: "test" }), dispose };
+      const permission = vi.fn(async (_login: string, ms: number) => {
+        expect(ms).toBe(3_000); // exactly what is left, not a new 10 s
+        return "write";
+      });
+      fake.store = { permission };
+      const read = ghPermissionReader(() => ({}) as never);
+      const r = await read(repo({ method: "github-token", credentialId: "c1" }), "acme/app", "ann-gh", { ms: 10_000 });
+      expect(r).toBe("write");
+      expect(permission).toHaveBeenCalledTimes(1);
+      expect(dispose).toHaveBeenCalledTimes(1); // cleanup ran before the read resolved
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("logs the fixed cleanup line through the server's wiring when removing a sign-in folder fails, and no path", async () => {
+    fake.identity = {
+      prepare: () => Promise.reject(new Error("no sign-in")),
+      dispose: () => {
+        throw new Error("cannot remove /private/secret/path");
+      },
+    };
+    usePlatformAccess({ config: () => ({ platform_access: { enabled: on } }) as never, now: () => clock, log: (m) => logs.push(m) });
+    fake.repos = [repo()];
+    await preparePlatformAccess(ann);
+    expect(logs).toContain("platform access: cleanup incomplete");
+    expect(logs.join("\n")).not.toContain("/private/secret/path");
   });
 });
