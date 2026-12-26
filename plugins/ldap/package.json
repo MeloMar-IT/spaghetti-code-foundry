@@ -1,0 +1,12 @@
+{
+  "name": "@melomar-it/scf-plugin-ldap",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LDAP and Active Directory sign-in for the Spaghetti Code Foundry (plugin API 0.12 or later)",
+  "license": "FSL-1.1-MIT",
+  "exports": "./ldap-plugin.js",
+  "engines": {
+    "node": ">=20"
+  }
+}
