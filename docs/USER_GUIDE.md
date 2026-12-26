@@ -5840,9 +5840,11 @@ file of each finding. A finding that two checks report is listed once. If the li
 step runs.
 
 If there are findings, one fix step (`fix_findings`) gets the whole list. Then the same checks run
-again to confirm. A blocking finding that is still there stops the story, and the run log shows the
-list. The story does not go through a second fix pass. A failed static check is recorded as a
-finding, and the tests still run. The round counts as one send-back in the Outcomes measures.
+again to confirm. A blocking finding that is still there gets one more fix round: the fix step gets
+what is left, and the checks run again. A blocking finding that is left after the second round stops
+the story, and the run log shows the list. There is no third round. A failed static check is recorded
+as a finding, and the tests still run. Each fix round counts as one send-back in the Outcomes measures.
+A run where nothing blocks has no extra step.
 
 `issue-code-daily` keeps its earlier steps (`fix_tests`, `address_review_1`, `address_review_2`
 and the others). A run started before this change keeps its own steps when it is resumed.
@@ -8994,7 +8996,7 @@ The hotfix recheck (`reliability_review_back`) keeps its stricter rule: there a 
 
 A story starts with two fix rounds, chain rounds and review rounds together. When they are used up and the review still
 blocks, the run asks the owner on the issue and stops. In `issue-gitflow` this is about the rechecks after the code
-changed: the first pass has its one fix step (see "One fix pass for all findings").
+changed: the first pass has its own fix step (see "One fix pass for all findings").
 
 - **A** (or `/defaults`): one more fix round.
 - **B**: go on without the fix. Each open finding becomes a follow-up issue with the trigger label, named in a comment on the story.
