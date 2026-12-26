@@ -2178,7 +2178,7 @@ export class Watcher {
     // Quarantined tests: file their repair stories and end the quarantines that are over (see src/quarantine.ts).
     try {
       await upkeepQuarantines({ repo: this.repo, runs: this.d.scheduler.newestWhere((b) => b.githubRepo === this.repo && !b.localTest),
-        runsOf: (n) => this.repoRuns((b) => !b.localTest && b.issue === String(n) && b.status === "succeeded"), runsDir: this.d.runsDir, store: this.store, log: (m) => this.act(m) });
+        runsOf: (n) => this.repoRuns((b) => !b.localTest && b.issue === String(n) && b.status === "succeeded"), runsDir: this.d.runsDir, store: this.store, label: this.cfg.label, log: (m) => this.act(m) });
     } catch (e) {
       this.d.log(`[${this.cfg.id}] ! ${quarantineProblem(e)}`);
     }

@@ -70,7 +70,7 @@ describe("quarantine: the repair story and the end", () => {
     create: async (s: { title: string; body: string }) => (created.push(s), { number: 40 + created.length, html_url: "u" }) as never,
     isClosed: async () => closed,
   };
-  const upkeep = (now = NOW, runs: unknown[] = []) => upkeepQuarantines({ repo: "O/R", runs: runs as never, runsDir: join(home, "runs"), store, log: (m) => log.push(m), now });
+  const upkeep = (now = NOW, runs: unknown[] = [], label?: string) => upkeepQuarantines({ repo: "O/R", runs: runs as never, runsDir: join(home, "runs"), store, label, log: (m) => log.push(m), now });
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "quarantine-"));
@@ -90,6 +90,11 @@ describe("quarantine: the repair story and the end", () => {
     for (const run of ["r1", "r2", "r3"]) expect(created[0]!.body).toContain(run);
     expect(entries()[KEY]!.issue).toBe(41);
     expect(quarantineLines(home, new Date(NOW))).toEqual(["o/r: tests/a.test.ts > a slow — until 2027-01-15, repair story #41"]);
+  });
+
+  it("gives the repair story the build label of the watcher", async () => {
+    await upkeep(NOW, [], "Factory_go");
+    expect(created).toMatchObject([{ labels: ["Factory_go"] }]);
   });
 
   it("ends when the repair story is closed", async () => {
