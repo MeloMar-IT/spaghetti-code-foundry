@@ -9,7 +9,7 @@ import { authLockHeld, StoreError } from "../src/auth/store.js";
 import { CampaignInputError, selectByNames, type Campaign } from "../src/campaigns/model.js";
 import { campaignsDir, createCampaign, readCampaign } from "../src/campaigns/store.js";
 import { progressOf } from "../src/campaigns/progress.js";
-import { approveFor, campaignStoryProgress, canSeeCampaign, createFor, deleteFor, editFor, getFor, guardedCampaigns, listFor, NO_CAMPAIGN, startFor } from "../src/server/api-campaigns.js";
+import { approveFor, campaignStoryProgress, canSeeCampaign, createFor, DAMAGED_CAMPAIGN, deleteFor, editFor, getFor, guardedCampaigns, idempotencyKeyOf, listFor, NO_CAMPAIGN, startFor } from "../src/server/api-campaigns.js";
 import { HttpError } from "../src/server/http.js";
 import { findRule } from "../src/server/permissions.js";
 import { checkServiceRepos, ownedRepoNames } from "../src/server/service-requests.js";
@@ -109,6 +109,59 @@ describe("createFor", () => {
   it("refuses bad input with a 400-class error", () => {
     expect(fails(() => createFor(ann, {}))).toBeInstanceOf(CampaignInputError);
     expect(fails(() => createFor(ann, body({ text: "a\nb" })))).toBeInstanceOf(CampaignInputError);
+  });
+});
+
+describe("the Idempotency-Key header and a damaged file (#1781)", () => {
+  const KEY = "0123456789abcdef";
+  const damage = (): string => {
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    writeFileSync(join(campaignsDir(), `${id}.json`), "{broken");
+    return id;
+  };
+  it("idempotencyKeyOf takes a visible ASCII key of 8 to 200 characters, sent once", () => {
+    expect(idempotencyKeyOf(undefined)).toBeUndefined();
+    expect(idempotencyKeyOf(KEY)).toBe(KEY);
+    for (const bad of [["a1b2c3d4e5", "a1b2c3d4e5"], "short", "x".repeat(201), "has space in it", "tab\tinside-key", "caf\u00e9-key-123"]) {
+      expect(fails(() => idempotencyKeyOf(bad))).toMatchObject({ status: 400 });
+    }
+  });
+  it("a repeat with the same key and body answers with the same campaign; another body answers 422", () => {
+    const first = createFor(ann, body(), undefined, KEY);
+    expect(createFor(ann, body(), undefined, KEY).id).toBe(first.id);
+    expect(listFor(ann).campaigns).toHaveLength(1);
+    expect(fails(() => createFor(ann, body({ title: "Other" }), undefined, KEY))).toMatchObject({ status: 422 });
+    expect(createFor(ann, body(), undefined, "another-key-1").id).not.toBe(first.id);
+  });
+  it("an admin sees the number of damaged files and the log names each once; a user sees neither", () => {
+    createFor(ann, body());
+    const id = damage();
+    const lines: string[] = [];
+    const log = (m: string) => void lines.push(m);
+    expect(listFor(admin, log).damaged).toBe(1);
+    expect(listFor(admin, log).damaged).toBe(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(id);
+    expect(lines[0]).not.toContain("/");
+    expect(listFor(ann, log)).not.toHaveProperty("damaged");
+    expect(listFor(ann).campaigns).toHaveLength(1);
+  });
+  it("a user's list logs a damaged file it cannot see by id only, and shows no count", () => {
+    const other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    mkdirSync(campaignsDir(), { recursive: true });
+    writeFileSync(join(campaignsDir(), `${other}.json`), "{broken");
+    const lines: string[] = [];
+    expect(listFor(ann, (m) => void lines.push(m))).not.toHaveProperty("damaged");
+    expect(lines.some((l) => l.includes(other))).toBe(true);
+    expect(lines.join("\n")).not.toContain("/");
+  });
+  it("a damaged campaign answers an admin 500 without a path and a user 404", () => {
+    createFor(ann, body());
+    const id = damage();
+    const e = fails(() => getFor(admin, id));
+    expect(e).toMatchObject({ status: 500, message: DAMAGED_CAMPAIGN });
+    expect(e.message).not.toContain("/");
+    expect(fails(() => getFor(ann, id))).toMatchObject({ status: 404, message: NO_CAMPAIGN });
   });
 });
 
