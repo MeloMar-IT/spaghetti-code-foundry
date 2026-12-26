@@ -8342,6 +8342,8 @@ story is stopped at the merge gate until the commit is signed. Signing needs a s
 check off. Existing runs and batches made before this change are checked when they reach the gate or the push;
 they are not signed retroactively.
 
+**The daily push (#1910).** The `push` step of `issue-code-daily` also signs what it rebases, and with signed commits required it pushes nothing when a commit to be pushed has no good signature: it stops with `UNSIGNED:` and "Nothing was pushed". A failed rebase or fetch stops the step too, and a rebase left by an earlier attempt is aborted first. A `commit` step whose `git commit` fails stops the run, and so does one with nothing staged unless this run's commit is already on HEAD (a resume, which then prints "already committed").
+
 **Which flows a user may start.** A user starts a *published* flow by name (`POST /api/runs
 {"flow": "<name>", "task": "…", "vars": {…}}`), never by `yaml` (403 "only an admin can run a
 flow that is not saved") and never in a folder of their choice (403 "only an admin can choose
