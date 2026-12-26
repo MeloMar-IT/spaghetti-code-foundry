@@ -7,10 +7,11 @@ import { ConfigSchema, type Config } from "../src/config.js";
 import { withAuthLock } from "../src/auth/store.js";
 import { addCredential, removeCredentialsLocked } from "../src/credentials/store.js";
 import type { Names } from "../src/monitor/clean.js";
-import { countStoriesMade, writeLog, type LogEntry, type Verdict } from "../src/monitor/guard.js";
+import type { LogEntry, Verdict } from "../src/monitor/guard.js";
+import { countMade, readLedger, recordStoryMade } from "../src/monitor/story-ledger.js";
 import { mergeAlert, type FaultInvestigation, type ProductFault } from "../src/product-faults/model.js";
 import {
-  FAULT_HOTFIX_LABEL, FAULT_NO_STORY_AUTONOMY, FAULT_NO_WATCHER, FAULT_PROBLEM_CREATE, FAULT_PROBLEM_PENDING, FAULT_PROBLEM_SEARCH, FAULT_PROBLEM_TEXT, faultFullText, faultHeldNote, faultLimitNote, faultMarker,
+  FAULT_HOTFIX_LABEL, FAULT_NO_STORY_AUTONOMY, FAULT_NO_WATCHER, FAULT_PROBLEM_COUNT, storyMadeId, FAULT_PROBLEM_CREATE, FAULT_PROBLEM_PENDING, FAULT_PROBLEM_SEARCH, FAULT_PROBLEM_TEXT, faultFullText, faultHeldNote, faultLimitNote, faultMarker,
   faultHash, faultStory, faultsWantingStory, fileFaultStories, issueWithMarker, type FaultStoryDeps, type FaultStoryInput,
 } from "../src/product-faults/stories.js";
 import { listProductFaults, readFaultStories, readHotfixFile, readProductFault, recordIntake, saveFaultStory, storiesFile, type FaultStory } from "../src/product-faults/story-files.js";
@@ -72,7 +73,7 @@ const problemOf = (f: ProductFault) => listProductFaults(REPO, file).faults.find
 
 const deps = (over: Partial<FaultStoryDeps> = {}): FaultStoryDeps => ({
   config: () => cfg(), names: () => NAMES, guard: () => GO, policy: () => ({ buildLabel: "build", allowed: true }),
-  signIn: (_r, fn) => fn(), act: (m) => acts.push(m), log: (m) => logs.push(m), record: (e) => records.push(e),
+  signIn: (_r, fn) => fn(), act: (m) => acts.push(m), log: (m) => logs.push(m), record: (e) => { records.push(e); return true; },
   budget: { left: () => left, spend: (n) => { left -= n; } },
   file, lock: (fn) => fn(), clean: CLEAN, madeToday: () => 0, madeSince: () => 0, ...over,
 });
@@ -103,7 +104,7 @@ describe("a story for a bug in a private repository", () => {
     expect(body).toContain("First frame: `at f (app.js:1:2)`");
     expect(stories().get(f.id)).toMatchObject({ issue: 101, url: `https://github.com/${REPO}/issues/101` });
     expect(stories().get(f.id)).not.toHaveProperty("pending");
-    expect(records).toEqual([{ event: "story-made", detector: "product-fault", fingerprint: f.id, repo: REPO, issue: 101, id: "pf-101" }]);
+    expect(records).toEqual([{ event: "story-made", detector: "product-fault", fingerprint: f.id, repo: REPO, issue: 101, id: storyMadeId(REPO, 101) }]);
     expect(listProductFaults(REPO, file).faults[0]).toMatchObject({ verdict: "bug", story: { issue: 101 } });
   });
 
@@ -249,13 +250,16 @@ describe("a story for a bug in a private repository", () => {
     const f = fault(1);
     write(f);
     const log = join(tmp, "monitor-log.jsonl");
+    const ledger = join(tmp, "monitor-stories.json");
+    const counts = { file: ledger, logFiles: [log], now: NOW };
+    const rec = (e: LogEntry, at?: Date) => recordStoryMade(e, { at: at ?? NOW, now: NOW, file: ledger, logFile: log });
     let locks = 0;
     const first = await run({
-      record: (e) => writeLog(e, { file: log, now: NOW }),
+      record: rec,
       lock: (fn) => {
         locks += 1;
-        // lock 1 is applyIntake at the start of the check, lock 2 the pending save, lock 3 the story after the create
-        if (locks === 3) throw new Error("disk full");
+        // lock 1 is applyIntake at the start of the check, lock 2 the try, lock 3 the pending save, lock 4 the story after the create
+        if (locks === 4) throw new Error("disk full");
         return fn();
       },
     });
@@ -263,14 +267,14 @@ describe("a story for a bug in a private repository", () => {
     expect(logs.join("\n")).toContain("was made but not saved");
     expect(stories().get(f.id)?.issue).toBeUndefined();
     const today = new Date("2026-01-10T00:00:00.000Z");
-    expect(countStoriesMade(today, { files: [log] })).toBe(1);
-    // The next check finds the story by its marker: it is taken up, and its line is not written a second time.
+    expect(countMade(today, counts)).toBe(1);
+    // The next check finds the story by its marker: it is taken up, and it is not counted a second time.
     left = 6;
-    expect(await run({ record: (e, at) => writeLog(e, { file: log, now: at ?? NOW }), logFiles: [log], madeToday: () => countStoriesMade(today, { files: [log] }) })).toEqual({ made: 0, taken: 1 });
+    expect(await run({ record: rec, ledgerFile: ledger, logFiles: [log], madeToday: () => countMade(today, counts) })).toEqual({ made: 0, taken: 1 });
     expect(gh.createdBodies()).toHaveLength(1);
     expect(stories().get(f.id)?.issue).toBe(101);
     expect(stories().get(f.id)).not.toHaveProperty("pending");
-    expect(countStoriesMade(today, { files: [log] })).toBe(1);
+    expect(countMade(today, counts)).toBe(1);
   });
 
   it("writes the missing accounting line of a story whose create answer got lost, with the time it was created, and that line holds the day limit", async () => {
@@ -282,23 +286,27 @@ describe("a story for a bug in a private repository", () => {
     saveFaultStory(a.id, () => ({ at: NOW.toISOString(), pending: { at: PENDING_AT } }), NOW, file);
     gh.setBugIssues([markedIssue(a, 77)]);
     const log = join(tmp, "monitor-log.jsonl");
+    const ledger = join(tmp, "monitor-stories.json");
+    const day = new Date("2026-01-10T00:00:00.000Z");
     const timesOfRecords: (Date | undefined)[] = [];
     left = 20; // room for both candidates in one check
     const r = await run({
       config: () => cfg({ per_day: 1, per_check: 3 }),
-      record: (e, at) => { records.push(e); timesOfRecords.push(at); writeLog(e, { file: log, now: at ?? NOW }); },
+      record: (e, at) => { records.push(e); timesOfRecords.push(at); return recordStoryMade(e, { at: at ?? NOW, now: NOW, file: ledger, logFile: log }); },
+      ledgerFile: ledger,
       logFiles: [log],
-      madeToday: () => countStoriesMade(new Date("2026-01-10T00:00:00.000Z"), { files: [log] }),
+      madeToday: () => countMade(day, { file: ledger, logFiles: [log], now: NOW }),
     });
     expect(r).toEqual({ made: 1, taken: 1 });
-    expect(records).toEqual([{ event: "story-made", detector: "product-fault", fingerprint: a.id, repo: REPO, issue: 77, id: "pf-77" }]);
+    expect(records).toEqual([{ event: "story-made", detector: "product-fault", fingerprint: a.id, repo: REPO, issue: 77, id: storyMadeId(REPO, 77) }]);
     // the second candidate is reached only with the budget it has left after the listing (a recovered story spends one listing page)
     expect(timesOfRecords[0]).toEqual(new Date(PENDING_AT));
     // Fault b waits: the day limit is used up by the recovered story, and nothing is created.
     expect(gh.createdBodies()).toHaveLength(0);
     expect(problemOf(b)).toBe(faultLimitNote(1, 3));
-    expect(countStoriesMade(new Date("2026-01-10T00:00:00.000Z"), { files: [log] })).toBe(1);
+    expect(countMade(day, { file: ledger, logFiles: [log], now: NOW })).toBe(1);
   });
+
 });
 
 describe("a repository that is public or unreadable", () => {
