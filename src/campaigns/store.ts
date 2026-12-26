@@ -320,11 +320,13 @@ export function setCampaignState(
   );
 }
 
-/** Saves how a filed story ended, once: a saved outcome is never changed. A `note` (#1765) is saved in the same write. */
-export function recordOutcome(id: string, repoId: string, outcome: "done" | "failed", o: Options & { note?: CampaignNote } = {}): void {
+/** Saves how a filed story ended, once: a saved outcome is never changed. A `note` (#1765) and a `reason` (#1848) are saved in the same write. */
+export function recordOutcome(id: string, repoId: string, outcome: "done" | "failed", o: Options & { note?: CampaignNote; reason?: string } = {}): void {
   mutate(id, o, (c) => {
     const have = c.repos.find((r) => r.repoId === repoId);
-    return have && have.filing === "filed" && have.outcome === undefined ? setRepo(c, repoId, (r) => ({ ...r, outcome, ...(o.note ? { note: o.note } : {}) })) : undefined;
+    return have && have.filing === "filed" && have.outcome === undefined
+      ? setRepo(c, repoId, (r) => ({ ...r, outcome, ...(o.note ? { note: o.note } : {}), ...(o.reason !== undefined ? { reason: o.reason } : {}) }))
+      : undefined;
   });
 }
 
