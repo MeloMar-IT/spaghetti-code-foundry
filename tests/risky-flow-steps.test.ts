@@ -88,6 +88,7 @@ describe("the risky-area steps in the story flows", () => {
     expect(stepOf(name, "fix_tests_3")).toMatchObject({ on_success: "run_tests_3" });
   });
 
+  // the loop itself runs through the engine in tests/security-review-flow.test.ts
   it.each(FLOWS)("%s: the security review steps sit between fix_tests_2 and risky_check", (name) => {
     const ids = idsOf(name);
     const SEC = ["security_gate", "security_review", "security_round", "address_security", "run_tests_security", "fix_tests_security", "security_settle"];
