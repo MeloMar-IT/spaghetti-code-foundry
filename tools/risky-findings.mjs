@@ -42,10 +42,11 @@
 //       a story an earlier try made is found again, not made twice) and prints `FOLLOW_UP_STORY: <url>`. Any failure is exit 1; the file stays.
 //       `made` is kept for flows saved before #1898 (story create, then made).
 // Every command reads the file strictly (#1898): only a missing file is an empty record; an unreadable or malformed one is never read as
-// empty and never overwritten. Exit 2 for bad usage. For settle and made, that problem is printed and never stops the run (exit 0). The
-// commands record, gate, posted, comment, asked, reread, pass-over and follow-up exit 1, because they decide what is asked, posted and filed.
+// empty and never overwritten. Exit 2 for bad usage. For settle and made, that problem is printed and never stops the run (exit 0). A settle that fails after the ledger
+// loaded exits 1, and the flow then makes no follow-up story (#1830). The commands record, gate, posted, comment, asked, reread,
+// pass-over and follow-up exit 1, because they decide what is asked, posted and filed.
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -302,19 +303,18 @@ function ledger(state) {
 
 /** Which findings were fixed (they blocked, and the review approved later) and which go to a follow-up story. */
 function split(state) {
-  const fixed = new Map();
-  const later = new Map();
+  // Each finding id is judged by its newest round (#1830): a high finding that a later round repeats as medium is not fixed.
+  const latest = new Map();
   state.rounds.forEach((r, i) => {
     for (const f of r.findings) {
-      const k = f.id ?? key(f);
       if (!key(f)) continue;
-      (f.blocking ? fixed : later).set(k, { ...f, round: i + 1 });
+      latest.set(f.id ?? key(f), { ...f, round: i + 1 });
     }
   });
-  for (const k of fixed.keys()) later.delete(k);
   // What the owner passed over (B) was neither fixed nor is it left for the follow-up story: it has its own issue.
   const passed = new Set((state.fixRounds?.passed ?? []).map((f) => f.id));
-  return { fixed: [...fixed.values()].filter((f) => !passed.has(f.id)), followUp: [...later.values()].filter((f) => !passed.has(f.id)) };
+  const kept = [...latest.values()].filter((f) => !passed.has(f.id));
+  return { fixed: kept.filter((f) => f.blocking), followUp: kept.filter((f) => !f.blocking) };
 }
 
 function loopCost(runDir) {
@@ -701,73 +701,112 @@ function stateful(command, dir) {
   }
 }
 
-const [command, runDir, arg, ...rest] = process.argv.slice(2);
 const STATEFUL = ["gate", "posted", "comment", "asked", "reread"];
-if (![...STATEFUL, "record", "settle", "made", "pass-over", "follow-up"].includes(command) || !runDir || rest.length || (command === "made") !== (arg !== undefined)) {
-  process.stderr.write("usage: risky-findings.mjs record|settle|gate|posted|comment|asked|reread|pass-over|follow-up <run-dir> | made <run-dir> <address>\n");
-  process.exit(2);
+const reason = (e) => (e instanceof Error ? e.message : "error");
+
+/** Settles the review once the ledger has loaded: the findings are split, and the follow-up text is written when there is one. */
+function settleState(runDir, state) {
+  if ([answer(state, process.env), add(state, process.env)].some(Boolean)) save(runDir, state);
+  const { fixed, followUp } = split(state);
+  if (!state.rounds.length) return;
+  const cost = loopCost(runDir);
+  const passed = state.fixRounds?.passed ?? [];
+  console.log(
+    `RELIABILITY_FINDINGS: ${fixed.length} fixed, ${followUp.length} to a follow-up story, ${state.rounds.length} review round(s)` +
+      (passed.length ? `, ${passed.length} passed over by the owner` : "") +
+      (cost === undefined ? "" : `, the review loop cost $${cost.toFixed(2)}`),
+  );
+  for (const f of passed) console.log(`PASSED_OVER: ${f.id} ${state.fixRounds.filed[f.id] ?? "(no issue filed)"}`);
+  if (state.followup) console.log(`FOLLOW_UP_STORY: ${state.followup}`);
+  else {
+    const text = followupText(state, process.env);
+    if (text) writeAtomic(join(runDir, FOLLOWUP), text + "\n"); // whole or not at all: a half-written text is never made a story
+    else if (existsSync(join(runDir, FOLLOWUP))) rmSync(join(runDir, FOLLOWUP), { force: true });
+  }
 }
-if (command === "pass-over") {
+
+/**
+ * settle. A ledger that cannot be loaded keeps its state and exits 0, as before (#1755). A failure after that removes the pending
+ * text and exits 1: the flow runs follow-up only after a settle that exits 0, so no follow-up story is made from an older text (#1830).
+ */
+function settleCommand(runDir) {
+  let state;
   try {
-    passOverCommand(runDir);
+    state = load(runDir);
   } catch (e) {
-    process.stderr.write(`reliability findings: ${e instanceof Error ? e.message : "error"}\n`);
+    console.log(`reliability findings: not recorded (${reason(e)})`);
+    return;
+  }
+  try {
+    settleState(runDir, state);
+  } catch (e) {
+    try {
+      rmSync(join(runDir, FOLLOWUP), { force: true });
+    } catch {
+      /* the first error is reported */
+    }
+    console.log(`reliability findings: not recorded (${reason(e)})`);
     process.exitCode = 1;
   }
-} else if (command === "follow-up") {
-  try {
-    followUpCommand(runDir);
-  } catch (e) {
-    process.stderr.write(`reliability findings: the follow-up story could not be made (${e instanceof Error ? e.message : "error"}); the points are in reliability-findings.json\n`);
-    process.exitCode = 1;
+}
+
+/** Runs one command of the tool. The exit code is set on process.exitCode (2 for a usage error). */
+export function runCommand(command, runDir, arg, rest = []) {
+  if (![...STATEFUL, "record", "settle", "made", "pass-over", "follow-up"].includes(command) || !runDir || rest.length || (command === "made") !== (arg !== undefined)) {
+    process.stderr.write("usage: risky-findings.mjs record|settle|gate|posted|comment|asked|reread|pass-over|follow-up <run-dir> | made <run-dir> <address>\n");
+    process.exitCode = 2;
+    return;
   }
-} else if (command === "record") {
-  // Counts the fix round and keeps the findings. The round count is control state: a file that cannot be read or written fails the step.
-  try {
-    const state = load(runDir);
-    const changed = [answer(state, process.env), add(state, process.env), process.env.RF_NO_ROUND !== "1" && countRound(state, process.env)].some(Boolean);
-    if (changed) save(runDir, state);
-    const text = ledger(state);
-    if (text) console.log(text);
-  } catch (e) {
-    console.log(`reliability findings: not recorded (${e instanceof Error ? e.message : "error"})`);
-    process.exitCode = 1;
-  }
-} else if (STATEFUL.includes(command)) {
-  try {
-    stateful(command, runDir);
-  } catch (e) {
-    process.stderr.write(`reliability findings: ${e instanceof Error ? e.message : "error"}\n`);
-    process.exitCode = 1;
-  }
-} else try {
-  const state = load(runDir);
-  if (command === "made") {
-    state.followup = arg;
-    save(runDir, state);
-    rmSync(join(runDir, FOLLOWUP), { force: true });
+  if (command === "pass-over") {
+    try {
+      passOverCommand(runDir);
+    } catch (e) {
+      process.stderr.write(`reliability findings: ${reason(e)}\n`);
+      process.exitCode = 1;
+    }
+  } else if (command === "follow-up") {
+    try {
+      followUpCommand(runDir);
+    } catch (e) {
+      process.stderr.write(`reliability findings: the follow-up story could not be made (${reason(e)}); the points are in reliability-findings.json\n`);
+      process.exitCode = 1;
+    }
+  } else if (command === "record") {
+    // Counts the fix round and keeps the findings. The round count is control state: a file that cannot be read or written fails the step.
+    try {
+      const state = load(runDir);
+      const changed = [answer(state, process.env), add(state, process.env), process.env.RF_NO_ROUND !== "1" && countRound(state, process.env)].some(Boolean);
+      if (changed) save(runDir, state);
+      const text = ledger(state);
+      if (text) console.log(text);
+    } catch (e) {
+      console.log(`reliability findings: not recorded (${reason(e)})`);
+      process.exitCode = 1;
+    }
+  } else if (STATEFUL.includes(command)) {
+    try {
+      stateful(command, runDir);
+    } catch (e) {
+      process.stderr.write(`reliability findings: ${reason(e)}\n`);
+      process.exitCode = 1;
+    }
+  } else if (command === "settle") {
+    settleCommand(runDir);
   } else {
-    if ([answer(state, process.env), add(state, process.env)].some(Boolean)) save(runDir, state);
-    const { fixed, followUp } = split(state);
-    if (state.rounds.length) {
-      const cost = loopCost(runDir);
-      const passed = state.fixRounds?.passed ?? [];
-      console.log(
-        `RELIABILITY_FINDINGS: ${fixed.length} fixed, ${followUp.length} to a follow-up story, ${state.rounds.length} review round(s)` +
-          (passed.length ? `, ${passed.length} passed over by the owner` : "") +
-          (cost === undefined ? "" : `, the review loop cost $${cost.toFixed(2)}`),
-      );
-      for (const f of passed) console.log(`PASSED_OVER: ${f.id} ${state.fixRounds.filed[f.id] ?? "(no issue filed)"}`);
-      if (state.followup) console.log(`FOLLOW_UP_STORY: ${state.followup}`);
-      else {
-        const text = followupText(state, process.env);
-        if (text) writeAtomic(join(runDir, FOLLOWUP), text + "\n"); // whole or not at all: a half-written text is never made a story
-        else if (existsSync(join(runDir, FOLLOWUP))) rmSync(join(runDir, FOLLOWUP), { force: true });
-      }
+    try {
+      const state = load(runDir);
+      state.followup = arg;
+      save(runDir, state);
+      rmSync(join(runDir, FOLLOWUP), { force: true });
+    } catch (e) {
+      console.log(`reliability findings: not recorded (${reason(e)})`);
     }
   }
-} catch (e) {
-  console.log(`reliability findings: not recorded (${e instanceof Error ? e.message : "error"})`);
-  // record stops the story's pass: the findings list must not go on without the ledger (#1755). settle keeps its old exit.
-  if (command === "record") process.exitCode = 1;
+}
+
+// Runs as the command line only when this file is the entry point (the tests import runCommand). realpath: the tools folder may be a link.
+const isEntry = process.argv[1] !== undefined && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+if (isEntry) {
+  const [command, runDir, arg, ...rest] = process.argv.slice(2);
+  runCommand(command, runDir, arg, rest);
 }

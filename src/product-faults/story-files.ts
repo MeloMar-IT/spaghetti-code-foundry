@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { writeAtomic } from "../engine/policy-store.js";
 import { faultSummary, type FaultSummary, type ProductFault } from "./model.js";
-import { isObject, isTime, keepDamaged, productFaultsFile, readFaultChecks, readProductFaults, type FaultCheck } from "./store.js";
+import { isObject, isTime, keepDamaged, productFaultsFile, readFaultChecks, readProductFaults, recentLoss, type FaultCheck } from "./store.js";
 
 /** The bug story of one fault (#1804), kept in `<name>.stories.json`. `pending` is saved before the create call and kept until its effect is known. */
 export interface FaultStory {
@@ -346,7 +346,7 @@ function storiesOrNone(file: string): Map<string, FaultStory> {
 }
 
 /** The faults of one repository, newest `lastSeen` first (ties by id), without their text. `partial` says that records of the file were lost. */
-export function listProductFaults(repo: string, file: string = productFaultsFile()): { faults: FaultListItem[]; partial: boolean } {
+export function listProductFaults(repo: string, file: string = productFaultsFile(), now: Date = new Date()): { faults: FaultListItem[]; partial: boolean; lostAt?: string } {
   const r = readProductFaults(file);
   const want = repo.toLowerCase();
   const stories = storiesOrNone(file);
@@ -355,7 +355,8 @@ export function listProductFaults(repo: string, file: string = productFaultsFile
     .filter((f) => f.repo.toLowerCase() === want)
     .sort((a, b) => (a.lastSeen > b.lastSeen ? -1 : a.lastSeen < b.lastSeen ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
     .map((f) => listItem(f, stories.get(f.id), checks.get(f.id)));
-  return { faults, partial: r.partial === true || r.broken };
+  const lost = recentLoss(file, now);
+  return { faults, partial: r.partial === true || r.broken || lost.at !== undefined || lost.unsure, ...(lost.at ? { lostAt: lost.at } : {}) };
 }
 
 /** One fault with its text, investigation and story; undefined when there is none with this id. */

@@ -8,7 +8,7 @@ import { isLocalRepoName } from "../auth/local-name.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 import { signSsh, verifySshSignature, type SshSignatureCheck } from "../delivery/sshsig.js";
 import { CommitSchema, RepositorySchema } from "../evidence/identity.js";
-import { assetName, PROVENANCE_FILE, PROVENANCE_SIG_FILE, renderAssetSums } from "./upload.js";
+import { assetName, MAX_RELEASE_FILES, PROVENANCE_FILE, PROVENANCE_SIG_FILE, renderAssetSums } from "./upload.js";
 
 /** The SSHSIG namespace of a release statement: not the one of the delivery contract. */
 export const PROVENANCE_NAMESPACE = "scf-release-provenance";
@@ -17,7 +17,6 @@ export const SLSA_PREDICATE_TYPE = "https://slsa.dev/provenance/v1";
 export const RELEASE_BUILD_TYPE = "https://spaghetti-code-foundry.com/release-build/v1";
 export const RELEASE_BUILDER_ID = "https://spaghetti-code-foundry.com/builder/release-build";
 
-const MAX_FILES = 1000;
 /** Every entry below the output folder, folders included: empty folders are bounded too. */
 const MAX_ENTRIES = 5000;
 const MAX_DEPTH = 32;
@@ -113,9 +112,11 @@ async function digestOf(path: string, signal: AbortSignal | undefined, known?: S
  * the rewritten text), sorted by name. `outDir` is untrusted: it is walked with `lstat`, opened with O_NOFOLLOW and checked with
  * `fstat`. Throws for a link, a special file, a reserved name, too many files or two files with one asset name.
  */
-export async function releaseSubjects(outDir: string, o: { signal?: AbortSignal; maxEntries?: number; alsoKnown?: readonly string[] } = {}): Promise<Subject[]> {
+export async function releaseSubjects(outDir: string, o: { signal?: AbortSignal; maxEntries?: number; maxFiles?: number; alsoKnown?: readonly string[] } = {}): Promise<Subject[]> {
   const files = await listFiles(outDir, { left: o.maxEntries ?? MAX_ENTRIES, ...(o.signal ? { signal: o.signal } : {}) });
-  if (files.length > MAX_FILES) throw new ProvenanceInputError(`more than ${MAX_FILES} release files`);
+  const limit = o.maxFiles ?? MAX_RELEASE_FILES;
+  // the provenance files the caller adds next count too: the upload takes at most `limit` files in all (#1832)
+  if (files.length + new Set(o.alsoKnown ?? []).size > limit) throw new ProvenanceInputError(`more than ${limit} release files`);
   if (!files.length) throw new ProvenanceInputError("there are no release files");
   const names = new Map<string, string>();
   for (const f of files) {

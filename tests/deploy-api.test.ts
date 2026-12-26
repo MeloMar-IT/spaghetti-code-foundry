@@ -72,7 +72,7 @@ beforeAll(async () => {
   ann = await signInAs(base, { name: "Ann", email: "ann@example.com", role: "user" });
   bob = await signInAs(base, { name: "Bob", email: "bob@example.com", role: "user" });
   annRepo = addRepo(ann.user.id, { url: "acme/app", method: "github-token", token: PLACEHOLDER });
-  setRepoEnvironments({ id: annRepo.id, all: idsOfRecord(annRepo) }, [
+  await setRepoEnvironments({ id: annRepo.id, all: idsOfRecord(annRepo) }, [
     { name: "staging", github_environment: "Staging", workflow: "deploy.yml" },
     { name: "qa", github_environment: "QA", workflow: "deploy.yml" },
     { name: "bare", github_environment: "Bare" },

@@ -33,7 +33,7 @@ const ctxOf = (): ApiContext =>
   }) as unknown as ApiContext;
 const run = (over: Record<string, unknown> = {}) => ({ runId: "r1", status: "waiting", owner: OWNER, branch: "feature/12", vars: { github_repo: "acme/app", issue: "12" }, history: [], ...over });
 
-beforeEach(() => {
+beforeEach(async () => {
   saved = process.env.FACTORY_HOME;
   home = realpathSync(mkdtempSync(join(tmpdir(), "preview-cands-")));
   process.env.FACTORY_HOME = home;
@@ -41,7 +41,7 @@ beforeEach(() => {
   step.who = "You";
   step.kind = "questions";
   runs = { r1: run() };
-  setRepoEnvironments({ id: "r1", all: ["r1"] }, [{ name: "preview", github_environment: "Preview", workflow: "preview.yml" }], OWNER);
+  await setRepoEnvironments({ id: "r1", all: ["r1"] }, [{ name: "preview", github_environment: "Preview", workflow: "preview.yml" }], OWNER);
   setPreviewEnvironment({ id: "r1", all: ["r1"] }, "preview", OWNER);
 });
 afterEach(() => {

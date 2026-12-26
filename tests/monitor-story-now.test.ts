@@ -316,6 +316,23 @@ describe("Monitor.storyNow", () => {
     expect(logs.some((l) => l.includes("product faults: the faults are broken"))).toBe(true);
   });
 
+  it("a check gives the product faults what the finding investigations left of the three (#1842)", async () => {
+    const got: number[] = [];
+    let reported: number | undefined = 2;
+    const rep = { report: async (findings: Finding[]) => ({ findings, actions: [], notes: [], ...(reported === undefined ? {} : { investigated: reported }) }) };
+    const scheduler = new Scheduler({ runsDir: join(gh.tmp, "runs"), config: () => ConfigSchema.parse({}) });
+    const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "1h" }), {
+      scheduler, watchers: () => [], thresholds: config, log: () => {}, file, reporter: rep, detectors: [{ name: "t", description: "t", run: () => sheet.map((f) => ({ ...f })) }],
+      productFaults: async (_now, _left, n) => { got.push(n); },
+    });
+    await m.tick(true);
+    reported = 3;
+    await m.tick(true);
+    reported = undefined;
+    await m.tick(true);
+    expect(got).toEqual([1, 0, 3]);
+  });
+
   it("real chain: an issue list becomes a dead-chain finding, is saved and reloaded, and its story names the blocker, the reason and the chains", async () => {
     const rec = (number: number, labels: string[], dependsOn: number[] = []) => ({ number, title: `t${number}`, state: "open" as const, labels, createdAt: T0.toISOString(), dependsOn });
     saveIssueList(TARGET, [rec(12, ["claude-factory"], [13]), rec(13, ["claude-factory"], [7]), rec(7, [])], T0, false);

@@ -1741,9 +1741,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // The review loop is over: what it found is recorded, and what did not block becomes one follow-up story for the run (once).
   // Then the code of the working tree is recorded as approved.
   const RISKY_APPROVE_LINES = [
-    'node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"',
+    // The follow-up story is made only after a settle that succeeded (#1830): a failed settle leaves no text to publish.
     // The story ends with a run marker: a story an earlier try made is found again, not made twice (#1898).
-    'node "$FACTORY_TOOLS/risky-findings.mjs" follow-up "{{run.dir}}" || echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"',
+    'if node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}"; then node "$FACTORY_TOOLS/risky-findings.mjs" follow-up "{{run.dir}}" || echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; else echo "reliability findings: no follow-up story was made, because the findings were not recorded"; fi',
     RISKY_APPROVAL + ' approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }',
   ];
   const riskyApprove = {
