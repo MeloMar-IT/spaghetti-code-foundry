@@ -125,6 +125,25 @@ export const SAVE_LATE_TEXT = "The save did not finish in time. It may have been
  */
 const timedOut = (e, limit) => limit.aborted && (e?.name === "TimeoutError" || e?.name === "AbortError");
 
+/** How long the Environments section of a run may take (#1851): the GitHub read of the repository (30 s), an ancestry check (a 10 s wait and a 10 s git run), and room. */
+export const RUN_ENVIRONMENTS_TIMEOUT_MS = 60000;
+/** The words when that read is late; the section shows them with Retry. */
+export const RUN_ENVIRONMENTS_LATE_TEXT = "The environments did not load in time. Try again.";
+
+/** Reads the environments of a run with a time limit that covers the headers and the body. */
+async function runEnvironmentsRead(id) {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(new DOMException("the environments took too long", "TimeoutError")), RUN_ENVIRONMENTS_TIMEOUT_MS);
+  try {
+    return await req("GET", `/api/runs/${enc(id)}/environments`, undefined, false, false, undefined, limit.signal);
+  } catch (e) {
+    if (timedOut(e, limit.signal)) throw new Error(RUN_ENVIRONMENTS_LATE_TEXT);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** A save with a time limit. A late answer says so (`late: true`), because the server may have written the change anyway. */
 async function watcherSave(method, url, body, shown) {
   const limit = AbortSignal.timeout(SAVE_TIMEOUT_MS);
@@ -257,7 +276,7 @@ export const api = {
   securityGate: (id) => req("GET", `/api/runs/${enc(id)}/security-gate`),
   securityReport: (id) => req("GET", `/api/runs/${enc(id)}/security-report`),
   acceptSecurityFinding: (id, fingerprint, commit, reason) => req("POST", `/api/runs/${enc(id)}/security-gate/accept`, { fingerprint, commit, reason }),
-  runEnvironments: (id) => req("GET", `/api/runs/${enc(id)}/environments`),
+  runEnvironments: (id) => runEnvironmentsRead(id),
   repos: () => req("GET", "/api/repos"),
   productFaults: (repo) => req("GET", `/api/product-faults?repo=${enc(repo)}`),
   productFault: (id) => req("GET", `/api/product-faults/${enc(id)}`),

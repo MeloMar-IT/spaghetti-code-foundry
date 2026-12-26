@@ -1153,6 +1153,7 @@ describe("slow step", () => {
   });
 
   describe("an agent step that runs the tests itself (address_reliability, #1880)", () => {
+    // The real chain (engine record → run.json → Monitor → stored finding) is in monitor-agent-timing-chain.test.ts.
     // Made-up figures built from the report (5 of 15 slow, usual 0%, usual 2 minutes, slowest 18): the run records were not available.
     const reliabilityFlow = flowDef([{ id: "implement", type: "claude", prompt: "p" }, { id: "address_reliability", type: "claude", prompt: "p" }]);
     /** A visit of `min` minutes at the usual 7.5 s per model turn; the rest is tool time. */
