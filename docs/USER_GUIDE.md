@@ -4574,7 +4574,7 @@ A status blocks a merge only when GitHub requires it. Once per repository, add t
 - **A stuck `pending`.** A run that stops without ending (cancelled, out of budget, machine stopped) leaves `pending`, which keeps the merge blocked. Push a new commit, or start the review again by hand.
 - **Older heads.** A head reviewed before the option was turned on has no finding counts, so the review does not set a status for it. The next push is reviewed with the option on.
 - **Retries.** A failed run is tried again on the next check, up to the same limit as any failed review. After that, push a new commit or start the review by hand.
-- **Other reviews of the repository.** The `pending` status is set while the run holds the repository's `@pr-review` lock, the same lock that posts a review. If the lock is not free in time (10 minutes by default), the run fails with `error` and sets no `pending`, so a finished review's status is never overwritten.
+- **Other reviews of the repository.** The `pending` status is set while the run holds the repository's `@pr-review` lock, the same lock that posts a review. If the lock is not free in time (10 minutes by default), the run fails with `error` and sets no `pending`, so a finished review's status is never overwritten. The lock is released when the run fails too, and a release that fails stops the run with a message that names the lock.
 
 ### Fix a review comment with /fix
 

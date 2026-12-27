@@ -673,18 +673,23 @@ const AREA_LOCK = join(dirname(fileURLToPath(import.meta.url)), "area-lock");
 
 /**
  * Runs `work` while holding the lock @pr-review, the lock `post` uses. Fails the step when the lock cannot be had (no status is set)
- * or cannot be released (the lock would stay held for the other reviews of the repository).
+ * or cannot be released (the lock would stay held for the other reviews of the repository). The lock is released on every path,
+ * also when `work` throws.
  */
 async function withPrReviewLock(dir, work) {
   const lock = spawnSync(AREA_LOCK, ["acquire", runId, dir, "@pr-review", "--wait-sec", env.FACTORY_PR_REVIEW_LOCK_SEC ?? "600"], { encoding: "utf8" });
   if (lock.error || lock.status !== 0) fail("could not get the lock @pr-review: no commit status was set");
   let result;
+  let failure;
   try {
     result = await work();
-  } finally {
-    const rel = spawnSync(AREA_LOCK, ["release", runId, "@pr-review"], { encoding: "utf8" });
-    if (rel.error || rel.status !== 0) fail("could not release the lock @pr-review");
+  } catch (e) {
+    failure = e;
   }
+  const rel = spawnSync(AREA_LOCK, ["release", runId, "@pr-review"], { encoding: "utf8", timeout: 120_000 });
+  const released = !rel.error && rel.status === 0;
+  if (failure !== undefined) fail(released ? firstLine(failure) : `${firstLine(failure)}; and could not release the lock @pr-review`);
+  if (!released) fail("could not release the lock @pr-review");
   return result;
 }
 
@@ -692,6 +697,7 @@ async function withPrReviewLock(dir, work) {
  * Under the lock @pr-review: looks again for a review of the head and sets the status: the final one from that review's counts,
  * else pending. Returns true when the head has a Foundry review, false when it has none, null when the reviews cannot be read
  * (then no status is written, so the final status of another run is never overwritten).
+ * Throws when the final status of an earlier review cannot be set.
  */
 async function reconcileStatus(store, dir, number, head, login) {
   let reviews;
@@ -709,7 +715,7 @@ async function reconcileStatus(store, dir, number, head, login) {
       try {
         await setStatus(store, dir, head, P.outcomeStatus(counts, level), counts);
       } catch (e) {
-        fail(`could not set the commit status of the earlier review: ${firstLine(e)}`);
+        throw new Error(`could not set the commit status of the earlier review: ${firstLine(e)}`, { cause: e });
       }
     }
     return true;
@@ -733,7 +739,13 @@ async function statusStart() {
   const pr = readJson(dir, "pr.json");
   const store = await storeOf();
   const login = await loginOf(store);
-  if (await reconcileStatus(store, dir, pr.number, pr.head, login)) console.log("ALREADY_REVIEWED: yes");
+  let found;
+  try {
+    found = await reconcileStatus(store, dir, pr.number, pr.head, login);
+  } catch (e) {
+    fail(firstLine(e));
+  }
+  if (found === true) console.log("ALREADY_REVIEWED: yes");
 }
 
 if (cmd === "validate") {
