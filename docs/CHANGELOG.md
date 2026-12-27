@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+## 0.14.0 — 2026-12-27
+
 - Fixed (#2004, part 2 of #1995, follow-up of the reliability review of #1921), a product-fault postmortem issue and its gap stories need a readable sign-in login before they are made. The "best effort" login of #1921 no longer applies.
   - **The login is required.** Before a product-fault postmortem issue or gap story is created, the login of the acting account is read and saved (`attempt.by`, `by` on the gap, lower case). If it cannot be read (the call fails, returns nothing, or an App sign-in has no session login), nothing is made: the step stays pending and the log says "the account that acts here cannot be read, so nothing is made". The next check with a readable login makes the item once, with `by` saved.
   - **Gap stories wait for the login.** A gap story is not made in a check where the login cannot be read. A postmortem issue that is already made is kept, and its gap stories are made on the next check that can read the login. If the login fails right after the issue is made, no gap story is made in that check.
