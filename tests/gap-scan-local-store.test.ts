@@ -47,7 +47,8 @@ describe("the gap search over a local store", () => {
     file = join(dir, "monitor-incidents.json");
     stories = join(dir, "p", ".scf", "stories");
     mkdirSync(stories, { recursive: true });
-    holder.store = new LocalStore(join(dir, "p"), REPO, { commit: false, now: () => NOW, lockPollMs: 5 });
+    // A local store has no platform account; the monitor needs one to make a story (#2004), so the test gives it a fake login.
+    holder.store = Object.assign(new LocalStore(join(dir, "p"), REPO, { commit: false, now: () => NOW, lockPollMs: 5 }), { stepLogin: async () => "foundry-bot" });
     sources = {
       file, postmortemsDir: join(dir, "postmortems"), repairsFile: join(dir, "repairs.jsonl"), names: () => ({ ...NO_NAMES, repos: [REPO] }),
       clean: { scan: async (t) => t }, gapPolicy: () => gapPolicyFor("delivery-handoff", "build"),
@@ -59,7 +60,8 @@ describe("the gap search over a local store", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const run = (now: Date) => checkPostmortems({ now, load: () => undefined, findings: [], target: "acme/alpha", sources, log: () => {}, act: () => {} });
+  const logs: string[] = [];
+  const run = (now: Date) => checkPostmortems({ now, load: () => undefined, findings: [], target: "acme/alpha", sources, log: (l) => logs.push(l), act: () => {} });
   const ref = () => readIncidents(file).file.incidents[0]!.postmortem!;
   const files = (): string[] => readdirSync(stories).filter((f) => f.endsWith(".md"));
   const titlesOf = (): string[] => files().map((f) => /^title: "?(.*?)"?$/m.exec(readFileSync(join(stories, f), "utf8"))?.[1] ?? "");
@@ -67,7 +69,7 @@ describe("the gap search over a local store", () => {
 
   it("makes both missing stories at the check that reaches the end of the list, exactly once", async () => {
     await run(NOW);
-    expect(gapFiles()).toHaveLength(2);
+    expect(gapFiles(), logs.join("\n")).toHaveLength(2);
     for (const f of gapFiles()) rmSync(join(stories, f));
     const data = readIncidents(file).file;
     for (const g of data.incidents[0]!.postmortem!.gaps!) {
