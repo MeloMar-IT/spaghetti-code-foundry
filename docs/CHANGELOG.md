@@ -4,6 +4,14 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2002, follow-up of the reliability review of #1994): a release that names more than 100 issues keeps its full lists when its refs file could not be written.
+  - **The marker follows the stored body.** When a finished record keeps its `body` because the refs file could not be repaired, its links now get `more: true` if the body names more than 100 closes or fault checks. Before, the links had no marker, so if the body was later lost, `releasesClosing` returned the first 100 with no warning. Now it reports `incomplete: "missing"`. First-tag bodies are skipped.
+  - **Only the existing parsers read the body.** The body is read with the same issue-number parsers as before (`closedIssues`, `faultCheckIssues`). The body is pull-request text from outside the Foundry, but the change adds no new input path and no new permission.
+  - **Mixed versions.** `more` is an optional field that older readers ignore. Records and links still hold at most 100 per list.
+  - Code: `src/release/tag-claims.ts` (`writeTagRelease`, and the doc comment of `TagLinks.more`).
+  - Tests: `tests/release-tag-refs.test.ts` (new cases: a finished record that kept its body gets the marker and returns all 150 closes and 120 checks; after a rewrite without the body it reports `incomplete: "missing"`; a short body or a first-tag body does not set the marker). The file runs alone (24 tests, passing).
+  - Not checked here: the full `npm test` and `npm run website`. Only 5 of 678 test files ran in the quick mode.
+  - Not fixed: a finished record that kept its body is not repaired again, because `waitingReleases` only returns `wait` records. Verification stays correct through the body, but a retry pass would be a separate change.
 - Fixed (#2015, the second time of #1659): the monitor no longer reports `test_budget_1` as a slow step when a changed test file was itself over its time budget. The fix of #1659 compared each file's time with other per-file visits, but a file over its budget is slow because of the story's own test, not because the Foundry got slower, so such visits still counted.
   - **An over-budget file is recorded.** When `tools/test-budget.mjs` finds a file over its budget, it adds an `over` line to the step's `test-runs` record. The visit is then neither judged nor used as a usual time (`storyTimed` in `src/estimate.ts`). Run estimates still count it, and agent visits ignore `over`.
   - **A failed record is marked.** If the `over` line cannot be written, the tool makes its own marker `test-runs.over-<pid>-<time>.missing`, which says the counts are not known. If the marker cannot be made either, the tool throws and the check says "not checked" in one line with exit status 1. The check now removes its own pending marker only when every file is recorded (`markPending`, `clearPending`, `recordOver`, `guarded`).
