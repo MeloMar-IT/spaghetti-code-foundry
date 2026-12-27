@@ -6431,6 +6431,17 @@ flowchart LR
     flow (`blocks/merge.yaml`, "Merge PR (when approved)") applies the same gate, with the same two
     settings, before it merges a pull request. It merges only when a reviewer approved the head commit
     it checked, and GitHub refuses the merge if the head has moved since (#1861).
+  - **Outside approval before the merge (`merge_approval_gate`, #1722).** Names an outside gate that a
+    plugin supplies (`api.outsideGate`, see `docs/PLUGIN_API.md`). Empty (the default) means no outside
+    approval. With a name set, the Foundry asks the gate before a story merge, a hotfix, a back-merge, a
+    version commit or a conflict resolution is pushed to `develop` or `main`. The request holds the
+    repository, the exact commit SHA, a summary of the diff (file and line counts, never paths or code)
+    and the security gate's findings. The step waits up to 24 hours, and while it waits it can hold the
+    `develop` turn of other runs. Only a yes for that exact commit lets the push go on; a new commit
+    needs a new yes. No answer, a timeout, a refusal or an error stops the run, and nothing is pushed.
+    The answer is recorded in the run evidence (`merge-approval/` records). A batch of stories is not
+    pushed while the setting is set, `release-daily` skips its SonarQube fixes and a local release does
+    not update `main` while it is set, and the release pull request into `main` has no approval step yet.
   - **Accepting a blocking finding (#1721).** A finding that blocks the gate can be accepted, so a story
     is not stuck for good. The **Security gate** section at the top of a run's Details → Evidence lists
     the findings the gate blocks now (fingerprint, tool, rule, file, line, level and message; never

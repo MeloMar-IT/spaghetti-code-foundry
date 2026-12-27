@@ -1,6 +1,6 @@
 import type { ApprovalStep } from "../flow/schema.js";
 import { cleanReason } from "../plugins/checks.js";
-import { OUTSIDE_GATE_TIMEOUT_MS, suppliedOutsideGate, type OutsideGateAnswer, type OutsideGateRequest, type OutsideWait } from "../plugins/outside-gates.js";
+import { GATE_VAR_RE, OUTSIDE_GATE_NAME_RE, OUTSIDE_GATE_TIMEOUT_MS, suppliedOutsideGate, type OutsideGateAnswer, type OutsideGateRequest, type OutsideWait } from "../plugins/outside-gates.js";
 import type { StepResult } from "./execute.js";
 import { baseFacts, repositoryFact } from "./policy-hooks.js";
 import type { RunSummary } from "./state.js";
@@ -17,6 +17,22 @@ export interface OutsideSpec {
   wait_for: OutsideWait;
   every_sec?: number | undefined;
   wait_sec?: number | undefined;
+  /** A yes counts only when it names `request.change.commit` (#1722). */
+  exact_commit?: boolean | undefined;
+}
+
+/** How an approval of an exact commit ended, for the record: yes, no (refused) or none (no decision or a stop). */
+export interface OutsideOutcome {
+  outcome: "yes" | "no" | "none";
+  plugin?: string;
+  reason: string;
+  answeredCommit?: string;
+}
+
+/** The gate name a flow field gives: a literal name, or exactly `{{vars.<name>}}` rendered by `render`. Undefined when it is not a valid name. */
+export function resolveGateName(raw: string, render: (s: string) => string): string | undefined {
+  const text = GATE_VAR_RE.test(raw) ? render(raw).trim() : raw;
+  return OUTSIDE_GATE_NAME_RE.test(text) ? text : undefined;
 }
 export const DEFAULT_EVERY_SEC = 30;
 export const DEFAULT_WAIT_SEC = 3600;
@@ -96,13 +112,22 @@ export async function waitForOutsideGate(spec: OutsideSpec, base: Omit<OutsideGa
     } else {
       fails = 0;
       const reason = answer.reason ?? "";
-      if (answer.state === "passed" || answer.state === "refused") {
+      const wanted = base.change?.commit;
+      if (answer.state === "passed" && wanted !== undefined && answer.commit !== wanted) {
+        // a yes for another commit, or a yes that names none, is no yes for this one: keep waiting for one that does
+        const text = answer.commit === undefined
+          ? `passed without naming commit ${wanted.slice(0, 12)} — waiting for a yes for ${wanted.slice(0, 12)}`
+          : `passed for commit ${answer.commit.slice(0, 12)}, not for ${wanted.slice(0, 12)} — waiting for a yes for ${wanted.slice(0, 12)}`;
+        if (text !== lastPending) deps.log(`· plugin ${handle.plugin} · gate ${g}: ${text}`);
+        lastPending = text;
+      } else if (answer.state === "passed" || answer.state === "refused") {
         deps.log(`· plugin ${handle.plugin} · gate ${g}: ${answer.state}${reason ? ` — ${reason}` : ""}`);
         return { kind: answer.state, plugin: handle.plugin, answer };
+      } else {
+        const shown = cleanReason(answer.reason);
+        if (shown !== lastPending) deps.log(`· plugin ${handle.plugin} · gate ${g}: pending — ${shown}`);
+        lastPending = shown;
       }
-      const shown = cleanReason(answer.reason);
-      if (shown !== lastPending) deps.log(`· plugin ${handle.plugin} · gate ${g}: pending — ${shown}`);
-      lastPending = shown;
     }
     const slept = await sleep(Math.min(everyMs, deadline - now()), deps.signal);
     if (!slept || ended()) return { kind: "cancelled" };
@@ -119,20 +144,32 @@ const checkLines = (a: OutsideGateAnswer): string =>
 export async function outsideGateStep(
   step: Pick<ApprovalStep, "on_failure"> & { outside: OutsideSpec },
   base: Omit<OutsideGateRequest, "attempt">,
-  deps: OutsideWaitDeps & { beforePass?: (() => StepResult | undefined) | undefined },
+  deps: OutsideWaitDeps & {
+    beforePass?: ((r: { plugin: string; answer: OutsideGateAnswer }) => StepResult | undefined) | undefined;
+    /** Called for a no, a stop and a pass that `beforePass` denied (a yes is the business of `beforePass`). */
+    decided?: ((o: OutsideOutcome) => void) | undefined;
+  },
 ): Promise<StepResult | "cancelled"> {
   const r = await waitForOutsideGate(step.outside, base, deps);
   if (r.kind === "cancelled") return "cancelled";
-  if (r.kind === "stop") return { ok: false, output: r.reason, error: r.reason, outsideStop: r.reason };
+  if (r.kind === "stop") {
+    deps.decided?.({ outcome: "none", reason: r.reason });
+    return { ok: false, output: r.reason, error: r.reason, outsideStop: r.reason };
+  }
   const g = step.outside.gate;
   const reason = r.answer.reason ?? "";
   if (r.kind === "passed") {
-    const denied = deps.beforePass?.();
-    if (denied) return denied;
-    return { ok: true, output: `passed by plugin ${r.plugin} (gate ${g})${reason ? `: ${reason}` : ""}${checkLines(r.answer)}` };
+    const denied = deps.beforePass?.({ plugin: r.plugin, answer: r.answer });
+    if (denied) {
+      deps.decided?.({ outcome: "none", plugin: r.plugin, reason: denied.error ?? denied.output });
+      return denied;
+    }
+    const forCommit = base.change ? ` for commit ${base.change.commit}` : "";
+    return { ok: true, output: `passed by plugin ${r.plugin} (gate ${g})${forCommit}${reason ? `: ${reason}` : ""}${checkLines(r.answer)}` };
   }
   const why = reason || "no reason given";
   const stop = `stopped by plugin ${r.plugin}: ${why}`;
+  deps.decided?.({ outcome: "no", plugin: r.plugin, reason: why });
   return {
     ok: false,
     output: `refused by plugin ${r.plugin} (gate ${g}): ${why}${checkLines(r.answer)}`,

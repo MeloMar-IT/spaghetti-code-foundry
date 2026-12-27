@@ -95,6 +95,7 @@ vars:
   static_check_cmd: auto
   scan_cmds: ""
   merge_gate_cmds: ""
+  merge_approval_gate: ""
   merge_gate_level: error
   flow_check: yes
   deps_check: yes
@@ -235,6 +236,10 @@ var_info:
     help: "One command per line, at most 10. Before a story is merged, each runs on the base and the head commit and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or its output. A finding the change adds at or above the gate level blocks the merge, and so does a scanner without a usable result. Empty: no gate."
     kind: list
     separator: line
+  merge_approval_gate:
+    label: Outside approval gate
+    help: "The name of an outside gate that a plugin supplies (api.outsideGate). Before a story, hotfix, back-merge or version commit reaches develop or main, the gate is asked about the exact commit; only a yes for that commit lets it through. A new commit needs a new yes. Empty: no outside approval."
+    kind: text
   merge_gate_level:
     label: Security gate level
     help: "The lowest SARIF level of a new finding that blocks the merge: error, warning or note."
@@ -428,7 +433,9 @@ steps:
       # Keep develop up to date with main (merged pull requests from elsewhere, hotfixes). Only when develop is free soon:
       # another run may hold it for hours while it tests a merge, and this step must not run out of time waiting.
       # Skipping is safe: the next run that finds develop free merges main.
-      if [ "$off" != yes ] && [ "$(git rev-list --count "origin/$dev..origin/$main")" -gt 0 ]; then
+      # With merge_approval_gate set (#1722) no commit reaches develop without the outside gate's yes: this merge is left out (skipping is safe).
+      if [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ]; then echo "note: $main is not merged into $dev here (merge_approval_gate is set: every commit that reaches $dev needs the outside approval)"
+      elif [ "$off" != yes ] && [ "$(git rev-list --count "origin/$dev..origin/$main")" -gt 0 ]; then
         if "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec "${FACTORY_DEVELOP_SYNC_WAIT_SEC:-300}" >/dev/null; then
           git fetch -q origin && git checkout -q -B "$dev" "origin/$dev"
           publish() { if [ "$loc" = yes ]; then node "$FACTORY_TOOLS/local-branch" update "$dev" >/dev/null; else git push -q origin "$dev"; fi; }
@@ -2600,7 +2607,7 @@ steps:
       - if: "^NEXT: merge_develop\\s*$"
         goto: merge_develop
       - if: "^NEXT: push_back\\s*$"
-        goto: push_back
+        goto: backmerge_approval_facts
     on_success: docs
   - id: findings_list
     type: shell
@@ -4036,6 +4043,84 @@ steps:
       else echo "security gate: off — no scanners are set (merge_gate_cmds)"; fi
       exit 0
     on_success: merge_develop
+  - id: merge_approval_facts
+    type: shell
+    jump_only: true
+    max_visits: 10
+    description: "Outside approval: ask the outside gate about the exact merge commit on develop that is tested and pushed. With no merge_approval_gate it only says so"
+    run: |-
+      onto="$FACTORY_VAR_DEVELOP_BRANCH"
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
+      if [ "$appr_on" = no ]; then echo "outside approval: off — no approval gate is set (merge_approval_gate)"; echo "MERGE_APPROVAL: off"; exit 0; fi
+      node "$FACTORY_TOOLS/merge-approval.mjs" facts "{{run.dir}}" "$onto"
+    routes:
+      - if: "^MERGE_APPROVAL: off\\s*$"
+        goto: push_develop
+    on_success: merge_approval
+  - id: merge_approval
+    type: approval
+    jump_only: true
+    max_visits: 10
+    message: Merge commit for {{vars.github_repo}}#{{vars.issue}}?
+    outside:
+      gate: "{{vars.merge_approval_gate}}"
+      wait_for: approval
+      exact_commit: true
+      every_sec: 60
+      wait_sec: 86400
+    on_success: push_develop
+  - id: hotfix_approval_facts
+    type: shell
+    jump_only: true
+    max_visits: 10
+    description: "Outside approval: ask the outside gate about the exact merge commit on main that is tested and pushed. With no merge_approval_gate it only says so"
+    run: |-
+      onto="$FACTORY_VAR_MAIN_BRANCH"
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
+      if [ "$appr_on" = no ]; then echo "outside approval: off — no approval gate is set (merge_approval_gate)"; echo "MERGE_APPROVAL: off"; exit 0; fi
+      node "$FACTORY_TOOLS/merge-approval.mjs" facts "{{run.dir}}" "$onto"
+    routes:
+      - if: "^MERGE_APPROVAL: off\\s*$"
+        goto: push_main
+    on_success: hotfix_approval
+  - id: hotfix_approval
+    type: approval
+    jump_only: true
+    max_visits: 10
+    message: Merge commit for {{vars.github_repo}}#{{vars.issue}}?
+    outside:
+      gate: "{{vars.merge_approval_gate}}"
+      wait_for: approval
+      exact_commit: true
+      every_sec: 60
+      wait_sec: 86400
+    on_success: push_main
+  - id: backmerge_approval_facts
+    type: shell
+    jump_only: true
+    max_visits: 10
+    description: "Outside approval: ask the outside gate about main merged into develop (with any repair) before develop is pushed. With no merge_approval_gate it only says so"
+    run: |-
+      onto="$FACTORY_VAR_DEVELOP_BRANCH"
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
+      if [ "$appr_on" = no ]; then echo "outside approval: off — no approval gate is set (merge_approval_gate)"; echo "MERGE_APPROVAL: off"; exit 0; fi
+      node "$FACTORY_TOOLS/merge-approval.mjs" facts "{{run.dir}}" "$onto"
+    routes:
+      - if: "^MERGE_APPROVAL: off\\s*$"
+        goto: push_back
+    on_success: backmerge_approval
+  - id: backmerge_approval
+    type: approval
+    jump_only: true
+    max_visits: 10
+    message: Merge commit for {{vars.github_repo}}#{{vars.issue}}?
+    outside:
+      gate: "{{vars.merge_approval_gate}}"
+      wait_for: approval
+      exact_commit: true
+      every_sec: 60
+      wait_sec: 86400
+    on_success: push_back
   - id: risky_gate_develop
     on_failure: fail
     type: shell
@@ -4068,7 +4153,7 @@ steps:
     routes:
       - if: "^RISKY_RECHECK:"
         goto: risky_check
-    on_success: push_develop
+    on_success: merge_approval_facts
   - id: push_develop
     on_failure: fail
     type: shell
@@ -4080,10 +4165,13 @@ steps:
       # Only the commit that test_develop passed is pushed (it is recorded in develop-tested); anything else is refused.
       f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null); tested=$(cat "{{run.dir}}/develop-tested" 2>/dev/null)
       refuse() { echo "$1 — nothing was pushed to $dev."; echo "Resume this run at merge_develop (scf resume $FACTORY_RUN_ID --from merge_develop): it merges the feature branch with the newest develop again and tests that merge. Changes in the workspace are kept; commit a fix on the feature branch first."; exit 1; }
+      # With merge_approval_gate set (#1722), only a commit the outside gate said yes to is pushed; a batch commit is never approved.
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
       # A signed batch that lost a story is made again by sign_rebuild and tested again first; until then this is not the commit to push.
       node "$FACTORY_TOOLS/develop-batch.mjs" signed-due "{{run.dir}}" || { echo "a signed rebuild of the batch is due, so this is not the commit to push — nothing was pushed to $dev. Resume this run at sign_rebuild (scf resume $FACTORY_RUN_ID --from sign_rebuild)."; exit 1; }
       # Tested and pushed by the story that led a batch: nothing to push, once git shows the work really is in develop.
       if [ -s "{{run.dir}}/batch-landed" ]; then
+        [ "$appr_on" = no ] || refuse "a batch commit has no outside approval (merge_approval_gate is set)"
         read -r c id stories < "{{run.dir}}/batch-landed"
         git fetch -q origin "$dev" || refuse "cannot fetch $dev"
         tip=$(git rev-parse -q --verify "refs/heads/$f")
@@ -4104,6 +4192,8 @@ steps:
       [ -z "$(git status --porcelain --untracked-files=no)" ] || refuse "$dev has changes that are not committed, so it is not the tested commit (they are kept)"
       tip=""; [ -n "$f" ] && tip=$(git rev-parse -q --verify "refs/heads/$f")
       [ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$tested" || refuse "$f has commits that are not in $dev"
+      # The commit pushed is the one the outside gate said yes to: the tested merge commit (merge_approval, right before this step).
+      [ "$appr_on" = no ] || { [ -n "$tested" ] && [ "$(cat "${FACTORY_MERGE_APPROVAL_FILE:-{{run.dir}}/merge-approval-commit}" 2>/dev/null)" = "$tested" ]; } || refuse "the outside approval did not say yes to commit ${tested:-?} (merge_approval_gate is set)"
       # A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop
       # sends it back; this is for a run that was resumed at this step).
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" events); rcode=$?; [ "$rcode" -eq 0 ] || { printf '%s\n' "$out"; refuse "the reliability approval is missing or out of date"; }
@@ -4312,6 +4402,7 @@ steps:
         printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
         echo; echo "=== summary ==="
         { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+        if [ "$code" -eq 0 ]; then printf '%s\n' "$tested" > "{{run.dir}}/main-tested"; fi
         exit "${code}"
       fi
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
@@ -4325,7 +4416,7 @@ steps:
       if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi
       if [ "$code" -eq 0 ]; then printf '%s\n' "$tested" > "{{run.dir}}/main-tested"; fi
       exit "$code"
-    on_success: push_main
+    on_success: hotfix_approval_facts
     on_failure: red_main
   - id: red_main
     on_failure: fail
@@ -4352,6 +4443,10 @@ steps:
       gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
       case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
       [ "$gate_on" = no ] || [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ] || { echo "the security gate did not approve this merge result of $main (merge_gate_cmds is set) — nothing was pushed to $main"; exit 1; }
+      # With merge_approval_gate set (#1722), only the merge result on main that the outside gate said yes to is pushed (hotfix_approval).
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
+      head=$(git rev-parse HEAD)
+      [ "$appr_on" = no ] || { [ -n "$head" ] && [ "$(cat "${FACTORY_MERGE_APPROVAL_FILE:-{{run.dir}}/merge-approval-commit}" 2>/dev/null)" = "$head" ]; } || { echo "the outside approval did not say yes to commit $head of $main (merge_approval_gate is set) — nothing was pushed to $main"; exit 1; }
       # If main moved meanwhile, merge again (the secret scan of the push could not even look at a main we do not have).
       git fetch -q origin "$main" 2>/dev/null; if ! git merge-base --is-ancestor "origin/$main" HEAD; then echo "$main moved meanwhile — merging again"; echo "MOVED"; exit 0; fi
       out=$(git push origin "$main" 2>&1); code=$?; printf '%s\n' "$out"
@@ -4798,7 +4893,7 @@ steps:
     routes:
       - if: "^RISKY_RECHECK:"
         goto: risky_check_back
-    on_success: push_back
+    on_success: backmerge_approval_facts
   - id: risky_check_back
     type: shell
     on_failure: risky_back_stop
@@ -4910,6 +5005,9 @@ steps:
       gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
       case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
       [ "$gate_on" = no ] || [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ] || behind "the security gate did not approve this merge result of $dev, so nothing was pushed"
+      # With merge_approval_gate set (#1722), only the commit the outside gate said yes to is pushed (backmerge_approval).
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
+      [ "$appr_on" = no ] || { [ -n "$tested" ] && [ "$(cat "${FACTORY_MERGE_APPROVAL_FILE:-{{run.dir}}/merge-approval-commit}" 2>/dev/null)" = "$tested" ]; } || behind "the outside approval did not say yes to commit ${tested:-?} (merge_approval_gate is set), so nothing was pushed"
       [ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"
       # A repair of the merge after the reliability approval is checked again (risky_gate_back sends it back; this is for a resumed run).
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" stale); rcode=$?; [ "$rcode" -eq 0 ] || { printf '%s\n' "$out"; behind "the reliability approval is out of date after a repair of the merge, so nothing was pushed"; }
