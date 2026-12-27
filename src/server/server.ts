@@ -118,7 +118,7 @@ import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js"
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
 import { restoreRoutes } from "./api-restore.js";
-import { backfillSonarSwitch, getRepo, listAllRepos, recoverSonarHold } from "../auth/repos.js";
+import { backfillSonarSwitch, getRepo, listAllRepos, markEnterpriseRepos, recoverSonarHold } from "../auth/repos.js";
 import { StoreError } from "../auth/store.js";
 import { effectiveLimits } from "../auth/limits.js";
 import { type BlockedWatcher, effectiveRepoWatchers, listRepoWatchers, removeOrphanWatchers, repoWatchersMtime, watcherRepoProblem } from "../repos/watchers.js";
@@ -759,6 +759,13 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (backfillSonarSwitch()) log("repos: the SonarQube switch was written into repos.json (#1409)");
     } catch (e) {
       log(`! repos: the SonarQube switch could not be written to repos.json: ${e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error"}`);
+    }
+    // The records on a GitHub Enterprise Server host are marked in repo-enterprise.json at the first start after the upgrade (#1860).
+    try {
+      const marked = markEnterpriseRepos((config.github_enterprise ?? []).map((e) => e.host));
+      if (marked > 0) log(`repos: ${marked} repositories on a GitHub Enterprise Server host were marked (#1860)`);
+    } catch (e) {
+      log(`! repos: the GitHub Enterprise Server marks could not be written: ${e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error"}`);
     }
     // Existing watchers of config.yaml move to their repositories (the store first, the file second) before they are read.
     if (moveConfigWatchers({ log }).changed) config = readConfig();
