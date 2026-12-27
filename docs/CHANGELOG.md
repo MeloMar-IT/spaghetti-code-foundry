@@ -4,6 +4,11 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1952, follow-up of the reliability review of #1862), two findings in the plugin install record and the plugin check.
+  - **A stop during cleanup no longer writes the audit line twice.** `dropNote()` (`src/plugins/cli.ts`) removes the pending install note and flushes its folder before it removes the install's identity. When the flush fails, the identity is kept, and the next install flushes the folder before it can replace a kept identity. If that flush fails, the install stops with "the earlier install could not be recorded" and nothing is written.
+  - **A plugin's helper process is ended after a check, also when it writes its output to a file.** The check's process group is cleaned up on a successful run as well, so repeated checks no longer leave helpers behind. No code change was needed in `src/plugins/check-run.ts` for this; the cases are now tested.
+  - Tests: `tests/plugins-cli-cleanup.test.ts` (a stop between the two removals, the order of the removals, a failed flush keeps the identity, a failed flush on the next install), `tests/plugins-check-process.test.ts` (a helper with redirected output, two checks in a row), `tests/fixtures/plugins/misbehaves.mjs` (`redirect` mode).
+  - Docs: none needed. The only new message is the install error above, which is rare and only shows after a failed disk flush.
 - Fixed (#1912, follow-up of the reliability review of #1758), four findings in the standing decisions' follow-up stories (`tools/standing-decisions.mjs`, `tools/story`).
   - **Queued follow-ups are tried by later runs.** A run with no accepted rule now works off the repository's queue, so a pending follow-up is retried even when the later runs are clean or their decisions have expired. With no queue, it makes no call. A busy or broken queue there logs "was not looked at" and does not fail the step.
   - **A given-up or filed follow-up is remembered.** Records are kept in `<queue>.done` (version 1, a separate file, so an older writer that rewrites the queue cannot erase them). A given-up rule is not recreated with zero attempts, and a renewal keeps its decision's start. Filed records are pruned 30 days after the decision ends (at most 200); given-up records are kept (up to 1000).

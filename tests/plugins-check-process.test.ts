@@ -125,4 +125,24 @@ describe("scf plugins check in a child process", () => {
     expect(await pluginsCommand(["check"], s.opts, fakeIo().io)).toBe(0);
     expect(await gone(pidFile)).toBe(true);
   });
+
+  it("ends a subprocess of a plugin that sends its output to a file", async () => {
+    const pidFile = join(root, `pid${++n}`);
+    helpers.push(pidFile);
+    const s = setup("redirect", `, pidFile: ${pidFile}, logFile: ${join(root, `out${n}.log`)}`);
+    expect(await pluginsCommand(["check"], s.opts, fakeIo().io)).toBe(0);
+    expect(await gone(pidFile)).toBe(true);
+  });
+
+  it("leaves no subprocess behind over repeated checks", async () => {
+    const first = join(root, `pid${++n}`);
+    const second = join(root, `pid${++n}`);
+    helpers.push(first, second);
+    const a = setup("quiet", `, pidFile: ${first}`);
+    expect(await pluginsCommand(["check"], a.opts, fakeIo().io)).toBe(0);
+    const b = setup("quiet", `, pidFile: ${second}`);
+    expect(await pluginsCommand(["check"], b.opts, fakeIo().io)).toBe(0);
+    expect(await gone(first)).toBe(true);
+    expect(await gone(second)).toBe(true);
+  });
 });
