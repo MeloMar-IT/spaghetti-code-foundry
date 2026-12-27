@@ -38,6 +38,7 @@ import { lockRoot, type RestartPauseIntent } from "./running.js";
 import { sonarHoldAfter, sonarHoldBefore, sonarStepEnv } from "./sonar-step.js";
 import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./sonar-launch.js";
 import { platformStepEnv, startPlatformChannel, type PlatformChannel, type PlatformEnv } from "./platform-requests.js";
+import { SECURITY_NAMES_OFF, securityChannelStep, securityStepEnv, startSecurityChannel } from "./security-requests.js";
 import { openStepSandbox, ownDir, removedLine, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths, type StepSandbox } from "./os-sandbox.js";
 import { clearForNewTry, lockWaitForRecord, lockWaitLine, readLeftovers, readTestRuns, removeLeftovers, removeLockWaits, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
@@ -692,6 +693,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       env.FACTORY_ENV_STOP_FILE = envStop;
       // Only a step that signs (#1819) sees the switch: an inherited value is removed from every other shell step.
       Object.assign(env, { FACTORY_SIGNING: undefined, SCF_SIGNING: undefined, FACTORY_REQUIRE_SIGNED: undefined, SCF_REQUIRE_SIGNED: undefined });
+      // Only the security-learning steps of the built-in release-daily get the channel of #1987; an inherited value is removed everywhere else.
+      Object.assign(env, SECURITY_NAMES_OFF);
       // The stored token of the repository, looked up now, only for a step with repo_access (or the old grant by name).
       // The release sign-in (#1688) takes its place for release_pr of the built-in release-daily: the owner's token, or a refusal.
       const release = releaseSignInAccess(step, scope.depth, scope.flow, engine.summary, ctx.vars);
@@ -808,6 +811,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       let launch: ScannerLaunch | undefined;
       let channel: PlatformChannel | undefined;
       let platformProblem: string | undefined;
+      let securityChannel: PlatformChannel | undefined;
+      let securityProblem: string | undefined;
       try {
         // A shell step of a user's or a team's run is held in an OS sandbox (a user's step in a Docker image is held by the container).
         // in a run container the container holds the step: no OS sandbox and none of its refusals
@@ -815,6 +820,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         if (typeof sb === "object") throw new Error(sb.refused);
         const boxed = held || (short && wrapsStep(sb, step.sandbox ? image : undefined));
         const stepEnvVars = short ? shortEnv(env, engine.config) : env;
+        // the security-learning steps of a sandboxed run ask the engine for the store work (#1987): a request folder of their own
+        const secReq = boxed && securityChannelStep(step, scope.depth, scope.flow) ? securityStepEnv(engine) : undefined;
+        if (secReq) Object.assign(stepEnvVars, secReq.env);
         let sandboxProfileText: string | undefined;
         if (boxed) {
           Object.assign(stepEnvVars, sandboxHomeEnv(runDir));
@@ -843,7 +851,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
             Object.assign(team, { network: { proxyPort: egress.port, localPorts: [] }, shared: [cache.dir], slots: workspaceSlotsDir(engine.runsDir, ws) });
           }
           sandbox = await openStepSandbox(
-            stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), mirrorDir: mirror?.dir, platformRequestsOwn: plat.own, ...(launch ? { enginePorts: [launch.port] } : {}), ...team }),
+            stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), mirrorDir: mirror?.dir, platformRequestsOwn: plat.own, securityRequestsOwn: secReq?.own, ...(launch ? { enginePorts: [launch.port] } : {}), ...team }),
           );
           sandboxProfileText = stepProfile(sandbox.paths);
         }
@@ -887,6 +895,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         // a step that signs in does not run beside the AI: it gets the GitHub container of the run (#1522)
         // a step on a plugin code platform gets its request channel just before it starts (#1876); never in a container
         if (plat.own) channel = startPlatformChannel({ engine, scope, identity, logFile, own: plat.own });
+        if (secReq) securityChannel = startSecurityChannel({ engine, scope, own: secReq.own });
         if (engine.container && keyAccess) throw new Error("a deploy key cannot be used in a run container; choose a token or the GitHub App for this repository");
         if (engine.container && tokenAccess) {
           safeGitEnv(stepEnvVars);
@@ -901,6 +910,11 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         } catch {
           // stop never throws by its contract; a throw must still leave the cleanup below to run
           platformProblem = "the request channel of the step could not be stopped";
+        }
+        try {
+          securityProblem = await securityChannel?.stop();
+        } catch {
+          securityProblem = "the security request channel of the step could not be stopped";
         }
         // the signing key goes first: nothing below (closing the sandbox, revoking a grant, other folders) can skip it (#1819)
         if (signs) {
@@ -949,9 +963,10 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       }
       if (thrown) throw thrown;
       if (!r) return refuse(KEY_NOT_READY);
-      if (platformProblem) {
-        engine.log(`    ! ${step.id}: ${platformProblem}`);
-        return { ok: false, output: r.output, error: platformProblem, exitCode: r.exitCode };
+      const channelProblem = platformProblem ?? securityProblem;
+      if (channelProblem) {
+        engine.log(`    ! ${step.id}: ${channelProblem}`);
+        return { ok: false, output: r.output, error: channelProblem, exitCode: r.exitCode };
       }
       // A refusal on stderr fails the step even when the script goes on; on a failed step the output counts too.
       const stopped = r.error === "cancelled"; // a refusal that came before a timeout still counts

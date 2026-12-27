@@ -192,6 +192,9 @@ const SERVER: CatalogueItem[] = [
   item("state", "security-rules.json", "scanner rules counted per repository and story, and their proposals", { scope: "workspace", ...VERSIONED }),
   tree("lock", "security-rules.json.lock", "held while the counted scanner rules are changed", { scope: "workspace" }),
   tree("lock", "security-rules.json.lock.recovered", "one folder for each dead lock of the counted scanner rules that was taken over, so a lock is taken over once", { scope: "workspace" }),
+  // the engine changes the store of a sandboxed run's workspace in its own process (#1987), so these short-lived folders are seen there too
+  tree("lock", "security-rules.json.lock.new-*", "a writer waiting for the lock of the counted scanner rules", { scope: "workspace" }),
+  tree("lock", "security-rules.json.lock.done-*", "a lock of the counted scanner rules being given back", { scope: "workspace" }),
   item("state", "split-links.json", "links between split stories"),
   item("state", "issue-limits.json", "limits per issue", PERSONAL),
   item("essential", "refinements.json", "refinements", { ...PERSONAL, ...VERSIONED }),

@@ -4,6 +4,15 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Added (#1987, part 2 of 3 of #1863), the security learning of the daily release also runs in a sandboxed team or user run, through an engine channel (`src/engine/security-requests.ts`, `src/security-learn.ts`, `tools/security-learn.mjs`).
+  - **The engine does the store work.** The step writes a request file into its own folder (`FACTORY_SECURITY_LEARN_REQUESTS`); the engine answers it with the findings count, claims, releases, tries, pushed or done marks and reconcile of the run's own workspace. The step never names a runs folder, a store, a workspace or a repository path. A request is read strictly (exact fields, rule keys, the branch `security-rules/<own run>`, a PR address with the usual URL pattern) and capped in size. Each request has a 60-second limit; the channel allows 100 requests per step.
+  - **Other runs' branches are kept.** A pending branch of another run with a PR address is answered `keep`, never marked done. A repeated claim returns the run's existing claims.
+  - **Batches.** Finished runs are counted 20 per store transaction; a batch that is committed stays committed if a later one times out.
+  - **No new sandbox access.** The sandbox profile gets no new read or write rule for the runs folders or the store; only the run's own request folder is writable, as for the platform channel. A host run works as before.
+  - The platform request channel (`src/engine/platform-requests.ts`) now uses the shared `startRequestChannel`, with the same limits and texts.
+  - Not done here: `tools/review-learn.mjs` has the same sandbox limit and is out of scope (follow-up). A real Linux team run was not checked, since CI may lack `bwrap`.
+  - Tests: `tests/security-requests.test.ts` (new), `tests/security-learn-sandbox-run.test.ts` (new; a sandboxed `security_learn` claims a due rule; skipped where the sandbox tool is missing), `tests/security-learn-steps.test.ts`, `tests/os-sandbox.test.ts`, `tests/os-sandbox-linux.test.ts`.
+  - Docs: `docs/DESIGN.md` (the safety table), `docs/USER_GUIDE.md` ("Security rules from the fast scanners").
 - Fixed (#1993, follow-up of the reliability review of #1903): `tests/batch-red-resume.test.ts` gives every retry attempt its own abort controller and deadline timer (made together in `beforeEach`), checks the signal is live when an attempt starts, and cleans up safely after an attempt that failed early.
 - Fixed (#1989): the reliability target "fault found in time" no longer counts a fault as late because the monitor saw its evidence early. The target now measures from when the fault could first be found, not from its earliest evidence (`detectableTime` in `src/monitor/findings.ts`).
   - **Each finding gets a `detectableAt` time once.** It is set when the finding is first seen and kept on later checks. It comes from the detector's `reportableAt` (when its condition passed the limit, the N-th event happened, or the event that makes it a fault happened), capped at the check time; without one, the earliest evidence time that is not in the future. `reportableAt` is never stored.
