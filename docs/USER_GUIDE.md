@@ -5312,8 +5312,8 @@ sidebar, then **Problems** under **Operations**.
 - **The sentence at the top.** One sentence says whether the monitor is running, whether bug
   stories are on, off, quiet or stopped, when it last checked, how many bug stories it made today
   and the daily limit, and whether the circuit breaker is open, with its reason. The count comes
-  from `monitor-stories.json` in the data folder (7 days kept; the monitor's log lines that are not in it yet are added), so it can be above the limit: **Make a bug-fix change now** does not count against
-  the limit. When that file cannot be read, no bug story is made until it can be read (the Reporter counts the day as used up). "Last checked" is kept in memory: after a server restart it says "has not checked
+  from `monitor-stories.json` in the data folder (7 days kept; the monitor's log lines that are not in it yet are added, and so are the bug stories saved with the findings in `monitor-findings.json`), so it can be above the limit: **Make a bug-fix change now** does not count against
+  the limit. A bug story counts once, even when two records hold it. When one of these files cannot be read, no bug story is made until it can be read (the Reporter counts the day as used up). "Last checked" is kept in memory: after a server restart it says "has not checked
   since the server started" until the monitor runs again.
 - **The findings.** Newest and most severe first (gone ones last), at most 100 at first and then
   **Show N more**. Each row has the summary, the severity, since when, how often ("seen in N

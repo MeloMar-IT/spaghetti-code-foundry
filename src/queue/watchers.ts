@@ -475,7 +475,7 @@ export class WatcherManager {
             recordStoryMade(e, { onLogError: onError });
           } catch (err) {
             // The story stands. The line still goes to the log, with the same id: the next read of the count moves it into monitor-stories.json.
-            this.o.log(`[${id}] a bug story could not be counted in monitor-stories.json (the log has it, the count takes it from there): ${(err as Error).message}`);
+            this.o.log(`[${id}] a bug story could not be counted in monitor-stories.json (the findings file and the log keep it, the next count moves it there): ${(err as Error).message}`);
             writeLog({ ...e, id: e.id ?? (e.repo !== undefined && e.issue !== undefined ? storyMadeId(e.repo, e.issue) : undefined) }, { onError });
           }
         } else writeLog(e, { onError });
