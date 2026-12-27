@@ -4563,6 +4563,14 @@ A **Pull request review** watcher (source `pr-review`) reviews every pull reques
 
 The option `max_reviews_per_day` is refused on any other source. Existing watchers do not change.
 
+**Going back to an older version.** The version before `pr-review` rejects the whole `repo-watchers.json` when one watcher has `source: pr-review`, `max_reviews_per_day` or `connectors`, so none of the watchers would run. Before you go back, run `scf watchers downgrade` on this version, then stop the server and start the older one:
+
+1. `scf watchers downgrade` writes each `pr-review` watcher, and the `max_reviews_per_day` and `connectors` options of the other watchers, to `repo-watchers-downgrade.json` in the data folder, and then takes them out of `repo-watchers.json`. The side file is written first, so a stop in between loses nothing; running the command again is safe. Every other watcher stays as it is. It prints what it took out, and writes nothing when there is nothing to take.
+2. Do not change the watchers on the older version: it does not know the side file.
+3. Once you are back on this version, run `scf watchers downgrade-undo`. It puts the watchers and options back and removes the side file. It never overwrites a watcher. An entry whose id is now taken (for example, the older version made a watcher with that id), whose repository is no longer connected, or whose options no longer fit the watcher they came from is reported and kept in the side file; the command exits 1. Fix the cause, or give the entry up with `scf watchers downgrade-undo --discard <id>` (the id is printed).
+
+While `repo-watchers-downgrade.json` exists, adding or changing a watcher to `pr-review`, or setting `max_reviews_per_day` or `connectors`, is refused with a sentence that names `scf watchers downgrade-undo`. Disabling a watcher or removing one of these options is still allowed. `scf serve` and `scf ui` print a reminder while the file exists. The side file is part of a data bundle; an import that drops a repository drops its entries too.
+
 #### Make the review a required check
 
 A status blocks a merge only when GitHub requires it. Once per repository, add the check to the branch protection rule (Settings → Branches) or to a ruleset (Settings → Rules → Rulesets, "Require status checks to pass"), and add `foundry/pr-review` to the list. GitHub lists a check only after it was reported on a commit in the last week, so let one review run first.
@@ -12536,6 +12544,8 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf user delete <e-mail>` | Delete an account, its sessions, its stored credentials and its shared AI account choice (not the last admin) |
 | `scf user downgrade` | Take the grants, group access and hand grants out of `users.json` so the version before grants can read it, and block the active person accounts that had them (see "Going back to an older version" in chapter 7). Writes nothing when no account has them |
 | `scf user downgrade-undo [--discard <id>]` | Put the saved fields back after a downgrade. Never changes a status. Exits 1 when an entry was skipped or an account is still blocked. `--discard <id>` gives up one entry that cannot be restored |
+| `scf watchers downgrade` | Move the `pr-review` watchers and the `max_reviews_per_day` and `connectors` options out of `repo-watchers.json` into `repo-watchers-downgrade.json`, so the version before `pr-review` can read the file (see "Going back to an older version" under the pull request review source in chapter 6). Writes nothing when there is nothing to take |
+| `scf watchers downgrade-undo [--discard <id>]` | Put the saved watchers and options back and remove `repo-watchers-downgrade.json`. An entry that cannot be restored is reported and kept, and the command exits 1. `--discard <id>` gives up one entry. Run it on this version |
 | `scf admin ai-accounts` | List the shared AI accounts with their kind, fingerprint, state and users; never a secret (admin); see "Shared AI accounts" in chapter 7 |
 | `scf admin ai-account-add <name> --kind <kind>` | Store a shared AI account; the secret is asked for with hidden input and never shown again (admin) |
 | `scf admin ai-account-remove <id or name>` | Remove a shared AI account and its secret; refused while someone is assigned to it (admin). A name that looks like an id: `name:<name>`. If an old key stays in the Keychain the answer is 500 and names the account's id: retry with `scf admin ai-account-remove <id>` (the record is already gone, so the name no longer finds it) |
