@@ -107,7 +107,7 @@ import { inContainer } from "../platform/setup.js";
 import { ACCOUNT_SWEEP_MS, accountActive, accountSweeper } from "./account-work.js";
 import { adoptRuns } from "../auth/run-owner.js";
 import { hasIdentityProvider } from "../auth/identity.js";
-import { hasAdmin, type User } from "../auth/users.js";
+import { hasAdmin, replayJiraAccountAudit, type User } from "../auth/users.js";
 import { repoRoutes } from "./api-repos.js";
 import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
@@ -830,6 +830,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     replayRoleAudits(ctx.diagLog);
     replayDowngradeAudits(ctx.diagLog);
     replayPlatformLoginAudits(ctx.diagLog);
+    replayJiraAccountAudit(ctx.diagLog);
     void resumeResetMails(ctx, { off: retired });
   };
   if (!warming) writeAfterQueue();

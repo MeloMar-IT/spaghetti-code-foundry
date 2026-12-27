@@ -589,6 +589,7 @@ The source has seven functions. Each may return a value or a promise.
   `"closed"`; `listOpen` only accepts `"open"`), and optional `createdAt` and `updatedAt` (dates).
 - **Comment.** `id` (a string, up to 100 characters), `author`, `body`, `createdAt` (a date) and
   `mine` (`true` for a comment the Foundry wrote through this source). A `read` answer has at most 5000 comments.
+  Optional `authorId` (#1947): the source's id of the author, such as a Jira account id. It is 1 to 128 letters, digits, `:`, `_` or `-`; a value outside that is an invalid answer. The Jira plugin fills it from `author.accountId` and leaves it out when the id does not fit.
 - **Ids are numbers.** A comment id is a string. Names are text up to 100 characters with no control
   characters.
 - **Limits.** Each call has 30 seconds. The `signal` is aborted at the deadline; stop your work when it
