@@ -1081,6 +1081,9 @@ export const isProjectBudgetStop = (reason?: string): boolean => /^the project's
 /** A stop by a daily spending limit, the owner's or (#792) the project's; paused work that goes on by itself. */
 export const isUserBudgetStop = (reason?: string): boolean => /^your daily limit is reached/.test(reason ?? "") || isProjectBudgetStop(reason);
 
+/** A stop by the global daily budget (`daily_budget_usd`); the runner words it `daily budget of $N reached — resume tomorrow`. */
+export const isDailyBudgetStop = (reason?: string): boolean => /^daily budget of \$\S+ reached — resume tomorrow$/.test(reason ?? "");
+
 /** A project: a GitHub repository (`vars.github_repo`) or a local one (`vars.repo_id`). */
 export interface ProjectRef {
   githubRepo?: string;
