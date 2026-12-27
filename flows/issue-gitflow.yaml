@@ -3370,7 +3370,7 @@ steps:
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       # A new merge is never pushed on the strength of an earlier test.
-      rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked" "{{run.dir}}/batch-red-commit" "{{run.dir}}/sign-rebuild"
+      rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked" "{{run.dir}}/batch-github-helper" "{{run.dir}}/batch-uncounted" "{{run.dir}}/batch-stopped" "{{run.dir}}/batch-red-commit" "{{run.dir}}/sign-rebuild"
       # This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_develop does.
       out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?
       if [ "$code" -ne 0 ]; then
@@ -3633,7 +3633,7 @@ steps:
         fi
       }
       alone_red
-      gh_on=""; if [ -f "{{run.dir}}/batch.json" ] && [ ! -f "{{run.dir}}/baseline-red.json" ] && [ -f "{{run.dir}}/github-tests.json" ] && [ "$FACTORY_VAR_GITHUB_TESTS" != no ]; then gh_on=yes; fi
+      gh_on=""; if [ -f "{{run.dir}}/batch.json" ] && [ ! -f "{{run.dir}}/baseline-red.json" ] && { [ -f "{{run.dir}}/github-tests.json" ] || [ -f "{{run.dir}}/batch-github-helper" ]; } && [ "$FACTORY_VAR_GITHUB_TESTS" != no ]; then gh_on=yes; fi
       gh_ready() {
         [ -z "$gh_on" ] && return 0
         node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" >/dev/null 2>&1; [ $? -le 1 ] && return 0
@@ -3675,8 +3675,8 @@ steps:
               { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
             else
               node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
-              FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
-              if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+              node "$FACTORY_TOOLS/develop-batch.mjs" ran "{{run.dir}}"; rc=$?; [ "$rc" -eq 0 ] || { if [ "$rc" -eq 6 ]; then touch "{{run.dir}}/batch-stopped"; else echo "batch: this test run could not be counted — it is not started"; touch "{{run.dir}}/batch-uncounted"; fi; exit 1; }; FACTORY_BATCH_RUN_DIR="{{run.dir}}" FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+              if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/develop-batch.mjs" ran "{{run.dir}}"; rc=$?; [ "$rc" -eq 0 ] || { if [ "$rc" -eq 6 ]; then touch "{{run.dir}}/batch-stopped"; else echo "batch: this test run could not be counted — it is not started"; touch "{{run.dir}}/batch-uncounted"; fi; exit 1; }; FACTORY_BATCH_RUN_DIR="{{run.dir}}" FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
               tail -150 "{{run.dir}}/tests.log"
               echo; echo "=== summary ==="
               { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -3686,6 +3686,8 @@ steps:
               if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf 'run %s, %s, checked %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi
             fi
             exit "$code" ); bcode=$?
+          if [ -f "{{run.dir}}/batch-stopped" ]; then rm -f "{{run.dir}}/batch-stopped"; node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; echo "BATCH_GITHUB"; exit 0; fi
+          if [ -f "{{run.dir}}/batch-uncounted" ]; then rm -f "{{run.dir}}/batch-uncounted"; node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; exit 1; fi
           if [ -s "$FACTORY_ENV_STOP_FILE" ]; then node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; exit 1; fi
           outcome=fail; [ "$bcode" -ne 0 ] || outcome=pass
           if [ "$bcode" -ne 0 ] && grep -qs "^test-silence: " "{{run.dir}}/tests.log"; then outcome=unfinished; fi

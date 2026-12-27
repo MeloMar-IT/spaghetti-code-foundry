@@ -6417,9 +6417,12 @@ flowchart LR
     goes to `red_develop` at once.
   - **Limits on the search.** The search holds `develop` for at most 30 minutes after its first red
     test run (`FACTORY_BATCH_RED_LIMIT_SEC`), for at most 12 test runs, and for at most 4 hours in all
-    (`FACTORY_BATCH_DEADLINE_SEC`). When a limit is reached before a new test run, the batch is
-    dropped: the other stories go back in line and this story is tested on its own, once. A commit
-    that already has an answer is always used.
+    (`FACTORY_BATCH_DEADLINE_SEC`). Every full test run counts: each try on GitHub (a second try for
+    the same commit counts too), and each run on this computer, including a rerun after a hang. The
+    limits are checked again just before each run starts, so a run that waited for a test slot past a
+    limit does not start. When a limit is reached before a new test run, the batch is dropped: the
+    other stories go back in line and this story is tested on its own, once. A commit that already has
+    an answer is always used.
   - **What the log says.** When the search ends, the log of the step and the run say how long
     `develop` was held and how many test runs that took, for example `develop held for 42 min by the
     batch search, 6 test runs (5 on GitHub, 1 on this computer)`. The same line is printed before the
