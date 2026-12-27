@@ -379,7 +379,7 @@ describe("failures at every write", () => {
     expect(listRepos(ANN)).toEqual([]);
   });
 
-  it("add: the token and the undo both fail; the record is listed and a new token repairs it", () => {
+  it("add: the token and the undo both fail; the next read takes the record back and the add can be repeated", () => {
     kc.remove();
     const dir = mkdtempSync(join(tmpdir(), "bad-security-"));
     const bin = join(dir, "security");
@@ -393,11 +393,10 @@ describe("failures at every write", () => {
       rmSync(dir, { recursive: true, force: true });
     }
     kc = fakeKeychain();
-    const [r] = listRepos(ANN);
-    expect(r).toMatchObject({ method: "github-token" });
+    expect(listRepos(ANN)).toEqual([]);
     expect(listCredentials(ANN)).toEqual([]);
-    const fixed = setRepoAuth(ANN, r!.id, { token: TOKEN }, OK).repo;
-    expect(readSecret(ANN, fixed.credentialId!)).toBe(TOKEN);
+    const again = add(ANN, "acme/app", { method: "github-token", token: TOKEN });
+    expect(readSecret(ANN, again.credentialId!)).toBe(TOKEN);
   });
 });
 

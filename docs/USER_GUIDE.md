@@ -9093,6 +9093,10 @@ The host is a lower-case host name, without `https://`, a path or a port. `githu
 
 **Before a rollback.** An older version of the Foundry cannot read an Enterprise `github-token` record or a `config.yaml` with `github_enterprise`. Before you go back, remove the hosts from the list and the Enterprise repositories from My repositories.
 
+**Which repositories count as Enterprise.** The Foundry keeps a separate record, `repo-enterprise.json` in the data folder, of the repositories it connected on an Enterprise host. Only those count. A GitLab or plain git repository with the same `owner/name` does not block a github.com run, and removing a host from `config.yaml` does not change which repositories are marked. Do not edit `repo-enterprise.json` by hand.
+
+**If the Foundry stops while a repository is being added.** The record is saved first, with its token after it. If the Foundry stops in between, the next time it reads My repositories it takes the half-saved record back, so the repository is not listed without its token. Add it again. If the record cannot be taken back (for example the disk is full), a new add answers "an earlier add was cut off and could not be taken back yet; try again once the disk is writable" until the disk is writable again.
+
 ### Approved connectors
 
 Connectors are MCP servers that give an agent access to a company system. An admin approves them in one list, so a run can only ever use a connector from that list (#1738, part 1 of #1636). The list is set in `config.yaml` only; the Foundry shows it read-only.
