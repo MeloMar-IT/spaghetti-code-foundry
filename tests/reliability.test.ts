@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunSummary } from "../src/engine/state.js";
-import { mergeFindings } from "../src/monitor/findings.js";
+import { detectableTime, mergeFindings, readFindings, saveFindings } from "../src/monitor/findings.js";
 import type { OutcomeFacts } from "../src/outcome-facts.js";
 import { UpRecorder, markUp, noteRelease, readReleases, readUpFile, recordRelease, releasesFile, upFile, upMinutes, type UpRecord } from "../src/reliability/record.js";
 import { DEFAULT_SETTINGS, TARGET_DEFINITIONS, TARGET_IDS, budgetOf, computeReliability, faultEvents, redIntervals, releaseEvents, storyEvents, type ReliabilityInput } from "../src/reliability/targets.js";
@@ -179,28 +179,74 @@ describe("develop and main not red (target 3)", () => {
 
 describe("a fault found in time (target 4)", () => {
   const limit = 60 * MIN;
-  it("compares the first sight with the first evidence and leaves out a fault with no evidence time", () => {
+  it("compares the first sight with when it could be found and leaves out a fault with no such time, also an old record with evidenceAt", () => {
     const { events, leftOut } = faultEvents([
-      { firstSeen: ago(1 * HOUR), evidenceAt: ago(90 * MIN) },
-      { firstSeen: ago(1 * HOUR), evidenceAt: ago(3 * HOUR) },
+      { firstSeen: ago(1 * HOUR), detectableAt: ago(90 * MIN) },
+      { firstSeen: ago(1 * HOUR), detectableAt: ago(3 * HOUR) },
       { firstSeen: ago(1 * HOUR) },
+      { firstSeen: ago(1 * HOUR), evidenceAt: ago(5 * HOUR) } as { firstSeen: string },
     ], limit);
     expect(events.map((e) => e.good)).toEqual([true, false]);
-    expect(leftOut).toBe(1);
+    expect(leftOut).toBe(2);
   });
 
-  it("the monitor stores the earliest time of evidence when it first sees a fault, and keeps it", () => {
-    const input = { detector: "d", fingerprint: "f", severity: "minor" as const, summary: "s", evidence: { times: [ago(3 * HOUR), ago(2 * HOUR), new Date(NOW.getTime() + HOUR).toISOString()] }, about: "foundry" as const };
+  const base = { detector: "d", fingerprint: "f", severity: "minor" as const, summary: "s", about: "foundry" as const };
+
+  it("detectableTime takes reportableAt (capped at now), else the earliest evidence time that is not in the future", () => {
+    const future = new Date(NOW.getTime() + HOUR).toISOString();
+    const now = NOW.getTime();
+    expect(detectableTime({ evidence: { times: [ago(3 * HOUR), ago(2 * HOUR), future, "nope"] } }, now)).toBe(ago(3 * HOUR));
+    expect(detectableTime({ evidence: { times: [ago(3 * HOUR)] }, reportableAt: ago(10 * MIN) }, now)).toBe(ago(10 * MIN));
+    expect(detectableTime({ evidence: {}, reportableAt: future }, now)).toBe(NOW.toISOString());
+    expect(detectableTime({ evidence: { times: [ago(HOUR)] }, reportableAt: "nope" }, now)).toBe(ago(HOUR));
+    expect(detectableTime({ evidence: {} }, now)).toBeUndefined();
+  });
+
+  it("the monitor stores both times when it first sees a fault, keeps them and never stores reportableAt", () => {
+    const input = { ...base, evidence: { times: [ago(3 * HOUR), ago(2 * HOUR), new Date(NOW.getTime() + HOUR).toISOString()] } };
     const first = mergeFindings([], [input], NOW).findings[0]!;
     expect(first.evidenceAt).toBe(ago(3 * HOUR));
-    const later = mergeFindings([first], [{ ...input, evidence: { times: [ago(10 * MIN)] } }], new Date(NOW.getTime() + 5 * MIN)).findings[0]!;
+    expect(first.detectableAt).toBe(ago(3 * HOUR));
+    const withDue = mergeFindings([], [{ ...input, reportableAt: ago(30 * MIN) }], NOW).findings[0]!;
+    expect(withDue.detectableAt).toBe(ago(30 * MIN));
+    expect("reportableAt" in withDue).toBe(false);
+    const later = mergeFindings([first], [{ ...input, evidence: { times: [ago(10 * MIN)] }, reportableAt: ago(5 * MIN) }], new Date(NOW.getTime() + 5 * MIN)).findings[0]!;
     expect(later.evidenceAt).toBe(ago(3 * HOUR));
+    expect(later.detectableAt).toBe(ago(3 * HOUR));
     expect(later.firstSeen).toBe(first.firstSeen);
-    expect(mergeFindings([], [{ ...input, evidence: {} }], NOW).findings[0]!.evidenceAt).toBeUndefined();
+    expect("reportableAt" in later).toBe(false);
+    expect(mergeFindings([], [{ ...input, evidence: {} }], NOW).findings[0]!.detectableAt).toBeUndefined();
+  });
+
+  it("a stored finding without detectableAt does not get one later, and one that was gone gets a new one", () => {
+    const input = { ...base, evidence: { times: [ago(HOUR)] } };
+    const old = { ...mergeFindings([], [input], NOW).findings[0]! };
+    delete old.detectableAt;
+    const again = mergeFindings([old], [input], new Date(NOW.getTime() + MIN)).findings[0]!;
+    expect(again.detectableAt).toBeUndefined();
+    const back = mergeFindings([{ ...old, gone: true }], [input], new Date(NOW.getTime() + MIN)).findings[0]!;
+    expect(back.detectableAt).toBe(ago(HOUR));
+  });
+
+  it("reads an old record, a valid detectableAt and a malformed one: all three stay, only the bad field goes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "found-"));
+    const file = join(dir, "monitor-findings.json");
+    try {
+      const mk = (fingerprint: string, extra: Record<string, unknown>) => ({ ...mergeFindings([], [{ ...base, fingerprint, evidence: { times: [ago(HOUR)] } }], NOW).findings[0]!, ...extra });
+      const oldShape = mk("a", {});
+      delete oldShape.detectableAt;
+      saveFindings([oldShape, mk("b", { detectableAt: ago(20 * MIN) }), mk("c", { detectableAt: "nope" })], file);
+      const read = readFindings(file).findings;
+      expect(read.map((f) => f.fingerprint)).toEqual(["a", "b", "c"]);
+      expect(read.map((f) => f.detectableAt)).toEqual([undefined, ago(20 * MIN), undefined]);
+      expect(read[0]!.evidenceAt).toBe(ago(HOUR));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("gives the value in a window by when the fault was first seen", () => {
-    const input = { ...empty(), findings: [{ firstSeen: ago(HOUR), evidenceAt: ago(HOUR + 10 * MIN) }, { firstSeen: ago(2 * HOUR), evidenceAt: ago(5 * HOUR) }] };
+    const input = { ...empty(), findings: [{ firstSeen: ago(HOUR), detectableAt: ago(HOUR + 10 * MIN) }, { firstSeen: ago(2 * HOUR), detectableAt: ago(5 * HOUR) }] };
     expect(result(input, "fault_found")).toMatchObject({ good: 1, bad: 1, value: 0.5, met: false });
   });
 });
