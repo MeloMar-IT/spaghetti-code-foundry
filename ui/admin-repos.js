@@ -88,7 +88,7 @@ const CHECKS = new Set(["decideTechnical", "pushRemote", "servicesNone", "sonar"
  * Fills the signing key select with the SSH keys the owner of the repository stored. The current choice is kept; a stored id
  * that is not one of the owner's keys stays in the list under its own name, so a save does not drop it unseen.
  */
-function loadSigningKeys(repo, select, report) {
+function loadSigningKeys(repo, select, { signal, failed }) {
   const fill = (list) => {
     const keep = select.value;
     const keys = (Array.isArray(list) ? list : []).filter((c) => c.owner === repo.owner && c.type === "ssh-key");
@@ -97,7 +97,10 @@ function loadSigningKeys(repo, select, report) {
     select.replaceChildren(...options);
     select.value = keep;
   };
-  api.allCredentials().then(fill).catch((e) => report(`The stored SSH keys could not be loaded: ${plainError(e)}`));
+  api.allCredentials(signal).then(fill).catch((e) => {
+    // a load cancelled because the dialog closed shows nothing
+    if (!signal.aborted) failed(e);
+  });
 }
 
 /**
@@ -108,6 +111,7 @@ function loadSigningKeys(repo, select, report) {
 export function settingsDialog(repo, { only, title = "Repository settings", current } = {}) {
   const s = repo.settings ?? {};
   const state = { busy: false, closed: false, pending: null, result: undefined };
+  const loads = new AbortController(); // aborted when the dialog closes: the key load stops
   let confirming = false; // the Yes, publish step is shown: Escape, ✕ and the backdrop do not close the dialog, Cancel and Escape go back to the form
   const shown = modal(title, (close) => {
     const all = {
@@ -238,16 +242,28 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       return api.setRepoSettings(repo.id, body);
     };
     const save = h("button", { class: "primary", onClick: () => sendFrom({ button: save, err, mark, close, state, done: "Settings saved", send }) }, "Save");
+    // the stored keys load with a time limit; a failed load says so and offers to load again
+    const keysRetry = h("div", { class: "row" });
+    const loadKeys = () => {
+      keysRetry.replaceChildren();
+      loadSigningKeys(repo, els.signingKey, {
+        signal: loads.signal,
+        failed: (e) => {
+          showError(err, `The stored SSH keys could not be loaded: ${plainError(e)}`);
+          keysRetry.replaceChildren(h("button", { type: "button", onClick: () => { showError(err, ""); loadKeys(); } }, "Load the keys again"));
+        },
+      });
+    };
     const form = h("div", { class: "stack" },
       h("p", { class: "mono" }, repo.url),
-      Object.entries(els).map(([k, el]) => field(labels[k][0], el, labels[k][1])),
+      Object.entries(els).map(([k, el]) => [field(labels[k][0], el, labels[k][1]), k === "signingKey" ? keysRetry : null]),
       only ? null : h("small", {}, 'Stored with the repository. Runs use the release-build recipe and "Decide technical questions itself"; the other settings not yet.'),
       err, h("div", { class: "row" }, h("span", { class: "spacer" }), save));
     wrap.replaceChildren(form);
-    if (els.signingKey) loadSigningKeys(repo, els.signingKey, (m) => showError(err, m));
+    if (els.signingKey) loadKeys();
     return wrap;
   }, { busy: () => confirming });
-  shown.then(() => { state.closed = true; });
+  shown.then(() => { state.closed = true; loads.abort(); });
   return shown.then(() => state.pending).then(() => state.result);
 }
 
