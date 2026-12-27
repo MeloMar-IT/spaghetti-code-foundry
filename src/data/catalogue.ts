@@ -122,6 +122,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("state", "deploy-token-pending.json", "a deploy token change whose audit line may not be written yet (action and actor only, never the token)", { ...PERSONAL, ...VERSIONED }),
   item("state", "deploy-token-rev.json", "a random id that changes with every deploy token change, so a running server notices a change made by the command line (never the token)", { ...PERSONAL, ...VERSIONED }),
   item("state", "copilot-token-pending.json", "a Copilot token change whose audit line may not be written yet (action and actor only, never the token)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "copilot-token-busy.json", "the Copilot token change that is running now (its id, process and time, never the token); older versions do not read it", { ...PERSONAL, ...VERSIONED }),
   item("essential", "app-repos.json","repositories of the GitHub App", { ...PERSONAL, ...VERSIONED }),
   item("essential", "limits.json", "limits per account", { ...PERSONAL, ...VERSIONED }),
   item("essential", "services-accounts.json", "the accounts of managed services", { ...PERSONAL, ...VERSIONED }),

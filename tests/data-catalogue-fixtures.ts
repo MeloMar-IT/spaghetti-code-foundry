@@ -14,6 +14,8 @@ const wrongKind: Record<string, string[]> = {
   "break-glass": ["audit.jsonl"],
   "controller-rollback": ["audit.jsonl"],
   "copilot-token-pending": ["audit.jsonl", "copilot-token-pending.json.tmp"],
+  // a folder in the place of the audit log, so the line of an async change cannot be written (#1779)
+  "copilot-token-async": ["audit.jsonl"],
   "deploy-token": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "deploy-token-recovery": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "environments-config": ["audit.jsonl"],
