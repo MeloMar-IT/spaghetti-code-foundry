@@ -160,7 +160,7 @@ const show = async (r: any, opts: object = {}) => {
 describe("the admin view", () => {
   it("draws the sections in order, with Transfer inside the danger section", async () => {
     await show(rec());
-    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "branches", "run-settings", "agent-roles", "release-recipe", "release-tag", "review-rules", "watchers", "danger"]);
+    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "product-faults", "branches", "run-settings", "agent-roles", "release-recipe", "release-tag", "review-rules", "watchers", "danger"]);
     expect(button(section("danger"), "Transfer")).toBeDefined();
     expect(button(section("danger"), "Remove")).toBeDefined();
     expect(section("branches").textContent).toContain("develop");
@@ -257,7 +257,7 @@ describe("the admin view", () => {
     const r = rec();
     all = [r];
     await view.renderRepo(main(), { id: r.id, nav: () => {} });
-    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "danger"]);
+    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "product-faults", "danger"]);
     // (/api/flows is allowed: the user view asks it for the "Review this repository" button)
     expect(gets.filter((u) => u.startsWith("/api/admin/") || u.startsWith("/api/watchers"))).toEqual([]);
   });

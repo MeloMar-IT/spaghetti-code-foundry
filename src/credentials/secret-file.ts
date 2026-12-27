@@ -4,7 +4,7 @@
 import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { authLockHeld, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
+import { authLockHeld, dataHome, readJsonFile, withAuthLock, withAuthLockAsync, writeJsonFile } from "../auth/store.js";
 import { registerFileBackend } from "./keychain.js";
 import { KeyError, NO_KEY_HELP, findMasterKeys, originText, type KeySourceOptions, type MasterKey } from "./key-source.js";
 
@@ -207,4 +207,5 @@ registerFileBackend({
   add: (service, account, value) => underLock(() => fileAdd(service, account, value)),
   remove: (service, account) => underLock(() => fileRemove(service, account)),
   accounts: fileAccounts,
+  lockAsync: (access) => withAuthLockAsync(access, undefined, () => {}), // a lock left behind: the access is done
 });

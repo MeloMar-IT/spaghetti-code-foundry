@@ -9,6 +9,7 @@ import {
   learnThreshold, parseCandidates, parseFindings, parseSecuritySection, parseStore, pendingBranches, reconcileBranch, recordTries, releaseClaims, repoKey, ruleIdentity,
   ruleKey, readStoreFile, SECURITY_BEGIN, SECURITY_END, SECURITY_HEADING, SECTION_MAX, securityBranch, setDone, setPushed, storeContent, storyKey, STORIES_MAX,
   updateStoreFile, withSecurityRules, writeData, findingsContent, type FoundRule, type SecurityStore,
+  branchKeys, finishClaims, findingsRevision, ownClaims, STORE_BYTES_MAX,
 } from "../src/security-learn.js";
 
 // The decisions of the learned security rules (#1719): identity keys, counting, the threshold, the claim states and the section.
@@ -114,7 +115,50 @@ describe("ingest", () => {
     let s = emptyStore();
     for (let i = 0; i < 510; i++) s = ingestRun(s, `r${i}`, { ...file, story: `issue:${i}` }, NOW).store;
     expect(s.ingested).toHaveLength(500);
-    expect(s.ingested.at(-1)).toBe("r509");
+    expect(s.ingested.at(-1)).toMatch(/^r509#[0-9a-f]{16}$/);
+  });
+  const K2 = ruleKey("fk", "fx/r2") as string;
+  const entry = (runId: string, rules: FoundRule[], status = "succeeded"): RunEntry => ({ runId, status, findings: findingsContent({ ...file, run: runId, rules }) });
+  it("counts a resumed run again when its findings changed: new rules count, counted stories do not, one entry stays", () => {
+    const v1 = entry("r1", [found(KEY)]);
+    const v2 = entry("r1", [found(KEY), found(K2)]);
+    const first = ingestEntries(emptyStore(), [v1], NOW);
+    expect(first.counted).toBe(1);
+    const second = ingestEntries(first.store, [v2], NOW);
+    expect(second.counted).toBe(1);
+    expect(second.store.repos[REPO]?.rules[KEY]?.stories).toEqual(["issue:5"]);
+    expect(second.store.ingested).toEqual([findingsRevision("r1", v2.findings)]);
+    const third = ingestEntries(second.store, [v2], NOW);
+    expect(third.counted).toBe(0);
+    expect(third.store.ingested).toEqual(second.store.ingested);
+  });
+  it("reads a run with an entry of an older version (the plain run id) once more, replaces the entry and counts nothing twice", () => {
+    const v1 = entry("r1", [found(KEY)]);
+    const old = { ...ingestRun(emptyStore(), "r1", file, NOW).store, ingested: ["r0", "r1"] };
+    const r = ingestEntries(old, [v1], NOW);
+    expect(r.counted).toBe(0);
+    expect(r.store.ingested).toEqual(["r0", findingsRevision("r1", v1.findings)]);
+    expect(ingestEntries(r.store, [v1], NOW).store).toBe(r.store);
+  });
+  it("counts the same story and rule of two runs once", () => {
+    const r = ingestEntries(emptyStore(), [entry("r1", [found(KEY)]), entry("r2", [found(KEY)])], NOW);
+    expect(r.counted).toBe(1);
+    expect(r.store.ingested).toHaveLength(2);
+  });
+  it("keeps an entry of a long run id within 100 characters, so the store is read back", () => {
+    const id = `${"x".repeat(200)}`;
+    const e = entry(id.slice(0, 100), [found(KEY)]);
+    const s = ingestEntries(emptyStore(), [{ ...e, runId: id }], NOW).store;
+    expect(s.ingested[0]?.length).toBeLessThanOrEqual(100);
+    expect(parseStore(storeContent(s))).not.toBe("broken");
+  });
+  it("records a findings file that cannot be read by its revision, and counts it once it is fixed", () => {
+    const broken: RunEntry = { runId: "r1", status: "succeeded", findings: "{ no" };
+    const s = ingestEntries(emptyStore(), [broken], NOW);
+    expect(s.counted).toBe(0);
+    expect(s.store.ingested).toEqual([findingsRevision("r1", "{ no")]);
+    expect(ingestEntries(s.store, [broken], NOW).store).toBe(s.store);
+    expect(ingestEntries(s.store, [entry("r1", [found(KEY)])], NOW).counted).toBe(1);
   });
   it("reads a findings file strictly", () => {
     expect(parseFindings(findingsContent(file))).toEqual(file);
@@ -196,6 +240,50 @@ describe("claims and states", () => {
     const a = claimDue(stories(3), REPO, 3, NONE, "r1", NOW).store;
     expect(pendingBranches(a, REPO)).toEqual(["security-rules/r1"]);
     expect(pendingBranches(setDone(a, REPO, "security-rules/r1", "https://example.invalid/pr/1"), REPO)).toEqual([]);
+  });
+  describe("the final settling of a commit visit", () => {
+    const KB = ruleKey("fk", "other") as string;
+    const claimed = (run: string) => claimDue(stories(3, KB, REPO, stories(3)), REPO, 3, NONE, run, NOW).store;
+    const rules = (s: SecurityStore) => s.repos[REPO]?.rules ?? {};
+    it("counts a try for a dropped line and for a refused one when Codex answered, and releases the claim", () => {
+      const r = finishClaims(claimed("r1"), REPO, "r1", { dropped: [KEY], refused: [KB], refusedCounts: true, committed: [] });
+      expect(r.lost).toEqual([]);
+      expect(rules(r.store)[KEY]).toMatchObject({ tries: 1 });
+      expect(rules(r.store)[KB]).toMatchObject({ tries: 1 });
+      expect(ownClaims(r.store, REPO, "r1")).toEqual([]);
+    });
+    it("counts no try for a refused line when Codex did not answer, but releases it", () => {
+      const r = finishClaims(claimed("r1"), REPO, "r1", { dropped: [], refused: [KEY], refusedCounts: false, committed: [KB] });
+      expect(rules(r.store)[KEY]).toMatchObject({ tries: 0 });
+      expect(rules(r.store)[KEY]?.state).toBeUndefined();
+      expect(ownClaims(r.store, REPO, "r1")).toEqual([KB]);
+    });
+    it("releases an own claim that is not committed and keeps only the committed keys", () => {
+      const r = finishClaims(claimed("r1"), REPO, "r1", { dropped: [], refused: [], refusedCounts: true, committed: [KEY] });
+      expect(ownClaims(r.store, REPO, "r1")).toEqual([KEY]);
+      expect(rules(r.store)[KB]?.state).toBeUndefined();
+    });
+    it("reports a committed key that another run claims, releases all own claims and leaves the other run's claim", () => {
+      const s = releaseClaims(claimed("r1"), REPO, "r1", [KEY]);
+      const other = { ...s, repos: { [REPO]: { rules: { ...rules(s), [KEY]: { ...(rules(s)[KEY] as object), state: "claimed", run: "r2", branch: "security-rules/r2", at: NOW } } } } } as SecurityStore;
+      const r = finishClaims(other, REPO, "r1", { dropped: [], refused: [], refusedCounts: true, committed: [KEY, KB] });
+      expect(r.lost).toEqual([KEY]);
+      expect(ownClaims(r.store, REPO, "r1")).toEqual([]);
+      expect(rules(r.store)[KEY]).toMatchObject({ state: "claimed", run: "r2" });
+    });
+    it("gives the same tries when it runs twice", () => {
+      const o = { dropped: [KEY], refused: [], refusedCounts: true, committed: [KB] };
+      const once = finishClaims(claimed("r1"), REPO, "r1", o);
+      expect(finishClaims(once.store, REPO, "r1", o)).toMatchObject({ lost: [] });
+      expect(rules(finishClaims(once.store, REPO, "r1", o).store)[KEY]?.tries).toBe(1);
+    });
+    it("lists the keys of two branches apart", () => {
+      const a = claimDue(stories(3), REPO, 3, NONE, "rA", NOW).store;
+      const both = claimDue(stories(3, KB, REPO, a), REPO, 3, NONE, "rB", NOW).store;
+      expect(branchKeys(both, REPO, "security-rules/rA")).toEqual([KEY]);
+      expect(branchKeys(both, REPO, "security-rules/rB")).toEqual([KB]);
+      expect(branchKeys(setDone(both, REPO, "security-rules/rA", "https://example.invalid/pr/1"), REPO, "security-rules/rA")).toEqual([]);
+    });
   });
   it("makes only plain branch names", () => {
     expect(securityBranch("r1")).toBe("security-rules/r1");
@@ -314,6 +402,106 @@ describe("the store file", () => {
   it("round-trips a store", () => {
     const s = claimDue(stories(3), REPO, 3, NONE, "r1", NOW).store;
     expect(parseStore(storeContent(s))).toEqual(s);
+  });
+  it("limits the store in bytes of the file, not in characters, and keeps the old file when it refuses", () => {
+    const withRepo = (n: number): SecurityStore => ({ version: 1, ingested: [], repos: { [`${"€".repeat(n)}`]: { rules: {} } } });
+    const base = Buffer.byteLength(storeContent(withRepo(0)), "utf8");
+    const fits = Math.floor((STORE_BYTES_MAX - base) / 3);
+    const dir = join(tmp, "bytes");
+    const file = join(dir, "security-rules.json");
+    expect(updateStoreFile(file, () => ({ store: withRepo(1), result: 0 })).ok).toBe(true);
+    const before = readFileSync(file, "utf8");
+    // too many bytes, though fewer characters than the limit
+    expect(storeContent(withRepo(fits + 1)).length).toBeLessThan(STORE_BYTES_MAX);
+    expect(updateStoreFile(file, () => ({ store: withRepo(fits + 1), result: 0 }))).toEqual({ ok: false, why: "write" });
+    expect(readFileSync(file, "utf8")).toBe(before);
+    expect(readdirSync(dir).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    // just under the limit: written, and read back whole
+    expect(updateStoreFile(file, () => ({ store: withRepo(fits), result: 0 })).ok).toBe(true);
+    expect(readStoreFile(file)).toEqual(withRepo(fits));
+  });
+  it("recovers when a recovery was cut off: a dead lock with a marker whose owner is dead, or an old empty marker", () => {
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    for (const [name, marker] of [["w1", "dead owner"], ["w2", "empty"]] as const) {
+      const file = join(tmp, name, "security-rules.json");
+      const lock = `${file}.lock`;
+      mkdirSync(lock, { recursive: true });
+      writeFileSync(join(lock, "owner"), JSON.stringify({ token: "dead-owner", pid: dead }));
+      mkdirSync(join(`${lock}.recovered`, "owner-dead-owner"), { recursive: true });
+      if (marker === "dead owner") {
+        // a generation of a recovery whose owner died half way
+        mkdirSync(join(`${lock}.recovered`, "owner-dead-owner", "gen-1"));
+        writeFileSync(join(`${lock}.recovered`, "owner-dead-owner", "gen-1", "owner"), JSON.stringify({ token: "gone-taker", pid: dead }));
+      }
+      expect(updateStoreFile(file, (s) => ({ store: s, result: 1 })).ok, name).toBe(true);
+      expect(readdirSync(join(tmp, name)).sort((a, b) => (a < b ? -1 : 1))).toEqual(["security-rules.json", "security-rules.json.lock.recovered"]);
+    }
+  });
+  it("a delayed contender with a dead marker cannot move a live writer's new lock", () => {
+    const lock = join(tmp, "x1", "security-rules.json.lock");
+    mkdirSync(lock, { recursive: true });
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    writeFileSync(join(lock, "owner"), JSON.stringify({ token: "dead-owner", pid: dead }));
+    const seen = confirmDeadLock(lock) as NonNullable<ReturnType<typeof confirmDeadLock>>;
+    // the recovery was done by a taker that has gone, and a live writer holds a new lock now
+    mkdirSync(join(`${lock}.recovered`, seen.key, "gen-1"), { recursive: true });
+    writeFileSync(join(`${lock}.recovered`, seen.key, "gen-1", "owner"), JSON.stringify({ token: "gone-taker", pid: dead }));
+    const live = JSON.stringify({ token: "live-writer", pid: process.pid });
+    writeFileSync(join(lock, "owner"), live);
+    expect(takeOverDeadLock(lock, seen, "late-contender")).toBe(false);
+    expect(readFileSync(join(lock, "owner"), "utf8")).toBe(live);
+    expect(readdirSync(`${lock}.recovered`)).toEqual([seen.key]);
+    // the late contender published the next generation and removed nothing
+    expect(readdirSync(join(`${lock}.recovered`, seen.key)).sort((a, b) => (a < b ? -1 : 1))).toEqual(["gen-1", "gen-2"]);
+  });
+  it("a live recovery of the dead lock is never taken away: a second contender waits and moves nothing", () => {
+    const lock = join(tmp, "x5", "security-rules.json.lock");
+    mkdirSync(lock, { recursive: true });
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    const deadOwner = JSON.stringify({ token: "dead-owner", pid: dead });
+    writeFileSync(join(lock, "owner"), deadOwner);
+    const seen = confirmDeadLock(lock) as NonNullable<ReturnType<typeof confirmDeadLock>>;
+    // contender A has published its generation and is at work (its owner is this live process)
+    mkdirSync(join(`${lock}.recovered`, seen.key, "gen-1"), { recursive: true });
+    writeFileSync(join(`${lock}.recovered`, seen.key, "gen-1", "owner"), JSON.stringify({ token: "a-live", pid: process.pid }));
+    expect(takeOverDeadLock(lock, seen, "b-token")).toBe(false);
+    expect(readFileSync(join(lock, "owner"), "utf8")).toBe(deadOwner);
+    expect(readdirSync(join(`${lock}.recovered`, seen.key)).sort((a, b) => (a < b ? -1 : 1))).toEqual(["gen-1"]);
+  });
+  it("a writer that takes the lock between the check and the move is given back, and the recovery moves nothing", () => {
+    const lock = join(tmp, "x4", "security-rules.json.lock");
+    mkdirSync(lock, { recursive: true });
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    writeFileSync(join(lock, "owner"), JSON.stringify({ token: "dead-owner", pid: dead }));
+    const seen = confirmDeadLock(lock) as NonNullable<ReturnType<typeof confirmDeadLock>>;
+    const live = JSON.stringify({ token: "live-writer", pid: process.pid });
+    // between the check and the rename, the dead lock is replaced by a live writer's lock
+    const ok = takeOverDeadLock(lock, seen, "a-token", () => {
+      rmSync(lock, { recursive: true, force: true });
+      mkdirSync(lock);
+      writeFileSync(join(lock, "owner"), live);
+    });
+    expect(ok).toBe(false);
+    expect(readFileSync(join(lock, "owner"), "utf8")).toBe(live);
+    expect(readdirSync(join(tmp, "x4")).sort((a, b) => (a < b ? -1 : 1))).toEqual(["security-rules.json.lock", "security-rules.json.lock.recovered"]);
+    expect(readdirSync(join(`${lock}.recovered`, seen.key))).toEqual(["gen-1"]);
+  });
+  it("does not move a live lock whose key is not the one that was seen dead", () => {
+    const lock = join(tmp, "x2", "security-rules.json.lock");
+    mkdirSync(lock, { recursive: true });
+    const live = JSON.stringify({ token: "live-writer", pid: process.pid });
+    writeFileSync(join(lock, "owner"), live);
+    expect(takeOverDeadLock(lock, { key: "owner-someone-else" }, "c1")).toBe(false);
+    expect(readFileSync(join(lock, "owner"), "utf8")).toBe(live);
+  });
+  it("accepts only plain owner tokens, because the token becomes a part of a path", () => {
+    const lock = join(tmp, "x3", "security-rules.json.lock");
+    mkdirSync(lock, { recursive: true });
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    writeFileSync(join(lock, "owner"), JSON.stringify({ token: "../x", pid: dead }));
+    expect(confirmDeadLock(lock)).toBeUndefined();
+    expect(takeOverDeadLock(lock, { key: "owner-../x" }, "c1")).toBe(false);
+    expect(existsSync(lock)).toBe(true);
   });
   it("treats a missing file as empty and changes nothing in a broken one", () => {
     const file = join(tmp, "a", "security-rules.json");

@@ -226,6 +226,13 @@ export function isKnownRedStop(history: StepRecord[] | undefined): boolean {
   return v !== undefined && /^BASELINE: stopped — .+ has failing tests at [0-9a-f]{7}$/.test(v);
 }
 
+/** A findings_confirm stop by the story's own blocking findings (tools/findings-list.mjs stopLine): the last non-empty line of the output. */
+export function isStoryFindingsStop(output: string | undefined): boolean {
+  if (typeof output !== "string") return false;
+  const last = output.split("\n").map((l) => l.trim()).filter((l) => l !== "").at(-1);
+  return last !== undefined && last.length <= 500 && last.startsWith("FINDINGS_STOP: story —");
+}
+
 /** The reason part of a verdict line: the text up to the first `:` after the dash, or the whole line. */
 export function baselineReason(verdict: string): string {
   const dash = verdict.indexOf("—");

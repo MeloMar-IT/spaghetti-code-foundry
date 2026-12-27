@@ -26,10 +26,10 @@ afterEach(() => rmSync(home, { recursive: true, force: true }));
 let parsed: ReturnType<typeof parseFlow> | undefined;
 const flow = () => (parsed ??= parseFlow(readFileSync(flowPath("pr-review"), "utf8"), flowPath("pr-review")));
 
-async function step(id: string, o: { outputs?: Array<[string, string]>; vars?: Record<string, string>; dir?: string; runId?: string; env?: Record<string, string>; lockDir?: string } = {}) {
+async function step(id: string, o: { outputs?: Array<[string, string]>; vars?: Record<string, string>; dir?: string; runId?: string; env?: Record<string, string>; lockDir?: string; signal?: AbortSignal; flowDef?: ReturnType<typeof flow> } = {}) {
   const dir = o.dir ?? home;
   return runShellStepAlone({
-    flow: flow(), stepId: id, workspace: dir, runDir: dir, runId: o.runId ?? "r-1", outputs: o.outputs ?? [], vars: { ...VARS, ...o.vars },
+    flow: o.flowDef ?? flow(), ...(o.signal ? { signal: o.signal } : {}), stepId: id, workspace: dir, runDir: dir, runId: o.runId ?? "r-1", outputs: o.outputs ?? [], vars: { ...VARS, ...o.vars },
     ...(o.env ? { env: o.env } : {}), ...(o.lockDir ? { lockDir: o.lockDir } : {}),
   });
 }
@@ -178,6 +178,58 @@ const toolEnv = (ws: string, cmd: string, env: Record<string, string> = {}) =>
 // changes CLAUDE.md and adds instruction files and .claude folders at several depths. The tool runs four times on it, in this order:
 // refused (a rule could not be read), no pr.json, normal, and with the team and repository rules. Each case asserts on what those runs
 // left behind. The formatting and the choice of files are unit tests in pr-review.test.ts.
+// What the clone step does with a repo/ that an earlier try left behind (#1894). A fake git notes whether repo is still there when
+// the clone starts, then fails, so the step ends there. The whole step with a real clone: the resume case in pr-review-flow.test.ts.
+describe("clone, when an earlier try left repo/ behind", () => {
+  let ws = "";
+  let tools = "";
+  const fake = (name: string, body: string) => {
+    writeFileSync(join(tools, name), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(tools, name), 0o755);
+  };
+  const clone = () =>
+    runShellStepAlone({
+      flow: flow(), stepId: "clone", workspace: ws, runDir: ws, fakeTools: tools,
+      vars: { ...VARS, github_repo: "local:app-0123abcd" }, env: { FACTORY_LOCAL_REPO_DIR: join(home, "source") },
+    });
+  const gitLog = () => (existsSync(join(home, "git.log")) ? readFileSync(join(home, "git.log"), "utf8").trim() : "git was not called");
+  beforeEach(() => {
+    ws = join(home, "ws");
+    tools = join(home, "tools");
+    mkdirSync(ws);
+    mkdirSync(tools);
+    fake("git", `if [ -e repo ] || [ -L repo ]; then s=there; else s=gone; fi; echo "$1: repo $s" >> "${join(home, "git.log")}"; exit 1`);
+  });
+
+  it("removes the folder before it clones", async () => {
+    mkdirSync(join(ws, "repo", ".git"), { recursive: true });
+    writeFileSync(join(ws, "repo", "leftover.txt"), "stray");
+    const r = await clone();
+    expect(gitLog()).toBe("clone: repo gone");
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("could not clone");
+  });
+
+  it("removes a link named repo and leaves what it points to alone", async () => {
+    const outside = join(home, "outside");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "keep.txt"), "keep me");
+    symlinkSync(outside, join(ws, "repo"));
+    await clone();
+    expect(gitLog()).toBe("clone: repo gone");
+    expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep me");
+  });
+
+  it("stops before it clones when the folder cannot be removed", async () => {
+    fake("rm", "exit 1");
+    mkdirSync(join(ws, "repo"));
+    const r = await clone();
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("could not remove repo/ left by an earlier try of this step");
+    expect(gitLog()).toBe("git was not called");
+  });
+});
+
 describe("rules", () => {
   type Run = { status: number | null; stdout: string; stderr: string; wroteRules: boolean; text?: string; present?: Record<string, boolean>; kept?: string; tmpLeft?: boolean };
   const PATHS = ["CLAUDE.md", "CLAUDE.local.md", "sub/AGENTS.md", "src/.claude", "src/.claude/rules/review.md", ".claude", "docs/CLAUDE.md", "vendor/AGENTS.md", "keep.txt"];
@@ -583,7 +635,7 @@ describe("with the fake gh", () => {
       expect(r.exitCode).toBe(1);
       expect(r.stderr).toContain("only an open one is reviewed");
     });
-    it("says ALREADY_REVIEWED for a trusted marker, and not for a forged one or an unknown login", async () => {
+    it("says ALREADY_REVIEWED for a trusted marker, and not for a forged one, or when neither the login nor the own reviews can be read", async () => {
       view();
       gh.setPrReviews([{ body: reviewMarker("r-0", HEAD), commitId: HEAD, login: "someone-else" }]);
       expect((await step("read_pr")).output).not.toContain("ALREADY_REVIEWED");
@@ -592,6 +644,7 @@ describe("with the fake gh", () => {
       gh.setPrReviews([{ body: reviewMarker("r-0", HEAD), commitId: HEAD, login: "foundry-owner" }]);
       expect((await step("read_pr")).output).toContain("ALREADY_REVIEWED: yes");
       process.env.FAKE_GH_NO_USER = "1";
+      process.env.FAKE_GH_FAIL_API = "own-reviews";
       expect((await step("read_pr")).output).not.toContain("ALREADY_REVIEWED");
     });
     it("refuses a head that moved since the run was queued for it, and reads the queued one", async () => {
@@ -635,11 +688,12 @@ describe("with the fake gh", () => {
         expect(comments()).toEqual([]);
         expect(JSON.parse(readFileSync(join(home, "pr.json"), "utf8")).reviewed).toEqual([OTHER]);
       });
-      it("gives a full review with no comments when the login is not known", async () => {
+      it("gives a full review with no comments when neither the login nor the own reviews can be read", async () => {
         view();
         gh.setPrReviews([ours(13)]);
         gh.setPrThreads([fakeThread("T1", { reviewId: 13 })]);
         process.env.FAKE_GH_NO_USER = "1";
+        process.env.FAKE_GH_FAIL_API = "own-reviews";
         expect((await step("read_pr")).ok).toBe(true);
         expect(JSON.parse(readFileSync(join(home, "pr.json"), "utf8")).reviewed).toEqual([]);
         expect(comments()).toEqual([]);
@@ -706,11 +760,136 @@ describe("with the fake gh", () => {
       expect(r.output).toContain("no finding counts");
       expect(statuses()).toEqual([]);
     });
+    it("read_pr sets no status and no receipt when the earlier reviews cannot be read", async () => {
+      view();
+      process.env.FAKE_GH_NO_USER = "1";
+      process.env.FAKE_GH_FAIL_API = "own-reviews";
+      const r = await step("read_pr", { vars: ON });
+      expect(r.ok, r.stderr).toBe(true);
+      expect(r.output).toContain("no commit status is set");
+      expect(statuses()).toEqual([]);
+      expect(existsSync(join(home, "status.json"))).toBe(false);
+    });
+    it("a saved run of the older flow (only `info`) still sets pending in info", async () => {
+      view();
+      const old = structuredClone(flow());
+      const s = old.steps.find((x) => x.id === "read_pr")!;
+      (s as { run: string }).run = 'node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"';
+      const r = await step("read_pr", { vars: ON, flowDef: old });
+      expect(r.ok, r.stderr).toBe(true);
+      expect(statuses().map((x) => x.state)).toEqual(["pending"]);
+    });
+    it("read_pr fails without a status when the lock is held by another run, and takes no lock with the check off", async () => {
+      view();
+      const lockDir = mkdtempSync(join(tmpdir(), "pr-review-locks-"));
+      const other = mkdtempSync(join(tmpdir(), "pr-review-other-"));
+      try {
+        put("run.json", { status: "running" }, other);
+        execFileSync(resolve("tools/area-lock"), ["acquire", "r-other", other, "@pr-review", "--wait-sec", "0"], { env: { ...process.env, FACTORY_LOCK_DIR: lockDir, FACTORY_VAR_GITHUB_REPO: "acme/app" } });
+        const r = await step("read_pr", { vars: ON, lockDir, env: { FACTORY_PR_REVIEW_LOCK_SEC: "0" } });
+        expect(r.exitCode).toBe(1);
+        expect(r.output).toContain("could not get the lock");
+        expect(statuses()).toEqual([]);
+        expect((await step("read_pr", { lockDir, env: { FACTORY_PR_REVIEW_LOCK_SEC: "0" } })).ok).toBe(true);
+      } finally {
+        rmSync(lockDir, { recursive: true, force: true });
+        rmSync(other, { recursive: true, force: true });
+      }
+    });
+    // Another run holds @pr-review; this read_pr waits; that run's review is posted meanwhile; then the lock is released.
+    const postWhileWaiting = async (flowDef?: ReturnType<typeof flow>) => {
+      view();
+      gh.setPrReviews([]);
+      const lockDir = mkdtempSync(join(tmpdir(), "pr-review-locks-"));
+      const other = mkdtempSync(join(tmpdir(), "pr-review-other-"));
+      const stop = new AbortController();
+      let running: Promise<unknown> | undefined;
+      try {
+        put("run.json", { status: "running" }, other);
+        put("run.json", { status: "running" });
+        const lockEnv = { ...process.env, FACTORY_LOCK_DIR: lockDir, FACTORY_VAR_GITHUB_REPO: "acme/app" };
+        execFileSync(resolve("tools/area-lock"), ["acquire", "r-other", other, "@pr-review", "--wait-sec", "0"], { env: lockEnv });
+        const p = step("read_pr", { vars: ON, lockDir, signal: stop.signal, flowDef, env: { FACTORY_PR_REVIEW_LOCK_SEC: "60", AREA_LOCK_POLL_MS: "50" } });
+        running = p;
+        const end = Date.now() + 10_000;
+        while (!existsSync(join(home, "area-wait.json"))) {
+          if (Date.now() > end) throw new Error("the step never waited");
+          await new Promise((res) => setTimeout(res, 10));
+        }
+        gh.setPrReviews([counted(1, 0)]);
+        execFileSync(resolve("tools/area-lock"), ["release", "r-other", "@pr-review"], { env: lockEnv });
+        const r = await p;
+        expect(r.ok, r.stderr).toBe(true);
+        expect(r.output).toContain("ALREADY_REVIEWED: yes");
+        expect(statuses().map((x) => x.state)).toEqual(["failure"]);
+      } finally {
+        stop.abort();
+        await Promise.allSettled([running]);
+        rmSync(lockDir, { recursive: true, force: true });
+        rmSync(other, { recursive: true, force: true });
+      }
+    };
+    it("read_pr waits for the lock, then sees the review another run posted: the final status, never pending", () => postWhileWaiting());
+    it("a saved run of the older flow (only `info`) waits for the lock too, and never writes pending over the final status", () => {
+      const old = structuredClone(flow());
+      (old.steps.find((x) => x.id === "read_pr")! as { run: string }).run = 'node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"';
+      return postWhileWaiting(old);
+    });
+    it("info alone does not print ALREADY_REVIEWED with the status set later: only the locked step does", async () => {
+      view();
+      gh.setPrReviews([counted(1, 0)]);
+      const old = structuredClone(flow());
+      (old.steps.find((x) => x.id === "read_pr")! as { run: string }).run = 'FACTORY_PR_REVIEW_STATUS_START=1 node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"';
+      const r = await step("read_pr", { vars: ON, flowDef: old });
+      expect(r.ok, r.stderr).toBe(true);
+      expect(r.output).not.toContain("ALREADY_REVIEWED");
+      expect(statuses()).toEqual([]);
+    });
     it("read_pr fails when the final status of an already reviewed head cannot be set", async () => {
       view();
       gh.setPrReviews([counted(0, 1)]);
       process.env.FAKE_GH_FAIL_API = "status";
       expect((await step("read_pr", { vars: ON })).exitCode).toBe(1);
+    });
+    it("a saved run of the older flow releases @pr-review when the final status of an already reviewed head cannot be set", async () => {
+      view();
+      gh.setPrReviews([counted(0, 1)]);
+      process.env.FAKE_GH_FAIL_API = "status";
+      const lockDir = mkdtempSync(join(tmpdir(), "pr-review-locks-"));
+      try {
+        // A running run: area-lock drops the locks of runs that are finished, so the test could not fail without this.
+        put("run.json", { status: "running" });
+        const old = structuredClone(flow());
+        (old.steps.find((x) => x.id === "read_pr")! as { run: string }).run = 'node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"';
+        const r = await step("read_pr", { vars: ON, flowDef: old, lockDir });
+        expect(r.exitCode).toBe(1);
+        expect(r.stderr).toContain("could not set the commit status of the earlier review");
+        const listed = execFileSync(resolve("tools/area-lock"), ["list"], { env: { ...process.env, FACTORY_LOCK_DIR: lockDir, FACTORY_VAR_GITHUB_REPO: "acme/app" }, encoding: "utf8" });
+        expect(listed).not.toContain("r-1");
+      } finally {
+        rmSync(lockDir, { recursive: true, force: true });
+      }
+    });
+    it("read_pr fails when the lock @pr-review cannot be released, also for an already reviewed head", async () => {
+      const tools = mkdtempSync(join(tmpdir(), "pr-review-tools-"));
+      try {
+        symlinkSync(resolve("tools/pr-review"), join(tools, "pr-review"));
+        const fake = join(tools, "area-lock");
+        writeFileSync(fake, '#!/bin/sh\ncase "$1" in acquire) echo "LOCKED: @pr-review"; exit 0 ;; *) echo "area-lock: cannot write" >&2; exit 2 ;; esac\n');
+        chmodSync(fake, 0o755);
+        view();
+        gh.setPrReviews([]);
+        const first = await step("read_pr", { vars: ON, env: { FACTORY_TOOLS: tools } });
+        expect(first.exitCode).toBe(1);
+        expect(first.output).toContain("could not release the lock @pr-review");
+        expect(statuses().map((s) => s.state)).toEqual(["pending"]);
+        gh.setPrReviews([counted(1, 0)]);
+        const second = await step("read_pr", { vars: ON, env: { FACTORY_TOOLS: tools } });
+        expect(second.exitCode).toBe(1);
+        expect(second.output).toContain("could not release the lock @pr-review");
+      } finally {
+        rmSync(tools, { recursive: true, force: true });
+      }
     });
 
     it("post_review posts, then sets failure with the link of the review", async () => {
@@ -859,9 +1038,10 @@ describe("with the fake gh", () => {
       expect(r.output).toContain("has a review of the Foundry already");
       expect(posts()).toBe(1);
     });
-    it("fails and posts nothing when the login cannot be read", async () => {
+    it("fails and posts nothing when neither the login nor the own reviews can be read", async () => {
       plant();
       process.env.FAKE_GH_NO_USER = "1";
+      process.env.FAKE_GH_FAIL_API = "own-reviews";
       const r = await step("post_review");
       expect(r.exitCode).toBe(1);
       expect(r.stderr).toContain("nothing was posted");
@@ -1121,6 +1301,92 @@ describe("with the fake gh", () => {
         gh.setPrThreads([ours("T2")]);
         expect((await step("post_review")).ok).toBe(true);
         expect(resolves()).toEqual([]);
+      });
+    });
+  });
+
+  describe("with a GitHub App token (no gh api user, #1835)", () => {
+    const APP = "foundry-app[bot]";
+    const appReview = (id: number, head = OTHER, login = APP) => ({ body: reviewMarker("r-0", head), commitId: head, login, id });
+    const comments = () => (JSON.parse(readFileSync(join(home, "threads.json"), "utf8")) as { comments: { id: string; thread: string }[] }).comments;
+    beforeEach(() => {
+      process.env.FAKE_GH_NO_USER = "1";
+      process.env.FAKE_GH_LOGIN = APP;
+      view();
+    });
+
+    it("posts once, and finds its own review on GitHub when the receipts are gone", async () => {
+      plant();
+      const first = await step("post_review");
+      expect(first.ok, first.stderr).toBe(true);
+      expect(posts()).toBe(1);
+      rmSync(join(home, "posted.json"));
+      rmSync(join(home, "posting.json"));
+      const again = await step("post_review");
+      expect(again.ok, again.stderr).toBe(true);
+      expect(again.output).toContain("has a review of the Foundry already");
+      expect(posts()).toBe(1);
+    });
+    it("says ALREADY_REVIEWED for a marked review of the App, and not for the same marker by someone else", async () => {
+      gh.setPrReviews([appReview(5, HEAD, "someone-else")]);
+      expect((await step("read_pr")).output).not.toContain("ALREADY_REVIEWED");
+      gh.setPrReviews([appReview(5, HEAD)]);
+      expect((await step("read_pr")).output).toContain("ALREADY_REVIEWED: yes");
+    });
+    it("writes the commits the App reviewed and offers only its own open comment", async () => {
+      gh.setPrReviews([appReview(13)]);
+      gh.setPrThreads([fakeThread("T1", { reviewId: 13, author: "foundry-app", mine: true }), fakeThread("T2", { reviewId: 13, author: "alice", mine: false })]);
+      const r = await step("read_pr");
+      expect(r.ok, r.stderr).toBe(true);
+      expect(JSON.parse(readFileSync(join(home, "pr.json"), "utf8")).reviewed).toEqual([OTHER]);
+      expect(comments().map((c) => [c.id, c.thread])).toEqual([["C1", "T1"]]);
+    });
+    it("resolves its own fixed comment after posting", async () => {
+      plant();
+      put("threads.json", { comments: [{ id: "C1", thread: "T1", path: "src/a.ts", line: 3, outdated: false, text: "t" }] });
+      put("review.json", { findings: [finding("F1")], fixed: [{ comment: "C1", reason: "r" }] });
+      put("verified.json", { confirmed: [{ finding: "F1", reason: "r" }], dropped: [], fixed: [{ comment: "C1", reason: "r" }] });
+      gh.setPrReviews([appReview(13)]);
+      gh.setPrThreads([fakeThread("T1", { reviewId: 13, author: "foundry-app", mine: true })]);
+      const r = await step("post_review");
+      expect(r.ok, r.stderr).toBe(true);
+      expect(posts()).toBe(1);
+      expect(resolves()).toEqual(["T1"]);
+    });
+    it("fails and posts nothing when GitHub cannot say which reviews are its own", async () => {
+      plant();
+      process.env.FAKE_GH_FAIL_API = "own-reviews";
+      const r = await step("post_review");
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain("nothing was posted");
+      expect(posts()).toBe(0);
+    });
+    describe("the merge check", () => {
+      const ON = { review_status: "high" };
+      let sbase = 0;
+      beforeEach(() => {
+        sbase = gh.commitStatuses().length;
+      });
+      const statuses = () => gh.commitStatuses().slice(sbase);
+      const counted = (high: number) => ({ body: `x\n\n${countsMarker({ critical: 0, high, medium: 0, low: 0 })}\n${reviewMarker("r-0", HEAD)}`, commitId: HEAD, login: APP });
+
+      it("recovers the counts of the App's review for a receipt without counts, and posts no second review", async () => {
+        plant();
+        put("posted.json", { head: HEAD, url: "" });
+        gh.setPrReviews([counted(2)]);
+        const r = await step("post_review", { vars: ON });
+        expect(r.ok, r.stderr).toBe(true);
+        expect(posts()).toBe(0);
+        expect(statuses().map((s) => s.state)).toEqual(["failure"]);
+      });
+      it("sets the final status, not error, for a pending status with a completed App review", async () => {
+        put("pr.json", { number: 7, head: HEAD, base: "main" });
+        put("status.json", { head: HEAD, state: "intent", target: "failure" });
+        gh.setPrReviews([counted(1)]);
+        const r = await step("status_error", { vars: ON });
+        expect(r.ok, r.output).toBe(true);
+        expect(statuses().map((s) => s.state)).toEqual(["failure"]);
+        expect(posts()).toBe(0);
       });
     });
   });

@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parse as parseYaml } from "yaml";
 
 // The pull request and issue commands of tools/story, with the fake gh. tests/story-tool.test.ts holds the first ones.
+// test-budget: about 65 s alone (measured): nearly every case starts tools/story once (a node process that loads dist/), and the file has
+// about 90 such cases; the one-line cases are the point of the table, so they are not merged. The --state all case reads 13 pages through the fake gh.
 
 const TOOL = resolve("tools/story");
 const STORE = resolve("dist/stories/store.js");
@@ -58,8 +60,11 @@ describe("tools/story sends the gh call of the old shell line", () => {
     [["pr-review-comments", "5"], "gh api repos/o/r/pulls/5/comments --jq"],
     [["open-stories", "--limit", "50"], "gh issue list --repo o/r --state open --limit 50 --json number,title,body,labels"],
     [["open-stories", "--limit", "201", "--comments"], "gh issue list --repo o/r --state open --limit 201 --json number,title,body,labels,comments"],
+    [["open-stories", "--state", "all"], "gh api repos/o/r/issues?state=all&per_page=100&page=1"],
     [["pr-open", "--base", "main", "--head", "dev", "--title", "T", "--draft"], "gh pr create --repo o/r --base main --head dev --title T --body-file - --draft"],
     [["pr-merge", "feat"], "gh pr merge feat --repo o/r --squash --delete-branch"],
+    [["pr-merge", "feat", "--match-head", "a".repeat(40)], `gh pr merge feat --repo o/r --squash --delete-branch --match-head-commit ${"a".repeat(40)}`],
+    [["pr-merge-state", "feat"], "gh pr view feat --repo o/r --json state,headRefOid,baseRefName,reviewDecision,reviews"],
     [["pr-checks", "feat"], "gh pr checks feat --repo o/r --watch --fail-fast --interval 20"],
     [["pr-checkout", "5"], "gh pr checkout 5 --repo o/r --force"],
     [["ci-failed-run", "--branch", "feat"], "gh api repos/o/r/actions/runs?branch=feat&status=failure&per_page=1"],
@@ -107,6 +112,25 @@ describe("pr-open", () => {
   });
 });
 
+describe("pr-merge-state", () => {
+  const sha = "b".repeat(40);
+  const view = (over: Record<string, unknown>) => JSON.stringify({ state: "OPEN", headRefOid: sha, baseRefName: "develop", reviewDecision: "APPROVED", reviews: [{ state: "APPROVED", authorAssociation: "MEMBER", commit: { oid: sha } }], ...over });
+  it("prints one line of five words", () => {
+    const r = run(["pr-merge-state", "feat"], { env: { FAKE_GH_PR_MERGE_STATE: view({}) } });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe(`${sha} develop APPROVED yes OPEN\n`);
+  });
+  it("exits 1 for a closed pull request and for a head that is not a commit id", () => {
+    const closed = run(["pr-merge-state", "feat"], { env: { FAKE_GH_PR_MERGE_STATE: view({ state: "CLOSED" }) } });
+    expect(closed.status).toBe(1);
+    expect(closed.stderr).toContain("not open");
+    expect(run(["pr-merge-state", "feat"], { env: { FAKE_GH_PR_MERGE_STATE: view({ headRefOid: "$(x)" }) } }).status).toBe(1);
+  });
+  it("exits 1 when no pull request is found", () => {
+    expect(run(["pr-merge-state", "feat"]).status).toBe(1);
+  });
+});
+
 describe("pr-checks", () => {
   const checks = (env: Record<string, string>) => run(["pr-checks", "feat"], { env });
   it("passes gh's exit status and output on", () => {
@@ -129,6 +153,17 @@ describe("pr-checks", () => {
 });
 
 describe("open-stories", () => {
+  it("--state all reads every page: 1,234 issues (more than 1000) come back whole, in 13 pages", () => {
+    const issues = Array.from({ length: 1234 }, (_, i) => ({ number: i + 1, title: `t${i + 1}`, body: i + 1 === 1100 ? "marker" : "", labels: [], state: i % 2 ? "closed" : "open" }));
+    const r = run(["open-stories", "--state", "all"], { env: { FAKE_GH_ISSUES: JSON.stringify(issues) } });
+    expect(r.status).toBe(0);
+    const list = JSON.parse(r.stdout) as Array<{ number: number; body: string; state: string }>;
+    expect(list).toHaveLength(1234);
+    expect(list.find((x) => x.number === 1100)?.body).toBe("marker");
+    expect(list.find((x) => x.number === 2)?.state).toBe("CLOSED");
+    expect(ghLines().filter((l) => l.startsWith("gh api repos/o/r/issues?state=all&per_page=100&page="))).toHaveLength(13);
+  });
+
   it("passes an answer above 20 MB through", () => {
     const big = stub("big-gh", "head -c 21000000 /dev/zero | tr '\\0' x");
     const file = join(tmp, "issues.json");
@@ -155,6 +190,11 @@ describe("bad input is refused before gh runs", () => {
     [["pr-merge"], {}],
     [["pr-merge", "--admin"], {}],
     [["pr-merge", "a b"], {}],
+    [["pr-merge", "feat", "--match-head", "zz"], {}],
+    [["pr-merge", "feat", "--match-head", "A".repeat(40)], {}],
+    [["pr-merge", "feat", "--match-head"], {}],
+    [["pr-merge-state"], {}],
+    [["pr-merge-state", "-x"], {}],
     [["pr-checks"], {}],
     [["pr-checks", "--"], {}],
     [["pr-find"], {}],
@@ -162,6 +202,8 @@ describe("bad input is refused before gh runs", () => {
     [["pr-review-decision", "a", "b"], {}],
     [["pr-comment", "abc"], {}],
     [["pr-comment", "012"], {}],
+    [["pr-comment", "5", "--marker", "<!-- x -->"], {}],
+    [["pr-comment", "5", "--marker", ""], {}],
     [["pr-ready", "0"], {}],
     [["pr-checkout", "--force"], {}],
     [["pr-text"], {}],
@@ -175,6 +217,8 @@ describe("bad input is refused before gh runs", () => {
     [["open-stories", "--limit", "0"], {}],
     [["open-stories", "--limit", "1001"], {}],
     [["open-stories", "--limit", "x"], {}],
+    [["open-stories", "--limit", "5", "--state", "closed"], {}],
+    [["open-stories", "--limit", "5", "--state"], {}],
     [["pr-list", "--head", "dev"], {}],
     [["pr-list", "--head", "dev", "--base", "-x"], {}],
     [["pr-open", "--head", "-x", "--title", "T"], {}],

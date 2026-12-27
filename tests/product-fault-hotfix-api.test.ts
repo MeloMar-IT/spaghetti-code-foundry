@@ -195,6 +195,22 @@ describe("POST /api/product-faults/:id/hotfix", () => {
     expect(await ids()).toEqual([]);
   });
 
+  it("shows a dismissable item in Your turn for an open fault judged for a person, and a dismiss hides it", async () => {
+    const r = await alert(alertBody({ title: "Only a person" }));
+    const id = String(r.json.id);
+    judge(id, "person");
+    const keys = async (): Promise<{ key: string; dismissable: boolean; link: boolean }[]> => {
+      const t = await call(admin, "GET", "/api/your-turn");
+      expect(t.status, t.text).toBe(200);
+      return (t.json.groups as { items: { key: string; dismissable: boolean }[] }[]).flatMap((g) => g.items)
+        .filter((i) => i.key === `fault|person|${id}`).map((i) => ({ key: i.key, dismissable: i.dismissable, link: JSON.stringify(i).includes(`#/product-faults/${id}`) }));
+    };
+    expect(await keys()).toEqual([{ key: `fault|person|${id}`, dismissable: true, link: true }]);
+    const dismissed = await call(admin, "POST", "/api/your-turn/dismiss", { key: `fault|person|${id}` });
+    expect(dismissed.status, dismissed.text).toBe(200);
+    expect(await keys()).toEqual([]);
+  });
+
   it("lets a person mark a fault urgent, then refuses that person the approval (four-eyes) and writes no line for the refusal", async () => {
     const r = await alert(alertBody({ title: "By hand" }));
     const id = String(r.json.id);

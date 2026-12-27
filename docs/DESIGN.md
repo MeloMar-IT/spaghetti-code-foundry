@@ -2636,7 +2636,7 @@ flowchart LR
 - **Risk score 0–100** from the plan. Above 75: a person approves, and the plan is revised after
   review (`revise_above_risk`). A second code review is off by default (`review_twice_above_risk`).
 - **The risky review settles** (#1327). A story that touches a risky area runs `risky_check`, then the Codex
-  `reliability_review`, and fixes in `risky_round` (two rounds for the run). A loop in which each fix finds a deeper
+  `reliability_review`, and fixes in `risky_round` (two rounds for the run; then the owner is asked, #1896). A loop in which each fix finds a deeper
   edge case never ends, so the rules are fixed: round 1 lists all findings at once, each with a severity and a scope
   (`[changed]` for the behaviour the change adds or changes, `[untouched]` for other code). A later round gets the
   findings of the earlier ones in its prompt (the output of `risky_round`) and only checks that each is fixed and that
@@ -2852,6 +2852,7 @@ say "nothing — it continues by itself" when that is true; use one vocabulary
 | An admin looks at a user's display unseen, or changes things through it | "View as user": an audit line (`view-as`) per start, written first (no line, no view); `as=` only on `GET`, only with a running view for that user, answered by the user's own rules and cut-down views; views in memory only, 30 minutes, keyed by a hash of the session, never the token |
 | Someone reads another person's Ask Foundry conversation | Conversations are read and changed by their owner only; another account's id answers like an unknown one, an admin has no extra access, and "View as user" shows none |
 | The help assistant is talked into doing something | A help turn has no tools, no MCP servers and no token; the server keeps only checked text and fixed pages from its answer, and the only actions are those on the server's own list, each bound to something the asker may act on. Each needs the person's press, unless an administrator switched on `help.act_alone` (see the [threat model](THREAT_MODEL.md)) |
+| A sandboxed run's security learning reads other runs or writes the store | The step never names a runs folder or the store. It writes a request file into its own folder (`FACTORY_SECURITY_LEARN_REQUESTS`, `src/engine/security-requests.ts`); the engine does the store work for the run's own workspace, with strict, size-capped requests (rule keys, the run's own branch, a PR address checked by its URL pattern), a 60-second limit per request and no HTTP route or token. The sandbox profile gets no new read or write rule for the runs folders or the store |
 | Someone else on the network | Listens on this machine only, unless set otherwise |
 | Private data in a public place | Paths and titles are filtered from what leaves the server unasked |
 
@@ -2889,7 +2890,7 @@ Everything is in the data folder (`~/.spaghetti-code-foundry`):
 | `help-holds.json` | The Ask Foundry holds (#1646, `version: 1`): per model call its owner, message, reserved cost, `at` and `until`, and a `settle` with the day and the usage once it is known (`src/help/hold-file.ts`) |
 | `help-self-heal-spend.json` | What each self-healing investigation spent per UTC day (`days`) and what its running call may still cost (`pendingUsd`), keyed like `help-self-heal.json` (`version: 1`; `src/help/self-heal.ts`) |
 | `quarantine.json` | Tests quarantined for failing only on a busy machine (per workspace) |
-| `reliability-week.json`, `reliability-alerts.json` | The weekly reliability report, and the urgent alerts already sent |
+| `reliability-week.json`, `reliability-alerts.json` | The weekly reliability report, and the urgent alerts already sent or still being sent |
 | `backup-state.json` | The last backup and restore drill, and the backup files this install made |
 | `install.json`, `other-install.json`, `handover.json` | The install id, another install that was seen, and the file that retires the old computer |
 | `import-pause.json`, `redo-list.json` | An import that waits for its confirmation, and what to set up again after it |

@@ -165,7 +165,7 @@ describe("the block library", () => {
   it("marks exactly these steps", () => {
     const marked = shellSteps(() => true).filter((x) => x.s.repo_access === true).map((x) => x.key).sort();
     expect(marked).toEqual([
-      "ci/push_ci_fix", "ci/wait_ci", "github-repo/check_repo", "merge/merge", "open-pr/open_pr", "plan/ask_for_info",
+      "ci/push_ci_fix", "ci/wait_ci", "github-repo/check_repo", "merge/merge", "merge/merge_check", "open-pr/open_pr", "plan/ask_for_info",
       "pr-comments/checkout_pr", "pr-comments/pr_comments", "pull-repo/pull_repo", "pull-ticket/pull_ticket",
       "push-plan/push_plan", "push-result/push_result", "push/push", "request-approval/request_approval", "triage/split_ticket",
     ]);

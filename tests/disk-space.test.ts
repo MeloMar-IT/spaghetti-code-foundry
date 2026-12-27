@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
-import { diskIsLow, diskWatch, duFailure, duReading, freePercent, GB, parseDu, readDiskSizes, readFreeSpace, sizesOf, underGb, underPercent, type DiskSpace } from "../src/disk.js";
+import { archiveReading, diskIsLow, diskSizesWith, diskWatch, duArgs, duFailure, type DuReading, duReading, freePercent, GB, parseDu, readDiskSizes, readFreeSpace, sizesOf, underGb, underPercent, type DiskSpace } from "../src/disk.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runDetectors, type DetectorInput } from "../src/monitor/detectors.js";
 import { ALL_DETECTORS } from "../src/monitor/work-detectors.js";
@@ -130,7 +130,7 @@ describe("reading du", () => {
     const bad = parseDu("/d/runs", "", "it took too long");
     const a = sizesOf(bad, ok, "runs", arch);
     expect(a.runParts).toBeUndefined();
-    expect(a.runsBytes).toBe(122 * 1024);
+    expect(a.runsBytes).toBeUndefined(); // the data reading stays on its own disk, so it is no fallback
     expect(a.sizesUnknown).toBe(true);
     expect(a.unknownWhy?.startsWith("runs/")).toBe(true);
     const b = sizesOf(parseDu("/d/runs", "1\t/d/runs\n"), parseDu("/d", "", "du exited with code 1"), "runs", arch);
@@ -194,6 +194,103 @@ describe("reading du", () => {
       expect(s.archiveBytes).toBeGreaterThanOrEqual(16 * 1024);
       expect(s.dataBytes).toBeLessThan(16 * 1024);
     } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("builds du arguments, with -x only on request", () => {
+    expect(duArgs("/d", 1)).toEqual(["-k", "-d", "1", "/d"]);
+    expect(duArgs("/d", 1, true)).toEqual(["-k", "-x", "-d", "1", "/d"]);
+  });
+
+  it("accepts -x in the real du", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "du-x-"));
+    try {
+      writeFileSync(join(tmp, "f"), "x".repeat(4096));
+      const r = await duReading(tmp, 1, 1024 * 1024, 5000, "du", true);
+      expect(r.ok).toBe(true);
+      expect(r.total).toBeGreaterThan(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  const okRead = (total: number): DuReading => ({ ok: true, total, entries: [] });
+  const err = (code: string | undefined) => Object.assign(new Error("failed /secret/path"), code ? { code } : {});
+
+  it("archiveReading: a missing archive is empty and is not read", async () => {
+    let reads = 0;
+    const r = await archiveReading("/d/a", () => Promise.reject(err("ENOENT")), async () => (reads++, okRead(1)));
+    expect(r).toEqual({ ok: true, total: 0, entries: [] });
+    expect(reads).toBe(0);
+  });
+
+  it("archiveReading: other failures are unknown, with the code and no path", async () => {
+    let reads = 0;
+    const read = async () => (reads++, okRead(1));
+    const a = await archiveReading("/secret/path", () => Promise.reject(err("EACCES")), read);
+    expect(a).toEqual({ ok: false, entries: [], why: "it could not be looked at (EACCES)" });
+    expect((await archiveReading("/d", () => Promise.reject(err(undefined)), read)).why).toBe("it could not be looked at (unknown)");
+    expect((await archiveReading("/d", () => Promise.reject(null), read)).why).toBe("it could not be looked at (unknown)");
+    expect((await archiveReading("/d", () => Promise.reject(undefined), read)).ok).toBe(false);
+    expect(reads).toBe(0);
+  });
+
+  it("archiveReading: reads when the look works, and does not reject when the reader does", async () => {
+    expect(await archiveReading("/d/a", async () => ({}), async (d) => okRead(d.length))).toEqual(okRead(4));
+    const r = await archiveReading("/d/a", async () => ({}), () => Promise.reject(err("EIO")));
+    expect(r).toMatchObject({ ok: false, why: "it could not be read (EIO)" });
+  });
+
+  it("an archive that cannot be looked at gives unknown sizes, through diskWatch, with no path in the log or the evidence", async () => {
+    const sizes = diskSizesWith(async (dir) => okRead(dir.length), (p) => (p.endsWith("runs-archive") ? Promise.reject(err("EACCES")) : Promise.resolve({})));
+    const s = await sizes("/d", "/d/runs");
+    expect(s.archiveBytes).toBeUndefined();
+    expect(s.sizesUnknown).toBe(true);
+    expect(s.unknownWhy).toContain("runs-archive/");
+    expect(s.unknownWhy).toContain("EACCES");
+    expect(s.unknownWhy).not.toContain("/d");
+    const lines: string[] = [];
+    const v = await diskWatch({ dataDir: "/d", runsDir: "/d/runs", freeSpace: () => space(5), sizes, log: (l) => lines.push(l) })(10);
+    expect(v?.archiveBytes).toBeUndefined();
+    expect(lines.join("\n")).toContain("EACCES");
+    expect(lines.join("\n")).not.toContain("/secret");
+    expect(lines.join("\n")).not.toContain("/d/");
+  });
+
+  it("keeps the outside use when the data folder has another disk mounted inside it", async () => {
+    const calls: { dir: string; sameDisk: boolean }[] = [];
+    const sizes = diskSizesWith(async (dir, _depth, _max, sameDisk) => {
+      calls.push({ dir, sameDisk });
+      if (dir === "/data") return okRead(sameDisk ? 40 * GB : 500 * GB);
+      return okRead(GB);
+    }, async () => ({}));
+    const v = await diskWatch({ dataDir: "/data", runsDir: "/data/runs", freeSpace: () => space(5), sizes })(10);
+    expect(calls.find((c) => c.dir === "/data")?.sameDisk).toBe(true);
+    expect(calls.filter((c) => c.dir !== "/data").every((c) => !c.sameDisk)).toBe(true);
+    expect(v?.dataBytes).toBe(40 * GB);
+    expect(v?.otherBytes).toBe(55 * GB);
+  });
+
+  it("keeps the runs size unknown when the runs reading fails, even with mounted content", async () => {
+    const sizes = diskSizesWith(async (dir) => (dir === "/data/runs" ? { ok: false, entries: [], why: "it took too long" } : { ok: true, total: 40 * GB, entries: [{ rel: ["runs"], bytes: GB }] }), async () => ({}));
+    const s = await sizes("/data", "/data/runs");
+    expect(s.runsBytes).toBeUndefined();
+    expect(s.sizesUnknown).toBe(true);
+  });
+
+  it("reports an unreadable archive as unknown with the real stat", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "du-perm-"));
+    try {
+      mkdirSync(join(tmp, "data"), { recursive: true });
+      mkdirSync(join(tmp, "locked", "runs"), { recursive: true });
+      chmodSync(join(tmp, "locked"), 0o000);
+      const s = await readDiskSizes(join(tmp, "data"), join(tmp, "locked", "runs"));
+      expect(s.archiveBytes).toBeUndefined();
+      expect(s.unknownWhy).toContain("runs-archive/");
+      expect(s.unknownWhy).toContain("EACCES");
+    } finally {
+      chmodSync(join(tmp, "locked"), 0o700);
       rmSync(tmp, { recursive: true, force: true });
     }
   });

@@ -32,11 +32,15 @@ try {
     const { recipe, source } = loadReleaseRecipe(process.env.FACTORY_VAR_GITHUB_REPO ?? "", process.cwd(), commit.sha);
     // The titles of the changes in this release (safe points, #863): the "Merge #n: title" lines since the last tag. Best effort.
     let changes = [];
+    // The stories of this release for the security report (#1725): every "Merge #n" / "Resolve #n" commit since the last tag.
+    let storyFields = {};
     try {
       const git = (...a) => execFileSync("git", a, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 20000, maxBuffer: 1 << 20 }).trim();
       let range = commit.sha;
+      let previousTag = "";
       try {
-        range = `${git("describe", "--tags", "--abbrev=0", `${commit.sha}^`)}..${commit.sha}`;
+        previousTag = git("describe", "--tags", "--abbrev=0", `${commit.sha}^`);
+        range = `${previousTag}..${commit.sha}`;
       } catch {
         // no earlier tag: the whole history is cut at 200 lines below
       }
@@ -44,12 +48,24 @@ try {
         .split("\n")
         .filter((l) => /^(Merge|Resolve) #\d+: /.test(l))
         .slice(0, 20);
+      try {
+        const { storiesFromLog } = await lib("security-report");
+        const limit = 2000;
+        const text = execFileSync("git", ["log", "-n", String(limit + 1), "--format=%H %P%x09%s%x1f%b%x1e", range], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 20000, maxBuffer: 16 << 20 });
+        const found = storiesFromLog(text.split("\x1e").slice(0, limit).join("\x1e"), { previousTag, limitHit: text.split("\x1e").filter((r) => r.trim() !== "").length > limit });
+        // a shallow clone has only part of the history: the list may not be whole
+        const shallow = git("rev-parse", "--is-shallow-repository") !== "false";
+        storyFields = { stories: found.stories, previousTag: found.previousTag, storiesCut: found.cut || shallow };
+      } catch {
+        // no stories: the security report says the stories are not known
+      }
     } catch {
       // no titles: the point shows its tag only
     }
     const plan = {
       sha: commit.sha,
       changes,
+      ...storyFields,
       recipeSource: source,
       version: expandVersion(recipe, commit),
       tag: expandTag(recipe, commit),

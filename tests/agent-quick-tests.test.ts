@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { agentQuickTests, quickTestEnv, stepQuickTests } from "../src/agents/quick-tests.js";
-import { testGateEnv } from "../src/agents/run.js";
+import { gateChecksScratch, testGateEnv } from "../src/agents/run.js";
 import type { Scope } from "../src/engine/execute.js";
 // @ts-expect-error a plain ES module of the tools folder, without types
 import { javaOptionsProblem, quickScriptProblem, quickSwap, wholeSuite } from "../tools/agent-bin/_quick.mjs";
@@ -53,9 +53,23 @@ describe("the quick test environment", () => {
   });
   it("is part of testGateEnv", () => {
     const plain = testGateEnv("/usr/bin", "/data/runs/x", "/no-jdk");
-    expect(plain).toMatchObject({ ...empty, FACTORY_TEST_SLOTS_DIR: join("/data", "test-slots"), PATH: [BIN, "/usr/bin"].join(delimiter) });
+    expect(plain).toMatchObject({ ...empty, FACTORY_TEST_SLOTS_DIR: join("/data", "test-slots"), FACTORY_GATE_CHECKS_FILE: join("/data", "runs", "x", "gate-checks.json"), PATH: [BIN, "/usr/bin"].join(delimiter) });
     const quick = testGateEnv("/usr/bin", "/data/runs/x", "/no-jdk", undefined, { cmd: "c", dir: "/w" });
     expect(quick).toMatchObject({ FACTORY_AGENT_QUICK_TEST_CMD: "c", FACTORY_AGENT_QUICK_TEST_DIR: "/w" });
+  });
+});
+
+describe("the scratch folder of factory-check", () => {
+  it("is made and granted to a sandboxed session only once gate_checks wrote its settings, and never throws", () => {
+    const run = mkdtempSync(join(tmpdir(), "gate-scratch-"));
+    expect(gateChecksScratch(run)).toEqual([]);
+    writeFileSync(join(run, "gate-checks.json"), "{}");
+    expect(gateChecksScratch(run)).toEqual([join(run, "gate-checks")]);
+    expect(readdirSync(run)).toContain("gate-checks");
+    const blocked = mkdtempSync(join(tmpdir(), "gate-scratch-"));
+    writeFileSync(join(blocked, "gate-checks.json"), "{}");
+    writeFileSync(join(blocked, "gate-checks"), "a file in the way");
+    expect(gateChecksScratch(blocked)).toEqual([]);
   });
 });
 

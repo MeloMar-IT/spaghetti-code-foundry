@@ -9,6 +9,7 @@ import type { Asker, Source } from "../help/turn.js";
 import { repoGhIdentity } from "../queue/gh-identity.js";
 import { isLookUpCall, lookUpArgs } from "../stories/github-store.js";
 import { storeFor } from "../stories/store.js";
+import { placesOfName } from "./access-scope.js";
 import { currentAccount } from "./help-context.js";
 import type { StoryAbout } from "../help/contract.js";
 import { stateId } from "./help-evidence.js";
@@ -57,12 +58,13 @@ function chunks<T>(list: readonly T[], size: number): T[][] {
 
 // ---- who may read, and as whom ----------------------------------------------------------------------------
 
-function mayReadIssues(ctx: ApiContext, user: User): boolean {
+function mayReadIssues(ctx: ApiContext, user: User, repo: string): boolean {
   const seg = ["your-turn", "detail"];
   const rule = findRule("GET", seg);
   if (!rule) return false;
   try {
-    authorize(ctx, user, rule, seg);
+    // the access decider (#1710) is asked about the repository itself, which the rule cannot name
+    authorize(ctx, user, rule, seg, () => placesOfName(repo, user.id));
     return true;
   } catch {
     return false;
@@ -94,7 +96,7 @@ async function asRecord(ctx: ApiContext, rec: RepoRecord, hostAllowed: boolean, 
  */
 async function readAs(ctx: ApiContext, asker: Asker, repo: string, fn: () => Promise<ToolResult>): Promise<ToolResult> {
   const user = currentAccount(asker);
-  if (!user || !mayReadIssues(ctx, user)) return nothing(NO_REPO);
+  if (!user || !mayReadIssues(ctx, user, repo)) return nothing(NO_REPO);
   const admin = user.role === "admin";
   if (isLocalRepoName(repo)) {
     return (admin ? findLocalRepo(repo) : findOwnedProject(user.id, repo)) ? fn() : nothing(NO_REPO);

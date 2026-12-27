@@ -15,6 +15,8 @@ export const OPEN_SEQUENCES: readonly { open: string; close: readonly string[] }
   { open: "merge_main", close: ["push_main"] },
   { open: "merge_back", close: ["push_back", "hotfix_done"] },
   { open: "sonar_deliver_merge", close: ["sonar_deliver_push", "sonar_deliver_end"] },
+  // The version raise of the release (#1845). A raise that finds nothing to do goes straight on to verify, which closes it too.
+  { open: "version_raise", close: ["version_push", "version_end", "verify"] },
 ];
 /** Waits for the merge turn hold none, so a run may be paused before them. */
 export const PAUSE_IN_SEQUENCE: readonly string[] = ["wait_develop", "wait_back"];

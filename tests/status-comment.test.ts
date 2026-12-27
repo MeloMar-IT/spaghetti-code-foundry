@@ -89,6 +89,26 @@ describe("statusBody", () => {
     expect(statusBody(next, URL7)).not.toContain("**Note:**");
   });
 
+  describe("the preview line (#1791)", () => {
+    const next = cases[1]![1];
+    const view = (over: Record<string, unknown>) => ({ environment: "preview", state: "ready", branch: "feature/7", startedAt: "2030-01-01T00:00:00.000Z", runId: "r1", ...over }) as Parameters<typeof statusBody>[6];
+
+    it("links a ready preview after the Note line, with the marker still last", () => {
+      const body = statusBody(next, URL7, undefined, "n", undefined, undefined, view({ url: "https://pr-7.example.invalid" }), 7);
+      const l = lines(body);
+      expect(l[l.findIndex((x) => x.startsWith("- **Note:**")) + 1]).toBe("- **Preview:** [preview-7](https://pr-7.example.invalid)");
+      expect(l.at(-1)).toBe(STATUS_MARKER);
+    });
+
+    it("gives the reason of a failed or slow preview, and nothing while it starts or without a link", () => {
+      expect(statusBody(next, URL7, undefined, undefined, undefined, undefined, view({ state: "failed", reason: "it failed <!-- x -->" }), 7)).toContain("- **Preview:** not ready — it failed  x");
+      expect(statusBody(next, URL7, undefined, undefined, undefined, undefined, view({ state: "slow", reason: "too slow" }), 7)).toContain("- **Preview:** not ready — too slow");
+      expect(statusBody(next, URL7, undefined, undefined, undefined, undefined, view({ state: "queued" }), 7)).not.toContain("**Preview:**");
+      expect(statusBody(next, URL7, undefined, undefined, undefined, undefined, view({ url: "http://pr-7.example.invalid" }), 7)).not.toContain("**Preview:**");
+      expect(statusBody(next, URL7)).toBe(statusBody(next, URL7, undefined, undefined, undefined, undefined, undefined));
+    });
+  });
+
   it("neutralises hidden comments and mentions in a record's text", () => {
     const next = { ...nextStep("done", base, data), text: "It is done <!-- x --> thanks @bob" };
     const body = statusBody(next, URL7);

@@ -15,6 +15,7 @@ import { FLOOR_USD, SPEND_NOT_STORED, callCap, classifyFailure, helpModelCall, h
 import { unexplainedFailure, unexplainedFingerprint, type Unexplained } from "../monitor/detectors.js";
 import { recordRepair, repairRecorded, type RepairInput } from "../monitor/repair-log.js";
 import type { ClaudeRunOptions, ClaudeRunResult } from "../steps/claude.js";
+import { ownAccessScope } from "./access-scope.js";
 import { ALONE_FLOWS, runMayGoAlone } from "./help-alone.js";
 import { actOnHeal, healActOn, type HealActDeps, type HealActed } from "./help-self-heal-act.js";
 import { helpTools } from "./help-tools.js";
@@ -195,7 +196,8 @@ export class SelfHeal {
     this.busy = true;
     this.problem = false;
     try {
-      await this.tick();
+      // the checks of one look use their own answers of the access decider (#1710)
+      await ownAccessScope(() => this.tick());
       if (!this.problem) this.told.clear();
     } catch {
       this.log("self-healing could not look at the failed runs");

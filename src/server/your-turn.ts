@@ -4,7 +4,10 @@ import { aiSignIn } from "../auth/ai-sign-in.js";
 import { DELETED_OWNER, ownerNames } from "../auth/run-owner.js";
 import { AWAITING_APPROVAL, CAP_REACHED, type Campaign } from "../campaigns/model.js";
 import { campaignNext } from "../campaigns/sweep.js";
-import { listCampaigns } from "../campaigns/store.js";
+import { listCampaigns, readCampaign } from "../campaigns/store.js";
+import type { User } from "../auth/users.js";
+import { needsAccessAnswer, seesCampaign } from "./access-check.js";
+import { seesWork } from "./workspace-scope.js";
 import { importPause } from "../data/import-pause.js";
 import { otherInstall, retiredState, retiredText } from "../data/install.js";
 import { dirname, join } from "node:path";
@@ -16,6 +19,7 @@ import { asksPerson, waitsForPerson } from "../monitor/fix.js";
 import { attemptLine } from "../monitor/attempts.js";
 import { heldGaps } from "../monitor/gap-stories.js";
 import { faultHotfixTurns } from "../product-faults/hotfix.js";
+import { faultPersonTurns } from "../product-faults/turns.js";
 import { gapHash, gapTitle } from "../monitor/gaps.js";
 import { incidentsFile, readIncidents } from "../monitor/incidents.js";
 import { breakerNow, breakerWhy, loadGuard } from "../monitor/guard.js";
@@ -261,8 +265,17 @@ function waitingCampaigns(): TurnSource[] {
   }
 }
 
-/** Every current item (dismissed ones too) and the page. `unbuilt` are the questions left off it, see unbuiltQuestion. */
-export function turnFor(ctx: ApiContext, now = new Date()) {
+/**
+ * Every current item (dismissed ones too) and the page. `unbuilt` are the questions left off it, see unbuiltQuestion. With `viewer`
+ * only what the access decider (#1710) lets that account see.
+ */
+export function turnFor(ctx: ApiContext, now = new Date(), viewer?: Pick<User, "id" | "role">) {
+  const sees = (s: TurnSource): boolean => {
+    if (!viewer || !needsAccessAnswer()) return true;
+    if (s.next.kind !== "campaign") return seesWork(ctx, viewer, s.next);
+    const campaign = readCampaign(s.key.split("|")[1] ?? "");
+    return campaign !== undefined && seesCampaign(viewer, campaign);
+  };
   const cfg = ctx.config();
   const list = knownRuns(ctx);
   const tracked = ctx.watchers.tracked();
@@ -327,6 +340,8 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
   }
 
   if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now), ...heldGapStories(mon.id), ...faultHotfixTurns(cfg, ctx.opts?.repo ?? "", mon.id));
+  // Faults judged "for a person" stay listed also when the monitor is off: the stored verdict still waits for a person.
+  sources.push(...faultPersonTurns(cfg, mon?.id));
   // Jobs do not start although a slot is free, and no reason is known (the queue's watchdog, #913).
   const stuck = ctx.queueWatch?.notice();
   if (stuck) {
@@ -402,7 +417,7 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
   // An archived run, or a release run that a later success replaced, is not an item, whatever its source.
   const hidden = hiddenRuns(briefs);
   // The sign-in records are folded after this, so an archived run cannot keep the sign-in item there.
-  const shown = foldSignIn(sources.filter((s) => !s.next.runId || !hidden.has(s.next.runId)));
+  const shown = foldSignIn(sources.filter((s) => (!s.next.runId || !hidden.has(s.next.runId)) && sees(s)));
   const who = ownerInfo(ctx, list);
   for (const s of shown) Object.assign(s, who(s.next.runId));
   return { ...buildTurn(shown, { dismissed: readStore(), acted: actedNow(ctx, now), building: stories.size, releaseAt: release?.at }), building: stories.size, release, unbuilt: hiddenIssues.map(fromEntry) };
@@ -418,8 +433,8 @@ export function turnIssues(ctx: ApiContext, now = new Date()): { repo: string; i
   return [...listedIssues(t.all), ...unbuilt];
 }
 
-export function yourTurn(ctx: ApiContext): YourTurn {
-  return turnFor(ctx).data;
+export function yourTurn(ctx: ApiContext, viewer?: Pick<User, "id" | "role">): YourTurn {
+  return turnFor(ctx, new Date(), viewer).data;
 }
 
 /**
@@ -466,17 +481,19 @@ export function restoreTurn(key?: string): void {
   writeStore(store);
 }
 
-export const yourTurnRoutes: Route = async (ctx, req, res, seg, method) => {
+export const yourTurnRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (seg[0] !== "your-turn") return false;
   if (!seg[1] && method === "GET") {
     if (!(await indexReady(ctx, res))) return true;
-    return send(res, 200, yourTurn(ctx)), true;
+    return send(res, 200, yourTurn(ctx, user)), true;
   }
   if (seg[1] === "dismiss" && !seg[2] && method === "POST") {
     const key = str(await readJson(req), "key");
     if (!(await indexReady(ctx, res))) return true;
+    // an item the access decider (#1710) hides from the account answers like an unknown one
+    if (needsAccessAnswer() && !turnFor(ctx, new Date(), user).all.some((i) => i.key === key)) throw new HttpError(404, "no such item");
     dismissTurn(ctx, key);
-    return send(res, 200, yourTurn(ctx)), true;
+    return send(res, 200, yourTurn(ctx, user)), true;
   }
   if (seg[1] === "restore" && !seg[2] && method === "POST") {
     const body = await readJson(req);
@@ -484,7 +501,7 @@ export const yourTurnRoutes: Route = async (ctx, req, res, seg, method) => {
     const key = "key" in body ? str(body, "key") : undefined;
     if (!(await indexReady(ctx, res))) return true;
     restoreTurn(key);
-    return send(res, 200, yourTurn(ctx)), true;
+    return send(res, 200, yourTurn(ctx, user)), true;
   }
   return false;
 };

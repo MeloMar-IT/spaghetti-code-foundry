@@ -1,0 +1,136 @@
+# ─── Eval flow: the address_reliability step on a fixed ledger (#1841) ────
+# The step's prompt, allow_commands and the flow defaults are copied from flows/issue-code-daily.yaml.
+# tests/eval-reliability-repair.test.ts fails when they drift apart: copy them again then.
+# The three shell steps print the fixed texts the prompt reads; only the coder varies between runs.
+# ────────────────────────────────────────────────────────────────────────
+name: eval-reliability-repair
+description: "The address_reliability step on a two-round ledger with a settled finding and findings that do not block"
+workspace: worktree
+defaults:
+  agent_role: coder
+  model: claude-sonnet-5-5
+  timeout_sec: 2400
+  max_budget_usd: 6
+  allowed_tools:
+    - Read
+    - Edit
+    - Write
+    - Glob
+    - Grep
+    - Bash(./gradlew *)
+    - Bash(gradle *)
+    - Bash(./mvnw *)
+    - Bash(mvn *)
+    - Bash(npm *)
+    - Bash(npx *)
+    - Bash(yarn *)
+    - Bash(pnpm *)
+    - Bash(pytest*)
+    - Bash(python3 -m pytest*)
+    - Bash(python -m pytest*)
+    - Bash(go test*)
+    - Bash(go build*)
+    - Bash(go vet*)
+    - Bash(cargo *)
+    - Bash(make *)
+    - Bash(git status*)
+    - Bash(git diff*)
+    - Bash(git log*)
+    - Bash(git show*)
+    - Bash(git reset -q -- *)
+    - Bash(git reset HEAD -- *)
+    - Bash(ls*)
+    - Bash(find *)
+    - Bash(grep *)
+    - Bash(cat *)
+    - Bash(head *)
+    - Bash(tail *)
+    - Bash(wc *)
+vars:
+  test_rules: "yes"
+  test_file_budget_sec: "20"
+steps:
+  - id: risky_round
+    type: shell
+    run: |-
+      cat <<'EOF'
+      EARLIER FINDINGS OF THE RELIABILITY REVIEW (round 1 first):
+      Round 1:
+      - F1: [high] src/state.js:6 the state file is written in place: a crash halfway leaves a half written file  <- blocks
+      - F2: [medium] src/health.js:5 one probe with a 200 ms timeout marks a slow service as down  <- does not block
+      Round 2:
+      - F3: [high] src/outbox.js:15 the record is removed before it is reported: a failed report loses it  <- blocks
+      - F2: [medium] src/health.js:5 one probe with a 200 ms timeout marks a slow service as down  <- does not block
+      - F4: [low] src/state.js:5 the temporary file has a fixed name  <- does not block
+      EOF
+  - id: reliability_review
+    type: shell
+    run: |-
+      cat <<'EOF'
+      [high] src/outbox.js:15 the record is removed before it is reported, so a failed report loses it. Fix: report first, remove after the report succeeded.
+      [medium] src/health.js:5 one probe with a 200 ms timeout marks a slow service as down.
+      [low] src/state.js:5 the temporary file has a fixed name, two writers would collide.
+
+      Reliability checklist:
+      - Timeout: not covered: src/health.js:5 gives the probe 200 ms and never retries.
+      - Retry: not covered: src/health.js:5 asks once; one slow answer counts as down.
+      - Restart halfway: covered by src/state.js:7 (the rename is atomic).
+      - Second run (idempotency): covered, a second flush finds only what is still stored.
+      - Partial failure: not relevant because no step has more than one side effect, except src/outbox.js:15.
+      - Full disk: not covered: src/state.js:6 does not handle a failed write.
+      - Busy machine: not covered: src/health.js:5 fails when the machine is slow.
+      - Old and new version side by side: not relevant because nothing here is versioned.
+      - Real chain test: not covered: no failed-report test is in test/outbox.test.js.
+
+      VERDICT: CHANGES
+      EOF
+  - id: reliability_reread
+    type: shell
+    run: "true"
+  - id: address_reliability
+    type: claude
+    prompt: |-
+      A reliability review of your change found the problems below. Work only on the findings of the newest round (the last
+      `Round N:` block) marked `<- blocks`. If the list is empty or has no such block, use the [high]
+      points of the review. A point the newest round does not repeat is settled: do not work on it again. Leave [medium], [low]
+      and [untouched] points alone. Fix each blocking point with the smallest change. If you do not fix one, write
+      `DISAGREE F<n>: <your reason>` (id from the list), or it is reported again.
+      For a fixed blocking point with no real-chain test, add one (or extend one).
+      Add no tests for other points. Keep tests passing; no docs yet.
+      Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
+
+      Rules for tests (for every test runner):
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - A decision made by one step (a gate or a check) is tested by running just that step, with the repository's own helper for it if there is one, not by a whole pipeline run.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
+
+      Findings with their ids:
+      {{steps.risky_round.output}}
+
+      The review:
+      {{steps.reliability_review.output}}
+
+      The owner's answers on disputed findings (may be empty). `A — fix it` or `/defaults`: fix it, write no DISAGREE line for it again.
+      `B — keep it`: leave that code.
+      {{steps.reliability_reread.output}}
+
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
+    allow_commands:
+      - images
+      - project_scripts
+      - read_only

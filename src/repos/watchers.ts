@@ -11,6 +11,7 @@ import { problemsSummary, validateWatcherSettings, type DescribeVars, type Watch
 import type { SettingsRules } from "./settings-rules.js";
 import { entryKey, findSettingBackup, planUndo, settleBackups, shownSettingBackups, withBackupLocked, type BackupMeta, type EntryReader, type SettingBackup } from "./setting-backups.js";
 import { RepoWatcherSchema, type RepoWatcherOptions, type WatcherConfig } from "../config.js";
+import { downgradeWatcherProblem, newerWatcherKeys } from "./watchers-newer.js";
 
 /**
  * The watchers that belong to a repository connection: `repo-watchers.json` in the data folder,
@@ -150,6 +151,11 @@ function otherRefusals(all: StoredWatcher[], request: WatcherChangeRequest, opti
   const asked = !named || named.includes("reference_repos");
   const reference = asked && names?.length ? opts.references?.(names) : undefined;
   if (reference) out.push({ problem: { path: "reference_repos", message: reference }, error: bad(`reference_repos: ${reference}`) });
+  // While repo-watchers.json is prepared for an older version, nothing that brings in what that version rejects may be saved.
+  // A change counts only for what its patch sets (a leftover watcher may still be disabled or have an option removed).
+  const brings = request.kind === "add" ? options : Object.fromEntries(Object.entries(isObject(request.patch) ? request.patch : {}).filter(([, v]) => v !== null));
+  const prepared = downgradeWatcherProblem(brings);
+  if (prepared) out.push({ problem: { path: newerWatcherKeys(brings)[0] ?? "", message: prepared }, error: bad(prepared) });
   if (request.kind === "add" && (all.some((w) => w.id === options.id) || (opts.taken ?? []).includes(options.id))) {
     const error = dup(options.id);
     out.push({ problem: { path: "id", message: error.message }, error });
@@ -254,6 +260,20 @@ const parseEntry = (v: unknown): StoredWatcher | undefined => {
   return r.success ? r.data : undefined;
 };
 
+/** The stored watcher an entry of the file is, or undefined when it does not parse (for `scf watchers downgrade-undo`). */
+export const parseStoredWatcher = parseEntry;
+
+/**
+ * The stored watchers and their save, for a caller that holds the auth lock (it throws when it does not). Pending setting backups
+ * are completed first, so the watcher file is not written over an unfinished change.
+ */
+export function repoWatchersLocked(): { all: StoredWatcher[]; save: (next: StoredWatcher[]) => void } {
+  if (!authLockHeld()) throw new Error("repoWatchersLocked must run inside withAuthLock");
+  const all = read();
+  settleFirst(all);
+  return { all, save };
+}
+
 /** The stored entry of a watcher in `all` by its `entryKey` (a hash of repository and id), for the backup settling. */
 const entriesOf = (all: readonly StoredWatcher[]): EntryReader => {
   const byKey = new Map(all.map((w) => [entryKey(w.repoId, w.id), w] as const));
@@ -280,8 +300,8 @@ export function undoProblems(taken: readonly string[] = []): (b: SettingBackup) 
   const history = shownSettingBackups(entriesOf(all));
   return (b) => {
     try {
-      planUndo(all, b, history, parseEntry, taken);
-      return undefined;
+      const plan = planUndo(all, b, history, parseEntry, taken);
+      return plan.restored ? downgradeWatcherProblem(plan.restored) : undefined;
     } catch (e) {
       if (e instanceof Error && e.name === "SettingBackupError") return e.message;
       throw e;
@@ -308,6 +328,8 @@ export function undoWatcherChange(backupId: string, meta: BackupMeta, taken: rea
     const { shown: history } = settleBackups(entriesOf(all));
     const b = findSettingBackup(backupId, history);
     const plan = planUndo(all, b, history, parseEntry, taken);
+    const prepared = plan.restored ? downgradeWatcherProblem(plan.restored) : undefined;
+    if (prepared) throw bad(prepared);
     const { backup } = withBackupLocked(
       { meta, action: "undo", repoId: b.repoId, watcherId: b.watcherId, before: plan.replaced, after: plan.restored, undoOf: b.id, entryOf: entriesOf(all) },
       () => save(plan.next),

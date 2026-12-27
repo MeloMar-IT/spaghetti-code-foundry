@@ -105,6 +105,18 @@ function showSecurityGate(d: unknown): string {
   ]);
 }
 
+function showSecurityReport(d: unknown): string {
+  const x = obj(d);
+  if (x.state !== "ready") return `security report · run ${x.runId} · ${x.state === "unreadable" ? "the report cannot be read" : "this run has no report"}`;
+  const r = obj(x.report);
+  const rows = list(r.stories).map((s) => ({ issue: `#${s.issue}`, complete: s.complete === true ? "yes" : "no", checks: list(s.checks).map((c) => `${c.step}: ${c.result}`).join(", "), accepted: list(s.acceptances).length, title: s.title }));
+  return blocks([
+    `security report · run ${x.runId} · ${r.complete === true ? "complete" : "incomplete: some evidence is missing"}`,
+    rows.length > 0 && filled(rows, [...cols("issue", "complete"), { key: "checks", max: 90 }, ...cols("accepted"), { key: "title", max: 50 }]),
+    (r.missing ?? []).length > 0 && `missing:\n${(r.missing as string[]).join("\n")}`,
+  ]);
+}
+
 function showTranscript(d: unknown): string {
   const x = obj(d);
   const lines = list(x.events).map((e) => {
@@ -238,6 +250,7 @@ export const WORK: Cmd[] = [
     help: "accept one finding that blocks the security gate, with a reason; then resume the run",
     confirm: "This lets the run pass the security gate with this finding in it.",
     flags: { commit: { type: "string", required: true, help: "the commit that `scf runs security-gate <id>` printed" } } },
+  { area: "runs", action: "security-report", method: "GET", path: "runs/:id/security-report", args: ["id"], show: showSecurityReport, help: "the security report of a release-build run: each story's security gates, acceptances and what evidence is missing (--json for all of it)" },
   { area: "runs", action: "issue-limit", method: "GET", path: "runs/:id/issue-limit", args: ["id"], help: "the spending limit of the run's issue: what it, its split parts and retries cost, and the limit in effect (admin only)",
     show: (d) => fields(obj(d), ["issue", "root", "spentUsd", "defaultUsd", "overrideUsd", "limitUsd", "enforced"]) },
   { area: "runs", action: "set-issue-limit", method: "PUT", path: "runs/:id/issue-limit", args: ["id"], help: "raise, set or clear (--limit null) the spending limit of the run's issue and its split parts (admin only)",

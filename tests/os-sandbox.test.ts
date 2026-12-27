@@ -75,6 +75,37 @@ describe("the request folders of the shell channels (#1876)", () => {
   });
 });
 
+describe("the request folder of the security-learning steps (#1987)", () => {
+  const all = "/Users/mac/.data/runs/r1/security-requests";
+  const own = `${all}/0123456789abcdef`;
+  const sibling = `${all}/fedcba9876543210/0000000000000001.req.json`;
+
+  it("denies reading and writing every folder, allows the step's own, which it cannot move, and opens no run folder or store", () => {
+    const text = sandboxProfile({ ...base, securityRequests: { all, own } }, same);
+    expect(readable(text, sibling)).toBe(false);
+    expect(readable(text, `${own}/0000000000000001.res.json`)).toBe(true);
+    const deny = at(text, `(deny file-write* (subpath "${all}"))`);
+    const allow = at(text, `(allow file-write* (subpath "${own}"))`);
+    const pin = at(text, `(deny file-write* (literal "${own}"))`);
+    expect(deny).toBeLessThan(allow);
+    expect(allow).toBeLessThan(pin);
+    // nothing names the store, and the only new allows are inside the step's own folder
+    expect(text).not.toContain("security-rules.json");
+    const added = text.split("\n").filter((l) => l.includes("security-requests") && l.startsWith("(allow"));
+    expect(added.every((l) => l.includes(own))).toBe(true);
+  });
+
+  it("denies a step without a channel everything under the folder, and names the folder in the paths of every step", () => {
+    const text = sandboxProfile({ ...base, securityRequests: { all } }, same);
+    expect(readable(text, `${own}/x`)).toBe(false);
+    expect(text).not.toContain(`(allow file-write* (subpath "${own}"))`);
+    expect(sandboxProfile(base, same)).not.toContain("security-requests");
+    const paths = (o: { securityRequestsOwn?: string }) => stepSandboxPaths({ runDir: base.runDir, learnings: base.learnings, ...o });
+    expect(paths({}).securityRequests).toEqual({ all });
+    expect(paths({ securityRequestsOwn: own }).securityRequests).toEqual({ all, own });
+  });
+});
+
 describe("compiled code for the tools (tools/story loads dist/)", () => {
   const installed: SandboxPaths = { ...base, tools: "/Users/mac/app/tools", compiled: { dir: "/Users/mac/app/dist", files: ["/Users/mac/app/package.json"] } };
   const text = sandboxProfile(installed, same);

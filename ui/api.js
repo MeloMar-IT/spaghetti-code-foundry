@@ -125,6 +125,49 @@ export const SAVE_LATE_TEXT = "The save did not finish in time. It may have been
  */
 const timedOut = (e, limit) => limit.aborted && (e?.name === "TimeoutError" || e?.name === "AbortError");
 
+/** How long the Environments section of a run may take (#1851): the GitHub read of the repository (30 s), an ancestry check (a 10 s wait and a 10 s git run), and room. */
+export const RUN_ENVIRONMENTS_TIMEOUT_MS = 60000;
+/** The words when that read is late; the section shows them with Retry. */
+export const RUN_ENVIRONMENTS_LATE_TEXT = "The environments did not load in time. Try again.";
+
+/** Reads the environments of a run with a time limit that covers the headers and the body. */
+async function runEnvironmentsRead(id) {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(new DOMException("the environments took too long", "TimeoutError")), RUN_ENVIRONMENTS_TIMEOUT_MS);
+  try {
+    return await req("GET", `/api/runs/${enc(id)}/environments`, undefined, false, false, undefined, limit.signal);
+  } catch (e) {
+    if (timedOut(e, limit.signal)) throw new Error(RUN_ENVIRONMENTS_LATE_TEXT);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** How long the Security gate list or an accept may take (#1897). The server waits at most 500 ms for its lock. */
+export const SECURITY_GATE_TIMEOUT_MS = 15000;
+/** The words when an accept's answer is late: the accept may have been stored, so the list is loaded again. */
+export const SECURITY_ACCEPT_LATE_TEXT = "The accept did not finish in time. It may have been stored: the list is loaded again.";
+export const SECURITY_GATE_LATE_TEXT = "The security gate did not load in time.";
+
+/** One call of the Security gate section with a time limit that covers the headers and the body; the timer is cleared on every path. */
+async function securityGateCall(method, url, body, lateText, late) {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(new DOMException("the security gate call took too long", "TimeoutError")), SECURITY_GATE_TIMEOUT_MS);
+  try {
+    return await req(method, url, body, false, false, undefined, limit.signal);
+  } catch (e) {
+    if (timedOut(e, limit.signal)) throw Object.assign(new Error(lateText), late ? { late: true } : {});
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const securityGateRead = (id) => securityGateCall("GET", `/api/runs/${enc(id)}/security-gate`, undefined, SECURITY_GATE_LATE_TEXT, false);
+const securityAccept = (id, fingerprint, commit, reason) =>
+  securityGateCall("POST", `/api/runs/${enc(id)}/security-gate/accept`, { fingerprint, commit, reason }, SECURITY_ACCEPT_LATE_TEXT, true);
+
 /** A save with a time limit. A late answer says so (`late: true`), because the server may have written the change anyway. */
 async function watcherSave(method, url, body, shown) {
   const limit = AbortSignal.timeout(SAVE_TIMEOUT_MS);
@@ -254,9 +297,10 @@ export const api = {
   evidence: (id) => req("GET", `/api/runs/${enc(id)}/evidence`),
   context: (id) => req("GET", `/api/runs/${enc(id)}/context`),
   runTestTimes: (id) =>req("GET", `/api/runs/${enc(id)}/test-times`),
-  securityGate: (id) => req("GET", `/api/runs/${enc(id)}/security-gate`),
-  acceptSecurityFinding: (id, fingerprint, commit, reason) => req("POST", `/api/runs/${enc(id)}/security-gate/accept`, { fingerprint, commit, reason }),
-  runEnvironments: (id) => req("GET", `/api/runs/${enc(id)}/environments`),
+  securityGate: (id) => securityGateRead(id),
+  securityReport: (id) => req("GET", `/api/runs/${enc(id)}/security-report`),
+  acceptSecurityFinding: (id, fingerprint, commit, reason) => securityAccept(id, fingerprint, commit, reason),
+  runEnvironments: (id) => runEnvironmentsRead(id),
   repos: () => req("GET", "/api/repos"),
   productFaults: (repo) => req("GET", `/api/product-faults?repo=${enc(repo)}`),
   productFault: (id) => req("GET", `/api/product-faults/${enc(id)}`),
@@ -267,7 +311,8 @@ export const api = {
   repoEnvironments: (id, issues) => req("GET", `/api/repos/${enc(id)}/environments${Array.isArray(issues) && issues.length ? `?issues=${issues.map((n) => enc(String(n))).join(",")}` : ""}`),
   deployEnvironment: (id, env, ref, dryRun) => req("POST", `/api/repos/${enc(id)}/environments/${enc(env)}/deploy`, dryRun ? { ref, dryRun: true } : { ref }),
   repoDeploys: (id) => req("GET", `/api/repos/${enc(id)}/deploys`),
-  setRepoEnvironments:(id, environments) => req("PUT", `/api/admin/repos/${enc(id)}/environments`, { environments }),
+  // `preview` (#1791): the name of the preview environment, "" or null to clear it; left out (undefined) it is not sent, so it stays
+  setRepoEnvironments:(id, environments, preview) => req("PUT", `/api/admin/repos/${enc(id)}/environments`, preview === undefined ? { environments } : { environments, preview_environment: preview === "" ? null : preview }),
   repoRunImage: (id) => req("GET", `/api/repos/${enc(id)}/run-image`),
   setRepoRunImage: (id, image) => req("PUT", `/api/repos/${enc(id)}/run-image`, { image }),
   restoreSafePoint:(id, body) => req("POST", `/api/repos/${enc(id)}/safe-points/restore`, body),
@@ -275,7 +320,7 @@ export const api = {
   // Campaigns (#1764). Every call has a bound. A call that times out gives no answer: the page then reads the state again and never sends the POST twice.
   campaigns: () => req("GET", "/api/campaigns", undefined, false, false, undefined, AbortSignal.timeout(CAMPAIGN_READ_MS)),
   campaign: (id) => req("GET", `/api/campaigns/${enc(id)}`, undefined, false, false, undefined, AbortSignal.timeout(CAMPAIGN_READ_MS)),
-  createCampaign: (body) => req("POST", "/api/campaigns", body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),
+  createCampaign: (body, key) => req("POST", "/api/campaigns", body, false, false, key ? { "idempotency-key": key } : undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),
   // A start files one story per repository of the dry run, each with GitHub calls of up to 15 s: 10 minutes is above the worst case.
   startCampaign: (id, body) => req("POST", `/api/campaigns/${enc(id)}/start`, body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_START_MS)),
   approveCampaign: (id, body) => req("POST", `/api/campaigns/${enc(id)}/approve`, body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),

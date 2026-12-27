@@ -172,6 +172,21 @@ export function deployedLine(entry) {
   return tail ? `Deployed to: ${tail}` : null;
 }
 
+/**
+ * The preview line under a story (#1791) from one `stories` entry: `{ text, url? }`, or null. A link only for a ready preview with an
+ * https:// address; a preview that is starting says so, a failed or slow one gives its reason.
+ */
+export function previewText(entry) {
+  const p = entry?.preview;
+  if (typeof p?.state !== "string") return null;
+  if (p.state === "ready") {
+    return typeof p.url === "string" && p.url.startsWith("https://") ? { text: "Preview", url: p.url } : { text: "Preview ready (no https:// link)" };
+  }
+  if (p.state === "starting" || p.state === "queued") return { text: "Preview starting" };
+  if ((p.state === "failed" || p.state === "slow") && typeof p.reason === "string") return { text: `Preview not ready: ${p.reason}` };
+  return null;
+}
+
 /** Sentences about cycles and about stories outside the epic. */
 export function chainNotes(chains) {
   const out = [];

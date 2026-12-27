@@ -10,14 +10,16 @@ import {
 } from "../feed.js";
 import { architectView } from "../refinement/architect.js";
 import { changeView, isChange } from "../refinement/change-request.js";
-import { listSessions } from "../refinement/store.js";
+import { getSession, listSessions } from "../refinement/store.js";
+import { needsAccessAnswer, prepareSight } from "./access-check.js";
+import { seesName, seesRecord } from "./access-scope.js";
 import { architectDeps } from "./api-refinement.js";
 import { sessionUser } from "./api-auth.js";
 import { HttpError, send } from "./http.js";
-import { authorize, findRule, serviceAllows } from "./permissions.js";
+import { authorizeAsking, findRule, serviceAllows } from "./permissions.js";
 import type { ApiContext, Route } from "./server.js";
 import { mayActOn, opaqueKey } from "./turn-actions.js";
-import { callerWorkspaces } from "./workspace-scope.js";
+import { callerWorkspaces, seesRunId } from "./workspace-scope.js";
 import { turnFor, wasActed } from "./your-turn.js";
 import { DEFAULT_WORKSPACE } from "../workspaces/index.js";
 import { validWorkspaceId } from "../workspaces/list.js";
@@ -114,6 +116,25 @@ export function readerOf(user: User): FeedReader {
     }));
   }
   return reader;
+}
+
+/** The changes that the access decider (#1710) lets the account see: the feed knows an object by its id only. */
+function seenChanges(ctx: ApiContext, user: User, a: FeedAnswer): FeedAnswer {
+  if (!needsAccessAnswer() || !a.changes.length) return a;
+  const turns = a.changes.some((c) => c.kind === "turn") ? new Set(turnFor(ctx, new Date(), user).all.map((i) => opaqueKey(i.key))) : undefined;
+  const all = turns ? new Set(turnFor(ctx).all.map((i) => opaqueKey(i.key))) : undefined;
+  const sees = ({ kind, id }: FeedAnswer["changes"][number]): boolean => {
+    if (kind === "run") return seesRunId(ctx, user, id);
+    // an item, a repository or a request that is gone has no place any more; its id says nothing
+    if (kind === "turn") return turns!.has(id) || !all!.has(id);
+    if (kind === "repo") {
+      const rec = getRepo(id);
+      return !rec || seesRecord(user, rec);
+    }
+    const s = getSession(id);
+    return !s || seesName(user, s.repo, s.owner);
+  };
+  return { ...a, changes: a.changes.filter(sees) };
 }
 
 const feedFile = () => join(process.env.FACTORY_HOME ?? factoryHome(), "feed.json");
@@ -265,7 +286,7 @@ export const feedRoutes: Route = async (ctx, req, res, seg, method, user) => {
   }
   feed.fresh();
   let who = user;
-  let a = feed.answer(readerOf(who), q.since);
+  let a = seenChanges(ctx, who, feed.answer(readerOf(who), q.since));
   // A view as another account holds nothing: it answers at once.
   if (q.wait > 0 && url.searchParams.get("as") === null && !a.reset && !a.changes.length) {
     const gone = new AbortController();
@@ -280,8 +301,9 @@ export const feedRoutes: Route = async (ctx, req, res, seg, method, user) => {
         if (gone.signal.aborted) return true;
         // The caller is looked up again: a revoked scope, a removed workspace or a demoted admin never leaks a change.
         who = sessionUser(ctx, req);
-        authorize(ctx, who, rule, ["feed"]);
-        a = feed.answer(readerOf(who), q.since);
+        await authorizeAsking(ctx, who, rule, ["feed"], gone.signal);
+        await prepareSight(ctx, who, rule, ["feed"], gone.signal);
+        a = seenChanges(ctx, who, feed.answer(readerOf(who), q.since));
         if (a.reset || a.changes.length || Date.now() >= deadline) break;
       }
     } finally {

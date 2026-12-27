@@ -4,15 +4,15 @@ import { ghLogin, type RateReading, type RestIssue } from "../github.js";
 import { safeTestFile } from "../self-update-tests.js";
 import { storeFor } from "../stories/store.js";
 import { LABEL_WORDS } from "../words.js";
-import { storyKey } from "./breaker.js";
 import { attemptsOf } from "./attempts.js";
 import { causeOf, fixNoteFor, joinStory, openSiblings, recoveredCause, storyMarkerKey, storyMates } from "./cause.js";
 import { cleanLines, cleanTestNames, type CleanDeps, type Names } from "./clean.js";
-import { dayOf, episodeOf, type Finding, type FindingInvestigation, type Severity, type StoryAttempt, type StoryRef } from "./findings.js";
+import { episodeOf, type Finding, type FindingInvestigation, type Severity, type StoryAttempt, type StoryRef } from "./findings.js";
 import { cleanAnswer, heldOneOff, MAX_INVESTIGATIONS_PER_CHECK } from "./investigate.js";
 import { buildableParts, checkStoryText, handedToPerson, type BuildableParts } from "./story-shape.js";
 import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, mayFollow, triesOf } from "./fix.js";
-import { countStoriesMade, type LogEntry, type Mute, type Verdict } from "./guard.js";
+import type { LogEntry, Mute, Verdict } from "./guard.js";
+import { placesTaken, readMade } from "./story-ledger.js";
 import { muteFor } from "./mutes.js";
 import { bugStoryMade, recordRepair } from "./repair-log.js";
 import { buildStory, explicitlyOwn, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment, type BuiltinSteps } from "./story.js";
@@ -49,8 +49,7 @@ const BUG: Label = { name: "bug", color: "d73a4a", description: "Something isn't
 const ENHANCEMENT: Label = { name: "enhancement", color: "a2eeef", description: "New feature or request" };
 
 /**
- * The detectors whose stories do not get `bug` and the build label, but exactly these labels: such a story is not built
- * until a person adds the build label. There is one story per thing (such as a test file), so before one is made all open
+ * The detectors whose stories do not get `bug`, but these labels and the build label. There is one story per thing (such as a test file), so before one is made all open
  * stories with its first label are searched for the marker.
  */
 const STORY_LABELS: Readonly<Record<string, readonly Label[]>> = { "slow-test-file": [ENHANCEMENT] };
@@ -59,8 +58,7 @@ const ownLabels = (detector: string): readonly Label[] | undefined => (Object.ha
 /** The labels of a new story of a detector. The story is looked up by the first one. */
 export function storyLabels(detector: string, buildLabel: string | undefined): Label[] {
   const own = ownLabels(detector);
-  if (own) return [...own];
-  return [BUG, ...(buildLabel ? [{ name: buildLabel, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
+  return [...(own ?? [BUG]), ...(buildLabel ? [{ name: buildLabel, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
 }
 
 export const GAP_LABEL: Label = { name: "postmortem-gap", color: "5319e7", description: "A story for a gap an incident showed" };
@@ -93,6 +91,8 @@ export interface ReporterDeps {
   guard?: () => Verdict;
   /** Writes one line to the monitor's own log (a story made or skipped, with the reason). */
   record?: (entry: LogEntry) => void;
+  /** The product-fault stories that may exist but are not counted yet (their places of the day limit); undefined: cannot be read. */
+  pendingFaults?: () => number | undefined;
   /** The admin's mutes in force at a time. Asked at the top of a check and again right before a story or a comment. Without it, nothing is muted. */
   mutes?: (now: Date) => Mute[];
   /** Does the detector ask first? Default: its class in `detectorInfo()`. */
@@ -172,6 +172,8 @@ export interface ReportResult {
   notes: string[];
   /** How many bug stories this check made. */
   made?: number;
+  /** The investigations this check started (a verdict came back); they count against MAX_INVESTIGATIONS_PER_CHECK. */
+  investigated?: number;
   /** The calls to GitHub this check has spent in all (the ones passed in and its own). */
   calls?: number;
 }
@@ -183,13 +185,13 @@ const slowFiles = (list: Finding["evidence"]["slowest"]): string[] =>
   (Array.isArray(list) ? list : []).filter((s) => safeTestFile(s?.file) && Number.isFinite(s.seconds) && s.seconds >= 0).map((s) => `${s.file} (${s.seconds} s)`);
 
 /** The cleaned log lines, test names and slow files of a finding for its story; undefined when they cannot be cleaned (or the finding is about another repository). */
-async function storyEvidence(f: Finding, target: string, names: Names, deps?: CleanDeps): Promise<{ lines: string[] | undefined; linesLeftOut: number; tests: string[] | undefined; slowest: string[] | undefined; localIssues: boolean }> {
+export async function storyEvidence(f: { detector: string; repo?: string; evidence?: Finding["evidence"] }, target: string, names: Names, deps?: CleanDeps): Promise<{ lines: string[] | undefined; linesLeftOut: number; tests: string[] | undefined; slowest: string[] | undefined; localIssues: boolean }> {
   const foreign = (f.repo !== undefined && !same(f.repo, target)) || (f.evidence?.repos ?? []).some((r) => !same(r, target));
   const localIssues = explicitlyOwn(f, target);
   const raw = f.evidence?.lines ?? [];
   const tests = f.evidence?.tests ?? [];
   const slow = slowFiles(f.evidence?.slowest);
-  const cleaned = raw.length === 0 ? { lines: [], leftOut: 0 } : foreign ? undefined : await cleanLines(raw, names, deps);
+  const cleaned = raw.length === 0 ? { lines: [], leftOut: 0 } : foreign ? undefined : await cleanLines(raw, names, deps, f.detector);
   return {
     localIssues,
     lines: cleaned?.lines,
@@ -376,6 +378,7 @@ export class Reporter {
     const stamp = now.toISOString();
     let touched = false;
     let made = 0;
+    let investigated = 0;
     // The calls to GitHub of this check so far (the ones passed in, and the ones this check made): handed to the next steps.
     let calls = used;
     const commit = () => {
@@ -396,7 +399,7 @@ export class Reporter {
         if (!notes.includes(text)) notes.push(text); // once for a shared story
       }
       if (touched) commit();
-      return { findings, actions, notes, made, calls };
+      return { findings, actions, notes, made, calls, investigated };
     };
 
     const seenNow = (f: Finding) => !f.gone && f.lastSeen === stamp;
@@ -487,9 +490,15 @@ export class Reporter {
     const handOver = () => findings.filter((f) => wouldOwe(f) && spent(f) && !f.needsYou && !muteOf(f));
     const queueOf = () => findings.filter((f) => f.due && !muted(f) && !open(f) && !muteOf(f)).sort((a, b) => RANK[a.severity] - RANK[b.severity] || Date.parse(a.due!) - Date.parse(b.due!));
     // A shared story is one story.
-    // The stories of product faults (#1804) share the day limit: they are counted from the monitor log, where each one wrote a line.
-    const faultsToday = countStoriesMade(new Date(now.getFullYear(), now.getMonth(), now.getDate()), { detector: "product-fault" });
-    const madeToday = () => faultsToday + new Set(findings.flatMap((f) => (f.report && dayOf(new Date(f.report.at)) === dayOf(now) ? [storyKey(f.report.repo, f.report.issue)] : []))).size;
+    // Every story made today (the Reporter's and the product faults', #1804) is counted in monitor-stories.json (#1852). A story of a finding
+    // that the count does not have yet (made in this check) is added by its report reference. The count also takes the stories saved in
+    // monitor-findings.json that are not in it yet (#1985). A count that cannot be read uses up the day.
+    const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const ledgerMade = readMade(dayStart, { now });
+    // The pending bug stories of product faults may already exist uncounted (a create whose answer got lost): they hold their places too (#1852).
+    // A fault file that cannot be read gives undefined, and `placesTaken` then uses up the day (#1990).
+    const pendingFaults = this.d.pendingFaults ? this.d.pendingFaults() : 0;
+    const madeToday = () => placesTaken(dayStart, ledgerMade, findings.flatMap((f) => (f.report ? [{ repo: f.report.repo, issue: f.report.issue, at: f.report.at }] : [])), pendingFaults) ?? per_day;
     const siblings = (f: Finding) => openSiblings(f, findings, target);
     const allowedNow = () => Math.max(0, Math.min(per_check, per_day - madeToday()));
     let queue = queueOf();
@@ -664,7 +673,6 @@ export class Reporter {
       let budgetOut = false;
       const names = queue.length ? this.d.names(target) : undefined;
       let slots = 0;
-      let investigated = 0;
       for (const f of queue) {
         // Joined just now, or the story it may join could not be asked about yet: none of its own is made.
         if (!f.due || open(f) || siblings(f).length) continue;

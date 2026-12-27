@@ -1,4 +1,4 @@
-import { storedFlowDef, unpinRoleTargets, type RolePin } from "../agents/role-target.js";
+import { storedFlowDef, unpinRoleTargets, type RolePin, hasOutsideGate, type GatedFlow } from "../agents/role-target.js";
 import type { DependencyFolder } from "../containers/deps-volume.js";
 import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
@@ -44,7 +44,8 @@ export interface StepRecord {
   agent?: string;
   /** The effort the agent step ran with, when one was set (by the flow or by the analyst). Absent on older runs. */
   effort?: string;
-  tokens?: { input: number; output: number; cached?: number };
+  /** `outputMissing`: the agent reported input usage but no output count, so `output` is a stand-in 0 and not a measurement. */
+  tokens?: { input: number; output: number; cached?: number; outputMissing?: true };
   /** The cost (USD) of earlier tries of this step (paid retries and fallbacks); it is already in the run's total. Absent when there were none. */
   earlierCostUsd?: number;
   /** The same earlier cost by the account of the try that spent it (#1379): "" is the owner's setup. Sums to earlierCostUsd. Absent on older runs. */
@@ -752,19 +753,29 @@ function briefFrom(s: RunSummary, id: string, mtimeMs: number): RunBrief {
 export const runFile = (runDir: string) => join(runDir, "run.json");
 export const liveLogFile = (runDir: string) => join(runDir, "live.log");
 
-/** The run as run.json holds it: the roles of its steps written out, and listed in `rolePins`. `s` is not changed. */
+/**
+ * The run as run.json holds it: the roles of its steps written out, and listed in `rolePins`. A flow with an outside gate
+ * is kept under `gatedFlow` (#1772, see GatedFlow). `s` is not changed.
+ */
 function toStoredRun(s: RunSummary): RunSummary {
   const { flowDef, pins } = storedFlowDef(s);
-  if (!pins.length && s.rolePins === undefined) return s;
+  const gated = hasOutsideGate(flowDef);
+  if (!gated && !pins.length && s.rolePins === undefined) return s;
   const { rolePins: _old, ...run } = s;
-  return { ...run, flowDef, ...(pins.length ? { rolePins: pins } : {}) };
+  const flow: GatedFlow = { flowDef, ...(pins.length ? { rolePins: pins } : {}) };
+  if (!gated) return { ...run, ...flow };
+  const { flowDef: _plain, ...rest } = run;
+  return { ...rest, gatedFlow: flow } as unknown as RunSummary;
 }
 
 /** A parsed run.json as the engine works on it: without the fields toStoredRun wrote. Never throws. */
 function fromStoredRun(s: RunSummary): RunSummary {
-  if (!s || typeof s !== "object" || s.rolePins === undefined) return s;
-  const { rolePins, ...run } = s;
-  return { ...run, flowDef: unpinRoleTargets(s.flowDef, rolePins, s.roles) };
+  if (!s || typeof s !== "object") return s;
+  const { gatedFlow, ...rest } = s as RunSummary & { gatedFlow?: GatedFlow };
+  const stored: RunSummary = gatedFlow ? { ...rest, ...gatedFlow } : s;
+  if (stored.rolePins === undefined) return stored;
+  const { rolePins, ...run } = stored;
+  return { ...run, flowDef: unpinRoleTargets(stored.flowDef, rolePins, stored.roles) };
 }
 
 /** Is the run paused for an update? Run files are data: the field counts only with its two strings. */
@@ -1069,6 +1080,9 @@ export const isIssueLimitStop = (reason?: string): boolean => (reason ?? "").sta
 export const isProjectBudgetStop = (reason?: string): boolean => /^the project's daily limit is reached/.test(reason ?? "");
 /** A stop by a daily spending limit, the owner's or (#792) the project's; paused work that goes on by itself. */
 export const isUserBudgetStop = (reason?: string): boolean => /^your daily limit is reached/.test(reason ?? "") || isProjectBudgetStop(reason);
+
+/** A stop by the global daily budget (`daily_budget_usd`); the runner words it `daily budget of $N reached — resume tomorrow`. */
+export const isDailyBudgetStop = (reason?: string): boolean => /^daily budget of \$\S+ reached — resume tomorrow$/.test(reason ?? "");
 
 /** A project: a GitHub repository (`vars.github_repo`) or a local one (`vars.repo_id`). */
 export interface ProjectRef {

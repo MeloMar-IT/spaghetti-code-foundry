@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { loadFlow } from "../src/flow/load.js";
 import { branchMerged, compareState } from "../src/github.js";
-import { branchSourceState, HandMergeReads, HandMergeRecord, handMergeRevision, handMergeSources, type BranchSource, type HandMergeSource } from "../src/queue/hand-merged.js";
+import { branchSourceState, HandMergeReads, HandMergeRecord, handMergeRevision, handMergeSources, type BranchSource, type HandMergeSource, type HandMergeState } from "../src/queue/hand-merged.js";
 import type { BranchMergeState } from "../src/stories/store.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
@@ -147,6 +147,63 @@ describe("the capped reads", () => {
     expect(second.read.slice(0, 3)).toEqual(["r6", "r1", "r1"]);
     expect(second.found).toEqual(["r6"]);
   });
+
+  describe("the pushed commit counts as a read (#1752)", () => {
+    const gone: HandMergeSource = { kind: "branch", head: "feature/9-x", base: "develop", sha: SHA40 };
+    /** A fake compare: the branch is gone, its commit is not merged. Records every call by runId. */
+    const deletedBranches = () => {
+      const calls: string[] = [];
+      let current = "";
+      const compare = async (_b: string, head: string): Promise<BranchMergeState> => { calls.push(`${current}:${head === SHA40 ? "sha" : "name"}`); return head === SHA40 ? "not_merged" : "gone"; };
+      const read = (_s: HandMergeSource, c: { runId: string }, more: () => boolean) => { current = c.runId; return branchSourceState(gone, compare, () => 5000, more).then((s) => (s === "merged" ? "merged" as const : s === "unknown" ? "unknown" as const : "not_merged" as const)); };
+      return { calls, read };
+    };
+
+    it("ten deleted branches cost ten reads in one check", async () => {
+      const reads = new HandMergeReads();
+      const list = candidates(10, [gone]);
+      const f = deletedBranches();
+      await reads.next(list, f.read);
+      expect(f.calls).toEqual(["r1:name", "r1:sha", "r2:name", "r2:sha", "r3:name", "r3:sha", "r4:name", "r4:sha", "r5:name", "r5:sha"]);
+      const g = deletedBranches();
+      await reads.next(list, g.read);
+      expect(g.calls.slice(0, 4)).toEqual(["r6:name", "r6:sha", "r7:name", "r7:sha"]);
+      expect(g.calls).toHaveLength(10);
+    });
+
+    it("a fallback read the budget cannot pay waits for the next check", async () => {
+      const reads = new HandMergeReads();
+      const list = [...candidates(9), { runId: "r10", sources: [gone] }];
+      const answers: Record<string, string[]> = {};
+      const read = async (s: HandMergeSource, c: { runId: string }, more: () => boolean): Promise<HandMergeState> => {
+        (answers[c.runId] ??= []).push(s.kind === "branch" ? String(more()) : "pr");
+        return "not_merged";
+      };
+      await reads.next(list, read);
+      // 9 pull request reads and the branch read make 10; the commit read does not fit.
+      expect(answers["r10"]).toEqual(["false"]);
+      const again: string[] = [];
+      await reads.next(list, async (_s, c, more) => { again.push(c.runId); if (c.runId === "r10") expect(more()).toBe(true); return "not_merged"; });
+      expect(again[0]).toBe("r10");
+    });
+
+    it("more() never takes a round past max, also with several sources", async () => {
+      const reads = new HandMergeReads();
+      let made = 0;
+      const list = [{ runId: "r1", sources: [gone, pr] }];
+      const found = await reads.next(list, async (_s, _c, more) => { made++; while (more()) made++; return "not_merged"; }, 2);
+      expect(found).toEqual([]);
+      expect(made).toBeLessThanOrEqual(2);
+      // The run was cut short, so it is not marked as read: it is first at the next check, before a run that was read.
+      const other = [{ runId: "r0", sources: [pr] }];
+      const fresh = new HandMergeReads();
+      await fresh.next(other, async () => "not_merged");
+      await fresh.next([...other, ...list], async (_s, _c, more) => { while (more()) { /* spend the budget */ } return "not_merged"; }, 2);
+      const seen: string[] = [];
+      await fresh.next([...other, ...list], async (_s, c) => { seen.push(c.runId); return "not_merged"; }, 2);
+      expect(seen).toEqual(["r1", "r1"]);
+    });
+  });
 });
 
 describe("the record of hand merges", () => {
@@ -275,6 +332,26 @@ describe("a branch read before its pushed commit (#1698)", () => {
     const f = fake({ "feature/1-x": "gone", [SHA40]: "merged" });
     expect(await branchSourceState(withSha, f.compare, clock(5000, 0))).toBe("unknown");
     expect(f.calls).toHaveLength(1);
+  });
+
+  it("a gone branch with an exhausted budget is unknown after one comparison (#1752)", async () => {
+    const f = fake({ "feature/1-x": "gone", [SHA40]: "merged" });
+    expect(await branchSourceState(withSha, f.compare, () => 5000, () => false)).toBe("unknown");
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("asks for another read only when the commit is really read (#1752)", async () => {
+    const asks = async (answers: Record<string, BranchMergeState>, s: BranchSource, ms: () => number) => {
+      let n = 0;
+      await branchSourceState(s, fake(answers).compare, ms, () => { n++; return true; });
+      return n;
+    };
+    expect(await asks({ "feature/1-x": "merged" }, withSha, () => 5000)).toBe(0);
+    expect(await asks({ "feature/1-x": "not_merged" }, withSha, () => 5000)).toBe(0);
+    expect(await asks({ "feature/1-x": "unknown" }, withSha, () => 5000)).toBe(0);
+    expect(await asks({ "feature/1-x": "gone" }, noSha, () => 5000)).toBe(0);
+    expect(await asks({ "feature/1-x": "gone" }, withSha, clock(5000, 0))).toBe(0);
+    expect(await asks({ "feature/1-x": "gone", [SHA40]: "merged" }, withSha, () => 5000)).toBe(1);
   });
 
   it("the first read gets a timeout of at least 1", async () => {

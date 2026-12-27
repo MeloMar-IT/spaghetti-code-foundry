@@ -307,6 +307,20 @@ describe("a check", () => {
     expect(stored().every((f) => f.investigation?.verdict === "bug")).toBe(true);
   });
 
+  it("makes at most `max` attempts, and none (marking nothing as tried) when max is 0 (#1842)", async () => {
+    five();
+    const tried = new Map<string, number>();
+    const d = deps(config(), { tried });
+    expect(await investigateOpenFaults(NOW, { ...d, max: 0 })).toBe(0);
+    expect(sent).toHaveLength(0);
+    expect(tried.size).toBe(0);
+    expect(await investigateOpenFaults(NOW, { ...d, max: 1 })).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(await investigateOpenFaults(NOW, { ...d, max: 10 })).toBe(3);
+    expect(await investigateOpenFaults(NOW, { ...d, max: -2 })).toBe(0);
+    expect(await investigateOpenFaults(NOW, { ...d, max: Number.NaN })).toBe(1);
+  });
+
   it("counts a failed checkout as an attempt, and leaves the rest due", async () => {
     write(Array.from({ length: 10 }, (_, i) => fault(i + 1)));
     let tried = 0;
@@ -444,6 +458,49 @@ describe("the wiring", () => {
       }
       const got = readProductFaults(join(home, "product-faults.json")).file.faults[0]!;
       expect(got.investigation).toMatchObject({ verdict: "template", why: "no_checkout" });
+      expect(realCalls()).toEqual([]);
+    } finally {
+      gh.restore();
+      process.env.FACTORY_HOME = savedHome;
+      if (savedNoModel === undefined) delete process.env.FACTORY_NO_MONITOR_MODEL;
+      else process.env.FACTORY_NO_MONITOR_MODEL = savedNoModel;
+    }
+  });
+
+  it("the watcher hands the Reporter's leftover allowance to the product faults: with 3 finding investigations none is left, with 2 one fault is tried (#1842)", async () => {
+    const gh = fakeGithub();
+    const home = mkdtempSync(join(gh.tmp, "data-"));
+    const savedHome = process.env.FACTORY_HOME;
+    const savedNoModel = process.env.FACTORY_NO_MONITOR_MODEL;
+    process.env.FACTORY_HOME = home;
+    delete process.env.FACTORY_NO_MONITOR_MODEL;
+    try {
+      const cfg = ConfigSchema.parse({ watchers: [{ id: "mon", source: "monitor", every: "5m" }], product_signals: { repositories: { [REPO]: {} } } });
+      const faultsFile = join(home, "product-faults.json");
+      writeFileSync(faultsFile, JSON.stringify({ version: 1, faults: [1, 2, 3, 4, 5].map((n) => fault(n)) }));
+      const manager = new WatcherManager({ scheduler: new Scheduler({ runsDir: join(home, "runs"), config: () => cfg }), config: () => cfg, runsDir: join(home, "runs"), repo: gh.tmp, log: () => {}, claudeBin });
+      manager.sync();
+      const monitor = (manager as unknown as { monitor: { monitor: Monitor } }).monitor.monitor;
+      // The Reporter's part is a stub that says how many investigations it started; the product faults part is the real chain.
+      let reported = 3;
+      (monitor as unknown as { d: { reporter: unknown } }).d.reporter = { report: async (findings: unknown[]) => ({ findings, actions: [], notes: [], investigated: reported }) };
+      const investigated = () => readProductFaults(faultsFile).file.faults.filter((f) => f.investigation !== undefined).length;
+      try {
+        await monitor.busy();
+        await monitor.tick(true);
+        await monitor.busy();
+        // Three finding investigations used the whole allowance: no product fault is attempted.
+        expect(investigated()).toBe(0);
+        reported = 2;
+        await monitor.tick(true);
+        await monitor.busy();
+        // Two used: one product fault is attempted, and the other four stay pending.
+        expect(investigated()).toBe(1);
+        expect(readProductFaults(faultsFile).file.faults.filter((f) => f.investigation === undefined)).toHaveLength(4);
+      } finally {
+        manager.stopAll();
+        await monitor.busy();
+      }
       expect(realCalls()).toEqual([]);
     } finally {
       gh.restore();

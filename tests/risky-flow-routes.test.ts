@@ -10,8 +10,9 @@ import type { ClaudeStep, Flow, ShellStep, Step } from "../src/flow/schema.js";
 import { asksQuestions } from "../src/next-step.js";
 import { questionsOf } from "../src/server/user-view.js";
 
-// test-budget: about 21 s alone: each of the three flows runs the owner-answer path (a stop, a resume and a review cycle) with the real
-// question and reread steps, and each run is a whole engine run; the routes themselves are cheap stubs.
+// test-budget: about 30 s alone: each of the three flows runs the owner-answer path (a stop, a resume and a review cycle) with the real
+// question and reread steps, and each run is a whole engine run; the routes themselves are cheap stubs. Two cases of the disagreement
+// describe (#1830) run the real reliability_review step against the fake claude.
 // Executed routes of the risky-area segment. The steps carry the real control fields of the generated flows (routes, on_success,
 // on_failure, jump_only, max_visits) and the real risky_round script; the checks and the agents are stubs that read their answers
 // from a queue file ("<exit code>|<output>" per line). The real risky_check script is tested on its own (risky-flow-steps.test.ts).
@@ -58,7 +59,7 @@ const queue = (name: string, lines: string[], writeReport = false) => {
  * risky_round, reliability_question and reliability_reread; gitflow also has claim_areas (a stub that answers from the queue
  * "claim", then runs the real line about reliability-asked) and the real wait_for_area.
  */
-function segment(name: string, answers: { risky: string[]; review?: string[]; tests?: string[]; address?: string[]; claim?: string[] }): Flow {
+function segment(name: string, answers: { risky: string[]; review?: string[]; tests?: string[]; address?: string[]; claim?: string[] }, opts?: { realReview?: boolean }): Flow {
   const flow = load(name);
   const real = (id: string) => flow.steps.find((s) => s.id === id)! as unknown as Record<string, unknown>;
   const stub = (id: string, run: string): Step => ({ id, type: "shell", run, ...Object.fromEntries(CONTROL.filter((k) => real(id)[k] !== undefined).map((k) => [k, real(id)[k]])) }) as Step;
@@ -79,9 +80,12 @@ function segment(name: string, answers: { risky: string[]; review?: string[]; te
     { id: "start", type: "shell", run: collect.length ? 'echo start; echo final_guard > "{{run.dir}}/risky-return"' : "echo start", on_success: "risky_check" } as Step,
     stub("risky_check", queue("risky", answers.risky, true)),
     flow.steps.find((s) => s.id === "risky_round")!,
-    stub("reliability_review", queue("review", answers.review ?? [])),
+    // opts.realReview (#1830): the real claude step, so the engine renders the real prompt for the fake claude to check
+    // (the agent is pinned to claude here: the role's default reviewer may be Codex, which the fake does not stand in for)
+    opts?.realReview ? ({ ...flow.steps.find((s) => s.id === "reliability_review")!, agent: "claude" } as Step) : stub("reliability_review", queue("review", answers.review ?? [])),
     flow.steps.find((s) => s.id === "reliability_question")!,
     flow.steps.find((s) => s.id === "reliability_reread")!,
+    flow.steps.find((s) => s.id === "reliability_pass_over")!,
     ...collect,
     stub("fix_chain", "echo fixed chain"),
     stub("address_reliability", answers.address ? queue("address", answers.address) : "echo addressed review"),
@@ -99,11 +103,11 @@ function segment(name: string, answers: { risky: string[]; review?: string[]; te
 function ownerReply(...replies: string[]) {
   const logged = readFileSync(join(tmp, "gh.log"), "utf8");
   const own = [...logged.matchAll(/^--- comment on #(\d+):\n([\s\S]*?)\n--- end comment$/gm)].map((m) => ({ body: m[2] ?? "", viewerDidAuthor: true }));
-  vi.stubEnv("FAKE_GH_COMMENTS", JSON.stringify({ comments: [...own, ...replies.map((body) => ({ body, viewerDidAuthor: false }))], labels: [] }));
+  vi.stubEnv("FAKE_GH_COMMENTS", JSON.stringify({ comments: [...own, ...replies.map((body) => ({ body, viewerDidAuthor: false, author: { login: "owner" } }))], labels: [] }));
 }
 
-const exec = (name: string, answers: Parameters<typeof segment>[1]) =>
-  runFlow(segment(name, answers), { task: "t", repo: join(tmp, "repo"), runsDir: join(tmp, "runs"), claudeBin, vars: { github_repo: "o/r", issue: "6" } });
+const exec = (name: string, answers: Parameters<typeof segment>[1], opts?: { realReview?: boolean }) =>
+  runFlow(segment(name, answers, opts), { task: "t", repo: join(tmp, "repo"), runsDir: join(tmp, "runs"), claudeBin, vars: { github_repo: "o/r", issue: "6" } });
 // risky_collect (issue-gitflow only) sits between the review and its next step: it is not part of what these cases tell
 const ids = (s: Awaited<ReturnType<typeof exec>>) => s.history.map((h) => h.id).filter((id) => id !== "risky_collect");
 const NONE = "0|RISKY: none";
@@ -184,16 +188,25 @@ describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
     expect(ids(s)).toEqual(["start", "risky_check", "reliability_review"]);
   });
 
-  it.each([
-    ["two chain rounds", [missing, missing, missing], []],
-    ["a chain round and a review round", [missing, OK, OK], [HIGH, HIGH]],
-    ["a review round and a chain round", [OK, missing, OK], [HIGH, HIGH]],
-    ["two review rounds", [OK, OK, OK], [HIGH, HIGH, HIGH]],
-  ])("a third fix round fails the run: %s", async (_n, risky, review) => {
-    const s = await exec(name, { risky, review });
+  it("a third chain round fails the run", async () => {
+    const s = await exec(name, { risky: [missing, missing, missing], review: [] });
     expect(s.status).toBe("failed");
     expect(s.reason).toMatch(/risky_round.*exceeded max_visits \(2\)/);
     expect(ids(s)).not.toContain("docs");
+    expect(ids(s).filter((i) => i === "fix_chain" || i === "address_reliability")).toHaveLength(2);
+  });
+
+  // #1896: when the rounds are used up and the review still blocks, the owner is asked instead of the run failing.
+  it.each([
+    ["a chain round and a review round", [missing, OK, OK], [HIGH, HIGH]],
+    ["a review round and a chain round", [OK, missing, OK], [HIGH, HIGH]],
+    ["two review rounds", [OK, OK, OK], [HIGH, HIGH, HIGH]],
+  ])("a third fix round asks the owner and stops: %s", async (_n, risky, review) => {
+    const s = await exec(name, { risky, review });
+    expect(s.status).toBe("stopped");
+    expect(s.reason).toMatch(/^stopped at step "reliability_question"/);
+    expect(ids(s)).not.toContain("docs");
+    expect(ids(s).at(-1)).toBe("reliability_question");
     expect(ids(s).filter((i) => i === "fix_chain" || i === "address_reliability")).toHaveLength(2);
   });
 
@@ -215,16 +228,35 @@ describe("the coder's disagreement (issue-gitflow)", () => {
     expect(out(s, "risky_round")[0]).toContain("F1: [high] [changed] src/a.ts:3 a hang");
   });
 
-  it("an accepted disagreement ends at docs", async () => {
-    const s = await exec("issue-gitflow", { risky: [OK, OK], review: [HIGH, APPROVE], address: ["0|DISAGREE F1: the read has a timeout, so it cannot hang"] });
+  // the fake claude approves only when the real prompt holds the finding id line and the coder's DISAGREE reply (#1830)
+  const expectInPrompt = () =>
+    vi.stubEnv("FAKE_RELIABILITY_REVIEW_EXPECT", JSON.stringify(["F1: [high] [changed] src/a.ts:3 a hang", "DISAGREE F1: the read has a timeout, so it cannot hang"]));
+  const reviews = (s: Awaited<ReturnType<typeof exec>>) => s.history.filter((h) => h.id === "reliability_review").map((h) => String(h.output));
+
+  it("an accepted disagreement reaches the real review and ends at docs", async () => {
+    expectInPrompt();
+    const s = await exec("issue-gitflow", { risky: [OK, OK], address: ["0|DISAGREE F1: the read has a timeout, so it cannot hang"] }, { realReview: true });
     expect(s.status).toBe("succeeded");
     expect(ids(s)).toEqual(END);
+    expect(reviews(s)[0]).toContain("VERDICT: CHANGES");
+    expect(reviews(s)[1]).toContain("VERDICT: APPROVE");
   });
 
-  it("a finding repeated three times without a DISAGREE fails at risky_round", async () => {
+  it("a reply that never reaches the review is caught", async () => {
+    expectInPrompt();
+    const s = await exec("issue-gitflow", { risky: [OK, OK, OK], address: ["0|fixed the hang", "0|fixed again"] }, { realReview: true });
+    expect(reviews(s)[1]).toContain("the review prompt lacks: DISAGREE F1");
+    expect(ids(s)).not.toContain("docs");
+    expect(s.status).not.toBe("succeeded");
+  });
+
+  it("a finding repeated three times without a DISAGREE asks the owner about the rounds (#1896), not about the finding", async () => {
     const s = await exec("issue-gitflow", { risky: [OK, OK, OK], review: [HIGH, HIGH, HIGH], address: ["0|tried", "0|tried again"] });
-    expect(s.status).toBe("failed");
-    expect(s.reason).toMatch(/risky_round.*exceeded max_visits \(2\)/);
+    expect(s.status).toBe("stopped");
+    expect(s.reason).toMatch(/^stopped at step "reliability_question"/);
+    const saved: { question: { kind: string; id: string } } = JSON.parse(readFileSync(join(s.runDir, "reliability-findings.json"), "utf8"));
+    expect(saved.question.kind).toBe("rounds");
+    expect(saved.question.id).toMatch(/^r\d+-rounds$/);
   });
 
   it("a repeated disagreement is asked on the issue instead of failing, and the ledger shows it", async () => {

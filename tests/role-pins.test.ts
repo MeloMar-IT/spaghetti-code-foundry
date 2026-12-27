@@ -166,13 +166,20 @@ describe("run.json", () => {
     return run;
   };
   const raw = (run: RunSummary) => readFileSync(join(run.runDir, "run.json"), "utf8");
-  const parsed = (run: RunSummary) => JSON.parse(raw(run)) as RunSummary;
+  // the saved form: a flow with an outside gate keeps its flow and pins under `gatedFlow` (#1772), any other at the top
+  const parsed = (run: RunSummary) => {
+    const saved = JSON.parse(raw(run)) as RunSummary & { gatedFlow?: Pick<RunSummary, "flowDef" | "rolePins"> };
+    return saved.gatedFlow ? { ...saved, ...saved.gatedFlow } : saved;
+  };
 
   it("holds the written fields, and every loader takes them out again", async () => {
     const flow = builtin("issue-gitflow");
     const run = newRun(flow, { roles: { reviewer: "sonnet" } });
     saveRun(run);
     expect(run.flowDef).toEqual(builtin("issue-gitflow"));
+    // issue-gitflow has the outside approval steps (#1722), so run.json keeps its flow under gatedFlow, not as flowDef
+    expect(JSON.parse(raw(run))).toHaveProperty("gatedFlow");
+    expect(JSON.parse(raw(run))).not.toHaveProperty("flowDef");
     expect(stepOf(parsed(run).flowDef, "review_1").model).toBe("sonnet");
     expect(parsed(run).rolePins).toContainEqual({ step: "review_1", field: "model", value: "sonnet" });
     const loaded = must(loadRun(dir, run.runId), "loaded run");

@@ -256,3 +256,18 @@ describe("deployedLine", () => {
     expect(m.deployedLine(undefined)).toBeNull();
   });
 });
+
+describe("previewText (#1791)", () => {
+  const p = (over: Record<string, unknown>) => ({ preview: { state: "ready", environment: "preview", ...over } });
+  it("links a ready preview with an https:// address only", () => {
+    expect(m.previewText(p({ url: "https://pr-1.example.invalid" }))).toEqual({ text: "Preview", url: "https://pr-1.example.invalid" });
+    expect(m.previewText(p({ url: "http://pr-1.example.invalid" }))).toEqual({ text: "Preview ready (no https:// link)" });
+    expect(m.previewText(p({ url: "javascript:alert(1)" }))).not.toHaveProperty("url");
+  });
+  it("says a preview starts, gives the reason of a failed one, and is null without one", () => {
+    expect(m.previewText(p({ state: "queued" }))).toEqual({ text: "Preview starting" });
+    expect(m.previewText(p({ state: "failed", reason: "it failed" }))).toEqual({ text: "Preview not ready: it failed" });
+    expect(m.previewText({ commit: null, environments: [] })).toBeNull();
+    expect(m.previewText(undefined)).toBeNull();
+  });
+});

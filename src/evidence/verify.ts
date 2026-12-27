@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
+import { recordFlowDef } from "../agents/role-target.js";
 import { canonicalJson } from "./canonical.js";
 import { readEvidenceChain, splitEvidenceLines } from "./chain.js";
 import { buildRunEvidence, flowDefinitionHash, NotFinalizable } from "./finalize.js";
@@ -243,7 +244,7 @@ export function verifyRunEvidence(runDir: string, runId: string): VerifyResult {
   let flowDef: unknown;
   try {
     const bytes = readPlainBytes(join(runDir, "run.json"));
-    flowDef = bytes ? (JSON.parse(bytes.toString("utf8")) as { flowDef?: unknown } | null)?.flowDef : undefined;
+    flowDef = bytes ? recordFlowDef(JSON.parse(bytes.toString("utf8"))) : undefined;
   } catch {
     flowDef = undefined;
   }

@@ -93,7 +93,7 @@ for (const name of [
   "test_cmd", "quick_test_cmd", "static_check_cmd", "scan_cmds", "merge_gate_cmds", "build_cmd", "slow_test_cmd", "rehearsal_cmd",
 ]) rules[`vars.${name}`] = t3(COMMAND);
 rules["vars.agent_env"] = t3("environment of the agent; may hold secrets");
-for (const name of ["risk_threshold", "review_plan_label", "auto_split_max_risk", "split_family_gate", "merge_gate_level"]) rules[`vars.${name}`] = t3(GATE);
+for (const name of ["risk_threshold", "review_plan_label", "auto_split_max_risk", "split_family_gate", "merge_gate_level", "merge_approval_gate"]) rules[`vars.${name}`] = t3(GATE);
 for (const name of ["develop_branch", "main_branch", "ref", "hotfix_labels", "hotfix_prefix"]) rules[`vars.${name}`] = t3(MERGE);
 rules["vars.review_status"] = t3("a check that can block the merge of pull requests");
 rules["vars.release_pr_sign_in"] = t3("names a stored token that opens the release pull request");
@@ -106,7 +106,7 @@ for (const name of [
   "close_when_merged", "revise_above_risk", "review_twice_above_risk", "reuse_test_results", "github_tests", "flow_check", "agent_quick_tests",
   "merge_batch_size", "test_sizes", "test_activity", "test_size_rules", "test_lanes", "quarantine_max", "test_rules",
   "propose_testing_doc", "branch_prefix", "timezone", "deps_labels", "deps_majors_go", "deps_ignore", "code_label", "ready_label",
-  "sonar_fix", "sonar_fix_size", "sonar_learn_size", "security_learn_stories", "review_learn_stories", "review_learn_size", "focus", "max_stories", "labels", "summary_issue", "base_check",
+  "raise_version", "sonar_fix", "sonar_fix_size", "sonar_learn_size", "security_learn_stories", "review_learn_stories", "review_learn_size", "focus", "max_stories", "labels", "summary_issue", "base_check",
 ]) rules[`vars.${name}`] = t2(RUNS);
 
 export const SETTING_TIERS: Readonly<Record<string, TierRule>> = Object.freeze(rules);

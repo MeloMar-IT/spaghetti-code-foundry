@@ -55,6 +55,7 @@ describe("glossary", () => {
     ["monitor_needs_you", { ask: true }, "waiting for you — approve a change"],
     ["monitor_needs_you", { person: true }, "waiting for you — only a person can fix it"],
     ["monitor_needs_you", { hotfix: true }, "waiting for you — approve a hotfix"],
+    ["monitor_needs_you", { faultPerson: true }, "waiting for you — only a person can fix it"],
     ["home_changed", {}, "waiting for you — tests changed this computer"],
     ["import_paused", {}, "waiting for you — confirm the import"],
     ["install_retired", {}, "retired — the work moved to another computer"],
@@ -90,6 +91,13 @@ describe("glossary", () => {
     for (const facts of [{ restart: true }, {}, { blockers: [87, 88] }, { blockers: [] }, { releaseAt: "17:00" }, { factory: true }, { user: true }, { perDay: true }, { user: true, perDay: true }, { budget: true }, { user: true, budget: true }, { develop: true }] as WordFacts[]) {
       for (const k of KINDS) expect(statusHelp(k, facts), k).toMatch(/^[^.!?]+[.!?] [^.!?]+[.!?]$/);
     }
+  });
+
+  it("has its own help for a product fault only a person can fix, without the monitor's buttons", () => {
+    const help = statusHelp("monitor_needs_you", { faultPerson: true });
+    expect(help).toContain("Open the fault");
+    expect(help).not.toContain("Watchers page");
+    expect(help).not.toContain("Make a bug story");
   });
 
   it("has its own help for a failure of the Foundry", () => {

@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { chartPoints, chartRows, chainNotes, criticalPathView, deployedLine, forecastView, historyLines, issueBatches, paceView, storyItems } from "./epic-page-model.js";
+import { chartPoints, chartRows, chainNotes, criticalPathView, deployedLine, forecastView, historyLines, issueBatches, paceView, previewText, storyItems } from "./epic-page-model.js";
 import { h, mount, svg, table } from "./dom.js";
 import { progressBar, progressNode } from "./epics.js";
 import { statusPill } from "./icons.js";
@@ -69,13 +69,15 @@ function storiesSection(d, repo, dep) {
     items.length
       ? [h("ol", { class: "epic-stories" }, items.map((s) => {
         const line = deployedLine(dep.map?.get(s.issue));
+        const prev = previewText(dep.map?.get(s.issue));
         return h("li", {},
           s.href ? h("a", { href: s.href, target: "_blank", rel: "noopener" }, `#${s.issue} ${s.title}`) : `#${s.issue} ${s.title}`,
           s.words ? [" ", statusPill(s.semantic, s.words, "epic-words")] : null,
           s.status ? h("p", { class: "muted" }, s.status) : null,
           s.help ? h("p", { class: "muted" }, s.help) : null,
           s.notes.length ? h("p", { class: "muted" }, s.notes.join("; ")) : null,
-          line ? h("p", { class: "muted epic-deployed" }, line) : null);
+          line ? h("p", { class: "muted epic-deployed" }, line) : null,
+          prev ? h("p", { class: "muted epic-preview" }, prev.url ? [h("a", { href: prev.url, target: "_blank", rel: "noopener noreferrer" }, prev.text)] : prev.text) : null);
       })),
       dep.failed ? h("p", { class: "muted" }, DEPLOYED_FAILED) : null]
       : h("p", { class: "muted" }, "This epic has no changes yet."));

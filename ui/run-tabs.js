@@ -312,16 +312,33 @@ const DEPLOYED_TONES = { true: true, false: true, null: true };
  */
 export function deployedModel(view) {
   const hidden = { show: false };
-  if (typeof view?.commit !== "string" || !Array.isArray(view.environments)) return hidden;
-  const list = view.environments.filter((e) => typeof e?.name === "string" && typeof e.reason === "string" && Object.hasOwn(DEPLOYED_TONES, String(e.deployed)));
-  if (!list.length) return hidden;
-  const names = (v) => list.filter((e) => e.deployed === v).map((e) => e.name).join(", ");
+  const preview = previewLine(view?.preview);
   const lines = [];
+  let list = [];
+  if (typeof view?.commit === "string" && Array.isArray(view.environments)) {
+    list = view.environments.filter((e) => typeof e?.name === "string" && typeof e.reason === "string" && Object.hasOwn(DEPLOYED_TONES, String(e.deployed)));
+  }
+  if (!list.length && !preview) return hidden;
+  const names = (v) => list.filter((e) => e.deployed === v).map((e) => e.name).join(", ");
   if (names(true)) lines.push({ tone: "ok", text: `Deployed to ${names(true)}` });
   if (names(false)) lines.push({ tone: "sem-neutral", text: `Not deployed yet: ${names(false)}` });
   for (const e of list) if (e.deployed === null) lines.push({ tone: "muted", text: `Unknown for ${e.name}: ${e.reason}` });
-  const read = timeText(view.readAt);
+  if (preview) lines.push(preview);
+  const read = list.length ? timeText(view.readAt) : "";
   return { show: true, lines, ...(read ? { at: `Read from GitHub ${read}` } : {}) };
+}
+
+/**
+ * Pure (#1791). The preview of a run (`view.preview` of GET /api/runs/:id/environments) as `{ tone, text, url? }`, or null when
+ * there is none or it cannot be read. A link only for an https:// address of a ready preview; every other value is text.
+ */
+export function previewLine(p) {
+  if (typeof p?.state !== "string") return null;
+  if (p.state === "ready" && typeof p.url === "string" && p.url.startsWith("https://")) return { tone: "ok", text: "Preview ready", url: p.url };
+  if (p.state === "starting" || p.state === "queued") return { tone: "sem-neutral", text: "Preview starting" };
+  if ((p.state === "failed" || p.state === "slow" || p.state === "ready") && typeof p.reason === "string") return { tone: "muted", text: `Preview not ready: ${p.reason}` };
+  if (p.state === "ready") return { tone: "sem-neutral", text: "Preview ready (no https:// link)" };
+  return null;
 }
 
 let deployedCounter = 0;
@@ -363,7 +380,9 @@ export function deployedSection({ load, refreshMs = DEPLOYED_REFRESH_MS }) {
     const m = deployedModel(view);
     const node = m.show
       ? h("div", {},
-        h("ul", { class: "evidence flush" }, m.lines.map((l) => h("li", { class: l.tone === "muted" ? "muted" : "" }, h("span", { class: `pill ${l.tone === "muted" ? "sem-neutral" : l.tone}` }, l.text)))),
+        h("ul", { class: "evidence flush" }, m.lines.map((l) => h("li", { class: l.tone === "muted" ? "muted" : "" },
+          h("span", { class: `pill ${l.tone === "muted" ? "sem-neutral" : l.tone}` }, l.text),
+          l.url ? [" ", h("a", { href: l.url, target: "_blank", rel: "noopener noreferrer" }, l.url)] : null))),
         m.at ? h("p", { class: "muted" }, m.at) : null)
       : null;
     draw(JSON.stringify(m), node, m.show);
@@ -398,18 +417,20 @@ export function deployedSection({ load, refreshMs = DEPLOYED_REFRESH_MS }) {
 /**
  * The Evidence panel: what the run already has (see `evidenceItems`). Redrawn only when the items changed.
  * `gate`: the Security gate section (ui/run-security-gate.js), placed at the top and given every update first.
+ * `report`: the Security report section (ui/run-security-report.js) of a release-build run, placed after the gate and given every update too.
  * `record`: the Evidence record section (ui/run-evidence.js), placed above the list and given every update first.
  * `sources`: the Context sources section (ui/run-sources.js), placed after the record and given every update too.
  * `tests`: the Slowest test files section (ui/run-test-times.js), placed after the sources and given every update too.
  * `deployed`: the Environments section (`deployedSection`), placed after the tests and given every update too.
  */
-export function evidencePanel({ gate, record, sources, tests, deployed } = {}) {
+export function evidencePanel({ gate, report, record, sources, tests, deployed } = {}) {
   const box = h("div");
   let key = null;
   return {
-    build: () => (gate || record || sources || tests || deployed ? h("div", {}, gate?.build(), record?.build(), sources?.build(), tests?.build(), deployed?.build(), box) : box),
+    build: () => (gate || report || record || sources || tests || deployed ? h("div", {}, gate?.build(), report?.build(), record?.build(), sources?.build(), tests?.build(), deployed?.build(), box) : box),
     update(s, prev) {
       gate?.update(s, prev);
+      report?.update(s, prev);
       record?.update(s, prev);
       sources?.update(s, prev);
       tests?.update(s, prev);

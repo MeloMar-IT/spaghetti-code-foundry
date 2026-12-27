@@ -7,7 +7,7 @@ import { addRepo, reposPath, setRepoSettings } from "../src/auth/repos.js";
 import { ConfigSchema } from "../src/config.js";
 import { publicKeyLine } from "../src/delivery/sshsig.js";
 import { verifyProvenance } from "../src/release/provenance.js";
-import { runFlow } from "../src/engine/runner.js";
+import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { loadFlow } from "../src/flow/load.js";
 import { hasCommit, markCommit } from "../src/release/build-claims.js";
 import { TOOLCHAIN_VARS } from "../src/release/host.js";
@@ -19,6 +19,7 @@ import { Watched } from "./helpers/stray-procs.js";
 // test-budget: this is the end-to-end file of the whole release-build flow (about 23 real runs of the flow, most of them there
 // before the SBOM and provenance steps). The only case this change adds is the signed upload, which checks the wiring of the
 // three steps; the SBOM gate and the unsigned note are unit tests (tests/release-sbom.test.ts, tests/release-provenance.test.ts).
+// #1832 adds one more short run (a build resumed for a run an older version resolved).
 // The file runs alone in about 76 seconds on the author's machine.
 // The flow release-build end to end: a bare git repository as the remote, three recipes of different kinds.
 const MARKERS = { JAVA_HOME: "m-java", GH_TOKEN: "m-gh", GITHUB_TOKEN: "m-github", GH_ENTERPRISE_TOKEN: "m-ent", MY_BOT_TOKEN: "m-bot", FACTORY_VAR_SECRETISH: "m-factory" };
@@ -26,6 +27,7 @@ const DATE = "2026-10-18T20:30:00Z";
 const V = validatorFileName(validatorVersion());
 const VSUM = V + ".sha256";
 const PROV = "provenance.intoto.json";
+const REPORT = "security-report.json";
 const config = ConfigSchema.parse({ protected_branches: ["main"], bot: { gh_token_env: "JAVA_HOME" } });
 let runConfig = config;
 
@@ -118,7 +120,7 @@ describe("release-build flow", () => {
     expectBuilt(r.s);
     expect(r.log).toContain(`COMMIT: ${tagged}`);
     expect(r.log).toContain("linux-x64: skipped, needs linux");
-    expect(r.files).toEqual(["SHA256SUMS", "app-macos-arm64", PROV, V, VSUM]);
+    expect(r.files).toEqual(["SHA256SUMS", "app-macos-arm64", PROV, V, VSUM, REPORT]);
     expect(r.text("app-macos-arm64")).toBe("mac\n");
   });
 
@@ -182,7 +184,7 @@ describe("release-build flow", () => {
       const rels = gh.releases();
       const made = rels.find((x) => x.tag_name === "v202610182030")!;
       expect(made).toMatchObject({ draft: true, prerelease: true, target_commitish: sha });
-      expect(made.assets.map((a) => [a.name, a.size])).toEqual([["SHA256SUMS", expect.any(Number)], ["cli-a.tgz", 4], ["cli-b.tgz", 7], [PROV, expect.any(Number)], [V, expect.any(Number)], [VSUM, expect.any(Number)]]);
+      expect(made.assets.map((a) => [a.name, a.size])).toEqual([["SHA256SUMS", expect.any(Number)], ["cli-a.tgz", 4], ["cli-b.tgz", 7], [PROV, expect.any(Number)], [V, expect.any(Number)], [VSUM, expect.any(Number)], [REPORT, expect.any(Number)]]);
       expect(made.assets[0]!.text).toMatch(/^[0-9a-f]{64} {2}cli-a\.tgz\n[0-9a-f]{64} {2}cli-b\.tgz\n[0-9a-f]{64} {2}scf-delivery-validate-[\d.]+\.mjs\n[0-9a-f]{64} {2}scf-delivery-validate-[\d.]+\.mjs\.sha256\n$/);
       // the uploaded validator is this install's script, and its .sha256 file matches it
       const hash = createHash("sha256").update(readFileSync("tools/delivery-validate/validate.mjs")).digest("hex");
@@ -194,10 +196,10 @@ describe("release-build flow", () => {
       expect(r.s.outputs).toEqual({
         release_url: made.html_url,
         release_tag: "v202610182030",
-        release_files: expect.stringMatching(/^SHA256SUMS \(\d+ B\); cli-a\.tgz \(4 B\); cli-b\.tgz \(7 B\); provenance\.intoto\.json \([\d.]+ [KM]?B\); scf-delivery-validate-[\d.]+\.mjs \([\d.]+ [KM]?B\); scf-delivery-validate-[\d.]+\.mjs\.sha256 \(\d+ B\)$/),
+        release_files: expect.stringMatching(/^SHA256SUMS \(\d+ B\); cli-a\.tgz \(4 B\); cli-b\.tgz \(7 B\); provenance\.intoto\.json \([\d.]+ [KM]?B\); scf-delivery-validate-[\d.]+\.mjs \([\d.]+ [KM]?B\); scf-delivery-validate-[\d.]+\.mjs\.sha256 \(\d+ B\); security-report\.json \([\d.]+ [KM]?B\)$/),
       });
       expect(made.html_url).toMatch(/^https:\/\/github\.com\/acme\/app\/releases\/tag\/untagged-\d+$/);
-      expect(r.log).toContain("UPLOADED: 6 files");
+      expect(r.log).toContain("UPLOADED: 7 files");
       expect(r.log).toContain("cli-a.tgz  4 B");
       expect(r.log).toContain(`URL: ${made.html_url}`);
       expect(r.log).toContain("PRUNED: v202501020101 (12), v202501010101 (11)");
@@ -233,7 +235,7 @@ describe("release-build flow", () => {
       const rels = gh.releases();
       expect(rels.map((x) => x.id)).toEqual([30]);
       // the old cli-a.tgz (id 300) was deleted by id and uploaded again with its new size
-      expect(rels[0]!.assets.map((a) => [a.name, a.size])).toEqual([["keep.txt", 2], ["SHA256SUMS", expect.any(Number)], ["cli-a.tgz", 4], ["cli-b.tgz", 7], [PROV, expect.any(Number)], [V, expect.any(Number)], [VSUM, expect.any(Number)]]);
+      expect(rels[0]!.assets.map((a) => [a.name, a.size])).toEqual([["keep.txt", 2], ["SHA256SUMS", expect.any(Number)], ["cli-a.tgz", 4], ["cli-b.tgz", 7], [PROV, expect.any(Number)], [V, expect.any(Number)], [VSUM, expect.any(Number)], [REPORT, expect.any(Number)]]);
       expect(rels[0]!.assets.some((a) => a.id === 300)).toBe(false);
       expect(gh.ghLog()).toContain("gh api -X DELETE repos/acme/app/releases/assets/300");
     });
@@ -252,13 +254,18 @@ describe("release-build flow", () => {
       expect(r.s.status, r.s.reason).toBe("succeeded");
       const made = gh.releases().find((x) => x.tag_name === "v202610182030")!;
       const asset = (n: string) => made.assets.find((a) => a.name === n)!;
-      expect(made.assets.map((a) => a.name)).toEqual(["SHA256SUMS", "cli-a.tgz", "cli-b.tgz", PROV, `${PROV}.sig`, "sbom.cdx.json", V, VSUM]);
+      expect(made.assets.map((a) => a.name)).toEqual(["SHA256SUMS", "cli-a.tgz", "cli-b.tgz", PROV, `${PROV}.sig`, "sbom.cdx.json", V, VSUM, REPORT]);
       expect(r.log).toContain("sbom: sbom.cdx.json (CycloneDX 1.5)");
       expect(asset("SHA256SUMS").text).toContain("  sbom.cdx.json\n");
       expect(made.body).toContain("signed with the delivery key");
       const statement = JSON.parse(asset(PROV).text!) as { subject: { name: string; digest: { sha256: string } }[]; predicate: { buildDefinition: { resolvedDependencies: { digest: { gitCommit: string } }[] } } };
       expect(statement.predicate.buildDefinition.resolvedDependencies[0]!.digest.gitCommit).toBe(sha);
-      expect(statement.subject.map((s) => s.name)).toEqual(["SHA256SUMS", "cli-a.tgz", "cli-b.tgz", "sbom.cdx.json", V, VSUM]);
+      expect(statement.subject.map((s) => s.name)).toEqual(["SHA256SUMS", "cli-a.tgz", "cli-b.tgz", "sbom.cdx.json", V, VSUM, REPORT]);
+      // the uploaded report names the SBOM by its digest, the provenance as signed, and says what it could not prove
+      const report = JSON.parse(asset(REPORT).text!) as { kind: string; release: { commit: string }; sbom: { sha256?: string }; provenance: { signed: boolean }; storiesKnown: boolean; complete: boolean };
+      expect(report).toMatchObject({ kind: "scf-security-report", release: { commit: sha }, provenance: { signed: true } });
+      expect(report.sbom.sha256).toBe(createHash("sha256").update(asset("sbom.cdx.json").text!).digest("hex"));
+      if (!report.storiesKnown) expect(report.complete).toBe(false);
       for (const s of statement.subject) expect(createHash("sha256").update(asset(s.name).text!).digest("hex"), s.name).toBe(s.digest.sha256);
       expect(verifyProvenance(asset(PROV).text!, asset(`${PROV}.sig`).text!, publicKeyLine(pair.privateKey)).ok).toBe(true);
     });
@@ -275,6 +282,21 @@ describe("release-build flow", () => {
       const wait = Number(/--wait-sec (\d+)/.exec(step.run)![1]);
       expect(wait, id).toBeLessThan(step.timeout_sec ?? flow.defaults?.timeout_sec ?? 3600);
     }
+  });
+
+  it("resolves again when a build is resumed for a run an older version resolved (#1832)", async () => {
+    commit("builds:\n  - {name: cli, run: 'echo one > a.tgz', artifacts: ['*.tgz']}\n");
+    const first = await go("main", undefined, [], {}, (id) => (id === "build" ? "test: before build" : undefined));
+    expect(first.s.history.map((h) => h.id)).toEqual(["lock", "clone", "resolve"]);
+    rmSync(join(first.s.runDir, "provenance"), { recursive: true, force: true }); // as a run resolved before the provenance
+    const log: string[] = [];
+    const s = await resumeRun({ runId: first.s.runId, runsDir: join(gh.tmp, "runs"), claudeBin, config: runConfig, stopBefore: buildOnly, log: (l) => void log.push(l) });
+    expect(s.status).toBe("stopped");
+    expect(s.reason).toBe(NO_UPLOAD);
+    expect(s.history.slice(-2).map((h) => [h.id, h.ok])).toEqual([["resolve", true], ["build", true]]);
+    expect(log.join("\n")).toContain('goes back to step "resolve"');
+    expect(existsSync(join(s.runDir, "provenance", "source.json"))).toBe(true);
+    expect(readdirSync(join(s.runDir, "release", "out"))).toContain(PROV);
   });
 
   it("stops before any build when the settings cannot be read, so no secret name is missed", async () => {
@@ -353,7 +375,7 @@ describe.concurrent("release-build flow", { timeout: 240_000 }, () => {
     expect(r.log).toContain("VERSION: 202610182030");
     expect(r.log).toContain("TAG: v202610182030");
     // without assemble the collected files are used as they are: one folder per build
-    expect(r.files).toEqual(["SHA256SUMS", "cli/build-env.txt", "cli/mycli-202610182030.tgz", PROV, V, VSUM]);
+    expect(r.files).toEqual(["SHA256SUMS", "cli/build-env.txt", "cli/mycli-202610182030.tgz", PROV, V, VSUM, REPORT]);
     expect(r.text("SHA256SUMS")).toMatch(/^[0-9a-f]{64} {2}cli\/build-env\.txt\n[0-9a-f]{64} {2}cli\/mycli-202610182030\.tgz\n[0-9a-f]{64} {2}scf-delivery-validate-[\d.]+\.mjs\n[0-9a-f]{64} {2}scf-delivery-validate-[\d.]+\.mjs\.sha256\n$/);
     const env = r.text("cli/build-env.txt");
     for (const v of Object.values(MARKERS)) expect(env).not.toContain(v);
@@ -386,7 +408,7 @@ describe.concurrent("release-build flow", { timeout: 240_000 }, () => {
     const r = await go(own.ref, undefined, [], own.vars, buildOnly);
     expectBuilt(r.s);
     expect(r.log).toContain("windows-x64: skipped, needs windows");
-    expect(r.files).toEqual(["SHA256SUMS", "assemble-env.txt", PROV, V, VSUM, "site.html.gz"]);
+    expect(r.files).toEqual(["SHA256SUMS", "assemble-env.txt", PROV, V, VSUM, REPORT, "site.html.gz"]);
     for (const v of Object.values(MARKERS)) expect(r.text("assemble-env.txt")).not.toContain(v);
     expect(worktrees(r.s)).toHaveLength(1);
   });
@@ -427,7 +449,7 @@ describe.concurrent("release-build flow", { timeout: 240_000 }, () => {
     const own = branched("builds:\n  - {name: one, run: 'mkdir -p bin && echo 1 > bin/app', artifacts: [bin/app]}\n  - {name: two, run: 'mkdir -p bin && echo 2 > bin/app', artifacts: [bin/app]}\n");
     const r = await go(own.ref, undefined, [], own.vars, buildOnly);
     expectBuilt(r.s);
-    expect(r.files).toEqual(["SHA256SUMS", "one/bin/app", PROV, V, VSUM, "two/bin/app"]);
+    expect(r.files).toEqual(["SHA256SUMS", "one/bin/app", PROV, V, VSUM, REPORT, "two/bin/app"]);
     expect(r.text("SHA256SUMS")).toContain("  two/bin/app\n");
   });
 

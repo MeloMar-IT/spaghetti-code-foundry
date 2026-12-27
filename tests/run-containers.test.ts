@@ -942,6 +942,23 @@ describe("runProcess with a container (the shared path of claude, codex and shel
     expect(readdirSync(container.requestsDir).filter((f) => f.endsWith(".json"))).toEqual([]); // the request (with its environment) is gone
   });
 
+  it("fails the step, says why in its log and cleans up, when the gate's files cannot be handed over (#1897)", async () => {
+    const { workspace, container } = boxOf();
+    const base = container.runDir;
+    mkdirSync(join(base, "logs"), { recursive: true });
+    const log = join(base, "logs", "step.log");
+    // the server's merge-gate folder is a plain file, and the step left an approval in its own folder
+    writeFileSync(join(base, "merge-gate"), "in the way");
+    mkdirSync(join(base, "files", "merge-gate"), { recursive: true });
+    writeFileSync(join(base, "files", "merge-gate", "approved"), `${"a".repeat(40)}\n`);
+    await expect(runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) })).rejects.toThrow(/the files of the step could not be read back \(E[A-Z]+\)/);
+    expect(readFileSync(log, "utf8")).toContain("! the files of the step could not be read back");
+    expect(existsSync(join(base, "step-pids")) ? readdirSync(join(base, "step-pids")) : []).toEqual([]);
+    // the approval is not copied to pending: it stays in the container for the next take
+    expect(existsSync(join(base, "files", "merge-gate", "approved"))).toBe(true);
+    expect(existsSync(join(base, "pending-gate", "approved"))).toBe(false);
+  });
+
   it("cancels: the abort ends the step and the result says aborted", async () => {
     const { workspace, container, log, svc } = boxOf();
     const controller = new AbortController();

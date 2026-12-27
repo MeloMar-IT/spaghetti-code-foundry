@@ -6,20 +6,25 @@ import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { factoryHome } from "../flow/load.js";
 import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/identity.js";
+import { disposeDirectory, supplyDirectory, type Directory } from "../auth/directory.js";
+import { disposeAccessDecider, readAccessDecider, supplyAccessDecider, type AccessDecider } from "../auth/access-decider.js";
 import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform, type CodePlatform } from "../code-platforms/contract.js";
 import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource } from "../work-sources/contract.js";
 import { disposeNoticeChannels, readNoticeChannel, supplyNoticeChannel, type NoticeChannel } from "../notice-channels/contract.js";
+import { disposePluginConnectors, readPluginConnector, supplyPluginConnector, type PluginConnector } from "../connectors/plugin-contract.js";
+import { disposeAlertSources, readAlertSource, supplyAlertSource, type AlertSource } from "../alert-sources/contract.js";
 import { disposeUsage, subscribeUsage } from "../usage/hub.js";
 import type { UsageHandler } from "../usage/schema.js";
 import { disposeWorkspaces, supplyWorkspaces, suppliedWorkspaces, type WorkspaceStore } from "../workspaces/list.js";
 import { checkSecretName, pluginSecret } from "./secrets.js";
 import { apiVersionProblem, pluginKindProblem } from "./api-version.js";
 import { disposePluginHosts, pluginHostLookup, readPluginNeeds, supplyPluginHosts, type PluginNeeds } from "./needs.js";
+import { disposeOutsideGates, readOutsideGate, supplyOutsideGate, type OutsideGate } from "./outside-gates.js";
 import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type CheckPoint, type PluginCheck } from "./checks.js";
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.10";
+export const PLUGIN_API_VERSION = "0.13";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -56,8 +61,26 @@ export interface PluginApi {
    * come from your own account system). One provider for the whole install, once, and only while register(api) runs; a second
    * call, a call after register ended, or a provider without resolve() stops the start. Detect it with `typeof api.identityProvider === "function"`.
    * This is the access-system contract; test a provider with `identityProviderContract()`.
+   * An optional `redirect(step, request, signal)` (#1706) lets a provider that signs in at another site (OIDC) answer a redirect:
+   * `step` is "start" (GET /api/identity/start), "callback" (GET /api/identity/callback) or "logout" (DELETE /api/session). It returns
+   * `{ location, cookies? }`; the cookies are named `scf_idp_<name>`, and the core sets them HttpOnly, SameSite=Lax. A throw gives a fixed 503.
    */
   readonly identityProvider: (provider: IdentityProvider) => void;
+  /**
+   * Supplies the directory (#1708): `signIn({ username, password }, signal)` checks a password and gives the groups of the person,
+   * `lookup(id, signal)` reads them again. Once per install, and only while register(api) runs. The directory is tried after a
+   * failed local password check; groups decide the access only through `identity.group_roles` rows (no rows, no access). It is not
+   * used while an identity provider is active. Detect it with `typeof api.directory === "function"`.
+   */
+  readonly directory: (directory: Directory) => void;
+  /**
+   * Supplies the access decider (#1710): `decider.decide(question, signal)` says whether an account may use a permission at a
+   * place (a connector to your RBAC or policy system). It is asked for each API call after the Foundry's own checks, and answers
+   * `{ decision: "allow" | "deny" }`. A deny, an error, a timeout (5 s) or an answer that is not valid refuses the call. One decider
+   * for the whole install, once, and only while register(api) runs; a second call, a call after register ended, or a decider
+   * without decide() stops the start. Detect it with `typeof api.accessDecider === "function"`.
+   */
+  readonly accessDecider: (decider: AccessDecider) => void;
   /**
    * Supplies a work source (#1767): a named source of work items with seven functions (listOpen, read, postComment, editComment,
    * addStatus, removeStatus, isClosed). Once per plugin, and only while register(api) runs; an invalid source stops the start. A
@@ -86,6 +109,28 @@ export interface PluginApi {
    * `typeof api.noticeChannel === "function"`.
    */
   readonly noticeChannel: (channel: NoticeChannel) => void;
+  /**
+   * Supplies an outside gate (#1772): a named system (a scanner, a change board) that answers check results or an approval for an
+   * `approval` step with `outside:`. `gate.ask(request, signal)` answers pending, passed or refused. Once per plugin, and only while
+   * register(api) runs; an invalid gate stops the start. A second plugin with the same name is reported in the problem list. A
+   * gate fails closed: the run stops when it cannot be asked. `ask()` is called at once and then every `every_sec`, so it must be
+   * safe to repeat; stop when the signal aborts (deadline or run cancel). Detect it with `typeof api.outsideGate === "function"`.
+   */
+  readonly outsideGate: (gate: OutsideGate) => void;
+  /**
+   * Supplies an alert source (#1774): `source.poll(signal)` answers the alerts that fire now (at most 20, each with a key, a title
+   * and a text). The Foundry polls it every minute and sends each new key once through the channels of its own alerts. Once per
+   * plugin, and only while register(api) runs; an invalid source stops the start. A second plugin with the same name is reported
+   * in the problem list. Detect it with `typeof api.alertSource === "function"`.
+   */
+  readonly alertSource: (source: AlertSource) => void;
+  /**
+   * Supplies a read-only connector (#1941): `server.name` must equal the `id` of a connector in config.yaml whose transport is
+   * `{ type: plugin, plugin: <label> }`, and every tool has `access: "read"`. Once per plugin, and only while register(api) runs;
+   * a second call, a late call, an invalid connector or a tool that is not read-only stops the start. A second plugin with the same
+   * name is reported in the problem list. Steps cannot reach it yet. Detect it with `typeof api.connector === "function"`.
+   */
+  readonly connector: (server: PluginConnector) => void;
 }
 export interface Registration {
   point: string;
@@ -153,6 +198,8 @@ export interface LoadDeps {
   pluginSettings?: () => Record<string, unknown> | undefined;
   /** The lookup behind `api.secret` (a test can replace it). */
   secret?: (name: string) => string | undefined;
+  /** Ends the process when a plugin blocks the event loop in import or register(api) (see stall-guard.ts). */
+  guard?: { arm(text: string, ms: number): void; disarm(): void };
 }
 
 const firstLine = (e: unknown, max = 300) => String((e as Error)?.message ?? e).split("\n")[0]!.slice(0, max);
@@ -189,16 +236,19 @@ const real = (p: string): string => {
  * Runs `work` and fails with a PluginLoadError when it does not settle in time. The timer is referenced on purpose: a
  * pending promise alone does not keep Node alive, and the start would end silently. It is cleared on every path.
  */
-async function withDeadline<T>(spec: string, what: string, ms: number, work: () => T | PromiseLike<T>): Promise<T> {
+async function withDeadline<T>(spec: string, what: string, ms: number, work: () => T | PromiseLike<T>, guard?: LoadDeps["guard"]): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
+  const limit = ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`;
   try {
+    // a plugin that blocks this event loop cannot be timed out here: the guard (another thread) ends the process instead
+    guard?.arm(`plugin "${spec}" ${what} did not finish within ${limit} and blocks the Foundry; the process is stopped`, ms);
     const deadline = new Promise<never>((_, reject) => {
-      const limit = ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`;
       timer = setTimeout(() => reject(new PluginLoadError(spec, `${what} did not finish within ${limit}`)), ms);
     });
     return await Promise.race([Promise.resolve().then(work), deadline]);
   } finally {
     clearTimeout(timer);
+    guard?.disarm();
   }
 }
 
@@ -236,10 +286,15 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeWorkspaces(owner);
     disposeChecks(owner);
     disposeIdentity(owner);
+    disposeDirectory(owner);
+    disposeAccessDecider(owner);
     disposeWorkSources(owner);
     disposeCodePlatforms(owner);
     disposeNoticeChannels(owner);
+    disposeAlertSources(owner);
+    disposePluginConnectors(owner);
     disposePluginHosts(owner);
+    disposeOutsideGates(owner);
     life.disposed = true;
     throw e;
   }
@@ -252,10 +307,10 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
   const blocked = deps.blockedDirs.map(real);
   const plugins: LoadedPlugin[] = [];
   const uiEntries: PluginUiEntry[] = [];
-  // A wrong identityProvider() call is recorded here and stops the start, also when the plugin catches the error it got.
+  // A wrong identityProvider(), accessDecider() or connector() call is recorded here and stops the start, also when the plugin catches the error it got.
   let fatal: { spec: string; reason: string } | undefined;
   let finished = false;
-  const failIdentity = (spec: string, reason: string): string => {
+  const failStart = (spec: string, reason: string): string => {
     fatal ??= { spec, reason };
     return reason;
   };
@@ -274,7 +329,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     if (dir) throw new PluginLoadError(spec, "is inside a folder where runs write: install it outside");
     let mod: Record<string, unknown>;
     try {
-      mod = await withDeadline(spec, "import", timeoutMs, () => importModule(pathToFileURL(path).href));
+      mod = await withDeadline(spec, "import", timeoutMs, () => importModule(pathToFileURL(path).href), deps.guard);
     } catch (e) {
       if (e instanceof PluginLoadError) throw e;
       throw new PluginLoadError(spec, `could not be imported: ${firstLine(e)}`);
@@ -306,9 +361,14 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let suppliesWorkspaces = false;
     let checkCount = 0;
     let suppliesIdentity = false;
+    let suppliesDirectory = false;
+    let suppliesAccessDecider = false;
     let suppliesWorkSource = false;
     let suppliesCodePlatform = false;
     let suppliesNoticeChannel = false;
+    let suppliesGate = false;
+    let suppliesAlertSource = false;
+    let suppliesConnector = false;
     let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
     const api: PluginApi = Object.freeze({
       version: PLUGIN_API_VERSION,
@@ -383,14 +443,17 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
             problems.push({ plugin: label, reason });
             deps.log?.(`plugin ${label}: ${reason}`);
           } else {
-            failIdentity(spec, "called identityProvider(provider) after register(api) ended");
+            failStart(spec, "called identityProvider(provider) after register(api) ended");
           }
           return; // no throw: the error must not land in another plugin's register() or a timer
         }
         if (!provider || typeof provider !== "object" || typeof provider.resolve !== "function") {
-          throw new TypeError(failIdentity(spec, "identityProvider(provider): the provider needs a resolve() function"));
+          throw new TypeError(failStart(spec, "identityProvider(provider): the provider needs a resolve() function"));
         }
-        if (suppliesIdentity) throw new Error(failIdentity(spec, "identityProvider(provider) can only be called once"));
+        if (provider.redirect !== undefined && typeof provider.redirect !== "function") {
+          throw new TypeError(failStart(spec, "identityProvider(provider): redirect must be a function"));
+        }
+        if (suppliesIdentity) throw new Error(failStart(spec, "identityProvider(provider) can only be called once"));
         const r = supplyIdentity({
           owner,
           plugin: label,
@@ -400,9 +463,59 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
             deps.log?.(`plugin ${label}: ${reason}`);
           },
         });
-        if (r !== "ok") throw new Error(failIdentity(spec, `identityProvider(provider): plugin "${r.taken}" is the identity provider already`));
+        if (r !== "ok") throw new Error(failStart(spec, `identityProvider(provider): plugin "${r.taken}" is the identity provider already`));
         suppliesIdentity = true;
         usage.push({ point: "identity", name: "identityProvider" });
+      },
+      directory: (directory: Directory): void => {
+        if (!open) throw new Error("directory(directory) can only be called while register(api) runs");
+        if (!directory || typeof directory !== "object" || typeof directory.signIn !== "function" || typeof directory.lookup !== "function") {
+          throw new TypeError("directory(directory): the directory needs signIn() and lookup() functions");
+        }
+        if (suppliesDirectory) throw new Error("directory(directory) can only be called once");
+        const r = supplyDirectory({
+          owner,
+          plugin: label,
+          directory: Object.freeze({ signIn: directory.signIn.bind(directory), lookup: directory.lookup.bind(directory) }),
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `directory(directory): plugin "${r.taken}" is the directory already; this one is not used` });
+          return;
+        }
+        suppliesDirectory = true;
+        usage.push({ point: "directory", name: "directory" });
+      },
+      accessDecider: (decider: AccessDecider): void => {
+        if (!open) {
+          if (finished) {
+            const reason = "accessDecider(decider) was called after register(api) ended; it is not used";
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          } else {
+            failStart(spec, "called accessDecider(decider) after register(api) ended");
+          }
+          return; // no throw: the error must not land in another plugin's register() or a timer
+        }
+        // the decider is read once; the copy is what is supplied, so a later getter change has no effect
+        const read = readAccessDecider(decider);
+        if ("problem" in read) throw new TypeError(failStart(spec, read.problem));
+        if (suppliesAccessDecider) throw new Error(failStart(spec, "accessDecider(decider) can only be called once"));
+        const r = supplyAccessDecider({
+          owner,
+          plugin: label,
+          decider: read.decider,
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") throw new Error(failStart(spec, `accessDecider(decider): plugin "${r.taken}" is the access decider already`));
+        suppliesAccessDecider = true;
+        usage.push({ point: "access", name: "accessDecider" });
       },
       workSource: (source: WorkSource): void => {
         if (!open) throw new Error("workSource(source) can only be called while register(api) runs");
@@ -496,10 +609,77 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         usage.push({ point: "notice-channel", name });
       },
+      outsideGate: (gate: OutsideGate): void => {
+        if (!open) throw new Error("outsideGate(gate) can only be called while register(api) runs");
+        if (suppliesGate) throw new Error("outsideGate(gate) can only be called once");
+        const read = readOutsideGate(gate);
+        if ("problem" in read) throw new TypeError(`outsideGate(gate): ${read.problem}`);
+        suppliesGate = true;
+        const name = read.gate.name;
+        const report = (reason: string): void => {
+          problems.push({ plugin: label, reason });
+          deps.log?.(`plugin ${label}: ${reason}`);
+        };
+        const r = supplyOutsideGate({ owner, plugin: label, gate: read.gate, report });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `outsideGate(gate): plugin "${r.taken}" supplies the outside gate "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "outside-gate", name });
+      },
+      alertSource: (source: AlertSource): void => {
+        if (!open) throw new Error("alertSource(source) can only be called while register(api) runs");
+        if (suppliesAlertSource) throw new Error("alertSource(source) can only be called once");
+        // one copy: each part is read once, and the copy is what is checked, named and supplied
+        const read = readAlertSource(source);
+        if ("problem" in read) throw new TypeError(`alertSource(source): ${read.problem}`);
+        suppliesAlertSource = true;
+        const copy = read.source;
+        const name = copy.name;
+        const r = supplyAlertSource({
+          owner,
+          plugin: label,
+          source: copy,
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `alertSource(source): plugin "${r.taken}" supplies the alert source "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "alert-source", name });
+      },
+      connector: (server: PluginConnector): void => {
+        if (!open) {
+          if (finished) {
+            const reason = "connector(server) was called after register(api) ended; it is not used";
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          } else {
+            failStart(spec, "called connector(server) after register(api) ended");
+          }
+          return; // no throw: the error must not land in another plugin's register() or a timer
+        }
+        // marked before anything of the plugin is read: a getter that calls connector() again is a second call
+        if (suppliesConnector) throw new Error(failStart(spec, "connector(server) can only be called once"));
+        suppliesConnector = true;
+        // one copy: each part is read once, and the copy is what is checked, named and supplied
+        const read = readPluginConnector(server);
+        if ("problem" in read) throw new TypeError(failStart(spec, `connector(server): ${read.problem}`));
+        const name = read.connector.name;
+        const r = supplyPluginConnector({ owner, plugin: label, connector: read.connector });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `connector(server): plugin "${r.taken}" supplies the connector "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "connector", name });
+      },
     });
     let failed: PluginLoadError | undefined;
     try {
-      await withDeadline(spec, "register(api)", timeoutMs, () => (register as (a: PluginApi) => unknown)(api));
+      await withDeadline(spec, "register(api)", timeoutMs, () => (register as (a: PluginApi) => unknown)(api), deps.guard);
     } catch (e) {
       failed = e instanceof PluginLoadError ? e : new PluginLoadError(spec, `register(api) failed: ${firstLine(e)}`);
     } finally {
@@ -541,10 +721,15 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeWorkspaces(owner);
       disposeChecks(owner);
       disposeIdentity(owner);
+      disposeDirectory(owner);
+      disposeAccessDecider(owner);
       disposeWorkSources(owner);
       disposeCodePlatforms(owner);
       disposeNoticeChannels(owner);
+      disposeAlertSources(owner);
+      disposePluginConnectors(owner);
       disposePluginHosts(owner);
+      disposeOutsideGates(owner);
     },
   };
 }

@@ -4,6 +4,7 @@ import type { RunSummary } from "../engine/state.js";
 import { errorLine } from "../errors.js";
 import { actedFor, readActs } from "../help/self-heal-acts.js";
 import { askedFor, readHeal } from "../help/self-heal.js";
+import { previewOf, type PreviewView } from "../environments/preview-store.js";
 import { factoryHome } from "../flow/load.js";
 import { sameBody, STATUS_MARKER, withGhEnv } from "../github.js";
 import { storeFor } from "../stories/store.js";
@@ -47,10 +48,21 @@ function fenced(text: string): string[] {
 }
 
 /**
+ * The preview line of the status comment (#1791): a link for a ready preview (an https:// address only, with a fixed label), the
+ * fixed reason for a failed or slow one, nothing while it starts (so the comment is not edited every check).
+ */
+function previewLine(p: PreviewView | undefined, issue: number | undefined): string[] {
+  if (!p) return [];
+  if (p.state === "ready" && p.url && /^https:\/\/[^\s()<>]+$/.test(p.url)) return [`- **Preview:** [preview-${issue ?? "link"}](${p.url})`];
+  if ((p.state === "failed" || p.state === "slow") && p.reason) return [`- **Preview:** not ready — ${plain(p.reason)}`];
+  return [];
+}
+
+/**
  * The text of the status comment for a record. `issueUrl` is the issue's own address. `block` is text that is not the
  * Foundry's own: it is shown literally, in a code block.
  */
-export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, note?: string, install?: string, block?: string): string {
+export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, note?: string, install?: string, block?: string, preview?: PreviewView, issue?: number): string {
   let detail = plain(next.text);
   if (!needsYou(next)) {
     const prefix = `${next.why.replace(/(?<![.!?])[.!?]+$/, "")} — `;
@@ -64,6 +76,7 @@ export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, no
     ...(next.until ? [`- **Continues:** ${plain(next.until)}`] : []),
     `- **Where:** ${whereText(next, issueUrl, appUrl)}`,
     ...(note ? [`- **Note:** ${plain(note)}`] : []),
+    ...previewLine(preview, issue),
     "",
     ...(block ? [...fenced(block), ""] : []),
     STATUS_NOTE,
@@ -199,7 +212,8 @@ export function statusTargets(repo: string, views: StatusView[], known: Readonly
         // what self-healing did by itself, else its question: both go first, so another note does not hide them
         const asked = run ? (actedFor(acted, run) ?? askedFor(healed, run)) : undefined;
         const note = asked ? [asked.lead, t?.note ?? batchNote(run)].filter(Boolean).join(" ") : (t?.note ?? batchNote(run));
-        cand = { issue: n, body: statusBody(next, issueUrl, appUrl, note, install, asked?.block), create: !!t, urgent: needsYou(next), final: false, rank: issueRank(live, !!t?.done) };
+        const preview = previewOf(repo, n, run?.owner ? { by: run.owner } : {});
+        cand = { issue: n, body: statusBody(next, issueUrl, appUrl, note, install, asked?.block, preview, n), create: !!t, urgent: needsYou(next), final: false, rank: issueRank(live, !!t?.done) };
       } else {
         const finished = run?.status === "succeeded" && run.history.at(-1)?.id !== "create_split";
         cand = { issue: n, body: finished ? statusBody(nextStep("done", base, data), issueUrl, appUrl, batchNote(run), install) : leftBody(v.label, install), create: false, urgent: false, final: true, rank: 3 };

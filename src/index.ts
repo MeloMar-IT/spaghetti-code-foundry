@@ -12,9 +12,17 @@ export type { ChangeCheck, ChangeEdit, CodePlatform, MergeOptions, MergeOutcome,
 export type { ChannelNotice, NoticeChannel } from "./notice-channels/contract.js";
 export { noticeChannelContract } from "./notice-channels/contract-suite.js";
 export type { NoticeChannelContractSubject } from "./notice-channels/contract-suite.js";
-export type { IdentityAnswer, IdentityProvider, IdentityRequest } from "./auth/identity.js";
+export type { IdentityAnswer, IdentityCookie, IdentityProvider, IdentityRedirect, IdentityRequest, RedirectStep } from "./auth/identity.js";
+export type { Directory, DirectoryAnswer, DirectoryCredentials } from "./auth/directory.js";
 export { identityProviderContract } from "./auth/identity-contract.js";
 export type { IdentityProviderContractSubject } from "./auth/identity-contract.js";
+export type { OutsideCheckResult, OutsideGate, OutsideGateAnswer, OutsideGateRequest } from "./plugins/outside-gates.js";
+export { outsideGateContract } from "./plugins/outside-gates-suite.js";
+export type { OutsideGateContractSubject } from "./plugins/outside-gates-suite.js";
+export type { AlertSource, PluginAlert } from "./alert-sources/contract.js";
+export { alertSourceContract } from "./alert-sources/contract-suite.js";
+export type { AlertSourceContractSubject } from "./alert-sources/contract-suite.js";
+export type { PluginConnector, PluginConnectorTool } from "./connectors/plugin-contract.js";
 export { startServer } from "./server/server.js";
 export type { ServerOptions } from "./server/server.js";
 export { ConfigSchema, ConfigIssuesError, loadConfig, parseConfigText } from "./config.js";

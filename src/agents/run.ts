@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, mkdirSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, statSync } from "node:fs";
 import { basename, delimiter, dirname, join } from "node:path";
 import { admitSession, openSessionRoutes, type SessionRoutes } from "../connectors/broker.js";
+import { openPluginUpstreams } from "../connectors/plugin-endpoint.js";
 import { CONNECTOR_DATA_NOTE, claudeConnectorCalls, codexConnectorCalls, connectorCallSink, type ConnectorCallSink } from "../connectors/calls.js";
 import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
 import { noteSignInError } from "../auth/ai-sign-in.js";
@@ -168,12 +169,17 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
   let sandbox: StepSandbox | undefined;
   let commands: StepCommands | undefined;
   let routes: SessionRoutes | undefined;
+  let plugins: { close(): void } | undefined;
   let admitted: { release(): void } | undefined;
   let sessionDir: string | undefined;
   try {
     // Every agent session of a run is admitted before anything starts (#1741): one that could read a sibling's MCP config is refused.
     const granted = step.connectors?.length && gate.connectorGrant ? grantedServers(gate.connectorGrant, engine.config.connectors) : [];
-    const brokered = granted.some((s) => engine.config.connectors.find((c) => c.id === s.id)?.credential !== undefined);
+    // a plugin connector counts as brokered too (#1942): its address is in the session's MCP config
+    const brokered = granted.some((s) => {
+      const c = engine.config.connectors.find((x) => x.id === s.id);
+      return c?.credential !== undefined || c?.transport.type === "plugin";
+    });
     const admit = admitSession(engine.summary.runId, { sandboxed: boxed, brokered });
     if ("refused" in admit) {
       engine.log(`    ! ${admit.refused}`);
@@ -191,7 +197,15 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     const calls = granted.length ? connectorCallSink({ log: (l) => engine.log(l), record: (c) => engine.evidence?.connectorCalled(stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1), c) }) : undefined;
     // An `http` connector is reached through the run's broker: with a credential (#1741) and without one (#1742, so the broker sees its calls). The secret is read here, before anything starts: a missing or locked one stops the step.
     if (granted.length) {
-      const opened = await openSessionRoutes({ runId: engine.summary.runId, servers: granted, approved: engine.config.connectors, log: (m) => engine.log(`    · ${m}`), ...(calls ? { onCall: calls } : {}) });
+      // a plugin connector is served by the run's plugin endpoint; the broker forwards to it (#1942)
+      const ep = await openPluginUpstreams({ runId: engine.summary.runId, servers: granted, approved: engine.config.connectors, log: (m) => engine.log(`    · ${m}`) });
+      if ("refused" in ep) {
+        engine.log(`    ! ${ep.refused}`);
+        engine.accessFailed = true;
+        return { ok: false, output: ep.refused, error: ep.refused, final: true };
+      }
+      plugins = ep;
+      const opened = await openSessionRoutes({ runId: engine.summary.runId, servers: granted, approved: engine.config.connectors, log: (m) => engine.log(`    · ${m}`), pluginUpstreams: ep.upstreams, ...(calls ? { onCall: calls } : {}) });
       if ("refused" in opened) {
         engine.log(`    ! ${opened.refused}`);
         if (opened.busy) return { ok: false, output: opened.refused, error: opened.refused, busy: true };
@@ -334,7 +348,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     }
     // again, after everything that adds to the environment
     env = { ...env, ...noSonarEnv(process.env, env) };
-    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), aiAccount: Boolean(account), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, brokered: routes?.urls, connectorCalls: calls, connectorDir: sessionDir, extraAllowed: commands?.rules, extraWritable: commands?.logDir ? [commands.logDir] : undefined, ...gate });
+    const extraWritable = [...(commands?.logDir ? [commands.logDir] : []), ...gateChecksScratch(engine.summary.runDir)];
+    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), aiAccount: Boolean(account), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, brokered: routes?.urls, connectorCalls: calls, connectorDir: sessionDir, extraAllowed: commands?.rules, extraWritable: extraWritable.length ? extraWritable : undefined, ...gate });
     // what the image gate refused in this try counts as denied (it is a refusal like a permission denial)
     const refused = readGateRefusals(commands?.refusalLog);
     if (!refused.length) return ran;
@@ -344,6 +359,7 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
   } finally {
     // the step's routes end with its try: a later request with its address gets a 404
     routes?.close();
+    plugins?.close();
     admitted?.release();
     commands?.cleanup();
     const removed = await sandbox?.close();
@@ -414,6 +430,22 @@ interface WithOptions extends Gate {
   catalogue?: RunCatalogue;
   /** A Claude coder session: what the step gives and how the locked skills were checked against it. */
   toolCheck?: { tools: SessionTools; check: ToolCheck };
+}
+
+/**
+ * The scratch folder of `factory-check` (<runDir>/gate-checks: the copy of the index, the logs, the budget runs). A sandboxed
+ * session may write it only when it is granted, so it is made here and returned once the `gate_checks` step has written its
+ * settings; before that, and when it cannot be made, there is none (the command then says "not run").
+ */
+export function gateChecksScratch(runDir: string): string[] {
+  if (!existsSync(join(runDir, "gate-checks.json"))) return [];
+  const dir = join(runDir, "gate-checks");
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return [dir];
+  } catch {
+    return [];
+  }
 }
 
 /** The folders outside the workspace a session may write: the request folder of a repo_ops step, the folder of slot waits and the push-log folder (a refused push must always be recorded). Undefined when there are none. */
@@ -844,7 +876,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     costUsd: local ? 0 : r.costUsd,
     agent: t.label,
     ...(effort ? { effort } : {}),
-    tokens: r.inputTokens !== undefined ? { input: r.inputTokens, output: r.outputTokens ?? 0, ...(r.cachedTokens !== undefined ? { cached: r.cachedTokens } : {}) } : undefined,
+    tokens: r.inputTokens !== undefined ? { input: r.inputTokens, output: r.outputTokens ?? 0, ...(r.outputTokens === undefined ? { outputMissing: true as const } : {}), ...(r.cachedTokens !== undefined ? { cached: r.cachedTokens } : {}) } : undefined,
     ...(r.tools ? { tools: r.tools } : {}),
     ...(r.contextTokens !== undefined ? { contextTokens: r.contextTokens } : {}),
     ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}),
@@ -1388,11 +1420,13 @@ export function keychainGuardProblem(bin: string = join(TOOLS_DIR, "agent-bin"))
  * The environment of the test gate of agent steps: tools/agent-bin first on the PATH and the machine's slots folder
  * (next to `runs/`, where the test steps of a flow take theirs). The gate sends test commands through tools/test-slot.
  * `quick` says whether the gate may run the quick tests instead of a full run (see quick-tests.ts).
+ * FACTORY_GATE_CHECKS_FILE names the settings of `factory-check` (tools/gate-checks.mjs), which the `gate_checks` step of
+ * issue-gitflow writes into the run folder; the command says so itself when the file is not there.
  */
 export function testGateEnv(path: string | undefined, runDir: string, javaHome?: string, standInDir?: string, quick?: AgentQuickTests): Record<string, string> {
   const bin = join(TOOLS_DIR, "agent-bin");
   const rest = (path ?? "").split(delimiter).filter((p) => p && p !== bin);
-  const env: Record<string, string> = { PATH: [bin, ...rest].join(delimiter), FACTORY_TEST_SLOTS_DIR: join(runDir, "..", "..", "test-slots"), ...quickTestEnv(quick) };
+  const env: Record<string, string> = { PATH: [bin, ...rest].join(delimiter), FACTORY_TEST_SLOTS_DIR: join(runDir, "..", "..", "test-slots"), FACTORY_GATE_CHECKS_FILE: join(runDir, "gate-checks.json"), ...quickTestEnv(quick) };
   // A wrapper started by its path (./gradlew, ./mvnw) ends in $JAVA_HOME/bin/java: JAVA_HOME becomes a stand-in JDK whose
   // java goes through the gate (the JDK the wrapper would find itself, when JAVA_HOME is not set). Without one: the PATH only.
   const home = javaHome || discoverJavaHome(path);

@@ -580,6 +580,25 @@ describe("deployedModel", () => {
   });
 });
 
+describe("the preview of a run (#1791)", () => {
+  const base = { environment: "preview", branch: "feature/1", startedAt: "2030-01-01T00:00:00.000Z", runId: "r1" };
+  it("links only a ready preview with an https:// address; a queued one says it starts; a failed one gives its reason", () => {
+    expect(mod.previewLine({ ...base, state: "ready", url: "https://pr-1.example.invalid" })).toEqual({ tone: "ok", text: "Preview ready", url: "https://pr-1.example.invalid" });
+    expect(mod.previewLine({ ...base, state: "queued" })).toEqual({ tone: "sem-neutral", text: "Preview starting" });
+    expect(mod.previewLine({ ...base, state: "slow", reason: "too slow" })).toEqual({ tone: "muted", text: "Preview not ready: too slow" });
+    expect(mod.previewLine({ ...base, state: "ready", url: "http://pr-1.example.invalid" })?.url).toBeUndefined();
+    expect(mod.previewLine({ ...base, state: "ready", url: "javascript:alert(1)" })).not.toHaveProperty("url");
+    expect(mod.previewLine(undefined)).toBeNull();
+    expect(mod.previewLine({ state: 3 })).toBeNull();
+  });
+  it("shows the section for a run with no commit and no environments when it has a preview", () => {
+    const m = mod.deployedModel({ commit: null, environments: [], preview: { ...base, state: "queued" } });
+    expect(m.show).toBe(true);
+    expect(m.lines).toEqual([{ tone: "sem-neutral", text: "Preview starting" }]);
+    expect(mod.deployedModel({ commit: null, environments: [] }).show).toBe(false);
+  });
+});
+
 describe("deployedSection", () => {
   const built = async (load: () => Promise<unknown>) => {
     const section = mod.deployedSection({ load });

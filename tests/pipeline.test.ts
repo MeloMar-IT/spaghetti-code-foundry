@@ -341,7 +341,9 @@ describe("label-driven issue pipeline", { timeout: 180_000 }, () => {
   it("refuses changes in forbidden paths", async () => {
     const flow = loadFlow("issue-code-daily", gh.tmp).flow;
     const guard = flow.steps.find((s) => s.id === "guard")!;
-    expect(guard.type === "shell" && guard.run).toContain("FACTORY_VAR_FORBIDDEN_PATHS");
+    // the rules live in tools/change-guard.sh, which every guard step runs (#1754)
+    expect(guard.type === "shell" && guard.run).toContain("change-guard.sh");
+    expect(readFileSync("tools/change-guard.sh", "utf8")).toContain("FACTORY_VAR_FORBIDDEN_PATHS");
     const d = join(gh.tmp, "g");
     execFileSync("git", ["clone", "-q", gh.remote, d]);
     mkdirSync(join(d, "connector-geni"), { recursive: true });

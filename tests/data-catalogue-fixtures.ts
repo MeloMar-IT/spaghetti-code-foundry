@@ -7,15 +7,21 @@ const wrongKind: Record<string, string[]> = {
   "account-work": ["users.json"],
   "ai-accounts": ["audit.jsonl"],
   "ai-token": ["ai-token.json"],
+  "product-fault-stories-chain": ["product-faults.stories.json", "product-faults.stories.json.aside"],
   "sonar-token": ["sonar-token.json"],
   "api-restart": ["monitor-repairs.jsonl"],
   "auto-retry": ["monitor-repairs.jsonl"],
   "break-glass": ["audit.jsonl"],
   "controller-rollback": ["audit.jsonl"],
   "copilot-token-pending": ["audit.jsonl", "copilot-token-pending.json.tmp"],
+  // a folder in the place of the audit log, so the line of an async change cannot be written (#1779)
+  "copilot-token-async": ["audit.jsonl"],
   "deploy-token": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "deploy-token-recovery": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "environments-config": ["audit.jsonl"],
+  // a folder in the place of deploys.json, so the stored deploys cannot be read (#1895)
+  "environments-deploy-find": ["deploys.json"],
+  "deploy-api": ["deploys.json"],
   "feed-api": ["feed.json"],
   "issue-list": ["issue-lists"],
   // A file where the campaigns folder belongs, to make the store fail.
@@ -42,6 +48,8 @@ const wrongKind: Record<string, string[]> = {
   service: ["service-backup"],
   "skill-auto-approve": ["audit.jsonl"],
   "user-delete": ["audit.jsonl"],
+  // A folder in the place of a record file (it cannot be read), and the real pending file moved aside meanwhile.
+  "reliability-alerts": ["reliability-alerts.json", "reliability-alerts-pending.json", "reliability-alerts-pending.json.kept"],
   "user-view": ["queue.json"],
   "watch-issue-list": ["issue-lists"],
   "watch-labels": ["monitor-repairs.jsonl"],
@@ -88,6 +96,7 @@ const scratch: Record<string, string[]> = {
   "starter-create": ["inside"],
   "watcher-move": ["cfg"],
   "workspace-sandbox-run": ["repo", "users-copy.json"],
+  "security-learn-sandbox-run": ["repo"],
   workspaces: ["repo", "queue-frozen.json", "queue-frozen.json.story-start", "repo-frozen", "repo-ro", "repo-ro2", "queue-of.json", "queue-of.json.story-start", "repo-of"],
   // FACTORY_HOME is also the fake home folder of a test here.
   "home-process": [".claude-factory"],

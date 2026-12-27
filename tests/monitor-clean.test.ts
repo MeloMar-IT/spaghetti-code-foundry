@@ -79,9 +79,16 @@ describe("cleanLines", () => {
 
   it("keeps the command lines of a repeated tool denial, but not private names or paths", async () => {
     const lines = ["tool Bash", "command rm: 3 refusals", "command git mv: 2 refusals", "command VAR=… npm test + cd: 1 refusal"];
-    expect((await cleanLines(lines, names, ok))?.lines).toEqual(lines);
-    const bad = await cleanLines(["command jane: 3 refusals", "command acme + rm: 1 refusals", "command /Users/x: 1 refusals", "command rm -rf dist: 1 refusals"], names, ok);
+    expect((await cleanLines(lines, names, ok, "repeated-tool-denial"))?.lines).toEqual(lines);
+    const bad = await cleanLines(["command jane: 3 refusals", "command acme + rm: 1 refusals", "command /Users/x: 1 refusals", "command rm -rf dist: 1 refusals"], names, ok, "repeated-tool-denial");
     expect(bad?.lines.join("\n")).not.toMatch(/jane|acme|Users|dist/);
+  });
+
+  it("filters a command line of any other detector like every log line", async () => {
+    const line = ["command privatecustomer: 3 refusals"];
+    expect((await cleanLines(line, names, ok))?.lines.join("\n")).not.toMatch(/privatecustomer/);
+    expect((await cleanLines(line, names, ok, "restart-loop"))?.lines.join("\n")).not.toMatch(/privatecustomer/);
+    expect((await cleanLines(line, names, ok, "repeated-tool-denial"))?.lines).toEqual(line);
   });
 
   it("cleans lines", async () => {

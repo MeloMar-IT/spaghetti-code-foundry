@@ -266,8 +266,8 @@ export interface NextData {
   stories?: { issue: number; url?: string; tried?: string }[];
   change?: string;
   monitor?: MonitorAct;
-  /** `monitor_needs_you`: an urgent product fault whose story waits for "Approve hotfix" (#1805). */
-  fault?: { id: string };
+  /** `monitor_needs_you`: an urgent product fault whose story waits for "Approve hotfix" (#1805), or (`person`) a fault only a person can fix (#1808). */
+  fault?: { id: string; person?: true };
   /** `failed`: see NextStep.asked. */
   asked?: { lead: string; block: string };
   /** `monitor_needs_you` with act `person`: what the investigation says the person should do (cleaned). */
@@ -865,6 +865,14 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
     }
     case "monitor_needs_you": {
+      if (d.fault?.person) {
+        who = "You";
+        why = `A product fault of ${base.repo ?? "the repository"} can only be fixed by a person, not by a change of the code`;
+        action = "Open the fault, read what a person should do, and do it";
+        say = lowerFirst(action);
+        w = { label: "Product fault", url: `#/product-faults/${d.fault.id}` };
+        break;
+      }
       if (d.fault) {
         who = "You";
         why = `A product fault of ${base.repo ?? "the repository"} is urgent, and its story waits: approve a hotfix to main, or build it as a normal bug`;
@@ -1071,7 +1079,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { hotfix: kind === "monitor_needs_you" && !!d.fault, ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
+  const facts = { hotfix: kind === "monitor_needs_you" && !!d.fault && !d.fault.person, faultPerson: kind === "monitor_needs_you" && !!d.fault?.person, ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
@@ -1167,6 +1175,8 @@ export const PARK_HINT = "Reply **/park** to keep this issue open but out of the
  * Step environment: FACTORY_NEXT_<KIND> and FACTORY_FIRST_<KIND> for every comment kind, plus FACTORY_FIRST_<REPORT> for every report kind and FACTORY_FIRST_NOTHING.
  * `autoDefaults`: the run's watcher answers questions itself, so the question lines say that nothing is needed. The planner's
  * "not a coding task" stop and owner_action questions are never answered that way: FACTORY_FIRST_PLANNER_QUESTIONS_PERSON and FACTORY_NEXT_PLANNER_QUESTIONS_PERSON always ask the person.
+ * The same holds for the reliability review's rounds question once the watcher took the recommendation twice in a run (#1896):
+ * FACTORY_FIRST_QUESTIONS_PERSON and FACTORY_NEXT_QUESTIONS_PERSON.
  */
 export function nextStepEnv({ autoDefaults = false }: { autoDefaults?: boolean } = {}): Record<string, string> {
   return {
@@ -1176,6 +1186,8 @@ export function nextStepEnv({ autoDefaults = false }: { autoDefaults?: boolean }
     ])),
     FACTORY_NEXT_PLANNER_QUESTIONS_PERSON: commentText("planner_questions"),
     FACTORY_FIRST_PLANNER_QUESTIONS_PERSON: commentFirst("planner_questions"),
+    FACTORY_NEXT_QUESTIONS_PERSON: commentText("questions"),
+    FACTORY_FIRST_QUESTIONS_PERSON: commentFirst("questions"),
     ...Object.fromEntries(REPORT_KINDS.map((k) => [`FACTORY_FIRST_${k.toUpperCase()}`, reportFirst(k)])),
     FACTORY_FIRST_NOTHING: firstLine(nextStep("running")),
     FACTORY_PARK_HINT: PARK_HINT,

@@ -3,29 +3,41 @@
 // Usage (run it with node):
 //   story view | body | text | comments | foundry-comments     print what the store answers, unchanged (no other arguments)
 //   story title | labels | comments-labels | plain-text | authors   the same, for the issue in FACTORY_VAR_ISSUE
-//   story comment                                              post stdin as a comment; prints what gh prints (the link)
-//   story create --title <title> [--label <label>]...          create a story from stdin; prints its address
+//   story comment [--marker "<!-- claude-factory run=<id> [word] -->"]
+//                                                              post stdin as a comment; prints the link. With --marker:
+//                                                              update our comment that ends with it, or post it
+//   story create --title <title> [--label <label>]... [--timeout-sec <1-3600>]   create a story from stdin; prints its address (gh is stopped after the time limit)
 //   story close --reason <completed|"not planned">             close the issue
 //   story label [--add <label>] [--remove <label>]...          change the labels of the issue
-//   story open-stories --limit <1-1000> [--comments] [--state open|all] [--timeout-sec <1-3600>]   the open stories (`--state all`: closed ones too, with `state`; GitHub only) as JSON (live gh: its exit status)
+//   story open-stories --limit <1-1000> [--comments] [--state open|all] [--timeout-sec <1-3600>]   the open stories (`--state all`: closed ones too, with `state`) as JSON (live gh: its exit status)
+//   story open-stories --state all                             without --limit: every story, open and closed, with state, url and author;
+//                                                              all pages are read, or the call fails (nothing printed)
 //   story pr-find <branch> | pr-review-decision <branch>       print the address or the review decision of the branch's pull request
 //   story pr-list --head <branch> --base <branch>              the open pull requests of a branch pair, as JSON
 //   story pr-open --head <branch> [--base <branch>] --title <title> [--draft]   open a pull request with stdin as its text (live gh)
 //                                                              pr-find and pr-open take --timeout-sec <1-3600>: gh is stopped after it
 //   story pr-edit <pr> --title <title>                         change the title and text (stdin) of a pull request
-//   story pr-comment <pr>                                      post stdin as a comment on a pull request
+//   story pr-comment <pr> [--marker "<!-- claude-factory run=<id> [word] -->"]
+//                                                              post stdin as a comment on a pull request; with --marker:
+//                                                              update our comment that ends with it, or post it
 //   story pr-ready <pr> [--undo]                               mark a pull request ready, or back to a draft
 //   story pr-close <pr>                                        close a pull request without a merge (delivery, like pr-open)
 //   story login                                                print the login gh acts as
+//   story comment-author <comment id>                          print the login of one comment's author ("name[bot]" for an app)
 //   story pr-text <pr> | pr-review-comments <pr> | pr-reviews <pr>   print what a pull request holds, as text
 //   story ci-last --branch <branch>                            the newest completed GitHub CI run of each workflow on the branch, as JSON (GitHub only)
 //   story ci-failed-run --branch <branch>                      the id of the newest failed CI run of the branch, or nothing (store: ciLatestFailed)
 //   story ci-run <run> | ci-failed-log <run>                   the run's summary or its failed log (live gh, GitHub only)
 //   story permission <login>                                   the login's permission on the repository
-//   story pr-merge <branch> | pr-checks <branch> | pr-checkout <pr>   squash-merge, wait for the checks, check out (live gh)
-// On a repository whose code platform a plugin supplies (FACTORY_CODE_PLATFORM is set, #1876) only pr-open and pr-merge work: they
-// write one request into $FACTORY_PLATFORM_REQUESTS (a shell step with repo_access: true) and wait for the server's answer. Every
-// other pr- and ci- command exits 1 with "story <sub> is not available on code platform <name> yet" and calls no gh.
+//   story pr-merge <branch> [--match-head <sha>]               squash-merge; with --match-head GitHub refuses it when the head is another commit (live gh)
+//   story pr-merge-state <branch>                              one line: <head> <base> <APPROVED|CHANGES_REQUESTED|REVIEW_REQUIRED|NONE> <yes|no: approved on the head> <OPEN|MERGED>
+//                                                              (GitHub only; exit 1 for a closed pull request or an unsafe value)
+//   story pr-checks <branch> | pr-checkout <pr>                wait for the checks, check out (live gh)
+// On a repository whose code platform a plugin supplies (FACTORY_CODE_PLATFORM is set, #1876, #1968) only pr-open, pr-merge, pr-checks,
+// pr-reviews, pr-comment (no --marker) and ci-last work: they write one request into $FACTORY_PLATFORM_REQUESTS (a shell step with
+// repo_access: true) and wait for the server's answer. ci-last takes the commit of origin/<branch> in this checkout. ci-failed-run,
+// ci-run and ci-failed-log exit 1 (the platform has no CI run ids). Every other pr- and ci- command exits 1 with
+// "story <sub> is not available on code platform <name> yet". None of them calls gh.
 // pr-open, pr-close and pr-merge are delivery: below the autonomy level delivery-handoff (FACTORY_NO_PUSH is set) they exit 1 and call no gh.
 // Live gh: gh writes straight to this process's stdout and stderr and the exit status is gh's own (128 + n after signal n).
 // Exit 1 (message on stderr as `story: …`): bad input or environment. When the store fails, its own text is on stderr, exit 1.
@@ -46,6 +58,7 @@ function fail(msg) {
 const PR = /^[1-9]\d{0,14}$/;
 const RUN = /^[1-9]\d{0,14}$/;
 const LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+const MARKER = /^<!-- claude-factory run=[A-Za-z0-9._-]{1,100}(?: [a-z][a-z-]{0,39})? -->$/;
 const branchOk =(v) => !v.startsWith("-") && !/\s/.test(v);
 
 // Per subcommand: arg (a positional: "pr" number or "branch"), values (flags with one value), repeats (flags that may repeat),
@@ -81,10 +94,13 @@ const COMMANDS = new Map([
   ["comments-labels", read("stepCommentsAndLabels")],
   ["plain-text", read("stepPlainText")],
   ["authors", read("stepAuthors")],
-  ["comment", { issue: true, stdin: true, run: (c) => c.store.stepComment(c.issue, c.text) }],
+  ["comment", {
+    issue: true, stdin: true, values: ["--marker"], nonEmpty: ["--marker"],
+    run: (c) => (c.values.has("--marker") && c.store.stepKeepComment ? c.store.stepKeepComment(c.issue, c.text, c.values.get("--marker")) : c.store.stepComment(c.issue, c.text)),
+  }],
   ["create", {
-    stdin: true, values: ["--title"], repeats: ["--label"], required: ["--title"], nonEmpty: ["--title"],
-    run: (c) => c.store.stepCreate({ title: c.values.get("--title"), body: c.text, labels: c.repeats.get("--label") ?? [] }),
+    stdin: true, values: ["--title", "--timeout-sec"], repeats: ["--label"], required: ["--title"], nonEmpty: ["--title"],
+    run: (c) => c.store.stepCreate({ title: c.values.get("--title"), body: c.text, labels: c.repeats.get("--label") ?? [] }, timeoutMs(c)),
   }],
   ["close", {
     issue: true, values: ["--reason"], required: ["--reason"], oneOf: { "--reason": ["completed", "not planned"] },
@@ -99,7 +115,7 @@ const COMMANDS = new Map([
     run: (c) => {
       const state = c.values.get("--state");
       if (state !== undefined && state !== "open" && state !== "all") return Promise.reject(new Error("story: --state must be open or all\n"));
-      return c.store.stepOpenStories({ limit: Number(c.values.get("--limit")), comments: c.switches.has("--comments"), ...(state === "all" ? { state: "all" } : {}), timeoutMs: timeoutMs(c) });
+      return c.store.stepOpenStories({ ...(c.values.has("--limit") ? { limit: Number(c.values.get("--limit")) } : {}), comments: c.switches.has("--comments"), ...(state === "all" ? { state: "all" } : {}), timeoutMs: timeoutMs(c) });
     },
   }],
   ["pr-find", { arg: "branch", values: ["--timeout-sec"], run: (c) => c.store.stepFindChange(c.arg, timeoutMs(c)) }],
@@ -116,10 +132,18 @@ const COMMANDS = new Map([
     arg: "pr", stdin: true, values: ["--title"], required: ["--title"],
     run: async (c) => { await c.store.updateChange(Number(c.arg), { title: c.values.get("--title"), body: c.text }); },
   }],
-  ["pr-comment", { arg: "pr", stdin: true, run: (c) => c.store.stepCommentOnChange(Number(c.arg), c.text) }],
+  ["pr-comment", {
+    arg: "pr", stdin: true, values: ["--marker"], nonEmpty: ["--marker"],
+    run: (c) => {
+      if (!c.values.has("--marker")) return c.store.stepCommentOnChange(Number(c.arg), c.text);
+      if (!c.store.stepKeepCommentOnChange) return Promise.reject(new Error("story: comments by marker are not available for this store\n"));
+      return c.store.stepKeepCommentOnChange(Number(c.arg), c.text, c.values.get("--marker"));
+    },
+  }],
   ["pr-ready", { arg: "pr", switches: ["--undo"], run: (c) => c.store.stepSetReady(Number(c.arg), !c.switches.has("--undo")) }],
   ["pr-close", { arg: "pr", gated: true, run: async (c) => { await c.store.closeChange(Number(c.arg)); } }],
   ["login", { run: (c) => (c.store.stepLogin ? c.store.stepLogin() : Promise.reject(new Error("story: there is no login for this store\n"))) }],
+  ["comment-author", { arg: "comment", run: (c) => (c.store.stepCommentAuthor ? c.store.stepCommentAuthor(Number(c.arg)) : Promise.reject(new Error("story: there are no comment authors for this store\n"))) }],
   ["pr-text", prText("stepChangeText")],
   ["pr-review-comments", prText("stepReviewComments")],
   ["pr-reviews", prText("stepReviews")],
@@ -134,7 +158,11 @@ const COMMANDS = new Map([
   ["ci-run", ciLive("stepCiRun")],
   ["ci-failed-log", ciLive("stepCiFailedLog")],
   ["permission", { arg: "login", run: async (c) => `${(await c.store.permission(c.arg, 30_000)).trim()}\n` }],
-  ["pr-merge", live("stepMerge", "branch", true)],
+  ["pr-merge-state", {
+    arg: "branch",
+    run: (c) => (c.store.stepMergeState ? c.store.stepMergeState(c.arg, 120000) : Promise.reject(new Error("story: the merge state is not available for this store\n"))),
+  }],
+  ["pr-merge", { arg: "branch", gated: true, values: ["--match-head"], run: (c) => c.store.stepMerge(c.arg, c.values.get("--match-head"), c.values.has("--match-head") ? 240000 : undefined) }],
   ["pr-checks", live("stepChecks", "branch")],
   ["pr-checkout", live("stepCheckout", "pr")],
 ]);
@@ -171,17 +199,21 @@ for (let i = 0; i < rest.length; i++) {
 }
 if (spec.arg === "pr" && !(arg !== undefined && PR.test(arg))) fail("give the pull request number");
 if (spec.arg === "run" && !(arg !== undefined && RUN.test(arg))) fail("give the CI run number");
+if (spec.arg === "comment" && !(arg !== undefined && /^[1-9]\d{0,14}$/.test(arg))) fail("give a comment id");
 if (spec.arg === "login" && !(arg !== undefined && LOGIN.test(arg))) fail("give a login");
 if (spec.arg === "branch" && arg === undefined) fail("give the branch");
 if (spec.arg === "branch" && !branchOk(arg)) fail(`not a branch: ${arg}`);
-for (const f of spec.required ?? []) if (!values.has(f)) fail(`${sub} needs ${f} <value>`);
+const allStories = values.get("--state") === "all";
+for (const f of spec.required ?? []) if (!values.has(f) && !(allStories && f === "--limit")) fail(`${sub} needs ${f} <value>`);
 for (const f of spec.nonEmpty ?? []) if (values.get(f) === "" || (repeats.get(f) ?? []).includes("")) fail(`${sub} needs ${f} <value>`);
 for (const f of spec.branches ?? []) if (values.has(f) && !branchOk(values.get(f))) fail(`not a branch: ${values.get(f)}`);
 for (const [f, ok] of Object.entries(spec.oneOf ?? {})) if (!ok.includes(values.get(f))) fail(`${f} must be ${ok.join(" or ")}`);
+if (values.has("--marker") && !MARKER.test(values.get("--marker"))) fail("--marker must be a run marker: <!-- claude-factory run=<id> [word] -->");
 if (spec.anyOf && !spec.anyOf.some((f) => values.has(f) || repeats.has(f))) fail(`${sub} needs ${spec.anyOf.join(" or ")}`);
+if (values.has("--match-head") && !/^[0-9a-f]{40,64}$/.test(values.get("--match-head"))) fail("--match-head must be a commit id");
 const limitSec = values.get("--timeout-sec");
 if (limitSec !== undefined && !(/^[1-9]\d{0,3}$/.test(limitSec) && Number(limitSec) <= 3600)) fail("--timeout-sec must be 1 to 3600");
-if (spec.limit && !(/^[1-9]\d{0,3}$/.test(values.get(spec.limit)) && Number(values.get(spec.limit)) <= 1000)) fail(`${spec.limit} must be 1 to 1000`);
+if (spec.limit && values.has(spec.limit) && !(/^[1-9]\d{0,3}$/.test(values.get(spec.limit)) && Number(values.get(spec.limit)) <= 1000)) fail(`${spec.limit} must be 1 to 1000`);
 
 // A repository on a code platform a plugin supplies (#1876): only pr-open and pr-merge work, through the server's request folder of
 // this step. Every other pr- and ci- command is refused before the store is loaded, so no gh is called for a repository that is not on GitHub.
@@ -190,23 +222,51 @@ if (codePlatform !== "" && !/^[a-z][a-z0-9-]{0,39}$/.test(codePlatform)) fail("F
 if (codePlatform !== "" && (sub.startsWith("pr-") || sub.startsWith("ci-"))) await platformCommand();
 
 async function platformCommand() {
-  if (sub !== "pr-open" && sub !== "pr-merge") fail(`story ${sub} is not available on code platform ${codePlatform} yet`);
+  // declared inside: this function runs before the rest of the module has been evaluated
+  const PLATFORM_COMMANDS = new Set(["pr-open", "pr-merge", "pr-checks", "pr-reviews", "pr-comment", "ci-last"]);
+  const MAX_COMMENT_CHARS = 65_536;
+  // the contract of a code platform has no CI run ids: these exit 1 and never print an empty answer, which would mean "no failed run"
+  if (sub === "ci-failed-run") fail(`story ci-failed-run needs CI run ids, and code platform ${codePlatform} has none; use pr-checks for the failed checks`);
+  if (sub === "ci-run" || sub === "ci-failed-log") fail(`story ${sub} needs a CI run id, and code platform ${codePlatform} has none; use pr-checks for the failed checks`);
+  if (!PLATFORM_COMMANDS.has(sub)) fail(`story ${sub} is not available on code platform ${codePlatform} yet`);
+  if (sub === "pr-merge" && values.has("--match-head")) fail(`story pr-merge --match-head is not available on code platform ${codePlatform} yet`);
+  if (sub === "pr-comment" && values.has("--marker")) fail(`story pr-comment --marker is not available on code platform ${codePlatform} yet`);
   // delivery: below the autonomy level delivery-handoff the request is not even written
-  let refusal;
-  try {
-    ({ pullRequestRefusal: refusal } = await import(new URL("../dist/governance/autonomy-rules.js", import.meta.url).href));
-  } catch (e) {
-    fail(`could not load the story store: ${String(e?.message || e).split("\n")[0]}`);
+  if (spec.gated) {
+    let refusal;
+    try {
+      ({ pullRequestRefusal: refusal } = await import(new URL("../dist/governance/autonomy-rules.js", import.meta.url).href));
+    } catch (e) {
+      fail(`could not load the story store: ${String(e?.message || e).split("\n")[0]}`);
+    }
+    const reason = refusal();
+    if (reason) fail(reason);
   }
-  const reason = refusal();
-  if (reason) fail(reason);
   const dir = process.env.FACTORY_PLATFORM_REQUESTS ?? "";
   if (!isAbsolute(dir)) {
     fail(`${sub} on code platform ${codePlatform} needs a shell step with repo_access: true that runs outside a Docker image and a run container`);
   }
   let request;
   if (sub === "pr-merge") request = { op: "merge", head: arg };
-  else {
+  else if (sub === "pr-checks") request = { op: "checks", ref: arg };
+  else if (sub === "pr-reviews") request = { op: "reviews", id: Number(arg) };
+  else if (sub === "pr-comment") {
+    const body = readFileSync(0, "utf8");
+    if (body.length === 0) fail("pr-comment needs the text of the comment on stdin");
+    if (body.length > MAX_COMMENT_CHARS) fail("the comment is too long");
+    request = { op: "comment", id: Number(arg), body };
+  } else if (sub === "ci-last") {
+    // the commit of origin/<branch> in this checkout; git is started with arguments, never through a shell
+    const branch = values.get("--branch");
+    let commit = "";
+    try {
+      commit = execFileSync("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}^{commit}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim();
+    } catch {
+      commit = "";
+    }
+    if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit)) fail(`ci-last on code platform ${codePlatform} needs origin/${branch} in this checkout; fetch the branch first`);
+    request = { op: "ci-last", commit };
+  } else {
     let base = values.get("--base") || undefined;
     if (base === undefined) {
       try {
@@ -220,7 +280,9 @@ async function platformCommand() {
     const body = readFileSync(0, "utf8");
     request = { op: "pull-request", head: values.get("--head"), base, title: values.get("--title"), ...(body.length > 0 ? { body } : {}), ...(switches.has("--draft") ? { draft: true } : {}) };
   }
-  const waitSec = values.has("--timeout-sec") ? Number(values.get("--timeout-sec")) : 900;
+  if (JSON.stringify(request).length > 256 * 1024 - 1024) fail("the comment is too long");
+  // pr-checks watches the checks in the server (at most 6 hours); the other requests use the default wait
+  const waitSec = sub === "pr-checks" ? 6 * 3600 + 120 : values.has("--timeout-sec") ? Number(values.get("--timeout-sec")) : 900;
   const id = randomBytes(8).toString("hex");
   const tmp = join(dir, `.${id}.tmp`);
   const answerFile = join(dir, `${id}.res.json`);

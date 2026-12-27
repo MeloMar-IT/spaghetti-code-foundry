@@ -5,6 +5,7 @@ import {
   checkBudget, developCommitOf, OUT_OF_TIME, sharedAncestryChecks, whereDeployed,
   type AncestryChecks, type CheckBudget, type DeployedWhere,
 } from "../environments/deployed.js";
+import type { PreviewView } from "../environments/preview-store.js";
 import type { EnvironmentsAnswer, EnvironmentState } from "../environments/read.js";
 import { runOrigin } from "../your-turn.js";
 import { projectRun } from "./api-preview.js";
@@ -32,6 +33,8 @@ export interface StoryDeployed {
   issue: number;
   commit: string | null;
   environments: DeployedWhere[];
+  /** The preview of the story's branch (#1791), when the repository names a preview environment and one was started. */
+  preview?: PreviewView;
 }
 
 export interface StoriesAnswer {
@@ -128,6 +131,8 @@ export async function storyEnvironments(o: {
   gitDir: () => string | undefined;
   checker?: Pick<AncestryChecks, "check">;
   budgetMs?: number;
+  /** The preview of an issue (#1791); never throws. Applied to every story, with or without a commit. */
+  previewOf?: (issue: number) => PreviewView | undefined;
 }): Promise<StoriesAnswer & { answer: EnvironmentsAnswer }> {
   const budget = checkBudget(o.budgetMs ?? STORIES_MS);
   try {
@@ -147,12 +152,14 @@ export async function storyEnvironments(o: {
     const stories: StoryDeployed[] = [];
     for (const issue of o.issues) {
       const commit = commits.get(issue);
+      const preview = o.previewOf?.(issue);
+      const shown = preview ? { preview } : {};
       if (!commit) {
-        stories.push({ issue, commit: null, environments: [] });
+        stories.push({ issue, commit: null, environments: [], ...shown });
         continue;
       }
       const r = await whereDeployed(commit, answer, gitDir, checker, budget);
-      stories.push({ issue, commit, environments: r.environments });
+      stories.push({ issue, commit, environments: r.environments, ...shown });
     }
     return { stories, storiesComplete: complete && read !== LATE, answer };
   } finally {

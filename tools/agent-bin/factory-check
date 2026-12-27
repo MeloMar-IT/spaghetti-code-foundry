@@ -1,0 +1,3 @@
+#!/bin/sh
+# The gate checks of the story as commands for the coder: factory-check guard|static|budget|all (see tools/gate-checks.mjs).
+exec node "${0%/*}/../gate-checks.mjs" agent "$@"

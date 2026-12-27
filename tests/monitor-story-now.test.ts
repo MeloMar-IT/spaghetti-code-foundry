@@ -76,9 +76,9 @@ describe("make a story now", () => {
     const open = (n: number, body = "another story") => issue(n, "none", { body, labels: [{ name: "enhancement" }] });
     const many = (n: number) => Array.from({ length: n }, (_, i) => open(i + 1));
 
-    it("makes it with only the enhancement label", async () => {
+    it("makes it with the enhancement and the build label", async () => {
       expect(await ask()).toMatchObject({ ok: true, made: true });
-      expect(gh.createdBodies()[0]!.labels).toEqual(["enhancement"]);
+      expect(gh.createdBodies()[0]!.labels).toEqual(["enhancement", "go"]);
       expect(gh.ghLog()).toContain("labels=enhancement");
       expect(gh.ghLog()).not.toContain("labels=bug");
     });
@@ -314,6 +314,23 @@ describe("Monitor.storyNow", () => {
     expect(seen).toHaveLength(2);
     expect(m.status.lastError).toBeUndefined();
     expect(logs.some((l) => l.includes("product faults: the faults are broken"))).toBe(true);
+  });
+
+  it("a check gives the product faults what the finding investigations left of the three (#1842)", async () => {
+    const got: number[] = [];
+    let reported: number | undefined = 2;
+    const rep = { report: async (findings: Finding[]) => ({ findings, actions: [], notes: [], ...(reported === undefined ? {} : { investigated: reported }) }) };
+    const scheduler = new Scheduler({ runsDir: join(gh.tmp, "runs"), config: () => ConfigSchema.parse({}) });
+    const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "1h" }), {
+      scheduler, watchers: () => [], thresholds: config, log: () => {}, file, reporter: rep, detectors: [{ name: "t", description: "t", run: () => sheet.map((f) => ({ ...f })) }],
+      productFaults: async (_now, _left, n) => { got.push(n); },
+    });
+    await m.tick(true);
+    reported = 3;
+    await m.tick(true);
+    reported = undefined;
+    await m.tick(true);
+    expect(got).toEqual([1, 0, 3]);
   });
 
   it("real chain: an issue list becomes a dead-chain finding, is saved and reloaded, and its story names the blocker, the reason and the chains", async () => {
