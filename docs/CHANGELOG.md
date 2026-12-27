@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1993, follow-up of the reliability review of #1903): `tests/batch-red-resume.test.ts` gives every retry attempt its own abort controller and deadline timer (made together in `beforeEach`), checks the signal is live when an attempt starts, and cleans up safely after an attempt that failed early.
 - Fixed (#1989): the reliability target "fault found in time" no longer counts a fault as late because the monitor saw its evidence early. The target now measures from when the fault could first be found, not from its earliest evidence (`detectableTime` in `src/monitor/findings.ts`).
   - **Each finding gets a `detectableAt` time once.** It is set when the finding is first seen and kept on later checks. It comes from the detector's `reportableAt` (when its condition passed the limit, the N-th event happened, or the event that makes it a fault happened), capped at the check time; without one, the earliest evidence time that is not in the future. `reportableAt` is never stored.
   - **Old records are left out, not judged.** A finding without `detectableAt` is counted as left out in `faultEvents` (`src/reliability/targets.ts`). A malformed stored value is dropped and the finding stays. `evidenceAt` is still written as before, so older versions keep working.
