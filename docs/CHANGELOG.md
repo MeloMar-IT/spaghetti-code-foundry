@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Changed (#2023, follow-up of the reliability review of #1901): tests now pin the bounded scan of the proposal branches (at most three git processes for the batch, settled tips kept, a second scan starts no git process) and the error for a review-learn folder that cannot be read (`ENOTDIR`, the run stops with exit 1 and keeps its file). The three findings of the review were already fixed in #1901; this change adds no behaviour.
 - Added (#2011, follow-up of the reliability review of #1894), a rollback for the team review rules (#1733). Before, a `config.yaml` with `review_rules` on a workspace made the version before #1733 refuse the whole workspace list, and no rollback procedure existed.
   - **Two commands.** `scf workspaces downgrade` saves the `review_rules` of every workspace to `workspaces-downgrade.json` in the data folder, flushes it to disk, and then takes the field out of `config.yaml` in place (comments and other settings stay). `scf workspaces downgrade-undo [--discard <id>]` puts them back on this version. It never overwrites rules; an entry it cannot place is kept, and the command exits 1.
   - **Crash safety.** The side file is flushed before `config.yaml` changes, and undo writes `config.yaml` first and removes entries only once it is on disk. A stop in between is finished by running the command again. A `config.yaml` that changed while the command ran is refused.
