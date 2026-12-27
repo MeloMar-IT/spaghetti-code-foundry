@@ -1,10 +1,11 @@
 // A server killed between "session saved" and "code used up" (#1833). Runs dist/ (`npm run build` first).
 // test-budget: two child servers are started; each sign-in costs one scrypt.
 import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addSession, findSession, readSessions } from "../src/auth/sessions.js";
 import { base32Decode, confirmEnrollment, secondFactorStatus, secondFactorsPath, startEnrollment, totp } from "../src/auth/second-factors.js";
 import { createUser } from "../src/auth/users.js";
@@ -28,14 +29,52 @@ beforeEach(() => {
   process.env.FACTORY_HOME = home;
 });
 afterEach(async () => {
-  if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-  await childClosed;
-  child = undefined;
-  childClosed = undefined;
-  if (saved === undefined) delete process.env.FACTORY_HOME;
-  else process.env.FACTORY_HOME = saved;
-  rmSync(dir, { recursive: true, force: true });
+  let stopped = false;
+  const c = child;
+  try {
+    if (c && childClosed) await stopChild(c, childClosed);
+    stopped = true;
+  } finally {
+    const pid = c?.pid;
+    child = undefined;
+    childClosed = undefined;
+    if (saved === undefined) delete process.env.FACTORY_HOME;
+    else process.env.FACTORY_HOME = saved;
+    // the folder goes only once the child is confirmed closed; otherwise it stays for a look
+    if (stopped) rmSync(dir, { recursive: true, force: true });
+    else console.error(`the server child (pid ${pid}) did not close; kept ${dir}`);
+  }
 });
+
+/** Waits for a promise, at most `ms`; the timer is always cleared. */
+async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<never>((_ok, fail) => {
+    timer = setTimeout(() => fail(new Error(`${what}: no answer in ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([p, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Stops a child with a time limit: SIGTERM, after `graceMs` SIGKILL, then a wait of `killMs` for `close`. Also an
+ * already exited child is waited for until `close` (its pipes are shut then). Throws when `close` never comes.
+ */
+async function stopChild(c: ChildProcess, closed: Promise<string | null>, graceMs = 2_000, killMs = 10_000): Promise<void> {
+  if (c.exitCode === null && c.signalCode === null) {
+    c.kill("SIGTERM");
+    try {
+      await within(closed, graceMs, `child ${c.pid} after SIGTERM`);
+      return;
+    } catch {
+      c.kill("SIGKILL");
+    }
+  }
+  await within(closed, killMs, `child ${c.pid} after SIGKILL`);
+}
 
 /**
  * Starts the server child; resolves with its port once it printed it. The startup timer stops at that line, so a slow
@@ -53,6 +92,11 @@ function startChild(armed: boolean): Promise<{ port: number; closed: Promise<str
   childClosed = closed;
   return new Promise((ok, fail) => {
     const startup = setTimeout(() => c.kill("SIGKILL"), STARTUP_MS);
+    // a spawn failure (for example EAGAIN) ends the wait with an error instead of an unhandled event
+    c.once("error", (e) => {
+      clearTimeout(startup);
+      fail(e);
+    });
     let text = "";
     const onData = (d: Buffer) => {
       text += d.toString();
@@ -110,7 +154,8 @@ describe("a server killed between 'session saved' and 'code used up'", () => {
     const oldCookie = `${await cookieNameOf(armed.port, "plain@example.com")}=${oldToken}`;
     const c = (await (await signIn(armed.port, email, oldCookie)).json()) as { challenge: string };
     await post(armed.port, "/api/session/second-factor", { challenge: c.challenge, code: codes[0] }, oldCookie).catch(() => undefined);
-    expect(await armed.closed).toBe("SIGKILL");
+    // bounded, and no forced kill here: the fixture itself must have caused the SIGKILL
+    expect(await within(armed.closed, REQUEST_MS, "the armed child")).toBe("SIGKILL");
 
     expect(existsSync(join(home, "auth.lock"))).toBe(true);
     expect(existsSync(`${secondFactorsPath()}.tmp`)).toBe(false);
@@ -126,7 +171,82 @@ describe("a server killed between 'session saved' and 'code used up'", () => {
     expect(done.headers.getSetCookie()[0]).toContain("scf_session_");
     expect(findSession(oldToken)).toBeUndefined();
     expect(secondFactorStatus(u.id).recoveryLeft).toBe(9);
-    child?.kill();
-    await again.closed;
+    await stopChild(child!, again.closed);
+    expect(child!.exitCode !== null || child!.signalCode !== null).toBe(true);
   }, 60_000);
+});
+
+/** A child stand-in: `kill` records the signal and ends the child unless the signal is in `ignores`. */
+class FakeChild extends EventEmitter {
+  pid = 4242;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  readonly signals: string[] = [];
+  constructor(private readonly ignores: string[] = []) {
+    super();
+  }
+  kill(sig: NodeJS.Signals = "SIGTERM"): boolean {
+    this.signals.push(sig);
+    if (sig === "SIGKILL" || !this.ignores.includes(sig)) {
+      this.signalCode = sig;
+      this.emit("close", null, sig);
+    }
+    return true;
+  }
+}
+const asChild = (f: FakeChild) => f as unknown as ChildProcess;
+const closeOf = (f: FakeChild) => new Promise<string | null>((done) => f.once("close", (_code, signal) => done(signal)));
+
+describe("stopChild and within (fake child, fake clock)", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("sends SIGKILL only after the grace period when SIGTERM is ignored, and clears its timers", async () => {
+    const f = new FakeChild(["SIGTERM"]);
+    const p = stopChild(asChild(f), closeOf(f), 2_000, 10_000);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(f.signals).toEqual(["SIGTERM"]);
+    await vi.advanceTimersByTimeAsync(1);
+    await p;
+    expect(f.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(f.signalCode).toBe("SIGKILL");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("sends no SIGKILL when SIGTERM ends the child within the grace period", async () => {
+    const f = new FakeChild();
+    await stopChild(asChild(f), closeOf(f), 2_000, 10_000);
+    expect(f.signals).toEqual(["SIGTERM"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("waits for close of an already exited child, without signalling it", async () => {
+    const f = new FakeChild();
+    f.exitCode = 0;
+    const p = stopChild(asChild(f), closeOf(f), 2_000, 10_000);
+    f.emit("close", 0, null);
+    await p;
+    expect(f.signals).toEqual([]);
+  });
+
+  it("throws, naming the pid, when close never comes, and clears its timers", async () => {
+    const f = new FakeChild(["SIGTERM", "SIGKILL"]);
+    const p = stopChild(asChild(f), new Promise<string | null>(() => undefined), 50, 50);
+    const failure = expect(p).rejects.toThrow("child 4242 after SIGKILL");
+    await vi.advanceTimersByTimeAsync(100);
+    await failure;
+    expect(f.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("within resolves with the value and clears its timer", async () => {
+    await expect(within(Promise.resolve("done"), 1_000, "quick")).resolves.toBe("done");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("within rejects after the limit", async () => {
+    const failure = expect(within(new Promise<void>(() => undefined), 500, "slow")).rejects.toThrow("slow: no answer in 500 ms");
+    await vi.advanceTimersByTimeAsync(500);
+    await failure;
+  });
 });
