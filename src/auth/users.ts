@@ -242,8 +242,8 @@ const FileSchema = z
   });
 
 export type User = z.infer<typeof UserSchema>;
-/** The account fields that only newer versions know (grants, group access, hand grants); see users-downgrade.ts. */
-export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true, owedAudit: true });
+/** The account fields that only newer versions know (grants, group access, hand grants, Jira account); see users-downgrade.ts. */
+export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true, owedAudit: true, jiraAccountId: true });
 /** Every key of an account record. */
 export const ACCOUNT_FIELDS: readonly string[] = Object.keys(UserSchema.shape);
 /** Why `file` is not a valid users.json, or undefined. */
@@ -259,8 +259,12 @@ export const readUsersFile = read;
 /** The sidecar of `scf user downgrade` (users-downgrade.ts): present while users.json is prepared for an older version. */
 export const usersDowngradePath = (): string => join(dataHome(), "users-downgrade.json");
 
-/** True for an account that holds a field the older version does not know (grants, group access, hand grants). */
-export const holdsNewerFields = (u: User): boolean => u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.owedAudit !== undefined;
+/** True for an account that holds a newer field that gives or narrows access (not only a Jira account id, which changes no access). */
+export const holdsAccessFields = (u: Pick<User, "grants" | "groupAccess" | "handGrants" | "owedAudit">): boolean =>
+  u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.owedAudit !== undefined;
+
+/** True for an account that holds a field the older version does not know (grants, group access, hand grants, Jira account). */
+export const holdsNewerFields = (u: User): boolean => holdsAccessFields(u) || u.jiraAccountId !== undefined;
 
 /**
  * Writes users.json. Only inside withAuthLock. While a downgrade is prepared, no account may hold a newer field: the older
@@ -421,6 +425,8 @@ export function setJiraAccount(id: string, accountId: string | null, opts?: Chan
   const wanted = checkJiraAccountId(accountId);
   const by = opts?.by;
   return withAuthLock(() => {
+    // An older version rejects this field and the owed mark: nothing is written while users.json is prepared for it.
+    if (existsSync(usersDowngradePath())) throw new UserError("changed", "users.json is prepared for an older version: Jira accounts cannot be changed until scf user downgrade-undo has run");
     const file = settleJiraAuditLocked();
     const u = file.users.find((o) => o.id === id);
     if (!u) throw new UserError("not-found", "no such account");
@@ -431,19 +437,19 @@ export function setJiraAccount(id: string, accountId: string | null, opts?: Chan
     const user: User = wanted === null ? rest : { ...rest, jiraAccountId: wanted };
     const next: UsersFile = { ...file, users: file.users.map((o) => (o.id === id ? user : o)) };
     if (by === undefined) {
-      writeJsonFile(usersPath(), next);
+      writeUsersFileLocked(next);
       return { user, changed: true };
     }
     const time = new Date().toISOString();
     const log = prepareAuditBatchLocked(by, [{ action: "edit", userId: id }], time); // a log that cannot be opened stops the change
     try {
-      writeJsonFile(usersPath(), { ...next, pendingJiraAudit: { by, time, userId: id } });
+      writeUsersFileLocked({ ...next, pendingJiraAudit: { by, time, userId: id } });
       log.write();
     } finally {
       log.close();
     }
     try {
-      writeJsonFile(usersPath(), next);
+      writeUsersFileLocked(next);
     } catch {
       // the change and its line are both written; the mark left here only writes the line again later
     }
@@ -452,7 +458,7 @@ export function setJiraAccount(id: string, accountId: string | null, opts?: Chan
 }
 
 /** Writes the audit line an earlier mapping change still owes, and returns the file without it. Throws when it cannot. Only inside withAuthLock. */
-function settleJiraAuditLocked(): UsersFile {
+export function settleJiraAuditLocked(): UsersFile {
   const { pendingJiraAudit: owed, ...file } = read();
   if (!owed) return file;
   const log = prepareAuditBatchLocked(owed.by, [{ action: "edit", userId: owed.userId }], owed.time);
@@ -461,7 +467,7 @@ function settleJiraAuditLocked(): UsersFile {
   } finally {
     log.close();
   }
-  writeJsonFile(usersPath(), file);
+  writeUsersFileLocked(file);
   return file;
 }
 

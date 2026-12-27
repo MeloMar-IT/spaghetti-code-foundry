@@ -10,6 +10,8 @@ import {
   UserError, createUserWithLink, getUser, listJiraAccounts, listUsers, replayJiraAccountAudit, setJiraAccount, setStatus, updateUser, userByJiraAccount, usersPath, type User,
 } from "../src/auth/users.js";
 import { StoreError } from "../src/auth/store.js";
+import { prepareDowngrade, undoDowngrade } from "../src/auth/users-downgrade.js";
+import { OldUsersFileSchema } from "./fixtures/users-schema-2026-12-21.js";
 import { userRoutes } from "../src/server/api-users.js";
 import type { Route } from "../src/server/server.js";
 import { startTestServer } from "./helpers/port.js";
@@ -209,6 +211,50 @@ describe("a stop between the steps of a change", () => {
     expect(rawUsers()).not.toEqual(before);
     setJiraAccount(ann, null, { by: ADMIN });
     expect(rawUsers()).toEqual(before);
+  });
+});
+
+describe("going back to the older version (scf user downgrade)", () => {
+  const stored = (id: string) => rawUsers().users.find((u) => u.id === id);
+
+  it("takes a mapping out so the older reader accepts the file, blocks nobody for it, and gives it back on undo", async () => {
+    const ann = await person("Ann");
+    setJiraAccount(ann, JIRA, { by: ADMIN });
+    expect(OldUsersFileSchema.safeParse(rawUsers()).success).toBe(false);
+    const r = prepareDowngrade();
+    expect(r.stripped.map((a) => a.id)).toEqual([ann]);
+    expect(r.blocked).toEqual([]); // a Jira id changes no access
+    expect(stored(ann)).toMatchObject({ status: "active" });
+    expect(stored(ann)).not.toHaveProperty("jiraAccountId");
+    expect(OldUsersFileSchema.safeParse(rawUsers()).success).toBe(true);
+    // no new mapping while the file is prepared: the older version would reject it again
+    expect(() => setJiraAccount(ann, "other-id", { by: ADMIN })).toThrow(expect.objectContaining({ code: "changed" }));
+    expect(OldUsersFileSchema.safeParse(rawUsers()).success).toBe(true);
+    expect(undoDowngrade().restored.map((a) => a.id)).toEqual([ann]);
+    expect(getUser(ann)?.jiraAccountId).toBe(JIRA);
+    expect(JSON.stringify(audit())).not.toContain(JIRA);
+  });
+
+  it("settles an owed audit line first, so the file the older version reads has no mark", async () => {
+    const ann = await person("Ann");
+    flags.failAppend = true;
+    expect(() => setJiraAccount(ann, JIRA, { by: ADMIN })).toThrow();
+    expect(() => prepareDowngrade()).toThrow(/waiting for its audit line/);
+    expect(getUser(ann)?.jiraAccountId).toBe(JIRA); // nothing was taken out
+    flags.failAppend = false;
+    prepareDowngrade();
+    expect(OldUsersFileSchema.safeParse(rawUsers()).success).toBe(true);
+    expect(audit().filter((l) => l.action === "edit" && l.userId === ann)).toHaveLength(1);
+  });
+
+  it("gives an admin's mapping back too", async () => {
+    const ann = await person("Ann");
+    setJiraAccount(ann, JIRA);
+    const file = rawUsers();
+    writeFileSync(usersPath(), JSON.stringify({ ...file, users: file.users.map((u) => ({ ...u, role: "admin" })) }));
+    prepareDowngrade();
+    expect(undoDowngrade().skipped).toEqual([]);
+    expect(getUser(ann)).toMatchObject({ role: "admin", jiraAccountId: JIRA });
   });
 });
 
