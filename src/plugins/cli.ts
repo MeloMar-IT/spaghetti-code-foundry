@@ -1,4 +1,4 @@
-import { closeSync, fsyncSync, openSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
@@ -155,17 +155,20 @@ function installRecordedLocked(time: string): boolean {
   return found;
 }
 
-/** Removes the note and flushes its folder. A failed flush is left: the worst case is that a later install records the line once more. */
-function dropNote(): void {
-  // the note goes first, and is flushed, before its identity: a stop in between leaves an identity without a note (ignored,
-  // and replaced by the next install), never a note without its identity
+/**
+ * Removes the note, flushes its folder, and only then removes its identity. When the flush fails the identity stays: an
+ * identity without a note is ignored, while a note that comes back without its identity would get a new time and its
+ * audit line would be written twice. Returns false when the removal of the note is not confirmed on disk.
+ */
+function dropNote(): boolean {
   rmSync(pendingPath(), { force: true });
   try {
     syncFolder(dirname(pendingPath()));
   } catch {
-    /* see above: a repeated audit line is the lesser harm than a lost one */
+    return false; // the removal of the note is not confirmed: keep the identity
   }
   rmSync(idPath(), { force: true });
+  return true;
 }
 
 /**
@@ -175,7 +178,12 @@ function dropNote(): void {
  */
 function recoverInstallLocked(o: PluginsCliOptions, path: string): string | undefined {
   const note = readJsonFile(pendingPath(), PendingSchema, null);
-  if (!note) return undefined;
+  if (!note) {
+    // a kept identity means an earlier removal of the note may not be on disk yet: confirm it before the identity can be
+    // replaced. Throws when that fails, so the next install stops.
+    if (existsSync(idPath())) syncFolder(dirname(pendingPath()));
+    return undefined;
+  }
   let listed: boolean;
   try {
     listed = parseConfigText(readConfigText(path), path).plugins.some((p) => p.module === note.module);
@@ -204,7 +212,9 @@ function recoverInstallLocked(o: PluginsCliOptions, path: string): string | unde
     }
     flushFile(auditPath());
   }
-  dropNote();
+  // an unconfirmed removal stops here, before the caller can replace the kept identity; the note comes back at worst, and
+  // then its line is found in the log and not written again
+  if (!dropNote()) throw new Error("the removal of the install note is not confirmed on disk");
   return appended ? `recorded the earlier install of ${pluginLabel(note.module)} in the audit log` : undefined;
 }
 
