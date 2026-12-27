@@ -106,6 +106,8 @@ export interface QuarantineUpkeep {
   /** The runs folder of the caller: its quarantine file is read too, next to those of the runs' own folders. */
   runsDir: string;
   store: Pick<StoryStore, "listOpen" | "create" | "isClosed">;
+  /** The watcher's build label: the repair story gets it, so it is built at once. */
+  label?: string;
   log: (m: string) => void;
   now?: number;
 }
@@ -134,8 +136,8 @@ export function upkeepQuarantines(o: QuarantineUpkeep): Promise<void> {
           // a cut list cannot show that the story is missing
           if (!issue && cut) continue;
           if (!issue) {
-            // No label: `bug` starts a hotfix in a repository with the default hotfix_labels.
-            issue = await o.store.create({ title: story.title, body: story.body, labels: [] }, 30_000);
+            // Only the build label, never `bug`: that starts a hotfix in a repository with the default hotfix_labels.
+            issue = await o.store.create({ title: story.title, body: story.body, labels: o.label ? [o.label] : [] }, 30_000);
             o.log(`created the repair story #${issue.number} for the quarantined test ${name}`);
           }
           change(file, repo, key, e.since, { issue: issue.number, ...(issue.html_url ? { url: issue.html_url } : {}) });

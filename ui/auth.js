@@ -20,10 +20,31 @@ export const PROVIDER_NOTE = "Sign-in goes through your account system. This for
 export const EMERGENCY_HEADING = "Emergency sign-in (local admin)";
 export const IDENTITY_DOWN_TEXT = "The account system is not answering right now. Try again in a moment; the emergency local admin can sign in below.";
 
-/** The texts of the sign-in form for a session answer: { heading, note, alert, forgot, reset }. `reset`: offer Forgot password by e-mail. */
+/** The link of a provider that signs in at another site (#1706); it only starts the sign-in, the page never redirects by itself. */
+export const PROVIDER_LINK_TEXT = "Sign in with your company account";
+
+/** Shown on the sign-in form while a directory session cannot be rechecked (#1708): local accounts still sign in. */
+export const DIRECTORY_DOWN_TEXT = "The directory is not answering right now. Try again in a moment; local accounts can sign in below.";
+
+/** The label of the first field of the sign-in form: with a directory (#1708) and no identity provider, a directory user name works too. */
+export const signInLabel = (session) => (session?.directory && !session?.identityProvider ? "E-mail or directory user name" : "E-mail");
+
+/**
+ * The texts of the sign-in form for a session answer: { heading, note, alert, forgot, reset, providerLink }. `reset`: offer Forgot
+ * password by e-mail. `providerLink`: show the link to /api/identity/start.
+ */
 export function signInCopy(session) {
-  if (!session?.identityProvider) return { heading: "Sign in", note: "", alert: "", forgot: true, reset: session?.passwordReset === true };
-  return { heading: EMERGENCY_HEADING, note: PROVIDER_NOTE, alert: session.identityError ? IDENTITY_DOWN_TEXT : "", forgot: false, reset: false };
+  if (!session?.identityProvider) {
+    return { heading: "Sign in", note: "", alert: session?.directoryError ? DIRECTORY_DOWN_TEXT : "", forgot: true, reset: session?.passwordReset === true, providerLink: false };
+  }
+  return {
+    heading: EMERGENCY_HEADING,
+    note: PROVIDER_NOTE,
+    alert: session.identityError ? IDENTITY_DOWN_TEXT : "",
+    forgot: false,
+    reset: false,
+    providerLink: session.identitySignIn === true,
+  };
 }
 
 /** Sends the forgot-password form. Returns { sent: true } or { text } to show; a 404 (not set up) shows the ask-an-admin line. */
@@ -211,7 +232,7 @@ function renderForm(a, kind, reload, { state, page, token, note, session } = {})
     ? [input("password", "New password", "password", "new-password"), input("repeat", "Repeat password", "password", "new-password")]
     : [
         ...(setup ? [input("name", "Name", "text", "name")] : []),
-        input("email", "E-mail", setup ? "email" : "text", "username"),
+        input("email", kind === "signin" ? signInLabel(session) : "E-mail", setup ? "email" : "text", "username"),
         input("password", "Password", "password", setup ? "new-password" : "current-password"),
         ...(setup ? [input("repeat", "Repeat password", "password", "new-password")] : []),
       ];
@@ -252,6 +273,7 @@ function renderForm(a, kind, reload, { state, page, token, note, session } = {})
     choose ? h("p", { class: "muted" }, "Type the password you want to use, twice.") : null,
     copy?.note ? h("p", { class: "muted" }, copy.note) : null,
     copy?.alert ? h("p", { class: "status bad", role: "alert" }, copy.alert) : null,
+    copy?.providerLink ? h("a", { class: "button primary", href: "/api/identity/start" }, PROVIDER_LINK_TEXT) : null,
     note ? h("p", { class: "muted" }, note) : null,
     fields.map((f) => h("label", {}, f.label, f.el)),
     error,

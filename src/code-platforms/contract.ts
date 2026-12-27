@@ -96,10 +96,11 @@ export interface CodePlatformHandle {
   updateChange(repo: string, id: number, edit: ChangeEdit): Promise<void>;
   /** `call.signal` and `call.timeoutMs` only shorten the call, as for `openChange`. */
   mergeChange(repo: string, id: number, options: MergeOptions, call?: CallOptions): Promise<MergeOutcome>;
-  checks(repo: string, ref: string): Promise<ChangeCheck[]>;
-  reviews(repo: string, id: number): Promise<PlatformReview[]>;
+  /** `call.signal` and `call.timeoutMs` only shorten the call, as for `openChange`. */
+  checks(repo: string, ref: string, call?: CallOptions): Promise<ChangeCheck[]>;
+  reviews(repo: string, id: number, call?: CallOptions): Promise<PlatformReview[]>;
   /** Answers the id of the new comment. */
-  comment(repo: string, id: number, body: string): Promise<string>;
+  comment(repo: string, id: number, body: string, call?: CallOptions): Promise<string>;
 }
 
 export class CodePlatformError extends Error {
@@ -418,6 +419,12 @@ function checkRepoId(reg: Registration, fn: CodePlatformFunction, repo: unknown,
   return { repo, id };
 }
 
+/** The deadline of one call: the caller's, when it is shorter than `max`. */
+function shorter(opts: CallOptions | undefined, max: number): number {
+  const asked = opts?.timeoutMs;
+  return typeof asked === "number" && Number.isFinite(asked) && asked > 0 ? Math.min(asked, max) : max;
+}
+
 /** The handle of a supplied platform; undefined when no plugin supplies that name. */
 export function suppliedCodePlatform(name: string, o?: { timeoutMs?: number }): CodePlatformHandle | undefined {
   const reg = registry.get(name);
@@ -452,35 +459,35 @@ export function suppliedCodePlatform(name: string, o?: { timeoutMs?: number }): 
         return p.data.merged && p.data.sha !== undefined ? { merged: true, sha: p.data.sha } : { merged: p.data.merged };
       }, opts?.signal);
     },
-    async checks(repo: string, ref: string): Promise<ChangeCheck[]> {
+    async checks(repo: string, ref: string, opts?: CallOptions): Promise<ChangeCheck[]> {
       if (!validRepo(repo)) throw reject(reg, "checks", "a repository");
       if (!validRef(ref)) throw reject(reg, "checks", "a ref");
-      return call(reg, "checks", t, (sig) => f.checks(repo, ref, sig), (v) => {
+      return call(reg, "checks", shorter(opts, t), (sig) => f.checks(repo, ref, sig), (v) => {
         // the size is checked before any entry is read, so an oversized answer costs no more than its length
         const list = boundedList(v, MAX_CHECKS);
         if (!list) return undefined;
         const p = ChecksSchema.safeParse(list);
         return p.success ? p.data.map((c) => ({ name: c.name, state: c.state, ...(c.url !== undefined ? { url: c.url } : {}) })) : undefined;
-      });
+      }, opts?.signal);
     },
-    async reviews(repo: string, id: number): Promise<PlatformReview[]> {
+    async reviews(repo: string, id: number, opts?: CallOptions): Promise<PlatformReview[]> {
       const a = checkRepoId(reg, "reviews", repo, id);
-      return call(reg, "reviews", t, (sig) => f.reviews(a.repo, a.id, sig), (v) => {
+      return call(reg, "reviews", shorter(opts, t), (sig) => f.reviews(a.repo, a.id, sig), (v) => {
         const list = boundedList(v, MAX_REVIEWS);
         if (!list) return undefined;
         const p = ReviewsSchema.safeParse(list);
         if (!p.success) return undefined;
         if (new Set(p.data.map((r) => r.id)).size !== p.data.length) return undefined;
         return p.data.map((r) => ({ id: r.id, author: r.author, state: r.state, body: r.body, ...(r.submittedAt !== undefined ? { submittedAt: r.submittedAt } : {}) }));
-      });
+      }, opts?.signal);
     },
-    async comment(repo: string, id: number, body: string): Promise<string> {
+    async comment(repo: string, id: number, body: string, opts?: CallOptions): Promise<string> {
       const a = checkRepoId(reg, "comment", repo, id);
       if (!validBody(body)) throw reject(reg, "comment", "a text");
-      const p = await call(reg, "comment", t, (sig) => f.comment(a.repo, a.id, body, sig), (v) => {
+      const p = await call(reg, "comment", shorter(opts, t), (sig) => f.comment(a.repo, a.id, body, sig), (v) => {
         const r = PostedSchema.safeParse(v);
         return r.success ? { id: r.data.id } : undefined;
-      });
+      }, opts?.signal);
       return p.id;
     },
   });

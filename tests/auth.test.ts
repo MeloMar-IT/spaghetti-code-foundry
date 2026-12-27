@@ -358,7 +358,7 @@ describe("a session ends", () => {
     const who = await newUser(s);
     await setStatus(who.user.id, "blocked");
     expect((await login(s, who.user.email, PW)).status).toBe(403);
-    expect((await login(s, who.user.email, "wrong-password-123")).status).toBe(401);
+    expect((await login(s, who.user.email, "fake-test-value23")).status).toBe(401);
     await setStatus(who.user.id, "active");
     expect((await login(s, who.user.email, PW)).status).toBe(200);
   });
@@ -483,7 +483,7 @@ describe("an open stream", () => {
 
 describe("the sign-in limit", () => {
   const from = (n: number) => ({ "x-forwarded-proto": "https", "x-forwarded-for": `10.0.0.${n}` });
-  const WRONG = "wrong-password-123";
+  const WRONG = "fake-test-value23";
   const WAIT_1S = "too many tries; try again in 1 second";
   let now = 0;
   const clock = () => now;
@@ -700,7 +700,7 @@ describe("no secret in a response or a log line", () => {
       };
       await keep(await post(s, "/api/setup", { name: "Ann", email: "ann@example.com", password: PW }));
       await keep(await post(s, "/api/setup", { name: "Ann", email: "ann@example.com", password: PW }));
-      await keep(await login(s, "ann@example.com", "wrong-password-123"));
+      await keep(await login(s, "ann@example.com", "fake-test-value23"));
       const ok = await keep(await login(s, "ann@example.com", PW));
       const who = await signInAs(s.base);
       await keep(await get(s, "/api/session", who));
@@ -713,7 +713,7 @@ describe("no secret in a response or a log line", () => {
       const stored = listUsers()[0]!.passwordHash!;
       for (const text of [...seen, ...s.logs]) {
         expect(text).not.toContain(PW);
-        expect(text).not.toContain("wrong-password-123");
+        expect(text).not.toContain("fake-test-value23");
         expect(text).not.toContain("scrypt$");
         expect(text).not.toContain(stored.split("$").at(-1)!);
       }

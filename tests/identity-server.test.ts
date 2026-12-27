@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -330,6 +330,21 @@ describe("groups over HTTP (#1705)", () => {
     expect(change).toBeDefined();
     expect(JSON.stringify(auditLines())).not.toContain("devs-b");
   });
+
+  it("applies a grant change while audit.jsonl cannot be written, and logs it (#1847)", async () => {
+    answers.set("pia", { ...PIA, groups: ["readers-a", "devs-b"] });
+    const s = await enter("pia");
+    const log = join(home, "audit.jsonl");
+    chmodSync(log, 0o400);
+    try {
+      answers.set("pia", { ...PIA, groups: ["devs-b"] });
+      expect((await call("GET", "/api/runs", "pia", s.cookie)).status).toBe(200);
+      expect(grantsOf(PIA.id)).toEqual([{ role: "user", workspace: "team-b" }]);
+      expect(logs).toContain("auth: audit.jsonl cannot-write");
+    } finally {
+      chmodSync(log, 0o600);
+    }
+  });
 });
 
 describe("repository groups over HTTP (#1705)", () => {
@@ -422,7 +437,7 @@ describe("break-glass", () => {
     expect(((await r.json()) as { error: string }).error).toBe("wrong e-mail or password");
     expect(r.headers.getSetCookie()).toEqual([]);
     expect(auditLines().filter((l) => l.action === "sign-in")).toEqual([expect.objectContaining({ by: "anonymous", result: "failed", userId: b.id })]);
-    expect((await login(EMAIL_B, "test-wrong-password-1")).status).toBe(401);
+    expect((await login(EMAIL_B, "test-fake-test-value")).status).toBe(401);
   });
 
   it("a break-glass session works while the provider fails", async () => {

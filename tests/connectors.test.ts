@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { ConfigIssuesError, ConfigSchema, parseConfigText } from "../src/config.js";
+import { parse } from "yaml";
+import { z } from "zod";
+import { ConfigIssuesError, ConfigSchema, parseConfigText, resetConfigText, storedConfigTree } from "../src/config.js";
+import { HttpError } from "../src/server/http.js";
 import {
   ConnectorListSchema, ConnectorSchema, ConnectorToolSchema, connectorLabel, isConnectorUrl,
 } from "../src/connectors/schema.js";
 import { isTarget } from "../src/tool-profile/schema.js";
-import { connectorsView } from "../src/server/api-connectors.js";
+import { connectorsView, currentConnectorsView } from "../src/server/api-connectors.js";
 import { SYSTEM } from "../src/remote/areas/system.js";
 import { findRule, serviceAllows, neverGranted, dataClassOf } from "../src/server/permissions.js";
 
@@ -53,7 +56,7 @@ describe("connector schema", () => {
   });
 
   it("checks the transport", () => {
-    expect(fails([stdio({ transport: { type: "ftp" } })])![0]!.message).toContain("stdio or http");
+    expect(fails([stdio({ transport: { type: "ftp" } })])![0]!.message).toContain("stdio, http or plugin");
     for (const url of ["http://mcp.example.invalid/x", "https://u:p@mcp.example.invalid/", "https://mcp.example.invalid/?t=1", "https://mcp.example.invalid/#a"]) {
       expect(isConnectorUrl(url), url).toBe(false);
     }
@@ -70,6 +73,29 @@ describe("connector schema", () => {
     const many = Array.from({ length: 51 }, (_, i) => stdio({ id: `c${i}`, tools: [{ name: `c${i}/t`, access: "read" }] }));
     expect(fails(many)).toBeDefined();
     expect(ConnectorSchema.safeParse(stdio({ id: "Bad Id" })).success).toBe(false);
+  });
+});
+
+describe("the plugin transport (#1941)", () => {
+  const plug = (over: Record<string, unknown> = {}, plugin = "docs.mjs") => ({
+    id: "docs", title: "Docs", transport: { type: "plugin", plugin }, hosts: [], tools: [{ name: "docs/search", access: "read" }], ...over,
+  });
+  it("parses, and refuses a credential or a host at its own path", () => {
+    expect(ConnectorListSchema.parse([plug()])[0]!.transport).toEqual({ type: "plugin", plugin: "docs.mjs" });
+    expect(fails([plug({ credential: "x" })])![0]!.path).toEqual([0, "credential"]);
+    expect(fails([plug({ hosts: ["a.example.invalid"] })])![0]!.path).toEqual([0, "hosts"]);
+  });
+  it("takes a plugin name, never a path", () => {
+    for (const bad of ["/abs/p.mjs", "a\\b", "a/b", "", "a\u0001b"]) expect(fails([plug({}, bad)]), JSON.stringify(bad)).toBeDefined();
+    for (const good of ["@acme/docs", "docs.mjs"]) expect(fails([plug({}, good)]), good).toBeUndefined();
+  });
+  it("shows the plugin name in the view and the CLI table, and refuses a row without it", () => {
+    const list = ConnectorListSchema.parse([plug()]);
+    const view = connectorsView(list);
+    expect(view.connectors[0]!.transport).toEqual({ type: "plugin", plugin: "docs.mjs" });
+    const show = SYSTEM.find((c) => c.area === "connectors")!.show!;
+    expect(show(view)).toContain("plugin docs.mjs");
+    expect(() => show({ connectors: [{ ...view.connectors[0], transport: { type: "plugin" } }] })).toThrow("does not understand");
   });
 });
 
@@ -134,6 +160,65 @@ describe("connectorsView and the CLI table", () => {
     expect(out).not.toContain("FAKE-ARG");
     expect(out).not.toContain("FAKE-PATH");
     expect(show({ connectors: [] })).toContain("no connectors approved");
+  });
+});
+
+const JIRA_TEXT = "connectors:\n  - id: jira\n    title: Jira\n    transport: { type: stdio, command: jira-mcp, args: [FAKE-ARG] }\n    hosts: []\n    tools:\n      - { name: jira/a, access: read }\n";
+
+describe("GET /api/connectors reads the file (#1780)", () => {
+  it("lists the file and says whether new runs use it", () => {
+    const fresh = currentConnectorsView(JIRA_TEXT, []);
+    expect(fresh.connectors.map((c) => c.id)).toEqual(["jira"]);
+    expect(fresh.applied).toBe(false);
+    expect(JSON.stringify(fresh)).not.toContain("FAKE-ARG");
+    expect(currentConnectorsView(JIRA_TEXT, parseConfigText(JIRA_TEXT, "config.yaml").connectors).applied).toBe(true);
+  });
+  it("an empty file is an empty list", () => {
+    expect(currentConnectorsView("", [])).toEqual({ connectors: [], applied: true });
+  });
+  it("a bad file gives 409 with the problem and no path", () => {
+    const err = (() => { try { currentConnectorsView(JIRA_TEXT.replace("read", "admin"), []); } catch (e) { return e; } })();
+    expect(err).toBeInstanceOf(HttpError);
+    expect((err as HttpError).status).toBe(409);
+    const msg = (err as Error).message;
+    expect(msg).toContain('connectors.0.tools.0.access (connector "jira")');
+    expect(msg).toContain("the server still uses the list it read last");
+    expect(msg).not.toContain(process.env.FACTORY_HOME ?? "\u0000none");
+  });
+  it("text that is not YAML gives 409", () => {
+    const err = (() => { try { currentConnectorsView("connectors: [\n", []); } catch (e) { return e; } })();
+    expect((err as HttpError).status).toBe(409);
+    expect((err as Error).message).toContain("is not valid YAML");
+  });
+  it("the CLI adds a line only when applied is false", () => {
+    const show = SYSTEM.find((c) => c.area === "connectors")!.show!;
+    const view = connectorsView(parseConfigText(JIRA_TEXT, "config.yaml").connectors);
+    expect(show({ ...view, applied: false })).toContain("config.yaml changed since the server read it");
+    expect(show({ ...view, applied: true })).not.toContain("changed since");
+    expect(show(view)).not.toContain("changed since");
+  });
+});
+
+describe("going back to a version without connectors (#1780)", () => {
+  const top = "connectors:\n  - id: jira\n    title: Jira\n    transport: { type: stdio, command: jira-mcp }\n    hosts: []\n    tools: [{ name: jira/a, access: read }]\n";
+  const text = `concurrency: 3\n${top}`;
+  it("removing and restoring the top-level block leaves other settings unchanged", () => {
+    const original = parseConfigText(text, "config.yaml");
+    const out = resetConfigText(text, "connectors", "config.yaml").text;
+    expect("connectors" in storedConfigTree(out)).toBe(false);
+    expect(parseConfigText(out, "config.yaml")).toEqual({ ...original, connectors: [] });
+    expect(parseConfigText(`${out}${top}`, "config.yaml")).toEqual(original);
+  });
+  it("a representative older strict schema refuses connectors, then loads the stripped text", () => {
+    // Stands in for a release without the connectors key: an unknown key is refused by a strict schema.
+    const older = z.object({ concurrency: z.number().int() }).strict();
+    expect(older.safeParse(parse(text)).success).toBe(false);
+    const out = resetConfigText(text, "connectors", "config.yaml").text;
+    expect(older.parse(parse(out))).toEqual({ concurrency: 3 });
+    expect(older.safeParse(parse(`${out}${top}`)).success).toBe(false);
+  });
+  it("an unknown root key is refused by the current schema too", () => {
+    expect(() => parseConfigText("unknown_key: 1\n", "config.yaml")).toThrow(ConfigIssuesError);
   });
 });
 

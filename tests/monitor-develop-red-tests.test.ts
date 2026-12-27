@@ -59,9 +59,12 @@ describe("redVisitKeys", () => {
 describe("storiesAlike", () => {
   const known = (...k: string[]): StoryTests => ({ unknown: false, keys: new Set(k) });
   const unknown: StoryTests = { unknown: true, keys: new Set() };
+  const statics: StoryTests = { unknown: false, keys: new Set(), staticChecks: true };
 
   it.each([
     [[], 0],
+    [[statics, statics], 2],
+    [[statics, known("x")], 1],
     [[known("x"), known("y")], 1],
     [[known("x"), known("x", "y")], 2],
     [[unknown, known("y")], 2],
@@ -78,15 +81,15 @@ describe("alikeParts", () => {
   const parts = (...stories: StoryTests[]) => alikeParts(new Map(stories.map((s, i) => [String(i), s])));
 
   it("splits the unknown stories from the stories that share one test", () => {
-    expect(parts()).toEqual({ unknown: 0, shared: 0 });
-    expect(parts(unknown, known("y"))).toEqual({ unknown: 1, shared: 1 });
-    expect(parts(known("x"), known("x", "y"))).toEqual({ unknown: 0, shared: 2 });
+    expect(parts()).toEqual({ unknown: 0, shared: 0, statics: 0 });
+    expect(parts(unknown, known("y"))).toEqual({ unknown: 1, shared: 1, statics: 0 });
+    expect(parts(known("x"), known("x", "y"))).toEqual({ unknown: 0, shared: 2, statics: 0 });
   });
 
   it("counts failed static checks as a group of their own", () => {
-    expect(parts(statics, statics)).toEqual({ unknown: 0, shared: 2 });
-    expect(parts(statics, known("x"), known("x"))).toEqual({ unknown: 0, shared: 2 });
-    expect(parts(statics, known("x"))).toEqual({ unknown: 0, shared: 1 });
+    expect(parts(statics, statics)).toEqual({ unknown: 0, shared: 0, statics: 2 });
+    expect(parts(statics, known("x"), known("x"))).toEqual({ unknown: 0, shared: 2, statics: 1 });
+    expect(parts(statics, known("x"))).toEqual({ unknown: 0, shared: 1, statics: 1 });
   });
 });
 

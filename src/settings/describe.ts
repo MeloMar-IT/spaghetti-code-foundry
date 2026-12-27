@@ -158,7 +158,7 @@ const A = (label: string, help: string, effect: SettingEffect, control = "admin.
 const G = (label: string, help: string): Text => ({ label, help, effect: "now" });
 
 export const SETTING_TEXTS: Record<string, Text> = {
-  "identity.group_roles": G("Identity provider groups", "Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives."),
+  "identity.group_roles": G("Identity provider groups", "Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives; for directory accounts (LDAP/AD) an empty list or no matching row gives no access."),
   "ui.redesign": A("Redesigned pages", "Show the redesigned pages, which are still being built.", "now"),
   default_model: A("Default model", "The model of agent steps that name none in the step, the flow or a routing rule.", "new-runs", "models.js"),
   "router.fallback": A("Fallback models", "Models tried in order when an agent step hits a rate or usage limit, or a budget for free targets.", "new-runs", "models.js"),
@@ -190,10 +190,10 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "reliability.stories_unaided": G("Target: stories done without help", "The share of stories (0 to 1) that should reach done with no failed run, resume or approval by a person; what it leaves is the error budget."),
   "reliability.release_installed": G("Target: release installed in time", "The share of commits of main (0 to 1) the self-update should install within the hours below."),
   "reliability.branches_green": G("Target: develop and main not red", "The share of minutes (0 to 1) in which no watched develop or main branch should be red for more than 1 hour."),
-  "reliability.fault_found": G("Target: fault found in time", "The share of faults (0 to 1) the monitor should find within the minutes below of their first evidence."),
+  "reliability.fault_found": G("Target: fault found in time", "The share of faults (0 to 1) the monitor should find within the minutes below of the moment the fault could first be found."),
   "reliability.health_up": G("Target: server answers", "The share of minutes (0 to 1) in which the server should answer its health route."),
   "reliability.release_hours": G("Release install limit (hours)", "How long after the self-update first sees a commit of main its install may take before it counts as late."),
-  "reliability.found_minutes": G("Fault found limit (minutes)", "How long after its first evidence a fault may take to be found before it counts as late."),
+  "reliability.found_minutes": G("Fault found limit (minutes)", "How long after the moment it could first be found a fault may take to be found before it counts as late."),
   "watchdog.pump_minutes": G("Queue stands still (minutes)", "When a job could start but the queue has not moved for this long, the watchdog (scf watchdog install) restarts the server, at most once in 24 hours, and a second time it asks you."),
   "watchdog.watcher_minutes": G("Watchers stand still (minutes)", "When a job could start and no watcher has finished a check for this long (at least three of its intervals), the watchdog restarts the server, at most once in 24 hours."),
   "governor.priority": N("Priority of runs", "How much processor time the agents, builds and tests of a run leave to your other programs; background can slow runs a lot on macOS."),
@@ -277,7 +277,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.policy_service_failure.within_hours": M("Policy service failure window (hours)", "The time in which policy decisions that failed are counted."),
   "monitor.evidence_finalization.runs": M("Evidence not finalized: runs", "A report is made when this many ended runs have no evidence manifest or an incomplete evidence stream."),
   "monitor.evidence_finalization.within_hours": M("Evidence not finalized window (hours)", "How far back ended runs are checked for a missing evidence manifest."),
-  "monitor.step_latency_p95.minutes": M("Step latency p95 (minutes)", "A report is made when the p95 of a step's working time, counted per full test run, is above this many minutes and at least 2 visits (1 when least visits is 1) are above it (waits for a test slot and overload pauses do not count)."),
+  "monitor.step_latency_p95.minutes": M("Step latency p95 (minutes)", "A report is made when the p95 of a step's working time, counted per full test run, is above this many minutes and at least 2 visits (1 when least visits is 1) are above it (waits for a test slot and overload pauses do not count, and neither does a visit stopped at its step's own time limit when that limit is not above this one, unless it ran more than 5 minutes past the limit)."),
   "monitor.step_latency_p95.min_visits": M("Step latency: least visits", "The fewest visits of a step needed before its p95 is judged."),
   "monitor.step_latency_p95.within_hours": M("Step latency window (hours)", "The time in which step visits are counted."),
   "monitor.repeated_tool_denial.times": M("Repeated tool denial: times", "A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported); a refused shell command counts only in a step that failed or whose outcome is unknown, in a read-only step (such as a reviewer) with no Bash rule a command that only reads or searches does not count either, and git push and Keychain reads and deletes never count."),

@@ -54,6 +54,8 @@ export interface FaultInvestigateDeps {
   names: (repo: string) => Names;
   runsDir: string;
   claudeBin?: string;
+  /** Investigations this check may still start (#1842); at most MAX_INVESTIGATIONS_PER_CHECK, which is also the default. */
+  max?: number;
   log?: (m: string) => void;
   /** For tests. */
   clean?: CleanDeps;
@@ -356,6 +358,8 @@ let queue: Promise<unknown> = Promise.resolve();
 async function runOpenFaults(now: Date, i: FaultInvestigateDeps): Promise<number> {
   const config = i.config();
   if (!config.monitor.investigate.enabled) return 0;
+  const cap = i.max !== undefined && Number.isFinite(i.max) ? Math.max(0, Math.min(MAX_INVESTIGATIONS_PER_CHECK, Math.trunc(i.max))) : MAX_INVESTIGATIONS_PER_CHECK;
+  if (cap === 0) return 0;
   const file = i.file ?? productFaultsFile();
   const tried = i.tried ?? LAST_TRIED;
   let due: ProductFault[];
@@ -368,7 +372,7 @@ async function runOpenFaults(now: Date, i: FaultInvestigateDeps): Promise<number
   const lock: LockFn = i.lock ?? ((fn, wait) => withAuthLock(fn, wait));
   let attempts = 0;
   for (const f of due) {
-    if (attempts >= MAX_INVESTIGATIONS_PER_CHECK) break;
+    if (attempts >= cap) break;
     const expected = f.investigation?.at;
     // Counted before the attempt, so a failure of any kind moves the fault behind the others.
     tried.set(f.id, now.getTime());
@@ -387,8 +391,8 @@ async function runOpenFaults(now: Date, i: FaultInvestigateDeps): Promise<number
 }
 
 /**
- * Investigates the due open faults of the configured repositories, at most MAX_INVESTIGATIONS_PER_CHECK attempts (a failed checkout
- * counts). Returns the number of attempts. Never throws. Runs after any run of this process that is still going.
+ * Investigates the due open faults of the configured repositories, at most MAX_INVESTIGATIONS_PER_CHECK attempts, or `max` when the
+ * check has less left (#1842; a failed checkout counts). Returns the number of attempts. Never throws. Runs after any run of this process that is still going.
  */
 export function investigateOpenFaults(now: Date, i: FaultInvestigateDeps): Promise<number> {
   const run = queue.then(

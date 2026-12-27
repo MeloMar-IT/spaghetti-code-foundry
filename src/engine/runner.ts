@@ -5,6 +5,7 @@ import { basename, delimiter, dirname, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
 import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryLine, stepRetryAction } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
+import { repoEffectsMayHaveRun } from "./repo-requests.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
 import { listAllRepos } from "../auth/repos.js";
@@ -48,7 +49,7 @@ import { codexLoginReturnLine } from "../agents/codex-home.js";
 import { explainFailure } from "../failure-explain.js";
 import { containerServiceFailed, dependencyResumePoint, dependencyRetryDue } from "../failure.js";
 import { testedDir } from "../self-update-tests.js";
-import { clearPublishingMarker, releaseProvenanceAfterStep } from "./release-provenance.js";
+import { clearPublishingMarker, releaseProvenanceAfterStep, releaseSourceRestart } from "./release-provenance.js";
 import { containerReleaseTransport } from "../containers/release-copy.js";
 import { RELEASE_BUILD_FLOW } from "../release/auto-build.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
@@ -269,12 +270,17 @@ function flowUsesBot(flow: Flow): boolean {
 
 export function effectiveVars(flow: Flow, repo: string, given: Record<string, string> = {}, log?: (msg: string) => void): Record<string, string> {
   let repoVars: Record<string, string> = {};
+  // A config file that exists but cannot be read is recorded, so a step that must not fall back (the merge block's security gate, #1861)
+  // can stop. A missing file is no error: loadRepoVars gives no variables for it.
+  const failed: Record<string, string> = {};
   try {
     if (flow.workspace !== "empty") repoVars = loadRepoVars(repo);
   } catch (e) {
-    log?.(redactText(`! ignoring repo config: ${(e as Error).message}`));
+    const text = redactText(`! ignoring repo config: ${(e as Error).message}`);
+    log?.(text);
+    failed.repo_config_error = text.replace(/^! ignoring repo config: /, "").slice(0, 300);
   }
-  return { ...flow.vars, ...repoVars, ...given };
+  return { ...flow.vars, ...repoVars, ...given, ...failed };
 }
 
 /** Start a new run of a flow. */
@@ -532,6 +538,8 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   // With no checkout left, the run goes back to the step that clones: later steps need the files. Only for the usual resume.
   const cloneFrom = restored && !opts.from && !opts.decision && summary.flowDef.workspace === "empty" ? cloneStepBefore(summary.flowDef.steps, from) : undefined;
   if (restored) delete summary.workspaceRemovedAt;
+  // a release build resolved by a version before #1723 has no source record: its build would always fail, so it resolves again (#1832)
+  const sourceFrom = cloneFrom || opts.decision ? undefined : releaseSourceRestart({ flow: summary.flow, flowDef: summary.flowDef, runDir: summary.runDir, from });
 
   // Only a person (an account or the command line) resuming from the held step approves the content it waits for; any other resume holds it again.
   if (summary.heldContent && summary.heldContent.step === from && isPersonActor(opts.actor)) {
@@ -549,7 +557,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const retryOver = retry && timeLimitsUsed(summary, listRunBriefs(opts.runsDir)) >= retry.of ? retry : undefined;
   if (!retryOver) markRetryStart(summary, from, new Date().toISOString());
   // a resume of a paused run (also one that waited for its areas again) keeps its step visit counts (#1588)
-  const keepVisits = isPausedForUpdate(summary) && !opts.from && !opts.decision && !cloneFrom
+  const keepVisits = isPausedForUpdate(summary) && !opts.from && !opts.decision && !cloneFrom && !sourceFrom
     && (restartInterrupted(summary) || summary.status === "running" || (summary.status === "stopped" && from === "claim_areas"));
   // a step kept in the run container is picked up only by the resume of a run that a restart interrupted, or that its server stopped
   // before it saved the interruption (status "running", no driver); a malformed record is ignored (#1467)
@@ -576,6 +584,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   clearRiskyAttempt(summary.runDir);
   const resumeLog = liveLog(summary, opts);
   if (restored) resumeLog(`the workspace of this run was removed to free disk space: it is made again${cloneFrom && cloneFrom !== from ? `, and the run goes back to step "${cloneFrom}" to clone the repository again` : ""}`);
+  if (sourceFrom) resumeLog('this release build has no record of the commit it resolved (it was resolved by an older version): the run goes back to step "resolve"');
   const gone = opts.driver?.tookOver;
   if (gone) resumeLog(`! took over the run of process ${gone.pid} (since ${gone.startedAt}): that process is gone`);
   if (autonomy.changed) recordRunAutonomy(autonomy, resumeLog, evidence, { resumed: true, was: autonomy.was });
@@ -591,7 +600,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
     summary.retryStep = undefined;
     return finish(summary, opts, config, { outcome: "failed", reason: `step "${retryOver.step}" failed: timed out`, next: summary.state.next, lastOutput: "", problem: { cause: "time-limit", step: retryOver.step } });
   }
-  return drive(summary, opts, config, { startAt: cloneFrom ?? from, decision });
+  return drive(summary, opts, config, { startAt: cloneFrom ?? sourceFrom ?? from, decision });
 }
 
 /** The healing record of a resume (#1568): an interruption nobody saved yet, then who started the run again. Saved with the resumed run. */
@@ -1499,7 +1508,8 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     // only the top level keeps a resume position, so only there a crashed agent step can be tried again safely
     const agentRetries = top ? agentFailureRetries() : 0;
     const ownFailurePath = step.on_failure !== undefined || (step.type === "claude" && step.on_no_result !== undefined);
-    const externalEffects = step.type === "claude" && stepRepoOps(step) !== undefined;
+    // a repo_ops step whose requests did not run and that has no connectors has no effect to repeat (requests run only after success)
+    const externalEffects = step.type === "claude" && repoEffectsMayHaveRun(step, res);
     const shellRetryBefore = summary.shellRetry;
     const notRun = !res.ok && ownTestRunNotStarted(res.output, logFile);
     // set before the record is saved: the failed record and the retry used are written together

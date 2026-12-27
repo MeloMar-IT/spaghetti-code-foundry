@@ -195,6 +195,39 @@ function budgetsSpent(file: string): IncidentInput["budgets"] {
   }
 }
 
+/**
+ * A product fault's facts are copied when its incident ends (#1921), so a later release or check does not change its postmortem.
+ * When the copy cannot be read the end is kept and the record is marked `factsPending`: the end stays a boundary (a recurrence
+ * after it is a new episode, never merged into this one), the copy is retried at each check, and the postmortem waits.
+ * Legacy records (ended before the copy existed, not pending) keep the live read. Without a source the incident ends as before.
+ * Returns the records that are over now (their copy is saved).
+ */
+function keepEnded(incidents: Incident[], ended: Incident[], s: IncidentSources): Incident[] {
+  const read = s.productFault;
+  if (!read) return ended;
+  // Only a product fault's end waits for its copy; every other ended record is over now.
+  const copyWanted = (r: Incident): boolean => r.kind === "product-fault" && !!r.end && !!r.evidence.fault && !r.faultFacts;
+  const over: Incident[] = ended.filter((r) => !copyWanted(r));
+  for (const r of incidents) {
+    if (!copyWanted(r)) continue;
+    const isEnded = ended.includes(r);
+    if (!isEnded && !r.factsPending) continue;
+    const fault = r.evidence.fault;
+    const end = r.end;
+    if (fault === undefined || end === undefined) continue;
+    const facts = attempt(() => read(fault, end));
+    if (!facts) {
+      r.factsPending = true;
+      continue;
+    }
+    // Reported once, when the copy is saved: at the end, or at the first check that can read it.
+    if (isEnded || r.factsPending) over.push(r);
+    r.faultFacts = facts;
+    delete r.factsPending;
+  }
+  return over;
+}
+
 async function check(o: IncidentCheck, counted: { calls: number }): Promise<void> {
   const s = o.sources;
   const file = s.file ?? incidentsFile();
@@ -220,12 +253,13 @@ async function check(o: IncidentCheck, counted: { calls: number }): Promise<void
     productFaults: attempt(s.productFaults),
   });
   const merged = mergeIncidents(cur.incidents, results, o.now, cur.droppedBefore);
+  const over = keepEnded(merged.incidents, merged.ended, s);
   const release = read?.progress ?? cur.release;
   const next: IncidentFile = { version: 1, incidents: merged.incidents, ...(release ? { release } : {}), ...(merged.droppedBefore ? { droppedBefore: merged.droppedBefore } : {}) };
   if (JSON.stringify(next) !== JSON.stringify(cur)) saveIncidents(next, file);
   for (const i of merged.fresh) o.act(`incident recorded (${i.kind}): ${i.summary}`);
   if (merged.fresh.length) attempt(() => s.fresh?.(merged.fresh));
-  for (const i of merged.ended) o.act(`incident over (${i.kind}): ${i.summary}`);
+  for (const i of over) o.act(`incident over (${i.kind}): ${i.summary}`);
 }
 
 /**

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -324,8 +324,35 @@ describe("effectiveVars and frozen variables", () => {
     execFileSync("mkdir", ["-p", join(repo, ".claude-factory")]);
     writeFileSync(join(repo, ".claude-factory", "config.yaml"), "vars: [1, 2]\n");
     const lines: string[] = [];
-    expect(effectiveVars(flowOf("inplace", "vars:\n  a: flow\n"), repo, {}, (m) => lines.push(m))).toEqual({ a: "flow" });
+    const vars = effectiveVars(flowOf("inplace", "vars:\n  a: flow\n"), repo, {}, (m) => lines.push(m));
+    expect(vars.a).toBe("flow");
     expect(lines.join("\n")).toContain("ignoring repo config");
+    // ... and records the error, so a step that must not fall back can stop (#1861)
+    expect(vars.repo_config_error).toContain("invalid repo config");
+  });
+
+  it("records no config error for a missing folder config, and one for a config that cannot be parsed", async () => {
+    const { effectiveVars } = await import("../src/engine/runner.js");
+    expect(effectiveVars(flowOf("inplace", "vars:\n  a: flow\n"), repo)).toEqual({ a: "flow" });
+    execFileSync("mkdir", ["-p", join(repo, ".claude-factory")]);
+    writeFileSync(join(repo, ".claude-factory", "config.yaml"), "vars: [unclosed\n");
+    expect(effectiveVars(flowOf("inplace"), repo).repo_config_error).toBeTruthy();
+  });
+
+  it("records a config error when the config folder cannot be entered, not only when the file is bad (#1861)", async () => {
+    const { effectiveVars } = await import("../src/engine/runner.js");
+    folderConfig("  a: folder\n");
+    const dir = join(repo, ".claude-factory");
+    chmodSync(dir, 0o000);
+    try {
+      // a process that may enter the folder anyway (root) cannot show the case
+      if (process.getuid?.() === 0) return;
+      const vars = effectiveVars(flowOf("inplace", "vars:\n  a: flow\n"), repo);
+      expect(vars.a).toBe("flow");
+      expect(vars.repo_config_error).toContain("cannot be read");
+    } finally {
+      chmodSync(dir, 0o755);
+    }
   });
 
   it("runFlow with frozenVars does not read the folder config", async () => {

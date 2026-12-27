@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -122,8 +122,9 @@ describe("wait_ci", () => {
 describe("ci_logs", () => {
   const PAIRS: Array<[string, string]> = [
     ['node "$FACTORY_TOOLS/story" ci-run "$FACTORY_VAR_CI_RUN"', `gh run view "$FACTORY_VAR_CI_RUN" --repo "$FACTORY_VAR_GITHUB_REPO" --json workflowName,headSha,headBranch,url \\\n  --jq ${SUMMARY_JQ}`],
-    ['node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" 2>&1 | tail -200', 'gh run view "$FACTORY_VAR_CI_RUN" --repo "$FACTORY_VAR_GITHUB_REPO" --log-failed 2>&1 | tail -200'],
+    ['node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN"', 'gh run view "$FACTORY_VAR_CI_RUN" --repo "$FACTORY_VAR_GITHUB_REPO" --log-failed'],
   ];
+  const ci = (vars: Record<string, string>, gh: Record<string, string>): Case => ({ flow: load("ci-fix"), stepId: "ci_logs", vars, gh });
   const lines = Array.from({ length: 250 }, (_, i) => `log line ${i + 1}`).join("\n");
   const summary = "workflow: CI\ncommit: abc\nbranch: feat\nurl: https://example.invalid/runs/31";
 
@@ -136,6 +137,43 @@ describe("ci_logs", () => {
     expect(nu.calls).toHaveLength(2);
     expect(nu.calls).toEqual(old.calls); // the whole jq program too
     expect(nu.calls[0]).toContain(String.raw`--jq "workflow: \(.workflowName)\ncommit: \(.headSha)\nbranch: \(.headBranch)\nurl: \(.url)"`);
+  });
+
+  it("fails when neither the summary nor the log can be read", async () => {
+    const r = await exec(ci({ ci_run: "31" }, { FAKE_GH_FAIL: "run view", FAKE_GH_FAILED_LOG: lines }), "new");
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("could not read the summary of CI run 31");
+    expect(r.output).not.toContain("=== failed job logs (tail) ===");
+    expect(r.calls).toHaveLength(1);
+  });
+
+  it("fails when only the summary cannot be read, and does not fetch the log", async () => {
+    const r = await exec(ci({ ci_run: "31" }, { FAKE_GH_FAIL_ON: "workflowName", FAKE_GH_FAILED_LOG: lines }), "new");
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("could not read the summary of CI run 31");
+    expect(r.output).not.toContain("log line");
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]).toMatch(/^gh run view 31/);
+  });
+
+  it("fails when the failed log cannot be read, and still shows the error", async () => {
+    const r = await exec(ci({ ci_run: "31" }, { FAKE_GH_RUN_SUMMARY: summary, FAKE_GH_FAIL_ON: "--log-failed", FAKE_GH_FAIL_TEXT: "HTTP 404: Not Found" }), "new");
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain(summary);
+    expect(r.output).toContain("=== failed job logs (tail) ===");
+    expect(r.output).toContain("HTTP 404: Not Found");
+    expect(r.output).toContain("could not read the failed job logs of CI run 31");
+    expect(r.calls).toHaveLength(2);
+  });
+
+  it("fails when the saved log cannot be printed", async () => {
+    const fakeTail = join(home, "bin", "tail");
+    writeFileSync(fakeTail, "#!/bin/sh\necho 'tail: cannot read' >&2\nexit 1\n");
+    chmodSync(fakeTail, 0o755);
+    const r = await exec(ci({ ci_run: "31" }, { FAKE_GH_RUN_SUMMARY: summary, FAKE_GH_FAILED_LOG: lines }), "new");
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("could not print the failed job logs of CI run 31");
+    expect(r.calls).toHaveLength(2);
   });
 
   it("refuses a run id that is not a number, with no gh call", async () => {

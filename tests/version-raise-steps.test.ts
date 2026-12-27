@@ -12,7 +12,7 @@ import { runShellStepAlone } from "../src/flow/step-harness.js";
 // test-budget: git repositories are made once (a template); every case clones it.
 const IDS = ["version_raise", "version_fixture", "version_commit", "version_risky", "version_tests", "version_approval_facts", "version_approval", "version_push", "version_end"];
 let root: string, template: string, release: Flow, story: Flow;
-const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8" }).trim();
+const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", timeout: 60_000 }).trim();
 
 const PKG = (v: string) => `{\n  "name": "demo",\n  "version": "${v}",\n  "type": "module"\n}\n`;
 const LOCK = (v: string) => `{\n  "name": "demo",\n  "version": "${v}",\n  "lockfileVersion": 3,\n  "packages": {\n    "": {\n      "name": "demo",\n      "version": "${v}"\n    }\n  }\n}\n`;
@@ -240,17 +240,68 @@ describe("the version steps run alone on git repositories", () => {
     expect(end.output).toContain("VERSION: held");
   });
 
-  it("a push that develop refused leaves a local bump, and the next raise starts from the remote and gives the turn up", async () => {
-    await step("version_raise");
-    const bumped = git(work, "rev-parse", "HEAD");
-    // another commit reaches the remote develop before the push
-    const other = join(root, `other-${Date.now()}`);
-    execFileSync("git", ["clone", "-q", remote, other]);
+  // another commit reaches the remote develop; returns its sha
+  const moveRemote = (): string => {
+    const other = mkdtempSync(join(root, "other-"));
+    execFileSync("git", ["clone", "-q", remote, other], { timeout: 60_000 });
     git(other, "checkout", "-q", "develop");
     writeFileSync(join(other, "b.txt"), "b\n");
     git(other, "add", "-A");
     git(other, "commit", "-q", "-m", "someone else");
     git(other, "push", "-q", "origin", "develop");
+    return git(other, "rev-parse", "HEAD");
+  };
+  const routeOf = (flow: Flow, id: string, output: string) => stepOf(flow, id).routes?.find((r) => new RegExp(r.if, "m").test(output))?.goto;
+
+  it("a push that develop moved before it is refused by the remote: MOVED goes back to the raise, which retries through the tests to delivery", async () => {
+    const outputs: [string, string][] = [];
+    const raised = await step("version_raise");
+    expect(raised.output).toContain("VERSION: raised 0.4.0 → 0.5.0 (minor)");
+    const bumped = git(work, "rev-parse", "HEAD");
+    outputs.push(["version_raise", raised.output]);
+    const risky = await step("version_risky", { outputs });
+    expect(risky.exitCode, `${risky.output}\n${risky.stderr}`).toBe(0);
+    outputs.push(["version_risky", risky.output]);
+    const tests = await step("version_tests", { outputs });
+    expect(tests.exitCode).toBe(0);
+    expect(readFileSync(join(runDir, "develop-tested"), "utf8").trim()).toBe(bumped);
+    outputs.push(["version_tests", tests.output]);
+    const moved = moveRemote();
+    const pushed = await step("version_push", { outputs });
+    expect(pushed.exitCode, `${pushed.output}\n${pushed.stderr}`).toBe(0);
+    expect(pushed.output).toMatch(/^MOVED$/m);
+    expect(routeOf(release, "version_push", pushed.output)).toBe("version_raise");
+    expect(remoteSha("develop")).not.toBe(bumped);
+    expect(remoteSha("develop")).toBe(moved);
+    // the retry: the raise starts from the newest develop
+    const again = await step("version_raise", { outputs });
+    expect(again.output).toContain("VERSION: raised 0.4.0 → 0.5.0 (minor)");
+    expect(git(work, "rev-parse", "HEAD~1")).toBe(moved);
+    const commit = git(work, "rev-parse", "HEAD");
+    const retry: [string, string][] = [["version_raise", again.output]];
+    const risky2 = await step("version_risky", { outputs: retry });
+    expect(risky2.exitCode, `${risky2.output}\n${risky2.stderr}`).toBe(0);
+    retry.push(["version_risky", risky2.output]);
+    const tests2 = await step("version_tests", { outputs: retry });
+    expect(tests2.exitCode).toBe(0);
+    expect(readFileSync(join(runDir, "develop-tested"), "utf8").trim()).toBe(commit);
+    retry.push(["version_tests", tests2.output]);
+    const pushed2 = await step("version_push", { outputs: retry });
+    expect(pushed2.exitCode).toBe(0);
+    expect(pushed2.output).toContain(`COMMIT: ${commit}`);
+    expect(remoteSha("develop")).toBe(commit);
+    expect(git(work, "show", `${commit}:b.txt`)).toBe("b");
+    retry.push(["version_push", pushed2.output]);
+    const end = await step("version_end", { outputs: retry });
+    expect(end.output).toContain("VERSION: ok");
+    expect(git(work, "tag")).toBe("");
+    expect(git(remote, "tag")).toBe("");
+  });
+
+  it("a push without a tested commit is refused by the local guard before it reaches the remote, and the next raise starts from the remote develop", async () => {
+    await step("version_raise");
+    const bumped = git(work, "rev-parse", "HEAD");
+    moveRemote();
     const pushed = await step("version_push", { outputs: [["version_raise", "x"]] });
     // no tested commit: the story's push refuses, and nothing arrives on the remote
     expect(pushed.exitCode).not.toBe(0);
