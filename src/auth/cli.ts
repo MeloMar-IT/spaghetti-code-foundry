@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline";
+import { clearScimToken, setScimToken } from "./scim-store.js";
 import { listServiceAccounts, tokenState } from "./service-accounts.js";
 import { AI_ASSIGNMENT_NOT_AUDITED, checkEmail, checkName, checkPassword, createUser, deleteUser, findUserByEmail, hasAdmin, listUsers, setBreakGlass, setPassword, setStatus, updateUser, type User } from "./users.js";
 
@@ -21,12 +22,13 @@ export const USER_USAGE = `usage: scf user create [--admin] [--name n] [--email 
        scf user password <e-mail>                         Set a new password
        scf user role <e-mail> admin|user                  Change the role of an account
        scf user break-glass <e-mail> on|off               Mark the one local admin that may sign in with a password while an identity provider is active
+       scf user scim token | scf user scim off            Make (or replace) or remove the token of the directory (SCIM, /api/scim/v2)
        scf user block <e-mail> [--stop-work] | scf user unblock <e-mail>
                                                           --stop-work also cancels its running runs and runs that wait for approval
        scf user delete <e-mail>                           Delete an account and wipe its stored credentials
 The password is asked twice on a terminal, or read from the first line of stdin.`;
 
-const ALLOWED: Record<string, string[]> = { create: ["admin", "name", "email"], list: [], password: [], role: [], "break-glass": [], block: ["stop-work"], unblock: [], delete: [] };
+const ALLOWED: Record<string, string[]> = { create: ["admin", "name", "email"], list: [], password: [], role: [], "break-glass": [], scim: [], block: ["stop-work"], unblock: [], delete: [] };
 
 export function terminalIo(stdin: NodeJS.ReadStream = process.stdin, stderr: NodeJS.WriteStream = process.stderr): UserIo {
   const cancelled = () => new Error("cancelled");
@@ -153,10 +155,11 @@ export async function userCommand(args: { positionals: string[]; values: Record<
   const need = sub === "create" || sub === "list" ? 0 : sub === "role" || sub === "break-glass" ? 2 : 1;
   if (operands.length !== need) {
     const two = sub === "role" ? "an e-mail address and a role (admin or user)" : "an e-mail address and on or off";
-    throw syntax(`scf user ${sub}: ${need === 2 ? `expects ${two}` : need ? "expects one e-mail address" : "takes no operands"}`);
+    throw syntax(`scf user ${sub}: ${need === 2 ? `expects ${two}` : need ? (sub === "scim" ? "expects token or off" : "expects one e-mail address") : "takes no operands"}`);
   }
   if (sub === "role" && operands[1] !== "admin" && operands[1] !== "user") throw syntax("scf user role: the role must be admin or user");
   if (sub === "break-glass" && operands[1] !== "on" && operands[1] !== "off") throw syntax("scf user break-glass: the second operand must be on or off");
+  if (sub === "scim" && operands[0] !== "token" && operands[0] !== "off") throw syntax("scf user scim: the operand must be token or off");
 
   switch (sub) {
     case "create": {
@@ -209,6 +212,14 @@ export async function userCommand(args: { positionals: string[]; values: Record<
       }
       io.out(`break-glass ${operands[1]} for ${u.email}`);
       for (const o of r.cleared) io.out(`break-glass off for ${o.email}`);
+      return 0;
+    }
+    case "scim": {
+      if (operands[0] === "token") {
+        io.out(`SCIM token: ${setScimToken("cli")}`);
+        io.out("the directory calls /api/scim/v2 on this server's public address (HTTPS) with this token as its bearer token");
+        io.out("it is not shown again; a new token replaces the old one");
+      } else io.out(clearScimToken("cli") ? "SCIM is off" : "SCIM was not set up");
       return 0;
     }
     case "block":

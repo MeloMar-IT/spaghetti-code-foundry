@@ -14,6 +14,7 @@ import { removeReposLocked, watchersRemovedDetail } from "./repos.js";
 import { addSessionLocked, removeSessionsLocked, sessionId } from "./sessions.js";
 import { WORKSPACE_ID_RE } from "../workspaces/list.js";
 import { settleRoleAuditsLocked } from "./role-pending.js";
+import { settleScimLocked } from "./scim-store.js";
 import { ViewSchema, viewsFor, type View } from "./views.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile, type StoreError } from "./store.js";
 import { RESET_MAIL_BOOT, ResetMailNotKept, addResetMailLocked, dropResetMail, holdResetMail, otherResetMailsLocked, readResetMails, releaseResetMail, storeResetMailToken } from "./reset-mails.js";
@@ -171,6 +172,12 @@ const UserSchema = z
     groupAccess: z.object({ workspaces: z.array(z.string().regex(WORKSPACE_ID_RE)).max(20) }).strict().optional(),
     /** Only with `groupAccess`: the grants an admin set by hand before the groups took over. Inactive while the groups decide; restored into `grants` when they stop. */
     handGrants: z.array(GrantSchema).max(20).optional(),
+    /**
+     * Only a provider account the company directory changed through SCIM (#1709). `change`: the id of its latest change, so a cut-off
+     * change is known to have reached this file or not. `blocked`: the directory made the block that stands now; every other change of
+     * the status removes it in the same write.
+     */
+    scim: z.object({ change: z.uuid(), blocked: z.literal(true).optional() }).strict().optional(),
   })
   .strict();
 
@@ -204,6 +211,7 @@ const FileSchema = z
       if (u.source === "provider" && (u.passwordHash !== undefined || u.passwordLink)) ctx.addIssue({ code: "custom", message: "provider with password", path: ["users", i, "source"] });
       if (u.workspace !== undefined && u.source !== "provider") ctx.addIssue({ code: "custom", message: "workspace without provider", path: ["users", i, "workspace"] });
       if ((u.groupAccess !== undefined || u.handGrants !== undefined) && u.source !== "provider") ctx.addIssue({ code: "custom", message: "group access without provider", path: ["users", i, "groupAccess"] });
+      if (u.scim !== undefined && u.source !== "provider") ctx.addIssue({ code: "custom", message: "scim without provider", path: ["users", i, "scim"] });
       if (u.handGrants !== undefined && u.groupAccess === undefined) ctx.addIssue({ code: "custom", message: "hand grants without group access", path: ["users", i, "handGrants"] });
       if (u.passwordLink) {
         if (links.has(u.passwordLink.id)) ctx.addIssue({ code: "custom", message: "duplicate", path: ["users", i, "passwordLink", "id"] });
@@ -219,7 +227,7 @@ const FileSchema = z
   });
 
 export type User = z.infer<typeof UserSchema>;
-export type PublicUser = Omit<User, "passwordHash" | "passwordLink" | "token">;
+export type PublicUser = Omit<User, "passwordHash" | "passwordLink" | "token" | "scim">;
 export type UsersFile = z.infer<typeof FileSchema>;
 
 const read = (): UsersFile => readJsonFile(usersPath(), FileSchema, { version: 1, users: [] });
@@ -252,7 +260,7 @@ export const isBreakGlass = (u: User): boolean =>
   u.breakGlass === true && u.source !== "provider" && u.role === "admin" && u.status === "active" && u.passwordHash !== undefined;
 
 export function publicUser(u: User): PublicUser {
-  const { passwordHash: _hash, passwordLink: _link, token: _token, ...rest } = u;
+  const { passwordHash: _hash, passwordLink: _link, token: _token, scim: _scim, ...rest } = u;
   return rest;
 }
 
@@ -696,10 +704,13 @@ export async function setStatus(id: string, status: "active" | "blocked", opts: 
   return change(
     id,
     (u, all) => {
-      if (u.status === status && !stopWork) return undefined;
+      // blocking an account the directory blocked is a change too: the block becomes the caller's (#1709)
+      if (u.status === status && !stopWork && !(status === "blocked" && u.scim?.blocked)) return undefined;
       if (status === "blocked" && isLastAdmin(all, u)) throw new UserError("last-admin", LAST_ADMIN);
-      const { stopWork: _old, ...rest } = u;
-      const next: User = stopWork ? { ...rest, status, stopWork: randomUUID() } : { ...rest, status };
+      const { stopWork: _old, scim, ...rest } = u;
+      // the block is no longer the directory's (#1709): it may not undo what is decided here
+      const kept = scim ? { ...rest, scim: { change: scim.change } } : rest;
+      const next: User = stopWork ? { ...kept, status, stopWork: randomUUID() } : { ...kept, status };
       return { next, event: status === "blocked" ? { action: "block", stopWork } : { action: "unblock" } };
     },
     { endSessions: status === "blocked", by: opts.by },
@@ -887,6 +898,8 @@ export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
     if (settleRoleAuditsLocked() > 0) {
       throw new UserError("changed", "a role or grant change still waits for its audit line; try again when the audit log can be written");
     }
+    // The account also shows that a change of the directory was made (#1709): its lines are written first too. A failure stops the delete.
+    settleScimLocked();
     return audited(opts.by, { action: "delete", userId: id }, () => {
       // A refinements.json that cannot be read stops the delete before anything changes; then the repository list
       // (a repos.json that cannot be read stops it too), then the refinement sessions.

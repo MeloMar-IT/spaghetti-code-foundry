@@ -19,6 +19,7 @@ export type { DataClass };
  * /api/forgot-password (#1374) needs no session and is in the table.
  * /api/session/second-factor (#1704), the code step of a sign-in, needs no session and is not in the table.
  * /api/product-signals/… (#1799) needs no session and is in the table.
+ * /api/scim/v2/… (#1709) needs no session (a SCIM bearer token) and is in the table.
  * /api/live and /api/ready need no session either; /api/live is in the table so that the guide lists it.
  */
 export type UserAccess = "yes" | "no" | "own";
@@ -168,6 +169,18 @@ export const RULES: Rule[] = [
   r("GET", "live", "yes", "liveness check of a container (`scf live` calls it): needs no session, answers only `{\"ok\":true}`; a service token is refused", "none"),
   r("POST", "forgot-password", "yes", "ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused", "none"),
   r("POST", "product-signals/:owner/:name", "yes", "a product's signed alert for the repository `owner/name` (#1799): needs no session; JSON with `title` (and optional `text`, `stack`), or a health result `{ \"kind\": \"health\", \"ok\": false }` (#1806; a failed one is noted, `ok: true` stores nothing; 200 `{ ok, health }`), and the header `X-Signature: sha256=<hex>`, the HMAC-SHA256 of the body with the token the repository's `product_signals` setting names; 200 `{ ok, id, count, created }`; 400 for a body that is not an object with a `title`; 401 for a bad or missing signature or a repository without the setting (one text for all); 413 over 64 KB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret or the data folder cannot be used; 507 when the fault record is full (a new fault is refused, known faults still count); a service token is refused", "none"),
+  r("GET", "scim/v2/Users", "yes","SCIM 2.0 (#1709): list the accounts the directory manages (`filter=userName eq \"…\"` or `externalId eq`, `startIndex`, `count`); needs no session, a SCIM bearer token (`scf_scim_…`, made by `scf user scim token`) and HTTPS (or this computer); 401 for a missing or wrong token or when SCIM is not set up; a service token is refused", "none"),
+  r("POST", "scim/v2/Users", "yes","SCIM: create an identity-provider account (`externalId` is the provider's account id, a UUID; `userName`, `displayName`, `active`); 201; 409 when the id, the user name or the e-mail is taken; needs a SCIM bearer token and HTTPS", "none"),
+  r("GET", "scim/v2/Users/:id", "yes","SCIM: one managed account; 404 for any other, also a local account; needs a SCIM bearer token", "none"),
+  r("PUT", "scim/v2/Users/:id", "yes","SCIM: replace a managed account (`userName`, name, `active`); `active: false` blocks it at once (sessions end, running work stops); 404 for a local account; needs a SCIM bearer token", "none"),
+  r("PATCH", "scim/v2/Users/:id", "yes","SCIM: change a managed account with PatchOp (`active`, `userName`, `displayName`, `name.*`); `active: false` blocks it at once; `active: true` unblocks only an account the directory blocked; needs a SCIM bearer token", "none"),
+  r("DELETE", "scim/v2/Users/:id", "yes","SCIM: block a managed account at once (sessions end, running work stops) and remove its directory link; the account record stays; 204; needs a SCIM bearer token", "none"),
+  r("GET", "scim/v2/Groups", "yes","SCIM: list the directory's groups (`filter=displayName eq \"…\"` or `externalId eq`, `startIndex`, `count`, `excludedAttributes=members`); their names count for the group mapping of the identity provider; needs a SCIM bearer token", "none"),
+  r("POST", "scim/v2/Groups", "yes","SCIM: create a group (`displayName`, `members`: managed accounts); 201; 409 for a name in use; 400 `full` when the members of all groups pass 50,000; needs a SCIM bearer token", "none"),
+  r("GET", "scim/v2/Groups/:id", "yes","SCIM: one group with its members; needs a SCIM bearer token", "none"),
+  r("PUT", "scim/v2/Groups/:id", "yes","SCIM: replace a group's name and members; needs a SCIM bearer token", "none"),
+  r("PATCH", "scim/v2/Groups/:id", "yes","SCIM: change a group with PatchOp (add, remove or replace `members`; replace `displayName`); needs a SCIM bearer token", "none"),
+  r("DELETE", "scim/v2/Groups/:id", "yes","SCIM: delete a group; 204; needs a SCIM bearer token", "none"),
   r("GET", "board", "no", "the board of all work"),
   r("GET", "search", "yes", "find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues)"),
   r("GET", "since", "no", "what changed since a time"),
@@ -409,7 +422,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
  * and the own-account routes (`account`: the sharing answer of a person, #887; a service account has none).
  */
 export const NEVER_GRANTED: readonly string[] = [
-  "credentials", "admin/credentials", "admin/ai-accounts", "users", "roles", "service-accounts", "admin/view-as", "password", "account",
+  "credentials", "admin/credentials", "admin/ai-accounts", "users", "scim", "roles", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "admin/repos/:id/standing-decisions", "repos/:id/publish-remote", "repos/:id/environments/:env/deploy",
   "autonomy", "self-update", "plugins", "connectors", "audit/export", "access-report", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/copilot", "admin/deploy", "admin/controller-suggestions",
   // accepting a security finding is a person's decision with a reason (#1721); a service account never makes it

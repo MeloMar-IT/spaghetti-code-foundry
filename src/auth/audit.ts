@@ -16,13 +16,16 @@ import { compareCodeUnits } from "../code-unit-order.js";
  * A `service-line` detail holds text a service account wrote itself (#884): it is the program's claim, checked only for its
  * shape, and never a token. A `service-start`, `service-stop` or `service-refuse` line (#941) is written when a change to `services:`
  * in config.yaml is applied; its target is the service name and its detail a fixed sentence.
+ * A change the company directory makes through SCIM (#1709) has the actor `scim`; its lines never hold a user or group name.
  */
 export const auditPath = () => join(dataHome(), "audit.jsonl");
 
 const Role = z.enum(["admin", "user"]);
 /** The actor of an automatic change made by the monitor (#647): not an account, so the audit shows it as `monitor`. */
 export const MONITOR_ACTOR = "monitor";
-const Base = { time: z.iso.datetime(), by: z.union([z.literal("cli"), z.uuid()]), userId: z.uuid() };
+/** The actor of a change the company directory made through SCIM (#1709): not an account, so the audit shows it as `scim`. */
+export const SCIM_ACTOR = "scim";
+const Base = { time: z.iso.datetime(), by: z.union([z.literal("cli"), z.literal(SCIM_ACTOR), z.uuid()]), userId: z.uuid() };
 
 /** Actions of an event line. Later parts add names here. */
 export const EVENT_ACTIONS = [
@@ -117,6 +120,10 @@ export const EVENT_ACTIONS = [
   "platform-login-change",
   "deploy-start",
   "preview-start",
+  "scim-token-set",
+  "scim-token-clear",
+  "scim-user-change",
+  "scim-group-change",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
 export const TARGET_MAX = 255;
@@ -126,7 +133,7 @@ const short = (max: number) => z.string().refine((s) => s.length >= 1 && s.lengt
 const EventSchema = z
   .object({
     time: z.iso.datetime(),
-    by: z.union([z.literal("cli"), z.literal("anonymous"), z.literal(MONITOR_ACTOR), z.uuid()]),
+    by: z.union([z.literal("cli"), z.literal("anonymous"), z.literal(MONITOR_ACTOR), z.literal(SCIM_ACTOR), z.uuid()]),
     action: z.enum(EVENT_ACTIONS),
     result: z.enum(["ok", "failed"]),
     userId: z.uuid().optional(),
