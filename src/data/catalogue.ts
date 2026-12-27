@@ -85,6 +85,8 @@ const ACCOUNTS: CatalogueItem[] = [
   item("state", "reset-mails.json", "password reset mails not sent yet (account id, hashed link id)", { ...SECRET, ...VERSIONED }),
   item("state", "dependency-notices.json", "since when each dependency of runs is down, so it is told only once", VERSIONED),
   item("essential", "credentials.json","stored credentials", { ...SECRET, ...VERSIONED }),
+  item("state", "webhook-deliveries.json", "the delivery ids of signed webhooks accepted lately, each kept until its timestamp is out of the window, and the tickets no check has finished yet (no secret)", VERSIONED),
+  item("essential", "webhooks.json", "signed incoming webhooks: the id, watcher, owner and credential id of each (the secret is an encrypted credential)", VERSIONED),
   item("essential", "secrets.json", "encrypted tokens and credential keys (systems without the Keychain)", { ...SECRET, ...VERSIONED }),
   item("essential", "repos.json", "connected repositories", { ...PERSONAL, v: 2, field: "version" }),
   item("essential", "sonar-off.json", "repositories kept out of SonarQube", VERSIONED),

@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Added (#1751): signed incoming webhooks. An admin creates one for a repository watcher (`/api/admin/webhooks`); a signed `POST /api/webhooks/:id` starts the check of that watcher at once, optionally for one issue number. Replay protection and unfinished tickets are kept across restarts. An issue outside the watcher's list of 100 stays a waiting ticket until it is closed, loses the label, is excluded or done. Docs: `docs/USER_GUIDE.md` (API table, "Signed webhooks (#1751)").
 - Fixed (#1845): the automatic version raise also makes the data fixture of the new version (`scripts/make-bundle-fixture.ts`, where the repository has it), so the release tests no longer fail for a missing fixture. Flow steps `version_fixture` (no repository access, no signing key) and `version_commit`.
 
 ## 0.11.0 — 2026-12-25
