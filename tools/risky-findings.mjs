@@ -218,10 +218,16 @@ function save(runDir, state) {
   renameSync(`${file}.tmp`, file);
 }
 
+/** True when the environment names a review the ledger has not recorded yet. */
+function isNewReview(state, env) {
+  const n = Number(env.FACTORY_RAN_RELIABILITY_REVIEW);
+  return Number.isInteger(n) && n > state.reviews;
+}
+
 /** Adds the newest review as a round. Returns true when the state changed (the caller saves). */
 function add(state, env) {
   const n = Number(env.FACTORY_RAN_RELIABILITY_REVIEW);
-  if (!Number.isInteger(n) || n <= state.reviews) return false;
+  if (!isNewReview(state, env)) return false;
   state.rounds.push({ review: n, findings: parseFindings(env.FACTORY_OUT_RELIABILITY_REVIEW) });
   state.reviews = n;
   assignIds(state.rounds);
@@ -468,8 +474,22 @@ export function createStory({ title, body }, timeoutSec = CREATE_TIMEOUT_SEC) {
 }
 
 /**
+ * Publishes only a text that settle wrote for the stored ledger (#1960): a script saved before #1830 runs `follow-up` even after a failed
+ * `settle`, which must not publish an old text. Throws when the ledger is behind the environment or the text is not what the ledger produces.
+ */
+function checkPending(state, text, env) {
+  if (isNewReview(state, env)) {
+    throw new Error(`the newest review (${Number(env.FACTORY_RAN_RELIABILITY_REVIEW)}) is not recorded in ${FILE}: settle did not finish, so no follow-up story is made`);
+  }
+  const expected = followupText(state, env);
+  if (expected === undefined || text !== `${expected}\n`) {
+    throw new Error(`${FOLLOWUP} does not match the findings in ${FILE}: settle did not finish, so no follow-up story is made from it`);
+  }
+}
+
+/**
  * `follow-up`: the run's one follow-up story, from reliability-followup.md. A story an earlier try made is found again by its marker.
- * Any failure: exit 1, the pending file stays.
+ * The text is published only when it matches the current ledger (#1960). Any failure: exit 1, the pending file stays.
  */
 function followUpCommand(dir) {
   const state = load(dir);
@@ -486,6 +506,7 @@ function followUpCommand(dir) {
     throw e;
   }
   if (!text.trim()) return;
+  checkPending(state, text, process.env);
   if (!runIdOk()) throw new Error("FACTORY_RUN_ID is not set");
   const nl = text.indexOf("\n");
   const title = (nl < 0 ? text : text.slice(0, nl)).trim();
