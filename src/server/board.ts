@@ -4,7 +4,9 @@ import { trackingWatcher } from "../next-step.js";
 import { runOrigin } from "../your-turn.js";
 import { send } from "./http.js";
 import { collectNext, indexReady, jobNext, knownRuns, ownerInfo, runSince } from "./next.js";
+import type { User } from "../auth/users.js";
 import type { ApiContext, Route } from "./server.js";
+import { seesWork } from "./workspace-scope.js";
 import { evalRunIds } from "./your-turn.js";
 
 /** The story a run is about: a repository and an issue number. `owner/repo` is the placeholder of the forms, not a repository. */
@@ -15,10 +17,14 @@ function storyOf(run: RunSummary): { repo: string; issue: number } | undefined {
   return { repo, issue: Number(issue) };
 }
 
-/** Every story the server knows, in columns. */
-export function boardFor(ctx: ApiContext, now = new Date()): Board {
+/** Every story the server knows, in columns. With `viewer` only what the access decider (#1710) lets that account see. */
+export function boardFor(ctx: ApiContext, now = new Date(), viewer?: Pick<User, "id" | "role">): Board {
   const { sources, repos } = boardSources(ctx, now);
-  return buildBoard(sources, { now, repos });
+  if (!viewer) return buildBoard(sources, { now, repos });
+  return buildBoard(
+    sources.filter((s) => seesWork(ctx, viewer, { repo: s.next.repo, runId: s.next.runId ?? s.runId })),
+    { now, repos: repos.filter((r) => seesWork(ctx, viewer, { repo: r })) },
+  );
 }
 
 /**
@@ -110,8 +116,8 @@ export function boardSources(ctx: ApiContext, now = new Date(), forUser = false)
   return { sources, repos };
 }
 
-export const boardRoutes: Route = async (ctx, _req, res, seg, method) => {
+export const boardRoutes: Route = async (ctx, _req, res, seg, method, user) => {
   if (seg[0] !== "board" || seg[1] || method !== "GET") return false;
   if (!(await indexReady(ctx, res))) return true;
-  return send(res, 200, boardFor(ctx)), true;
+  return send(res, 200, boardFor(ctx, new Date(), user)), true;
 };

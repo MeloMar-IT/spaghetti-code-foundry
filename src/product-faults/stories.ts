@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { githubKey } from "../auth/repo-url.js";
 import { withAuthLock } from "../auth/store.js";
 import { breakDeps } from "../ci-watch.js";
@@ -8,10 +9,12 @@ import { repoVisibility, searchIssuesWithText, type RepoVisibility, type RestIss
 import { scrub, type GuardOptions } from "../help/guard.js";
 import { cleanValues, LEFTOVER, type CleanDeps, type Names } from "../monitor/clean.js";
 import type { GapPolicy } from "../monitor/gap-stories.js";
-import { countStoriesMade, wasLogged, type LogEntry, type Verdict } from "../monitor/guard.js";
+import type { LogEntry, Verdict } from "../monitor/guard.js";
+import { findingsFile } from "../monitor/findings.js";
+import { countMade, placesTaken, readMade, storyMadeId, type HeldRef } from "../monitor/story-ledger.js";
 import { withStoryLock } from "../monitor/story-lock.js";
 import { storeFor, type StoryStore } from "../stories/store.js";
-import { storyLabels } from "./hotfix.js";
+import { decisionFits, storyLabels } from "./hotfix.js";
 import type { LockFn } from "./investigate.js";
 import type { ProductFault } from "./model.js";
 import { productFaultsFile, readProductFaults } from "./store.js";
@@ -30,10 +33,28 @@ export const hotfixLabelClash = (p: GapPolicy): boolean => {
   const build = p.buildLabel;
   return build !== undefined && (p.hotfix ?? []).some((l) => l.toLowerCase() === build.toLowerCase());
 };
+/** Shown while an approval waits because its label is no longer a hotfix label of the flow (#1866). A fixed text: no label, no issue text. */
+export const FAULT_HOTFIX_STALE = "This hotfix approval waits: its label is no longer a hotfix label of the flow, or hotfixes to main are off now, so the story would not be a hotfix. Put the label back in hotfix_labels of the flow, or switch hotfixes to main on again.";
 export const FAULT_NO_WATCHER ="No issues watcher follows this repository, so nothing would build a bug story for this product fault. Add one, or fix the fault by hand.";
 export const FAULT_PROBLEM_SEARCH = "GitHub could not be searched for an earlier story of this fault now. The Foundry tries again at the next check.";
 export const FAULT_PROBLEM_CREATE = "The bug story of this fault could not be made on GitHub now. The Foundry tries again at the next check.";
 export const FAULT_PROBLEM_TEXT = "The text of the story could not be checked now. The Foundry tries again at the next check.";
+/**
+ * The bug stories of product faults that may exist but are not counted yet (a pending mark without a story). They hold a place of the day
+ * limit. Undefined when the fault file cannot be read: the Reporter then uses up the day (fail closed).
+ */
+export function pendingFaultStories(file: string = productFaultsFile()): number | undefined {
+  try {
+    const r = readFaultStories(file);
+    if (r.broken || r.partial) return undefined; // a damaged file may hide a pending mark (#1990)
+    return [...r.map.values()].filter((s) => s.pending !== undefined && s.issue === undefined).length;
+  } catch {
+    return undefined;
+  }
+}
+
+export const FAULT_PROBLEM_COUNT = "The count of today's bug stories (monitor-stories.json or monitor-findings.json in the data folder) cannot be read, so no story is made now. Fix the file; the Foundry tries again at the next check.";
+export { storyMadeId };
 export const faultLimitNote = (perDay: number, perCheck: number): string => `The limit of bug stories (${perDay} a day, ${perCheck} in a check) is used up. The story of this fault waits.`;
 export const faultHeldNote = (note: string): string => `Bug stories wait: ${note}.`;
 
@@ -45,8 +66,10 @@ export const FAULT_PROBLEM_PENDING = "An earlier try to make a story of this fau
 
 /** Calls kept back for one candidate after its listing: the visibility, the marker search and the create. */
 const RESERVED_CALLS = 3;
-/** The fewest calls a candidate can start with: one listing page and the reserve. */
-const MIN_CALLS = RESERVED_CALLS + 1;
+/** The listing reads one page past the last one when every page is full, to learn whether there are more: that call is paid for too. */
+const SENTINEL_CALLS = 1;
+/** The fewest calls a candidate can start with: one listing page, its extra page and the reserve. */
+const MIN_CALLS = RESERVED_CALLS + 1 + SENTINEL_CALLS;
 const MAX_TITLE = 120;
 const MAX_FULL_LINES = 60;
 const MAX_FULL_CHARS = 4_000;
@@ -63,12 +86,20 @@ export function issueWithMarker(issues: readonly RestIssue[], marker: string): R
   return issues.filter((i) => !i.pull_request && (i.body ?? "").includes(marker)).sort((a, b) => a.number - b.number)[0];
 }
 
-/** Faults owed a story: judged a bug, in a configured repository, without a story yet. Oldest verdict first (ties by id). */
+/**
+ * Faults owed a story: judged a bug, in a configured repository, without a story yet. The faults are taken in turn: never tried first, then
+ * the one tried longest ago, pending ones included, so a fault that keeps failing cannot use the budget of every check (#1852). Ties: oldest
+ * verdict, then id. A pending fault holds a place of the day limit until its listing is complete (see `makeFaultStory`).
+ */
 export function faultsWantingStory(faults: readonly ProductFault[], stories: ReadonlyMap<string, FaultStory>, repos: ReadonlySet<string>): ProductFault[] {
   const at = (f: ProductFault): number => Date.parse(f.investigation?.at ?? f.firstSeen);
+  const turn = (f: ProductFault): number => {
+    const s = stories.get(f.id);
+    return s?.tried ? Date.parse(s.tried) : 0;
+  };
   return faults
     .filter((f) => f.investigation?.verdict === "bug" && repos.has(f.repo.toLowerCase()) && stories.get(f.id)?.issue === undefined)
-    .sort((a, b) => (at(a) !== at(b) ? at(a) - at(b) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    .sort((a, b) => (turn(a) !== turn(b) ? turn(a) - turn(b) : at(a) !== at(b) ? at(a) - at(b) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 /** Faults whose story exists and whose hotfix decision is not on it yet (#1805), in a configured repository. Oldest decision first (ties by id). */
@@ -175,8 +206,11 @@ export interface FaultStoryDeps {
   signIn: <T>(repo: string, fn: () => Promise<T>) => Promise<T>;
   act: (m: string) => void;
   log: (m: string) => void;
-  /** Writes a `story-made` line; `at` is the time the story was made (for a story whose create answer got lost). */
-  record: (e: LogEntry, at?: Date) => void;
+  /**
+   * Counts a made story (and writes its `story-made` line); `at` is the time the story was made (for a story whose create answer got lost).
+   * True when newly counted, false when already counted. Throws when it cannot be counted.
+   */
+  record: (e: LogEntry, at?: Date) => boolean;
   /** The monitor's GitHub call budget of this check: the calls that are left. */
   budget: { left(): number; spend(n: number): void };
   file?: string;
@@ -188,13 +222,52 @@ export interface FaultStoryDeps {
   tookRun?: (repo: string, issue: number) => boolean;
   /** The marker search of a repository whose listing was cut short (default: GitHub's search). */
   search?: (repo: string, needle: string, timeoutMs?: number) => Promise<RestIssue[]>;
-  /** The monitor log files that hold `story-made` lines (default: the monitor's own). */
+  /** The monitor log files that hold `story-made` lines (default: the monitor's own) and the count file (default: monitor-stories.json). */
   logFiles?: string[];
+  ledgerFile?: string;
+  /** The Reporter's findings, whose stories count too (default `monitor-findings.json`). */
+  findingsFile?: string;
   visibility?: (repo: string) => Promise<RepoVisibility>;
-  /** Stories made today by every writer, and since `from` (default: the monitor log). */
-  madeToday?: (now: Date) => number;
-  madeSince?: (from: Date) => number;
+  /** Stories made today by every writer, and since `from` (default: the count file). Undefined: cannot be read, so no story is made. */
+  madeToday?: (now: Date) => number | undefined;
+  madeSince?: (from: Date) => number | undefined;
+  /**
+   * The stories the Reporter refers to from its findings (#1990): they may not be in the count file yet. Undefined: cannot be read, so no
+   * story is made. Default: the monitor findings file, read without changing it.
+   */
+  reported?: () => readonly HeldRef[] | undefined;
   timeoutMs?: number;
+}
+
+/**
+ * The `report` references of the monitor findings file (never changed). A file or a reference that cannot be read gives undefined: a
+ * dropped reference could hide a story that counts against the day limit (#1990).
+ */
+function defaultReported(): HeldRef[] | undefined {
+  try {
+    const file = findingsFile();
+    let text: string;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === "ENOENT" ? [] : undefined;
+    }
+    const data = JSON.parse(text) as { findings?: unknown } | null;
+    if (!data || !Array.isArray(data.findings)) return undefined;
+    const refs: HeldRef[] = [];
+    for (const f of data.findings as unknown[]) {
+      if (!f || typeof f !== "object") return undefined;
+      const r = (f as { report?: unknown }).report;
+      if (r === undefined || r === null) continue;
+      if (typeof r !== "object") return undefined;
+      const { repo, issue, at } = r as Record<string, unknown>;
+      if (typeof repo !== "string" || typeof issue !== "number" || !Number.isSafeInteger(issue) || issue < 1 || typeof at !== "string" || Number.isNaN(Date.parse(at))) return undefined;
+      refs.push({ repo, issue, at });
+    }
+    return refs;
+  } catch {
+    return undefined;
+  }
 }
 
 const prefixed = (m: string): string => `product fault stories: ${m.slice(0, 200)}`;
@@ -254,7 +327,22 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
   if (!v.go) return holdAll(faultHeldNote(v.note));
 
   const { per_day, per_check } = config.monitor.report_limits;
-  const allowed = Math.max(0, Math.min(per_check - (d.madeSince ?? ((from: Date) => countStoriesMade(from)))(now), per_day - (d.madeToday ?? ((n: Date) => countStoriesMade(startOfDay(n))))(now)));
+  const counts = { file: d.ledgerFile, logFiles: d.logFiles, findingsFile: d.findingsFile, now };
+  const since = (d.madeSince ?? ((from: Date) => countMade(from, counts)))(now);
+  // The places of the day: the count file plus the Reporter's stories that only a finding refers to (#1990). Pending marks of faults are
+  // counted live by `reservedOf`, so they are not added here.
+  const todayOf = (n: Date): number | undefined => {
+    const from = startOfDay(n);
+    const refs = (d.reported ?? defaultReported)();
+    return refs === undefined ? undefined : placesTaken(from, readMade(from, counts), refs, 0);
+  };
+  const today = (d.madeToday ?? todayOf)(now);
+  // Counts that cannot be read: nothing is made (fail closed); a story that may exist is still looked for.
+  const unreadable = since === undefined || today === undefined;
+  const allowed = unreadable ? 0 : Math.max(0, Math.min(per_check - since, per_day - today));
+  const limitNote = unreadable ? FAULT_PROBLEM_COUNT : faultLimitNote(per_day, per_check);
+  /** The pending stories of the other faults, read now: a pending story that was cleared by a complete listing no longer holds a place. */
+  const reservedOf = (self: string): number => [...readFaultStories(file).map].filter(([id, s]) => id !== self && s.pending !== undefined && s.issue === undefined).length;
   const base = config.server.public_url?.replace(/\/+$/, "");
   let tried = 0;
 
@@ -264,7 +352,9 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
     if (labelling >= MAX_CANDIDATES || d.budget.left() < LABEL_CALLS) break;
     labelling++;
     try {
-      await withStoryLock(f.repo, () => d.signIn(f.repo, () => labelFaultStory(f, now, d, { file, lock, timeoutMs })));
+      const r = await withStoryLock(f.repo, () => d.signIn(f.repo, () => labelFaultStory(f, now, d, { file, lock, timeoutMs })));
+      // A held approval makes no call and must not use up a slot: later decisions still get their turn (the loop is bounded by the list).
+      if (r === "held") labelling--;
     } catch (e) {
       d.log(prefixed(`${f.repo}: ${(e as Error).message}`));
     }
@@ -276,12 +366,21 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
     if (!policy.buildLabel) { problem(f, FAULT_NO_WATCHER); continue; }
     if (hotfixLabelClash(policy)) { problem(f, FAULT_HOTFIX_LABEL); continue; }
     if (!policy.allowed) { problem(f, FAULT_NO_STORY_AUTONOMY); continue; }
-    const hasPending = readFaultStories(file).map.get(f.id)?.pending !== undefined;
+    const curEntry = readFaultStories(file).map.get(f.id);
+    const hasPending = curEntry?.pending !== undefined;
+    // An approval whose label is no longer a hotfix label waits, before any GitHub call. A pending create is still looked up by its marker.
+    if (!hasPending && !decisionFits(curEntry?.hotfix, policy.hotfix)) { problem(f, FAULT_HOTFIX_STALE); continue; }
     // A story that may already exist (a create whose answer got lost) is looked for even when the limit is used up: finding it makes none.
-    if (out.made >= allowed && !hasPending) { problem(f, faultLimitNote(per_day, per_check)); continue; }
+    if (out.made + reservedOf(f.id) >= allowed && !hasPending) { problem(f, limitNote); continue; }
     tried++;
+    // The try is saved first, so the faults are taken in turn: one that keeps failing goes to the back at the next check.
     try {
-      await withStoryLock(f.repo, () => d.signIn(f.repo, () => makeFaultStory(f, now, d, { out, allowed, per_day, per_check, link: base ? `${base}/#/product-faults/${f.id}` : undefined, file, lock, timeoutMs, problem })));
+      lock(() => saveFaultStory(f.id, (cur) => ({ ...(cur ?? { at: now.toISOString() }), tried: now.toISOString() }), now, file));
+    } catch (e) {
+      d.log(prefixed(`the try of a fault could not be saved: ${(e as Error).message}`));
+    }
+    try {
+      await withStoryLock(f.repo, () => d.signIn(f.repo, () => makeFaultStory(f, now, d, { out, allowed, reservedOf, limitNote, link: base ? `${base}/#/product-faults/${f.id}` : undefined, file, lock, timeoutMs, problem })));
     } catch (e) {
       d.log(prefixed(`${f.repo}: ${(e as Error).message}`));
     }
@@ -296,7 +395,7 @@ const LABEL_CALLS = 3; // the read of the story, the hotfix label, the build lab
  * a story that has the build label and misses its hotfix label. Adding a label twice does no harm, so a failed or timed-out call is
  * simply tried again at the next check. `labelled` is saved only while the decision is still the one that was labelled.
  */
-async function labelFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: { file: string; lock: LockFn; timeoutMs: number }): Promise<void> {
+async function labelFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: { file: string; lock: LockFn; timeoutMs: number }): Promise<"held" | undefined> {
   const cur = readFaultStories(c.file).map.get(f.id);
   const dec = cur?.hotfix;
   if (!cur || cur.issue === undefined || !dec || cur.labelled !== undefined) return;
@@ -317,6 +416,15 @@ async function labelFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c:
     d.log(prefixed(`${f.repo}: the runs of story #${cur.issue} could not be read now; its labels wait (${(e as Error).message})`));
     return;
   }
+  if (!started && !decisionFits(dec, policy.hotfix)) {
+    holdDecision(f, cur.issue, dec.at, now, d, c);
+    return "held";
+  }
+  /** The policy again, after a call that waited: undefined when the labels may not be added any more (the approval does not fit now, or the policy is unusable). */
+  const current = (): GapPolicy | undefined => {
+    const p = d.policy(f.repo);
+    return p.buildLabel && p.allowed && !hotfixLabelClash(p) && decisionFits(dec, p.hotfix) ? p : undefined;
+  };
   try {
     if (!started) {
       // A call whose answer got lost may have worked: the watcher may have taken the story, and a person may have stopped it since. The story
@@ -327,12 +435,23 @@ async function labelFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c:
       const has = (label: string): boolean => names.some((n) => same(n, label));
       started = seen.state.toUpperCase() !== "OPEN" || (policy.status ?? []).some(has) || has(policy.buildLabel);
       if (!started) {
+        // The policy is read again right before each label: a change during a call must not let the story go the normal path.
+        const p1 = current();
+        if (!p1) {
+          holdDecision(f, cur.issue, dec.at, now, d, c);
+          return "held";
+        }
         if (dec.decision === "approve" && dec.label && !has(dec.label)) {
           d.budget.spend(1);
           await store.setLabels(cur.issue, dec.label, [], c.timeoutMs);
         }
+        const p2 = current();
+        if (!p2?.buildLabel) {
+          holdDecision(f, cur.issue, dec.at, now, d, c);
+          return "held";
+        }
         d.budget.spend(1);
-        await store.setLabels(cur.issue, policy.buildLabel, [], c.timeoutMs);
+        await store.setLabels(cur.issue, p2.buildLabel, [], c.timeoutMs);
       }
     }
   } catch (e) {
@@ -341,7 +460,12 @@ async function labelFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c:
   }
   if (started) d.log(prefixed(`${f.repo}: story #${cur.issue} is closed, has the build label, has a run or was taken by one; no label is added again`));
   try {
-    c.lock(() => saveFaultStory(f.id, (now2) => (now2?.hotfix?.at === dec.at ? { ...now2, labelled: now.toISOString() } : undefined), now, c.file));
+    c.lock(() => saveFaultStory(f.id, (now2) => {
+      if (now2?.hotfix?.at !== dec.at) return undefined;
+      // The waiting note (if any) is done with.
+      const { problem: _p, ...rest } = now2;
+      return { ...rest, labelled: now.toISOString() };
+    }, now, c.file));
   } catch (e) {
     d.log(prefixed(`the labels of story #${cur.issue} were added but not saved; the next check adds them again: ${(e as Error).message}`));
     return;
@@ -349,11 +473,32 @@ async function labelFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c:
   d.act(`product fault story #${cur.issue} of ${f.repo}: ${dec.decision === "approve" ? "hotfix approved" : "built as a normal bug"}`);
 }
 
+/**
+ * An approval that does not fit the hotfix path now (#1866): saves the fixed waiting note as the `problem` of the entry, and says so once
+ * in the monitor activity, when the note is first saved. Nothing is added to GitHub.
+ */
+function holdDecision(f: ProductFault, issue: number, decAt: string, now: Date, d: FaultStoryDeps, c: { file: string; lock: LockFn }): void {
+  let wrote = false;
+  try {
+    c.lock(() => saveFaultStory(f.id, (e) => {
+      if (e?.issue === undefined || e.hotfix?.at !== decAt || e.labelled !== undefined || e.problem === FAULT_HOTFIX_STALE) return undefined;
+      wrote = true;
+      return { ...e, problem: FAULT_HOTFIX_STALE };
+    }, now, c.file));
+  } catch (e) {
+    d.log(prefixed(`${f.repo}: the waiting note of story #${issue} could not be saved: ${(e as Error).message}`));
+    return;
+  }
+  d.log(prefixed(`${f.repo}: the hotfix approval on story #${issue} waits; its label is not a hotfix label of the flow now`));
+  if (wrote) d.act(`product fault story #${issue} of ${f.repo}: the hotfix approval waits; the hotfix labels of the flow changed`);
+}
+
 interface Ctx {
   out: { made: number; taken: number };
   allowed: number;
-  per_day: number;
-  per_check: number;
+  /** How many places of the day limit the pending stories of the other faults hold now (read at the time of the call). */
+  reservedOf: (self: string) => number;
+  limitNote: string;
   link: string | undefined;
   file: string;
   lock: LockFn;
@@ -387,9 +532,9 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
       ...(fresh && carried !== undefined && cur?.hotfix?.at === carried ? { labelled: now.toISOString() } : cur?.labelled !== undefined ? { labelled: cur.labelled } : {}),
     }), now, c.file));
   };
-  // The pages are paid for before the call; the calls kept back are for the visibility, the marker search and the create.
-  const pages = Math.min(LIST_PAGES, d.budget.left() - RESERVED_CALLS);
-  d.budget.spend(pages);
+  // The pages and the listing's extra page are paid for before the call; the calls kept back are for the visibility, the marker search and the create.
+  const pages = Math.min(LIST_PAGES, d.budget.left() - RESERVED_CALLS - SENTINEL_CALLS);
+  d.budget.spend(pages + SENTINEL_CALLS);
   let found: { issues: RestIssue[]; cut: boolean };
   try {
     found = await store.listAll({ pages, timeoutMs: c.timeoutMs });
@@ -398,6 +543,16 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
     return;
   }
   let hit = issueWithMarker(found.issues, marker);
+  // A complete listing without the marker proves that no story of this fault exists, so its pending mark is cleared: it stops holding a
+  // place of the day limit, and the fault can take its own turn (#1852). A cut listing keeps the mark (the search above decided).
+  if (!hit && !found.cut && pendingOf(f.id, c.file)) {
+    c.lock(() => saveFaultStory(f.id, (cur) => {
+      if (!cur) return undefined;
+      const { pending, ...rest } = cur;
+      void pending;
+      return rest;
+    }, now, c.file));
+  }
   // A listing that was cut short (more issues than the pages read) is not the end: GitHub's search finds the marker in any issue.
   if (!hit && found.cut) {
     d.budget.spend(1);
@@ -416,22 +571,20 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
   }
   if (hit) {
     // A story still pending is one whose create answer got lost: its accounting line is written now, once, with the time it was created.
+    // The pending mark is cleared (by keep) only after the story is counted; a story already counted is not counted again (the id is the repository and issue).
     const pending = pendingOf(f.id, c.file);
     try {
-      if (pending && !wasLogged("story-made", `pf-${hit.number}`, d.logFiles)) {
-        d.record({ event: "story-made", detector: "product-fault", fingerprint: f.id, repo: f.repo, issue: hit.number, id: `pf-${hit.number}` }, new Date(pending.at));
-        c.out.made++;
-      }
+      if (pending && d.record({ event: "story-made", detector: "product-fault", fingerprint: f.id, repo: f.repo, issue: hit.number, id: storyMadeId(f.repo, hit.number) }, new Date(pending.at))) c.out.made++;
       keep(hit.number);
     } catch (e) {
-      d.log(prefixed(`a story was found but not saved: ${(e as Error).message}`));
+      d.log(prefixed(`a story was found but not counted or saved; the next check tries again: ${(e as Error).message}`));
       return;
     }
     c.out.taken++;
     d.act(`product fault story #${hit.number} of ${f.repo} taken up`);
     return;
   }
-  if (c.out.made >= c.allowed) return void c.problem(f, faultLimitNote(c.per_day, c.per_check));
+  if (c.out.made + c.reservedOf(f.id) >= c.allowed) return void c.problem(f, c.limitNote);
 
   d.budget.spend(1);
   const visibility = await (d.visibility ?? ((r: string) => repoVisibility(r, { timeoutMs: c.timeoutMs })))(f.repo);
@@ -474,21 +627,32 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
   // The labels are decided in the same write that saves `pending`, so an urgent mark and this create never miss each other (#1805).
   const buildLabel = policy.buildLabel;
   let chosen = storyLabels(undefined, buildLabel);
+  let stale = false;
+  let saved: boolean;
   try {
-    if (!c.lock(() => saveFaultStory(f.id, (cur0) => {
+    saved = c.lock(() => saveFaultStory(f.id, (cur0) => {
       // An urgent alert recorded but not applied yet counts as urgent here, so its story is made without labels.
       const intake = readHotfixFile(c.file).intake.get(f.id);
       const cur = intake && cur0?.urgent === undefined
         ? { ...(cur0 ?? { at: intake.at }), urgent: { at: intake.at, by: "alert", ...(intake.normal !== undefined ? { normal: intake.normal } : {}) } }
         : cur0;
+      if (!decisionFits(cur?.hotfix, policy.hotfix)) {
+        stale = true;
+        return cur0?.problem === FAULT_HOTFIX_STALE ? undefined : { ...(cur0 ?? { at: now.toISOString() }), problem: FAULT_HOTFIX_STALE };
+      }
       chosen = storyLabels(cur, buildLabel);
       carried = chosen.decided ? cur?.hotfix?.at : undefined;
       return { ...(cur ?? { at: now.toISOString() }), pending: { at: now.toISOString() }, ...(chosen.held ? { held: true as const } : {}) };
-    }, now, c.file))) return;
+    }, now, c.file));
   } catch (e) {
     d.log(prefixed(`the fault could not be marked before the create: ${(e as Error).message}`));
     return;
   }
+  if (stale) {
+    d.log(prefixed(`${f.repo}: the hotfix approval of a fault waits; its label does not pick the hotfix path now`));
+    return;
+  }
+  if (!saved) return;
   d.budget.spend(1);
   let made: RestIssue;
   try {
@@ -497,10 +661,18 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
     c.problem(f, FAULT_PROBLEM_CREATE);
     return;
   }
-  // The line comes before the save: after a failed save the story is found again by its marker, and the limit count still has it.
-  d.record({ event: "story-made", detector: "product-fault", fingerprint: f.id, repo: f.repo, issue: made.number, id: `pf-${made.number}` });
+  // The count comes before the save: after a failed save the story is found again by its marker, and the limit count still has it.
+  // When it cannot be counted, the pending mark stays: the next check finds the story by its marker and counts it, and no other story is made before.
+  let counted = false;
+  try {
+    d.record({ event: "story-made", detector: "product-fault", fingerprint: f.id, repo: f.repo, issue: made.number, id: storyMadeId(f.repo, made.number) });
+    counted = true;
+  } catch (e) {
+    d.log(prefixed(`story #${made.number} was made but not counted; it stays pending and the next check counts it: ${(e as Error).message}`));
+  }
   c.out.made++;
   d.act(`product fault story #${made.number} made in ${f.repo}`);
+  if (!counted) return;
   try {
     keep(made.number, true);
   } catch (e) {

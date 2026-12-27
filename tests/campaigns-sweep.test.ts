@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { campaignMarker, type FilingDeps } from "../src/campaigns/filing.js";
 import { CampaignSchema, type Campaign, type CampaignRepo } from "../src/campaigns/model.js";
-import { campaignNext, campaignSpend, decideCampaign, fileNew, repoEnd, resolveAttempt, startCampaignSweep, sweepCampaigns, type CampaignSweepDeps, type Pass, type SweepProgress } from "../src/campaigns/sweep.js";
+import { campaignNext, campaignSpend, CLOSED_BEFORE_RUN, CLOSED_CHECK_MS, decideCampaign, fileNew, repoEnd, resolveAttempt, startCampaignSweep, sweepCampaigns, type CampaignSweepDeps, type Pass, type SweepProgress } from "../src/campaigns/sweep.js";
 import { campaignsDir, claimLease, endFiling, listCampaigns, readCampaign, recordFiling, releaseAttempt } from "../src/campaigns/store.js";
 import { ConfigSchema, type WatcherConfig } from "../src/config.js";
 import type { RestIssue } from "../src/github.js";
@@ -638,5 +638,140 @@ describe("startCampaignSweep", () => {
     await h.kick();
     expect(order.slice(0, 2)).toEqual(["ready", "list"]);
     h.stop();
+  });
+});
+
+describe("a filed story whose issue was closed before its first run (#1848)", () => {
+  const closed = () => vi.fn(async (): Promise<"open" | "closed"> => "closed");
+  const none = () => vi.fn((): boolean => false);
+  const two = (over: Partial<Campaign> = {}): Campaign => put(camp([filed("acme/a", 1), repo("acme/b")], { parallel: 1, ...over }));
+
+  it("ends as failed with the reason, frees the slot and files the next repository", async () => {
+    two();
+    const issueState = closed();
+    await sweepCampaigns(w.deps({ issueState, storyHasRuns: none() }));
+    expect(stateOf("acme/a")).toMatchObject({ outcome: "failed", reason: CLOSED_BEFORE_RUN });
+    expect(stateOf("acme/b").filing).toBe("filed");
+    expect(w.creates).toBe(1);
+    expect(issueState).toHaveBeenCalledTimes(1);
+  });
+  it("lets a dry run reach awaiting_approval", async () => {
+    two({ state: "dry_run", dryRun: 1 });
+    await sweepCampaigns(w.deps({ issueState: closed(), storyHasRuns: none() }));
+    expect(readCampaign(ID)!.state).toBe("awaiting_approval");
+    expect(stateOf("acme/a").outcome).toBe("failed");
+  });
+  it("keeps an open issue open", async () => {
+    two();
+    await sweepCampaigns(w.deps({ issueState: vi.fn(async () => "open" as const), storyHasRuns: none() }));
+    expect(stateOf("acme/a").outcome).toBeUndefined();
+    expect(w.creates).toBe(0);
+  });
+  it("never asks about a story the scheduler knows, or with a run record, or when the scheduler throws", async () => {
+    two();
+    const issueState = closed();
+    await sweepCampaigns(w.deps({ issueState, storyHasRuns: () => true }));
+    await sweepCampaigns(w.deps({ issueState, storyHasRuns: () => { throw new Error("index"); } }));
+    w.progress = new Map([["id-acme/a", { state: "open" }]]);
+    await sweepCampaigns(w.deps({ issueState, storyHasRuns: none() }));
+    expect(issueState).not.toHaveBeenCalled();
+    expect(stateOf("acme/a").outcome).toBeUndefined();
+    expect(w.creates).toBe(0);
+  });
+  it("gives no verdict when the lookup fails, logs a sanitized line once, and logs the recovery", async () => {
+    two();
+    const log = vi.fn();
+    let fail = true;
+    const issueState = vi.fn(async (): Promise<"open" | "closed"> => {
+      if (fail) throw new Error("secret-text from the remote");
+      return "open";
+    });
+    const t = { at: NOW.getTime() };
+    const d = w.deps({ issueState, storyHasRuns: none(), log, now: () => new Date(t.at) });
+    await sweepCampaigns(d);
+    t.at += CLOSED_CHECK_MS;
+    await sweepCampaigns(d);
+    expect(stateOf("acme/a").outcome).toBeUndefined();
+    const told = log.mock.calls.map((x) => String(x[0])).filter((m) => m.startsWith("! campaigns: the state"));
+    expect(told).toHaveLength(1);
+    expect(told[0]).not.toContain("secret-text");
+    fail = false;
+    t.at += CLOSED_CHECK_MS;
+    await sweepCampaigns(d);
+    expect(log.mock.calls.map((x) => String(x[0]))).toContain("campaigns: the state of a story's issue can be read again");
+  });
+  it("asks nothing for a repository that is not the owner's", async () => {
+    two();
+    w.owned = false;
+    const issueState = closed();
+    await sweepCampaigns(w.deps({ issueState, storyHasRuns: none() }));
+    expect(issueState).not.toHaveBeenCalled();
+    expect(stateOf("acme/a").outcome).toBeUndefined();
+    expect(w.creates).toBe(0);
+  });
+  it("does not save when a run appears while the lookup is pending", async () => {
+    two();
+    const issueState = vi.fn(async (): Promise<"open" | "closed"> => {
+      w.progress = new Map([["id-acme/a", { state: "open" }]]);
+      return "closed";
+    });
+    await sweepCampaigns(w.deps({ issueState, storyHasRuns: none() }));
+    expect(stateOf("acme/a").outcome).toBeUndefined();
+  });
+  it("does not save when a queued job appears while the lookup is pending", async () => {
+    two();
+    let queued = false;
+    const issueState = vi.fn(async (): Promise<"open" | "closed"> => {
+      queued = true;
+      return "closed";
+    });
+    await sweepCampaigns(w.deps({ issueState, storyHasRuns: () => queued }));
+    expect(stateOf("acme/a").outcome).toBeUndefined();
+  });
+  it("does not save when the sweep is turned off while the lookup is pending", async () => {
+    two();
+    const issueState = vi.fn(async (): Promise<"open" | "closed"> => {
+      w.off = true;
+      return "closed";
+    });
+    await sweepCampaigns(w.deps({ issueState, storyHasRuns: none() }));
+    expect(stateOf("acme/a").outcome).toBeUndefined();
+    expect(w.creates).toBe(0);
+  });
+  it("asks once per story every 10 minutes", async () => {
+    two();
+    const issueState = vi.fn(async (): Promise<"open" | "closed"> => "open");
+    const t = { at: NOW.getTime() };
+    const d = w.deps({ issueState, storyHasRuns: none(), now: () => new Date(t.at) });
+    await sweepCampaigns(d);
+    await sweepCampaigns(d);
+    expect(issueState).toHaveBeenCalledTimes(1);
+    t.at += CLOSED_CHECK_MS;
+    await sweepCampaigns(d);
+    expect(issueState).toHaveBeenCalledTimes(2);
+  });
+  it("checks nothing without the two deps", async () => {
+    two();
+    await sweepCampaigns(w.deps());
+    await sweepCampaigns(w.deps({ issueState: closed() }));
+    expect(stateOf("acme/a").outcome).toBeUndefined();
+    expect(w.creates).toBe(0);
+  });
+  it("leaves a story with a saved outcome alone", async () => {
+    put(camp([filed("acme/a", 1, { outcome: "done" }), repo("acme/b")], { parallel: 1 }));
+    const issueState = closed();
+    await sweepCampaigns(w.deps({ issueState, storyHasRuns: none() }));
+    expect(issueState).not.toHaveBeenCalled();
+    expect(stateOf("acme/a").outcome).toBe("done");
+  });
+  it("keeps the other outcomes when one lookup fails", async () => {
+    put(camp([filed("acme/a", 1), filed("acme/b", 2), repo("acme/c")], { parallel: 2 }));
+    const issueState = vi.fn(async (_c: Campaign, r: CampaignRepo): Promise<"open" | "closed"> => {
+      if (r.name === "acme/a") throw new Error("down");
+      return "closed";
+    });
+    await sweepCampaigns(w.deps({ issueState, storyHasRuns: none() }));
+    expect(stateOf("acme/a").outcome).toBeUndefined();
+    expect(stateOf("acme/b")).toMatchObject({ outcome: "failed", reason: CLOSED_BEFORE_RUN });
   });
 });

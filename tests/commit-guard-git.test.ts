@@ -63,6 +63,39 @@ describe("the commit guard tool with real git", () => {
     expect(exclude.filter((l) => l === "/.scf-tmp/")).toHaveLength(1);
   });
 
+  it("leaves out temporary folders that were staged before with git add -N or git add", () => {
+    const d = repo();
+    put(d, ".scf-tmp/a.txt");
+    git(d, "add", "-N", ".scf-tmp/a.txt");
+    put(d, "packages/new/.tmp/b.txt");
+    git(d, "add", "packages/new/.tmp/b.txt");
+    put(d, "packages/new/main.ts");
+    put(d, "src/new.ts");
+    const r = guard(d);
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).toContain("left out .scf-tmp/");
+    expect(r.out).toContain("left out packages/new/.tmp/");
+    expect(git(d, "ls-files").split("\n").filter((p) => p.includes(".scf-tmp/") || p.includes("/.tmp/"))).toEqual([]);
+    expect(staged(d)).toEqual(["packages/new/main.ts", "src/new.ts"]);
+    const exclude = readFileSync(join(d, ".git/info/exclude"), "utf8").split("\n");
+    expect(exclude.filter((l) => l === "/.scf-tmp/")).toHaveLength(1);
+    expect(exclude.filter((l) => l === "/packages/new/.tmp/")).toHaveLength(1);
+    expect(existsSync(join(d, ".git/info/exclude.lock"))).toBe(false);
+  });
+
+  it("still refuses a temporary folder a .gitignore negation keeps visible", () => {
+    const d = repo();
+    put(d, ".gitignore", "!/.scf-tmp/\n");
+    git(d, "add", ".gitignore");
+    git(d, "commit", "-q", "-m", "ignore");
+    put(d, ".scf-tmp/a.txt");
+    const r = guard(d);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("keeps visible");
+    expect(r.out).toContain(".gitignore");
+    expect(staged(d)).toEqual([]);
+  });
+
   it("refuses a nested repository without a commit, and stages nothing", () => {
     const d = repo();
     put(d, "src/new.ts");

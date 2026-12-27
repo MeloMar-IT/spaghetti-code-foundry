@@ -7,6 +7,7 @@ import { OutcomeFactsCache, type OutcomeFacts } from "../outcome-facts.js";
 import { OUTCOME_DEFINITIONS, computeOutcomes, type OutcomeDefinition, type OutcomeValue, type OutcomeWindow } from "../outcomes.js";
 import { slimRow } from "./api-runs.js";
 import { guardedRepos } from "./api-repos.js";
+import { seesRun } from "./access-scope.js";
 import { callerWorkspaces, inWorkspaces, scopedRepos } from "./workspace-scope.js";
 import { HttpError, send } from "./http.js";
 import { runFilterValues } from "./run-filter.js";
@@ -216,7 +217,7 @@ export const outcomeRoutes: Route = async (ctx, req, res, seg, method, user) => 
   if (!admin && (filter.model !== undefined || filter.policy !== undefined)) throw new HttpError(403, ADMIN_ONLY_TEXT);
   const repos = admin ? undefined : new Set(guardedRepos(ctx, () => scopedRepos(user, listRepos(user.id))).flatMap((r) => githubNameOf(r.url)?.toLowerCase() ?? []));
   await ctx.scheduler.whenIndexReady();
-  const visible = visibleBriefs(await ctx.scheduler.briefsAsync(), { owner: admin ? undefined : user.id, repos, workspaces: callerWorkspaces(user) });
+  const visible = visibleBriefs(await ctx.scheduler.briefsAsync(), { owner: admin ? undefined : user.id, repos, workspaces: callerWorkspaces(user) }).filter((b) => seesRun(user, b));
   const to = new Date();
   const from = new Date(to.getTime() - filter.days * DAY_MS);
   const window: OutcomeWindow = { from, to, previousFrom: new Date(from.getTime() - filter.days * DAY_MS) };

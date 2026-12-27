@@ -102,6 +102,29 @@ function setUp(inProcess: boolean): FakeKeychain {
   };
 }
 
+/**
+ * Replaces the backend of the fake Keychain (call after `fakeKeychain()`): an `add-generic-password` call starts, tells
+ * `started`, and waits until `open()` is called. Every other call answers at once. `open()` can be called more than once.
+ */
+export function holdKeychainAdd(): { started: Promise<void>; open(): void } {
+  let open = () => {};
+  const gate = new Promise<void>((done) => (open = done));
+  let onStart = () => {};
+  const started = new Promise<void>((done) => (onStart = done));
+  setKeychainBackendForTests({
+    bin: process.env.SCF_SECURITY_BIN ?? "",
+    run: inProcessRun,
+    runAsync: async (args, input) => {
+      if (args[0] === "add-generic-password") {
+        onStart();
+        await gate;
+      }
+      return inProcessRun(args, input);
+    },
+  });
+  return { started, open: () => open() };
+}
+
 /** A token built at run time, so no test file holds a token-shaped string. */
 export const fakeToken = (tag = "Zx9") => "ghp_" + tag.repeat(12);
 

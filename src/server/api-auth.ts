@@ -240,8 +240,11 @@ const groupRowsOf = (ctx: ApiContext) => () => ctx.config().identity.group_roles
 /** The recheck of a session, or undefined when it needs none (a local or break-glass account). See recheckProviderSession and recheckDirectorySession. */
 function recheckOf(ctx: ApiContext, req: IncomingMessage, cur: Current): Promise<SessionCheck> | undefined {
   if (cur.user.source !== "provider") return undefined;
-  if (hasIdentityProvider()) return recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx));
-  return recheckDirectorySession(cur, groupRowsOf(ctx));
+  const check = hasIdentityProvider() ? recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx)) : recheckDirectorySession(cur, groupRowsOf(ctx));
+  return check.then((c) => {
+    if (c.kind === "ok" && c.auditFailed) auditLost(ctx); // a grant-change line is pending or lost (#1847)
+    return c;
+  });
 }
 
 /** GET /api/session while an identity provider is active: recheck a live provider session, else sign in whoever the provider names. */
@@ -251,7 +254,10 @@ async function providerSessionView(ctx: ApiContext, req: IncomingMessage, res: S
   if (cur) {
     if (cur.user.source !== "provider") return send(res, 200, { ...sessionBody(cur), ...flags }); // break-glass: no recheck
     const check = await guarded(ctx, () => recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx)));
-    if (check.kind === "ok") return send(res, 200, { ...sessionBody({ token: cur.token, user: check.user }), ...flags });
+    if (check.kind === "ok") {
+      if (check.auditFailed) auditLost(ctx);
+      return send(res, 200, { ...sessionBody({ token: cur.token, user: check.user }), ...flags });
+    }
     if (check.kind === "error") return send(res, 200, { user: null, identityError: true, ...flags });
     clearCookie(ctx, req, res); // revoked or refused: the next call signs in again
     return send(res, 200, { user: null, ...flags });
@@ -388,10 +394,10 @@ async function finishDirectorySignIn(
   send(res, 200, sessionBody({ token: r.token, user: r.user }));
 }
 
-/** Ends a session that was saved but never reached the browser. Best effort: a failure is logged, never thrown. */
-function endSession(ctx: ApiContext, token: string): void {
+/** Ends a session by id. Best effort: a failure is logged, never thrown. */
+function endSession(ctx: ApiContext, id: string): void {
   try {
-    revokeSession(sessionId(token));
+    revokeSession(id);
   } catch {
     ctx.opts.log?.("auth: sessions.json cannot-write");
   }
@@ -403,7 +409,8 @@ const WRONG_CODE = "wrong code";
  * POST /api/session/second-factor { challenge, code } (#1704): the second step of a sign-in. The order is fixed:
  * check the code read-only, save the session, use the code up (or turn the factor on), then send the cookie. If using
  * the code up fails or finds it used, the new session is revoked and no cookie is sent. If it committed but the lock could
- * not be released, the sign-in still succeeds.
+ * not be released, the sign-in still succeeds. The session the browser came with is dropped only after the code is used
+ * up (best effort) and is kept on every failure.
  */
 async function secondFactorSignIn(ctx: ApiContext, req: IncomingMessage, res: ServerResponse) {
   notMoved();
@@ -433,7 +440,7 @@ async function secondFactorSignIn(ctx: ApiContext, req: IncomingMessage, res: Se
       auditFailedSignIn(ctx, c.userId);
       throw new HttpError(401, WRONG_CODE);
     }
-    const started = startSession(c.userId, c.verifiedHash, c.replaces, { audit: !c.breakGlass, breakGlass: c.breakGlass });
+    const started = startSession(c.userId, c.verifiedHash, undefined, { audit: !c.breakGlass, breakGlass: c.breakGlass });
     if (!started) {
       challenges.drop(token);
       auditFailedSignIn(ctx, c.userId);
@@ -457,12 +464,12 @@ async function secondFactorSignIn(ctx: ApiContext, req: IncomingMessage, res: Se
         committed = r !== undefined;
       }
     } catch (e) {
-      endSession(ctx, started.token);
+      endSession(ctx, sessionId(started.token));
       auditFailedSignIn(ctx, c.userId);
       throw e;
     }
     if (!committed) {
-      endSession(ctx, started.token);
+      endSession(ctx, sessionId(started.token));
       auditFailedSignIn(ctx, c.userId);
       throw new HttpError(401, WRONG_CODE);
     }
@@ -470,6 +477,8 @@ async function secondFactorSignIn(ctx: ApiContext, req: IncomingMessage, res: Se
     if (unlockFailed) ctx.opts.log?.("auth: second-factors.json cannot-unlock");
     if (c.breakGlass) ctx.opts.log?.(`! auth: break-glass sign-in by local admin ${c.userId} while an identity provider is active`);
     if (started.auditFailed) auditLost(ctx);
+    // the session the browser came with is dropped only now; every failure above keeps it
+    if (c.replaces) endSession(ctx, c.replaces);
     challenges.drop(token);
     accounts.clear(c.email);
     clientTry.giveBack();

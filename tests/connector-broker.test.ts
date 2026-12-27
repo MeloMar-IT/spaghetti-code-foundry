@@ -232,6 +232,16 @@ describe("what is hidden", () => {
     const [, , , token, route] = s.url.split("/");
     expect(redactText(`url ${token} and ${route}`)).toBe("url [redacted] and [redacted]");
   });
+
+  it("keeps hiding a closed route and the token after the broker closes; a second close changes nothing", async () => {
+    const s = await setUp();
+    const [, , , token, id] = s.url.split("/");
+    s.route.close();
+    s.route.close();
+    await s.broker.close();
+    broker = undefined;
+    expect(redactText(`${id} ${token}`)).toBe("[redacted] [redacted]");
+  });
 });
 
 const connector = (over: Partial<Connector> = {}): Connector =>

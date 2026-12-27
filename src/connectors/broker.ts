@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHiddenValues } from "./hidden-values.js";
 import http from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
@@ -58,13 +59,18 @@ interface RouteState {
   closed: boolean;
 }
 
-/** The run tokens and route ids this process made: hidden in every log, record and answer. */
-const hidden = new Set<string>();
+/**
+ * The run tokens and route ids this process made: hidden in every log, record and answer. Values of open brokers and routes
+ * are kept until they close, however many there are; only the retired (closed) ones are limited to the newest KEEP_HIDDEN (#1855).
+ */
+const hiddenValues = createHiddenValues(KEEP_HIDDEN);
 function hide(value: string): void {
-  hidden.add(value);
-  const oldest = hidden.values().next();
-  if (hidden.size > KEEP_HIDDEN && !oldest.done) hidden.delete(oldest.value);
-  hideValueSource("connector-broker", () => hidden);
+  hiddenValues.hide(value);
+  hideValueSource("connector-broker", hiddenValues.values);
+}
+function retire(value: string): void {
+  hiddenValues.retire(value);
+  hideValueSource("connector-broker", hiddenValues.values);
 }
 
 const code = (e: unknown): string => {
@@ -172,7 +178,6 @@ export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes
   const maxBody = o.maxBodyBytes ?? MAX_BODY_BYTES;
   const idleMs = o.idleMs ?? IDLE_MS;
   const token = randomBytes(32).toString("base64url");
-  hide(token);
   const routes = new Map<string, RouteState>();
 
   /**
@@ -331,6 +336,7 @@ export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes
   const closeRoute = (state: RouteState): void => {
     state.closed = true;
     routes.delete(state.id);
+    retire(state.id);
     // requests whose body is still arriving, then the upstream work already under way
     for (const [req, res] of state.incoming) {
       req.destroy();
@@ -350,6 +356,7 @@ export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes
       server.off("error", reject);
       server.on("error", (e) => o.log(`connectors: the broker failed (${code(e)})`));
       const port = (server.address() as AddressInfo).port;
+      hide(token); // only once listening: a failed start leaves nothing active
       resolve({
         port,
         open(route) {
@@ -361,6 +368,7 @@ export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes
         },
         close() {
           for (const s of [...routes.values()]) closeRoute(s);
+          retire(token);
           return new Promise<void>((done) => {
             server.close(() => done());
             server.closeAllConnections();

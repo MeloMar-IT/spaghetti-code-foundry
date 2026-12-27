@@ -15,7 +15,7 @@ import type { Finding } from "./findings.js";
 import type { IncidentSources } from "./incident-check.js";
 import { fileGaps } from "./gap-stories.js";
 import { markLost } from "../reliability/record.js";
-import { ownMarked } from "./own-issues.js";
+import { ownMarked, requiredLogin } from "./own-issues.js";
 import { incidentsFile, readIncidents, saveIncidents, type Incident, type PostmortemRef } from "./incidents.js";
 import {
   buildPostmortem, isPostmortemFileName, POSTMORTEM_LABEL, postmortemDue, postmortemFileName, postmortemHash,
@@ -115,7 +115,8 @@ async function factsOf(c: Context, i: Incident): Promise<PostmortemFacts | undef
   });
   const repairs = repairsOf(c, i).map((e) => ({ at: e.at, what: want(e.what), done: e.result === "done" }));
   // A product fault: the facts are read now, cut at the end of the incident, so a recurrence after it is not part of the postmortem.
-  const pf = i.kind === "product-fault" ? (i.evidence.fault ? c.sources.productFault?.(i.evidence.fault, i.end) : undefined) : undefined;
+  // A record that ended with a copy (#1921) is written from it; only one without a copy reads the live files.
+  const pf = i.kind === "product-fault" ? (i.faultFacts ?? (i.evidence.fault ? c.sources.productFault?.(i.evidence.fault, i.end) : undefined)) : undefined;
   if (i.kind === "product-fault" && !pf) throw new Error("the product fault is not on record, or its files cannot be read");
   const fid = want(pf?.id.slice(0, 12));
   const ftitle = want(pf?.title);
@@ -183,7 +184,8 @@ async function writeOne(c: Context, i: Incident, fileName: string): Promise<bool
 }
 
 async function write(c: Context, incidents: Incident[]): Promise<void> {
-  const due = incidents.filter((i) => postmortemDue(i, c.now)).sort(fair((i) => i.writeTriedAt));
+  // A product fault whose facts are not copied yet is not written: its postmortem waits for the copy (#1921).
+  const due = incidents.filter((i) => postmortemDue(i, c.now) && !i.factsPending).sort(fair((i) => i.writeTriedAt));
   let tries = 0;
   let written = 0;
   for (const i of due) {
@@ -229,7 +231,10 @@ async function issueBody(c: Context, i: Incident, file: string, target: string):
 async function search(c: Context, i: Incident, ref: PostmortemRef, repo: string, pages: number): Promise<{ match?: RestIssue; complete: boolean }> {
   const r = await storeFor(repo).listAll({ pages, timeoutMs: c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS });
   // A product fault's issue is taken up only when the account of the sign-in wrote it: the marker can be copied by anyone (#1807).
-  const own = i.kind === "product-fault" ? await ownMarked(repo, r.issues, new Set([postmortemHash(i.id)]), c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS) : r.issues;
+  // The login saved with the attempt counts for this marker in the repository of the attempt only (#1921).
+  const by = ref.attempt && same(ref.attempt.repo, repo) ? ref.attempt.by : undefined;
+  const accepted = new Map<string, string>(by ? [[postmortemHash(i.id), by]] : []);
+  const own = i.kind === "product-fault" ? await ownMarked(repo, r.issues, new Set([postmortemHash(i.id)]), c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS, accepted) : r.issues;
   const match = storiesByMarker(own).get(postmortemHash(i.id));
   const before = Date.parse(ref.at) - SEARCH_MARGIN_MS;
   return { match, complete: !!match || !r.cut || r.issues.some((x) => Date.parse(x.created_at) < before) };
@@ -261,7 +266,8 @@ async function fileOne(c: Context, i: Incident, ref: PostmortemRef, target: stri
       return false;
     }
     if (r.complete) return true;
-    ref.attempt = { repo, at: ref.attempt?.at ?? now, pages: Math.min(MAX_PAGES, pages * 2) };
+    const by = ref.attempt && same(ref.attempt.repo, repo) ? ref.attempt.by : undefined;
+    ref.attempt = { repo, at: ref.attempt?.at ?? now, pages: Math.min(MAX_PAGES, pages * 2), ...(by ? { by } : {}) };
     c.save();
     throw new Error(pages >= MAX_PAGES ? "the repository has too many issues to search; the issue stays pending" : "not every issue was searched yet");
   };
@@ -276,7 +282,10 @@ async function fileOne(c: Context, i: Incident, ref: PostmortemRef, target: stri
   if (!(await clear(target, pages))) return;
   const body = await issueBody(c, i, ref.file, target);
   // Saved before the call: a lost answer or save is found by the next search. Without this save nothing is made.
-  ref.attempt = { repo: target, at: now, pages };
+  // A product fault: the account is saved with the marker, so the issue is found again after a sign-in change and a copied marker is
+  // never ours (#1921). The login is required: without a readable one nothing is made and the step stays pending (#2004).
+  const by = i.kind === "product-fault" ? await requiredLogin(target, timeout) : undefined;
+  ref.attempt = { repo: target, at: now, pages, ...(by ? { by } : {}) };
   c.save();
   const store = storeFor(target);
   await store.createLabelIfMissing(POSTMORTEM_LABEL, "5319e7", "A blameless postmortem of an incident", timeout);

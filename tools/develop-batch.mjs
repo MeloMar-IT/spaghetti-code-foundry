@@ -13,13 +13,16 @@
 //                                         (merge_develop stops)
 //   develop-batch.mjs next <run-dir>      exit 0: a commit to test is checked out; exit 1: nothing (more) to test
 //   develop-batch.mjs result <run-dir> pass|fail|unfinished
-//   develop-batch.mjs drop <run-dir>      back to the own merge alone; this run does not lead or join a batch again
+//   develop-batch.mjs ran <run-dir>       before each full test run on this computer: counts it. Exit 6: the search is over a limit, the run does not start;
+//                                         exit 1: it could not be recorded, the run does not start
+//   develop-batch.mjs drop <run-dir>     back to the own merge alone; this run does not lead or join a batch again
 //   develop-batch.mjs ready <run-dir> <commit>   before the push: exit 3 when a story of the batch no longer waits
 //   develop-batch.mjs rebuild <run-dir>   sign_rebuild: a signed batch loses its story and is merged again, signed (only while signing is on)
 //   develop-batch.mjs signed-due <run-dir>   before the push: exit 3 while a signed rebuild is due (marker sign-rebuild or `rebuild` in batch.json)
 // `next` exits 4 (a signed rebuild is recorded, marker written) or 5 (recorded, marker not written) instead of merging in a signed batch.
 // Limits: the search stops before a new test run when the batch is older than FACTORY_BATCH_DEADLINE_SEC (4 h), when it has gone on
-// for FACTORY_BATCH_RED_LIMIT_SEC (30 min) after the first red result, or after 12 test runs. A commit that already has an answer
+// for FACTORY_BATCH_RED_LIMIT_SEC (30 min) after the first red result, or after 12 test runs. Every full run counts, on GitHub (each
+// try, also the second) or here (also a second run); the trusted helper checks the same limits before each GitHub try. A commit that already has an answer
 // (a result of the search, or GitHub's answer in <run-dir>/github-answers) is always used. When the own merge fails alone,
 // <run-dir>/batch-alone-red holds that commit: test_develop fails at once and does not test it in full again.
 // Only offer and plan reach the remote (merge_develop has repo_access); test_develop calls next, result and drop without it.
@@ -30,6 +33,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { answerFor } from "./github-ci.mjs";
+import { counts, countResult, githubTries, held, MAX_TESTS, ranHere, redLimit, tally, tooLong } from "./batch-limits.mjs";
 
 const env = process.env;
 const [cmd, runDir, arg] = process.argv.slice(2);
@@ -81,12 +85,8 @@ const remoteLimit = () => {
   return (sec > 0 ? sec : 120) * 1000;
 };
 
-// The search stops before a new test run when it has gone on this long after the first red result (seconds), or needed this many runs.
-export const redLimit = () => {
-  const sec = Number(env.FACTORY_BATCH_RED_LIMIT_SEC);
-  return (sec > 0 ? sec : 1800) * 1000;
-};
-export const MAX_TESTS = 12;
+// The limits and the counts live in batch-limits.mjs (the trusted helper reads them too); they are re-exported here.
+export { counts, held, MAX_TESTS, redLimit, tooLong };
 
 const size = () => {
   const n = Number(env.FACTORY_VAR_MERGE_BATCH_SIZE || 1);
@@ -102,6 +102,8 @@ function whyNot(strict = false) {
   if (env.FACTORY_REQUIRE_SIGNED === "yes") return "signed commits are required, so each story is checked and merged on its own";
   if ((env.FACTORY_VAR_GITHUB_REPO || "").startsWith("local:")) return "a local project is merged one story at a time";
   if (env.FACTORY_VAR_REUSE_TEST_RESULTS === "no") return "reuse_test_results is off";
+  // The outside gate says yes to one story's own merge commit (#1722): a commit with other stories in it is never offered or made.
+  if ((env.FACTORY_VAR_MERGE_APPROVAL_GATE || "").trim()) return "an outside approval is needed for each merge (merge_approval_gate)";
   if (existsSync(own("hotfix"))) return "a hotfix is never batched";
   if (existsSync(own("batch-never"))) return "this story had merge conflicts or already left a batch";
   if (existsSync(own("baseline-red.json"))) return "the tests were red before this change";
@@ -274,7 +276,7 @@ function plan() {
       return 0;
     }
     remove(own("batch-alone-red"));
-    write(own("batch.json"), { id: runId, items, lo: 0, results: {}, started: Date.now(), runs: { github: 0, here: 0, reused: 0 }, tests: 0, ...(env.FACTORY_SIGNING === "on" ? { signed: true } : {}) });
+    write(own("batch.json"), { id: runId, items, lo: 0, results: {}, started: Date.now(), runs: { github: 0, here: 0, reused: 0 }, ledgerBase: 0, tests: 0, ...(env.FACTORY_SIGNING === "on" ? { signed: true } : {}) });
   } catch (e) {
     // Anything that failed since the own merge: develop goes back to it, and no half-written batch record stays (#1910).
     const why = String(e?.message ?? e).split("\n")[0];
@@ -301,7 +303,12 @@ export function restoreDevelop(first, g = git) {
   if (at !== first) throw new Error(`${dev} is on ${short(at)}, not on this story's own merge ${short(first)}`);
 }
 
-const state = () => read(own("batch.json"));
+/** The saved batch with its current counts: GitHub tries come from the ledger the helper writes (see batch-limits.mjs). */
+const state = () => {
+  const s = read(own("batch.json"));
+  if (s && typeof s === "object" && !Array.isArray(s)) tally(s, githubTries(runDir, s.started));
+  return s;
+};
 const save = (s) => write(own("batch.json"), s);
 const tree = (commit) => git("rev-parse", `${commit}^{tree}`);
 
@@ -346,35 +353,6 @@ function restack(s, at, culprit) {
       s.items.splice(i, 1);
     }
   }
-}
-
-/** The counts of a batch state; a state saved by an older version has none. */
-export function counts(s) {
-  s.runs ??= { github: 0, here: 0, reused: 0 };
-  s.runs.github ??= 0;
-  s.runs.here ??= 0;
-  s.runs.reused ??= 0;
-  s.tests ??= 0;
-  return s;
-}
-
-/** One line: how long develop was held by the batch search and how many test runs it took. */
-export function held(s, now = Date.now()) {
-  const { runs } = counts({ ...s, runs: { ...s.runs } });
-  const min = Math.max(0, Math.round((now - s.started) / 60000));
-  const total = runs.github + runs.here;
-  const reused = runs.reused ? `, ${runs.reused} answer${runs.reused === 1 ? "" : "s"} reused` : "";
-  return `batch ${s.id}: develop held for ${min} min by the batch search, ${total} test run${total === 1 ? "" : "s"} (${runs.github} on GitHub, ${runs.here} on this computer${reused})`;
-}
-
-/** Why the search must stop before it starts another test run, or "". */
-export function tooLong(s, now = Date.now()) {
-  const deadline = Number(env.FACTORY_BATCH_DEADLINE_SEC || 14400) * 1000;
-  if (now - s.started > deadline) return "the batch took too long";
-  const red = redLimit();
-  if (s.redAt && now - s.redAt > red) return `the search went on for more than ${Math.round(red / 60000)} min after the first red test run`;
-  if ((s.tests ?? 0) >= MAX_TESTS) return `the search needed ${MAX_TESTS} test runs`;
-  return "";
 }
 
 /**
@@ -500,6 +478,9 @@ function next() {
     if (!known && !answerFor(runDir, commit)) {
       const why = tooLong(s);
       if (why) {
+        // The helper may have skipped this commit because of the limit: the marker would send the own merge to a local run,
+        // but the own merge goes to GitHub like any commit (the batch is gone, so the helper asks normally).
+        remove(own("batch-github-asked"));
         drop(why);
         return 1;
       }
@@ -507,6 +488,7 @@ function next() {
     s.probe = k;
     git("checkout", "-q", "-f", "-B", dev, commit);
     if (!known) {
+      delete s.ran; // a run that `ran` counted before is over
       save(s);
       console.log(`batch ${s.id}: testing ${s.items.slice(0, k).map(label).join(", ")} together`);
       return 0;
@@ -527,24 +509,42 @@ function result(outcome) {
   const s = state();
   if (!s) return;
   if (outcome !== "pass" && outcome !== "fail") {
-    counts(s);
-    s.tests++;
-    s.runs.here++;
-    save(s);
+    save(countResult(s, "here"));
     drop("the tests of the batch did not finish");
     return;
   }
-  counts(s);
   // Where the run happened: last-tests.txt says "(on GitHub)" or "(already tested)"; anything else ran on this computer.
+  // A GitHub try was counted when the helper sent it, a run here when `ran` was called before it (see batch-limits.mjs).
   const last = text(own("last-tests.txt"));
   const where = /\(on GitHub\)/.test(last) ? "github" : /\(already tested\)/.test(last) ? "reused" : "here";
-  s.runs[where]++;
-  if (where !== "reused") s.tests++;
+  countResult(s, where);
   if (outcome === "fail" && !s.redAt) s.redAt = Date.now();
   s.results[tree(s.items[s.probe - 1].commit)] = outcome;
   apply(s, outcome);
   save(s);
   if (s.done) console.log(`batch ${s.id}: ${s.items.map(label).join(", ")} pass together\n${held(s)}`);
+}
+
+/**
+ * A full test run starts on this computer: counted before it runs, so a run that is cut off still counts. The limits are checked
+ * again here, so a retry of the run is not started once the search is over a limit: exit 6 (nothing is counted, nothing runs).
+ * Exit 1 when it cannot be recorded.
+ */
+function ran() {
+  try {
+    const s = state();
+    if (!s || typeof s !== "object" || s.done) return 0;
+    const why = tooLong(s);
+    if (why) {
+      console.log(`batch ${s.id}: ${why} — no test run is started`);
+      return 6;
+    }
+    save(ranHere(s));
+    return 0;
+  } catch (e) {
+    console.log(`batch: this test run could not be counted (${String(e?.message ?? e).split("\n")[0]})`);
+    return 1;
+  }
 }
 
 /** Before the push: every story of the batch still waits for it. Then each is told where its work is. */
@@ -600,6 +600,7 @@ if (isMain) {
   else if (cmd === "withdraw") remove(file("offer", runId));
   else if (cmd === "plan") code = plan();
   else if (cmd === "next") code = next();
+  else if (cmd === "ran") code = ran();
   else if (cmd === "result") result(arg);
   else if (cmd === "drop") drop(arg);
   else if (cmd === "ready") code = ready(arg);

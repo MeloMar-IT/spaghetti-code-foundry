@@ -41,8 +41,38 @@ const REVIEWS = String.raw`
   (.comments[] | select(.body | (contains("claude-factory") or contains("spaghetti-code-foundry")) | not) | "--- \(.author.login):\n\(.body)\n")`;
 
 // The review threads of a pull request: one page of 100, `$endCursor` and `pageInfo` as `gh api --paginate` needs them; only the first comment of a thread.
-const THREADS_QUERY = String.raw`query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line originalLine comments(first:1){totalCount nodes{author{login} body pullRequestReview{databaseId}}}}}}}}`;
-const THREADS_JQ = String.raw`.data.repository.pullRequest.reviewThreads.nodes[] | {id, isResolved, isOutdated, path: (.path // ""), line: (.line // .originalLine // 0), comments: .comments.totalCount, author: (.comments.nodes[0].author.login // ""), body: (.comments.nodes[0].body // ""), reviewId: (.comments.nodes[0].pullRequestReview.databaseId // 0)}`;
+const THREADS_QUERY = String.raw`query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line originalLine comments(first:1){totalCount nodes{author{login} viewerDidAuthor body pullRequestReview{fullDatabaseId}}}}}}}}`;
+const THREADS_JQ = String.raw`.data.repository.pullRequest.reviewThreads.nodes[] | {id, isResolved, isOutdated, path: (.path // ""), line: (.line // .originalLine // 0), comments: .comments.totalCount, author: (.comments.nodes[0].author.login // ""), body: (.comments.nodes[0].body // ""), reviewId: ((.comments.nodes[0].pullRequestReview.fullDatabaseId // "0") | tonumber), mine: (.comments.nodes[0].viewerDidAuthor == true)}`;
+/** The reviews the viewer wrote: GitHub's answer for a token with no login (a GitHub App). A null id prints `null`, which the parser rejects. */
+const OWN_REVIEWS_QUERY = String.raw`query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviews(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{fullDatabaseId viewerDidAuthor}}}}}`;
+/** One JSON object per review of each page; the viewer's own are picked by `parseOwnReviewLines`, which checks every id. */
+const OWN_REVIEWS_JQ = String.raw`.data.repository.pullRequest.reviews.nodes[] | {fullDatabaseId, viewerDidAuthor}`;
+
+/**
+ * The ids of the reviews the viewer wrote, from the lines gh prints for OWN_REVIEWS_QUERY (one JSON object per review, every page).
+ * Strict: a line that is not an object, or a review whose id is null or not a safe positive integer, throws. Blank lines are skipped.
+ */
+export function parseOwnReviewLines(out: string): number[] {
+  const bad = (): never => {
+    throw new Error("gh gave no usable list of the own reviews");
+  };
+  const ids: number[] = [];
+  for (const l of out.split("\n")) {
+    if (l.trim() === "") continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(l);
+    } catch {
+      return bad();
+    }
+    if (typeof parsed !== "object" || parsed === null) return bad();
+    const review = parsed as { fullDatabaseId?: unknown; viewerDidAuthor?: unknown };
+    const digits = typeof review.fullDatabaseId === "string" && /^[1-9]\d{0,15}$/.test(review.fullDatabaseId) ? Number(review.fullDatabaseId) : Number.NaN;
+    if (!Number.isSafeInteger(digits)) return bad();
+    if (review.viewerDidAuthor === true) ids.push(digits);
+  }
+  return ids;
+}
 const RESOLVE_QUERY = String.raw`mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}`;
 /** The most threads that are read; the rest are left alone. */
 const MAX_THREADS = 1000;
@@ -318,6 +348,26 @@ export class GitHubStore implements StoryStore {
   async stepCommentOnChange(pr: ChangeId, body: string, timeoutMs?: number): Promise<string> {
     return gh(["pr", "comment", changeRef(pr), "--repo", this.repo, "--body-file", "-"], undefined, timeoutMs, body);
   }
+  /** Keeps one comment of ours on an issue whose last line is `marker` (a run marker): updates it, or posts it when there is none.
+   *  A rerun after a lost answer updates the comment GitHub took instead of posting it again (#1778). Prints the comment's link.
+   *  One time budget covers the read, the ownership check and the write. */
+  async stepKeepComment(issue: number, body: string, marker: string, timeoutMs?: number): Promise<string> {
+    number(issue, "an issue number");
+    if (!RUN_MARKER.test(marker)) throw new Error("not a run marker of the Foundry");
+    if (lastLine(body) !== marker) throw new Error("the text does not end with its marker, so it is not posted");
+    const deadline = Date.now() + (timeoutMs ?? KEEP_COMMENT_BUDGET_MS);
+    const left = () => {
+      const ms = deadline - Date.now();
+      if (ms <= 0) throw new Error("out of time");
+      return ms;
+    };
+    const ours = await github.findOwnComment(await this.comments(issue, left()), (c) => lastLine(c.body) === marker, left());
+    if (!ours) return this.stepComment(issue, body, left());
+    const id = github.commentId(ours.url);
+    if (!id || !ours.url) throw new Error("our comment has no link, so it cannot be updated");
+    if (!github.sameBody(ours.body, body)) await this.editCommentText(id, body, left());
+    return `${ours.url.trim()}\n`;
+  }
   /** Keeps one comment of ours on a pull request whose last line is `marker` (a run marker): updates it, or posts it when there is none.
    *  A resume after a lost answer updates the comment GitHub took instead of posting a second one (#1701). Prints nothing. */
   async stepKeepCommentOnChange(pr: number, body: string, marker: string, timeoutMs?: number): Promise<string> {
@@ -515,10 +565,12 @@ export class GitHubStore implements StoryStore {
       timeoutMs,
     );
   }
-  async openChangesForReview(pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }> {
+  /** `firstPage`: the first page to read (default 1), so a list of more than `pages` pages is read in windows. */
+  async openChangesForReview(pages: number, timeoutMs?: number, firstPage = 1): Promise<{ entries: unknown[]; more: boolean }> {
     if (!whole(pages, 100)) throw new Error("not a page count");
+    if (!whole(firstPage, 100_000)) throw new Error("not a page number");
     const entries: unknown[] = [];
-    for (let page = 1; page <= pages; page++) {
+    for (let page = firstPage; page < firstPage + pages; page++) {
       // REST, oldest first, 100 to a page: gh pr list cannot go past its own limit
       const list = await ghJson<unknown>(["api", `repos/${this.repo}/pulls?state=open&sort=created&direction=asc&per_page=100&page=${page}`], undefined, timeoutMs);
       if (!Array.isArray(list)) throw new Error("gh gave no list of pull requests");
@@ -539,11 +591,13 @@ export class GitHubStore implements StoryStore {
     }
     return { entries, more: true };
   }
-  async changeReviewComments(pr: number, pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }> {
+  /** `fromPage`: the first page to read (default 1), so a long thread is read in steps. */
+  async changeReviewComments(pr: number, pages: number, timeoutMs?: number, fromPage = 1): Promise<{ entries: unknown[]; more: boolean }> {
     number(pr, "a pull request number");
     if (!whole(pages, 20)) throw new Error("not a page count");
+    if (!whole(fromPage, 100_000)) throw new Error("not a page number");
     const entries: unknown[] = [];
-    for (let page = 1; page <= pages; page++) {
+    for (let page = fromPage; page < fromPage + pages; page++) {
       const list = await ghJson<unknown>(["api", `repos/${this.repo}/pulls/${pr}/comments?per_page=100&page=${page}`], undefined, timeoutMs);
       if (!Array.isArray(list)) throw new Error("gh gave no list of review comments");
       entries.push(...(list as unknown[]));
@@ -600,12 +654,26 @@ export class GitHubStore implements StoryStore {
     }
     return list;
   }
-  async reviewThreads(pr: number, timeoutMs: number): Promise<ReviewThread[]> {
-    number(pr, "a pull request number");
+  private ownerAndName(): { owner: string; name: string } {
     const slash = this.repo.indexOf("/");
     const owner = this.repo.slice(0, slash);
     const name = this.repo.slice(slash + 1);
     if (slash < 1 || name === "") throw new Error("not a repository");
+    return { owner, name };
+  }
+  async ownReviewIds(pr: number, timeoutMs?: number): Promise<number[]> {
+    number(pr, "a pull request number");
+    const { owner, name } = this.ownerAndName();
+    const out = await gh(
+      ["api", "graphql", "--paginate", "-F", `pr=${pr}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `query=${OWN_REVIEWS_QUERY}`, "--jq", OWN_REVIEWS_JQ],
+      undefined,
+      timeoutMs,
+    );
+    return parseOwnReviewLines(out);
+  }
+  async reviewThreads(pr: number, timeoutMs: number): Promise<ReviewThread[]> {
+    number(pr, "a pull request number");
+    const { owner, name } = this.ownerAndName();
     const out = await gh(
       ["api", "graphql", "--paginate", "-F", `pr=${pr}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `query=${THREADS_QUERY}`, "--jq", THREADS_JQ],
       undefined,
@@ -622,12 +690,12 @@ export class GitHubStore implements StoryStore {
         continue;
       }
       if (!r || typeof r !== "object") continue;
-      const { id, isResolved, isOutdated, path, line, comments, author, body, reviewId } = r;
+      const { id, isResolved, isOutdated, path, line, comments, author, body, reviewId, mine } = r;
       if (typeof id !== "string" || !THREAD_ID.test(id) || typeof isResolved !== "boolean" || typeof isOutdated !== "boolean") continue;
       if (typeof path !== "string" || typeof line !== "number" || !Number.isSafeInteger(line) || line < 0) continue;
       if (typeof comments !== "number" || !Number.isSafeInteger(comments) || comments < 0) continue;
       if (typeof author !== "string" || typeof body !== "string" || typeof reviewId !== "number" || !Number.isSafeInteger(reviewId) || reviewId < 0) continue;
-      list.push({ id, isResolved, isOutdated, path, line, comments, author, body, reviewId });
+      list.push({ id, isResolved, isOutdated, path, line, comments, author, body, reviewId, mine: mine === true });
     }
     return list;
   }

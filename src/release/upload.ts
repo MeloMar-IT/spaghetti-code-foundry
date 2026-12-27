@@ -44,7 +44,8 @@ export interface StagedFile { name: string; path: string; size: number }
 /** A failure the owner can read and act on (not a bug). */
 export class UploadError extends Error {}
 
-const MAX_FILES = 1000;
+/** The most files a release takes (upload and build provenance). */
+export const MAX_RELEASE_FILES = 1000;
 const MAX_NAME = 200;
 
 /** The name a file gets on the release: no folders, only `A-Za-z0-9._-`, not starting with `.` or `-`. */
@@ -118,7 +119,7 @@ export function provenanceNote(outDir: string): string | undefined {
 export function stageFiles(outDir: string, stageDir: string): StagedFile[] {
   const files = walk(outDir);
   if (!files.length) throw new UploadError("there are no release files to upload (release/out is empty)");
-  if (files.length > MAX_FILES) throw new UploadError(`${files.length} release files; a release takes at most ${MAX_FILES}`);
+  if (files.length > MAX_RELEASE_FILES) throw new UploadError(`${files.length} release files; a release takes at most ${MAX_RELEASE_FILES}`);
   const names = new Map<string, string>();
   for (const f of files) {
     const n = assetName(f);

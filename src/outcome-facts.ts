@@ -1,7 +1,7 @@
 import type { RunSummary } from "./engine/state.js";
 import { TERMINAL_RUN_STATUSES, type EvidenceEvent } from "./evidence/schema.js";
 import { measureRun } from "./monitor/measures.js";
-import { evidenceFiles, MAX_EVIDENCE_BYTES, readEvidenceEvents, SETTLE_MS } from "./monitor/slo-input.js";
+import { evidenceFiles, MAX_EVIDENCE_BYTES, readEvidenceEvents, SETTLE_MS, type EvidenceReadStatus } from "./monitor/slo-input.js";
 import { compareCodeUnits } from "./code-unit-order.js";
 import { personWaits, sendBackRounds, type PersonWaits, type RoundCounts } from "./send-back-rounds.js";
 
@@ -143,7 +143,18 @@ export interface OutcomeFactsCacheOptions {
    */
   settledTtlMs?: number;
   settledAfterMs?: number;
+  /** A read or file check that has not answered after this long is stopped and the run counts as unreadable. Default 30000. */
+  readDeadlineMs?: number;
+  /** A read that did not succeed is tried again after this long, doubling on each failure up to `retryMaxMs`. Default 30000. */
+  retryBaseMs?: number;
+  /** Default 1800000 (30 minutes). */
+  retryMaxMs?: number;
+  /** For tests: the clock of the retry times. Default Date.now. */
+  clock?: () => number;
 }
+
+interface DoneEntry { updatedAt: string; runId: string; facts: OutcomeFacts; failures: number; retryAt?: number }
+const UNREADABLE: OutcomeFacts["evidence"] = { stream: true, read: false, manifest: false, incomplete: false };
 
 /** A positive number of milliseconds, else 0 (not set). */
 const millis = (n: number | undefined): number => (Number.isFinite(n) && (n as number) > 0 ? (n as number) : 0);
@@ -157,7 +168,15 @@ const MAX_ENTRIES = 10_000;
  * are checked again on every call. The cache keeps the small facts, never the events.
  */
 export class OutcomeFactsCache {
-  private done = new Map<string, { updatedAt: string; runId: string; facts: OutcomeFacts }>();
+  private done = new Map<string, DoneEntry>();
+  /** Unsettled reads per run folder (a read past its deadline still counts until it settles). */
+  private busy = new Map<string, number>();
+  /** Run folders whose file check did not answer in time and has not settled yet. */
+  private metaStalled = new Set<string>();
+  private readonly readDeadlineMs: number;
+  private readonly retryBaseMs: number;
+  private readonly retryMaxMs: number;
+  private readonly clock: () => number;
   /** Reads in progress, by run folder, run id and updatedAt. Not touched by the eviction of finished entries. */
   private inflight = new Map<string, Promise<OutcomeFacts>>();
   private readonly maxEntries: number;
@@ -176,6 +195,10 @@ export class OutcomeFactsCache {
     this.freshTtlMs = millis(opts.freshTtlMs);
     this.settledAfterMs = millis(opts.settledAfterMs);
     this.settledTtlMs = this.settledAfterMs ? millis(opts.settledTtlMs) : 0;
+    this.readDeadlineMs = millis(opts.readDeadlineMs) || 30_000;
+    this.retryBaseMs = millis(opts.retryBaseMs) || 30_000;
+    this.retryMaxMs = Math.max(this.retryBaseMs, millis(opts.retryMaxMs) || 1_800_000);
+    this.clock = opts.clock ?? Date.now;
   }
 
   /** Drops the kept file checks, so the next call looks at every run folder again (before a decision). */
@@ -206,8 +229,9 @@ export class OutcomeFactsCache {
       const finished = stamp(run.finishedAt);
       if (!Number.isFinite(finished) || now.getTime() - finished < SETTLE_MS || typeof updatedAt !== "string") return undefined;
       const hit = this.done.get(run.runDir);
+      const same = hit !== undefined && hit.updatedAt === updatedAt && hit.runId === run.runId;
       let facts: OutcomeFacts;
-      if (hit && hit.updatedAt === updatedAt && hit.runId === run.runId) {
+      if (same && (hit.retryAt === undefined || this.clock() < hit.retryAt)) {
         this.done.delete(run.runDir); // most recently used goes last
         this.done.set(run.runDir, hit);
         facts = hit.facts;
@@ -215,28 +239,86 @@ export class OutcomeFactsCache {
         const key = `${run.runDir}\0${run.runId}\0${updatedAt}`;
         let pending = this.inflight.get(key);
         if (!pending) {
-          pending = this.read(run, updatedAt, key);
+          if ((this.busy.get(run.runDir) ?? 0) > 0) {
+            // a read of this folder has not settled yet (it may be stalled): no second one
+            facts = same ? hit.facts : outcomeFactsOf(run, [], UNREADABLE);
+            return await this.withFiles(run, updatedAt, now, finished, facts);
+          }
+          pending = this.read(run, updatedAt, key, same ? hit.failures : 0);
           this.inflight.set(key, pending); // set before the first await of anyone else: concurrent calls share it
         }
         facts = await pending;
       }
-      const fresh = await this.filesOf(run.runDir, updatedAt, now.getTime() - finished);
-      return { ...facts, evidence: { stream: fresh.stream, read: fresh.stream && facts.evidence.read, manifest: fresh.manifest, incomplete: fresh.incomplete } };
+      return await this.withFiles(run, updatedAt, now, finished, facts);
     } catch {
       return undefined;
     }
   }
 
-  private read(run: RunSummary, updatedAt: string, key: string): Promise<OutcomeFacts> {
+  /** The facts with the file check of the folder; when the check stalls past the deadline, the run counts as unreadable. */
+  private async withFiles(run: RunSummary, updatedAt: string, now: Date, finished: number, facts: OutcomeFacts): Promise<OutcomeFacts> {
+    const dir = run.runDir;
+    let fresh: Awaited<ReturnType<typeof evidenceFiles>> | "timeout" = "timeout";
+    if (!this.metaStalled.has(dir)) {
+      const check = this.filesOf(dir, updatedAt, now.getTime() - finished);
+      const got = await this.within(check, this.readDeadlineMs);
+      if (got === "timeout") {
+        this.metaStalled.add(dir);
+        check.then(() => void this.metaStalled.delete(dir), () => void this.metaStalled.delete(dir));
+      } else {
+        fresh = got.value;
+      }
+    }
+    if (fresh === "timeout") return { ...facts, evidence: { stream: facts.evidence.stream, read: false, manifest: false, incomplete: false } };
+    return { ...facts, evidence: { stream: fresh.stream, read: fresh.stream && facts.evidence.read, manifest: fresh.manifest, incomplete: fresh.incomplete } };
+  }
+
+  /** The value of `p`, or "timeout" when it does not settle in `ms`. The timer is cleared and never keeps the process alive. */
+  private async within<T>(p: Promise<T>, ms: number): Promise<{ value: T } | "timeout"> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        p.then((value) => ({ value })),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), ms);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private read(run: RunSummary, updatedAt: string, key: string, failures: number): Promise<OutcomeFacts> {
     const events: EvidenceEvent[] = [];
     const stats = { skipped: 0 };
+    const abort = new AbortController();
+    let open = true;
+    const dir = run.runDir;
+    this.busy.set(dir, (this.busy.get(dir) ?? 0) + 1);
+    // The folder stays busy until the reader really settles, also after the deadline.
+    const reading: Promise<EvidenceReadStatus> = (async () => this.reader(dir, run.runId, (e) => void (open && events.push(e)), this.maxBytes, stats, abort.signal))()
+      .catch((): EvidenceReadStatus => "refused")
+      .finally(() => {
+        const left = (this.busy.get(dir) ?? 1) - 1;
+        if (left > 0) this.busy.set(dir, left);
+        else this.busy.delete(dir);
+      });
     return (async () => {
       try {
-        const status = await this.reader(run.runDir, run.runId, (e) => void events.push(e), this.maxBytes, stats);
+        const got = await this.within(reading, this.readDeadlineMs);
+        if (got === "timeout") {
+          open = false;
+          abort.abort();
+        }
+        const status: EvidenceReadStatus | "timeout" = got === "timeout" ? "timeout" : got.value;
+        const ok = status === "read";
         // events of a failed read are dropped: they would stand for the whole run
-        const facts = outcomeFactsOf(run, status === "read" ? events : [], { stream: status !== "missing", read: status === "read", manifest: false, incomplete: false }, status === "read" ? stats.skipped : 0);
-        this.done.delete(run.runDir);
-        this.done.set(run.runDir, { updatedAt, runId: run.runId, facts });
+        const facts = outcomeFactsOf(run, ok ? events : [], { stream: status !== "missing", read: ok, manifest: false, incomplete: false }, ok ? stats.skipped : 0);
+        const entry: DoneEntry = { updatedAt, runId: run.runId, facts, failures: ok ? 0 : failures + 1 };
+        if (!ok) entry.retryAt = this.clock() + Math.min(this.retryBaseMs * 2 ** Math.min(failures, 20), this.retryMaxMs);
+        this.done.delete(dir);
+        this.done.set(dir, entry);
         while (this.done.size > this.maxEntries) this.done.delete(this.done.keys().next().value as string);
         return facts;
       } finally {

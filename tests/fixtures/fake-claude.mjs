@@ -2,7 +2,7 @@
 // Stand-in for the `claude` CLI: reads the prompt from stdin, emits stream-json.
 // Prompt directives: "WRITE <file> <text>" writes a file (with an assistant line that has `usage` and a tool_use id, then a user line with its tool_result); "SAY <text>" sets the result;
 // "ERROR" returns an error result; "DENY <Tool> <text>" adds a refused tool call to the result's
-// permission_denials (command for Bash, file_path otherwise); "SHOWPROMPT" answers with the arguments and the whole prompt (as `args=…` and `PROMPT<<…>>`); "SHOWGH" reports whether it saw a GH_TOKEN. Args are echoed into the result for assertions.
+// permission_denials (command for Bash, file_path otherwise); "SHOWPROMPT" answers with the arguments and the whole prompt (as `args=…` and `PROMPT<<…>>`); "SHOWGH" reports whether it saw a GH_TOKEN; "OUT_TOKENS <n>" puts `usage` with n output tokens on the result, "IN_TOKENS_ONLY" usage with input tokens only. Args are echoed into the result for assertions.
 // Plans that ask for a skill request: a line "REQUEST_SKILLS <id> [<id>…]" requests those ids; a line "REQUEST_CATALOGUE_SKILLS" requests every id of the
 // <foundry-skill-catalogue> block of the prompt (the empty request without one); FAKE_SKILL_REQUEST wins when set. The lines come from the issue body.
 // A help turn of Ask Foundry ("You are Ask Foundry, the help assistant") has a canned JSON answer: FAKE_HELP replaces it, FAKE_HELP=ECHO reports args, folder and token state.
@@ -26,6 +26,7 @@
 // "NO_RESULT_ONCE <path>" ends with no result the first time (creates <path>), and answers normally when <path> exists.
 // "RUN <command>" runs the command (at most 10 s) when an --allowedTools rule allows it (Bash(<p>) or Bash(<p> *)) and no --disallowedTools rule matches, else adds a Bash permission denial.
 // "REQUEST <json>" appends the line to $FACTORY_REPO_REQUESTS (a repository request for the broker; nothing when the variable is unset).
+// The real reliability review (a prompt with "Reliability review. Another AI implemented the GitHub issue below") answers only when FAKE_RELIABILITY_REVIEW_EXPECT (a JSON list of texts) is set: round 1 gives FAKE_RELIABILITY_REVIEW_FIRST (default a high finding), later rounds APPROVE only when the prompt holds every text.
 // The fix round of the reliability review (a prompt with "A reliability review of your change found the problems below"): adds a line to reliability-fix.txt; FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets its prompt.
 // The fix of a failing test step ("The tests fail. Fix the code") writes feature.txt; FAKE_FIX_NOOP=1 does nothing, FAKE_FIX_NEEDS=<text> writes only when the prompt holds that text.
 // The one fix step of issue-gitflow (a prompt with "Everything they found is in ONE list"): adds a line to findings-fix.txt; FAKE_FIX_FINDINGS_CAPTURE (a file path) gets its prompt.
@@ -389,7 +390,17 @@ if (prompt.startsWith("Setup agent: review a watcher")) {
 let canned;
 let noResult = false;
 let cost = 0.01;
-if (prompt.includes("You are Ask Foundry, the help assistant")) {
+if (process.env.FAKE_RELIABILITY_REVIEW_EXPECT && prompt.includes("Reliability review. Another AI implemented the GitHub issue below")) {
+  // The real reliability review (#1830). Round 1 (no "EARLIER FINDINGS OF THE RELIABILITY REVIEW" in the prompt) answers FAKE_RELIABILITY_REVIEW_FIRST
+  // (default: a high finding). Later rounds approve only when the prompt holds every text of the JSON list FAKE_RELIABILITY_REVIEW_EXPECT;
+  // else they answer a high finding that names the first missing text, cut to 12 characters (the ledger of the next round must not quote the whole text back).
+  if (!prompt.includes("EARLIER FINDINGS OF THE RELIABILITY REVIEW")) {
+    canned = process.env.FAKE_RELIABILITY_REVIEW_FIRST ?? "[high] [changed] src/a.ts:3 a hang\nSEVERITY: high\nVERDICT: CHANGES";
+  } else {
+    const missing = JSON.parse(process.env.FAKE_RELIABILITY_REVIEW_EXPECT).find((t) => !prompt.includes(t));
+    canned = missing === undefined ? "looks fine\nSEVERITY: none\nVERDICT: APPROVE" : `[high] [changed] the review prompt lacks: ${missing.slice(0, 12)}\nSEVERITY: high\nVERDICT: CHANGES`;
+  }
+} else if (prompt.includes("You are Ask Foundry, the help assistant")) {
   // A help turn of Ask Foundry. FAKE_HELP replaces the JSON answer; FAKE_HELP=ECHO puts the CLI arguments, the working folder, its content and the token state in the explanation.
   // FAKE_HELP_FIRST, when set, answers the call that offers look-ups and has made none yet (for example with a look-up request).
   const first = process.env.FAKE_HELP_FIRST;
@@ -657,6 +668,13 @@ if (canned && prompt.includes('SKILL_REQUEST: {"version":1') && /PLAN_STATUS: RE
       : undefined;
   canned = canned.replace(/PLAN_STATUS: READY/, `SKILL_REQUEST: ${process.env.FAKE_SKILL_REQUEST ?? request ?? '{"version":1,"skills":[]}'}\nPLAN_STATUS: READY`);
 }
+// "OUT_TOKENS <n>" gives the final result event usage with n output tokens; "IN_TOKENS_ONLY" gives usage with input tokens only. Neither: no usage.
+function resultUsage() {
+  const out = /^OUT_TOKENS (\d+)$/m.exec(prompt);
+  if (out) return { usage: { input_tokens: 100, output_tokens: Number(out[1]) } };
+  if (/^IN_TOKENS_ONLY$/m.test(prompt)) return { usage: { input_tokens: 100 } };
+  return {};
+}
 const resumed = args[args.indexOf("--resume") + 1];
 const isError = prompt.includes("ERROR");
 // NO_RESULT: the work is done, then the CLI ends with an exit code and no result event.
@@ -681,6 +699,7 @@ emit({
   total_cost_usd: cost,
   num_turns: 1,
   ...(denials.length ? { permission_denials: denials } : {}),
+  ...resultUsage(),
 });
 // Not process.exit(): a large answer written to a pipe must drain first.
 process.exitCode = isError ? 1 : 0;

@@ -76,7 +76,7 @@ beforeAll(async () => {
   annRepo = addRepo(ann.user.id, { url: "acme/app", method: "github-token", token: PLACEHOLDER });
   addRepo(ann.user.id, { url: "acme/other", method: "github-token", token: PLACEHOLDER_2 });
   bobRepo = addRepo(bob.user.id, { url: "acme/mine", method: "github-token", token: PLACEHOLDER_2 });
-  setRepoEnvironments({ id: annRepo.id, all: idsOfRecord(annRepo) }, [
+  await setRepoEnvironments({ id: annRepo.id, all: idsOfRecord(annRepo) }, [
     { name: "staging", github_environment: "staging" },
     { name: "prod", github_environment: "prod" },
     { name: "qa", github_environment: "qa" },

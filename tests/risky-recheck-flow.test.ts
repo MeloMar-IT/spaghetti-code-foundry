@@ -11,6 +11,7 @@ import { cleanupStory, story } from "./helpers/risky-story.js";
 // Executed routes of a recheck after the code changed again (#1130). The steps that decide (commit, risky_approve, the gates,
 // risky_back_stop) are the real ones, in a real git repository; the chain tests, the reviews and the merge and push steps are
 // stubs with the real control fields (routes, on_success, on_failure, jump_only, max_visits).
+// test-budget: more than 20 s — every case is a whole run of real steps in a real git repository: the routes between them are what is tested.
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
 const real = loadFlow("issue-gitflow", process.cwd()).flow;
 let tmp: string;
@@ -169,11 +170,12 @@ describe("before develop is pushed: a repair of the merge after the approval (re
       keep("risky_approve"),
       merge,
       plain("test_develop", "echo tests pass", { on_success: "risky_gate_develop" }),
+      keep("merge_approval_facts"), // no merge_approval_gate is set: it goes straight on to the push (#1722)
       plain("push_develop", "echo pushed", { on_success: "end" }),
     ], st.dir);
     expect(s.status).toBe("succeeded");
     expect(ids(s)).toEqual([
-      "start", "risky_gate_develop", "risky_check", "reliability_review", "risky_approve", "merge_develop", "test_develop", "risky_gate_develop", "push_develop",
+      "start", "risky_gate_develop", "risky_check", "reliability_review", "risky_approve", "merge_develop", "test_develop", "risky_gate_develop", "merge_approval_facts", "push_develop",
     ]);
     // develop was given up while the merge was checked: the remote develop was never moved by this run
     expect(st.git("--git-dir", st.remote, "rev-parse", "develop")).toBe(readFileSync(st.file("develop-before"), "utf8").trim());
@@ -216,10 +218,10 @@ describe("hotfix: a repair of the merge of main after the approval (resolve_back
   it("a reliability review that approves lets the merge be pushed", async () => {
     const { st, start } = prepare();
     const s = await exec([
-      start, keep("risky_gate_back"), stub("risky_check_back", CHECK_OK), stub("reliability_review_back", APPROVE), keep("risky_approve"), pushBack, hotfixDone,
+      start, keep("risky_gate_back"), stub("risky_check_back", CHECK_OK), stub("reliability_review_back", APPROVE), keep("risky_approve"), keep("backmerge_approval_facts"), pushBack, hotfixDone,
     ], st.dir);
     expect(s.status).toBe("succeeded");
-    expect(ids(s)).toEqual(["start", "risky_gate_back", "risky_check_back", "reliability_review_back", "risky_approve", "push_back", "hotfix_done"]);
+    expect(ids(s)).toEqual(["start", "risky_gate_back", "risky_check_back", "reliability_review_back", "risky_approve", "backmerge_approval_facts", "push_back", "hotfix_done"]);
   });
 
   it("a blocking finding never pushes: develop stays without the fix", async () => {

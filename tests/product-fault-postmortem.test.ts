@@ -369,16 +369,22 @@ describe("the postmortem issue and the follow-up stories", () => {
     expect(ref().issue).toBe(ours);
   });
 
-  it("with a GitHub App whose login is not known, an issue with the marker keeps the step pending and nothing is made", async () => {
+  it("with a GitHub App whose login is not known, the step stays pending and nothing is made, also without such an issue", async () => {
     sources.repoSignIn = (_r, fn) => withGhEnv({ stamp: "app", app: true }, fn);
     forged(500, `Copied.\n\n${postmortemMarker(ID)}`);
     await run();
     expect(created()).toEqual([]);
     expect(ref().issue).toBeUndefined();
     expect(ref().triedAt).toBeDefined();
-    // Without such an issue the App files as before.
+    // Without such an issue the App still files nothing while its login is unknown (#2004).
     mem.repos.clear();
     await run(later(1));
+    expect(created()).toEqual([]);
+    expect(logs.join("\n")).toContain("cannot be read");
+    // Once a login is known it files once.
+    mem.author.login = "foundry-app[bot]";
+    sources.repoSignIn = (_r, fn) => withGhEnv({ stamp: "app", app: true, login: "Foundry-App[bot]" }, fn);
+    await run(later(2));
     expect(pmIssues()).toHaveLength(1);
   });
 

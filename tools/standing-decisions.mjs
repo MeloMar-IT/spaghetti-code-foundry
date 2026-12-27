@@ -11,12 +11,14 @@
 //       $FACTORY_STATIC_CMD is the command that ran: one with a line break is never accepted (the shell step has refused a chain already).
 //   standing-decisions.mjs followups <run-dir>
 //       Files one follow-up story per accepted rule (marker `<!-- claude-factory standing-decision rule=… decision=… -->`), retries the
-//       ones that failed (standing-followups-pending.json, at most 3 attempts) and writes standing-accepted.md for the report.
+//       ones that failed (the repository's queue, at most 3 attempts in all runs) and writes standing-accepted.md for the report.
+//       A run without accepted rules still works off an existing queue (and then never fails its step). A filed or given-up follow-up is
+//       kept in `<queue>.done`; the marker is searched in every story, open and closed.
 // The log is untrusted text: it is read line by line with token splits, capped, never run and never copied anywhere. Only catalogue rule
 // ids and relative `file:line` places leave this tool. Everything fails closed.
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -338,8 +340,18 @@ function processAlive(pid) {
   }
 }
 
-function fileLocked({ rules, places, env, runDir }, deps, file) {
+/** The issue number at the end of an address (`…/issues/12` of GitHub, `path#12` of the local store), or 0. */
+export function numberOf(text) {
+  const last = String(text).trim().split("\n").at(-1) ?? "";
+  const n = last.split(/[/#]/).at(-1) ?? "";
+  return digits(n) && n.length <= 15 && Number(n) > 0 ? Number(n) : 0;
+}
+
+function fileLocked({ rules, places = [], env, runDir, now }, deps, file) {
   const queued = readQueue(file);
+  // What was filed or given up is kept in a file of its own (`<queue>.done`): a writer of an older version rewrites or deletes only
+  // the queue, so it cannot erase these records.
+  const doneBy = new Map(pruneDone(readDone(file), now ?? Date.now()).map((d) => [`${d.rule}|${d.at}`, d]));
   // The queue holds what earlier runs of this repository could not file; this run's decisions are added (their places are this run's).
   const work = new Map(queued.map((e) => [`${e.rule}|${e.at}`, e]));
   const here = new Set();
@@ -348,66 +360,152 @@ function fileLocked({ rules, places, env, runDir }, deps, file) {
     here.add(key);
     const attempts = work.get(key)?.attempts ?? 0;
     work.set(key, { rule: r.rule, at: r.at, until: r.until, attempts, places: places.filter((p) => p.rule === r.rule), runId: env.FACTORY_RUN_ID ?? "", issue: env.FACTORY_VAR_ISSUE ?? "" });
+    const had = doneBy.get(key);
+    if (had && Date.parse(r.until) > Date.parse(had.until)) doneBy.set(key, { ...had, until: r.until }); // a renewal keeps `at`
   }
   const lines = [];
   const report = [];
   // What is still to do. It is saved before the first call to GitHub, and again after every entry: an entry leaves it only when it is
   // filed, found or given up, so a crash or a failed write loses nothing. A failed save throws (nothing then claims the entries are queued).
-  const pending = new Map(work);
-  writeQueue(file, [...pending.values()]);
+  // A record is written to `done` before the entry leaves the queue; an entry in both is dropped from the queue by the next run.
+  const pending = new Map([...work].filter(([key]) => !doneBy.has(key)));
+  const save = () => {
+    writeDone(file, [...doneBy.values()]);
+    writeQueue(file, [...pending.values()]);
+  };
+  save();
+  // The marker is searched in every story, once per run and only when an entry needs it.
   let stories;
   let lookupFailed = "";
-  try {
-    stories = JSON.parse(deps.openStories());
-    if (!Array.isArray(stories)) throw new Error("not a list");
-  } catch (e) {
-    lookupFailed = failText(e);
-  }
+  let searched = false;
+  const search = () => {
+    if (searched) return;
+    searched = true;
+    try {
+      stories = JSON.parse(deps.openStories());
+      if (!Array.isArray(stories)) throw new Error("not a list");
+    } catch (e) {
+      stories = undefined;
+      lookupFailed = failText(e);
+    }
+  };
   for (const [key, entry] of work) {
     const until = dayOf(entry.until);
     const mine = here.has(key);
     const row = (text) => { if (mine) report.push(`- \`${entry.rule}\`, accepted until ${until}: ${text}`); };
-    const found = lookupFailed ? undefined : stories.find((s) => isObject(s) && typeof s.body === "string" && s.body.includes(markerOf(entry.rule, entry.at)));
-    if (found) {
-      lines.push(`standing decision ${entry.rule}: follow-up story #${found.number} exists`);
-      row(`follow-up story #${found.number}`);
-      pending.delete(key);
-      writeQueue(file, [...pending.values()]);
+    const record = doneBy.get(key);
+    if (record) {
+      if (record.outcome === "filed") {
+        lines.push(`standing decision ${entry.rule}: follow-up story ${record.number ? `#${record.number} exists` : "exists"}`);
+        row(record.number ? `follow-up story #${record.number}` : "follow-up story filed");
+      } else {
+        lines.push(`standing decision ${entry.rule}: follow-up story not filed — gave up after ${MAX_ATTEMPTS} attempts`);
+        row("follow-up story not filed (gave up after 3 attempts)");
+      }
       continue;
     }
-    let why = lookupFailed ? `the stories could not be listed (${lookupFailed})` : "";
-    if (!why && entry.attempts >= MAX_ATTEMPTS) {
+    const finish = (outcome, number) => {
+      doneBy.set(key, { rule: entry.rule, at: entry.at, until: entry.until, outcome, attempts: entry.attempts, ...(number ? { number } : {}) });
+      pending.delete(key);
+      save();
+    };
+    search();
+    const found = stories?.find((s) => isObject(s) && typeof s.body === "string" && s.body.includes(markerOf(entry.rule, entry.at)));
+    const foundNumber = found && Number.isSafeInteger(found.number) && found.number > 0 ? found.number : 0;
+    if (foundNumber) {
+      finish("filed", foundNumber);
+      lines.push(`standing decision ${entry.rule}: follow-up story #${foundNumber} exists`);
+      row(`follow-up story #${foundNumber}`);
+      continue;
+    }
+    // the limit holds for a lookup that failed, too
+    if (entry.attempts >= MAX_ATTEMPTS) {
+      finish("gave-up");
       lines.push(`standing decision ${entry.rule}: follow-up story not filed — gave up after ${MAX_ATTEMPTS} attempts`);
       row("follow-up story not filed (gave up after 3 attempts)");
-      pending.delete(key);
-      writeQueue(file, [...pending.values()]);
       continue;
     }
-    let filed = "";
+    // The attempt is saved before the call: a crash or a failed save after it cannot give more than three tries.
+    const tried = { ...entry, attempts: entry.attempts + 1 };
+    pending.set(key, tried);
+    save();
+    let why = lookupFailed ? `the stories could not be listed (${lookupFailed})` : "";
+    let created = false;
+    let address = "";
+    // Only the call to GitHub is inside the try: a failed save below throws out of the run (the attempt stays queued).
     if (!why) {
       try {
-        const url = String(deps.create(titleOf(entry.rule, entry.until), bodyOf(entry.rule, entry, entry.places))).trim().split("\n").at(-1) ?? "";
-        const n = url.split("/").at(-1) ?? "";
-        filed = digits(n) ? `#${n}` : "filed";
+        address = String(deps.create(titleOf(entry.rule, entry.until), bodyOf(entry.rule, entry, entry.places)));
+        created = true;
       } catch (e) {
         why = `the story could not be filed (${failText(e)})`;
       }
     }
-    if (filed) {
-      lines.push(`standing decision ${entry.rule}: follow-up story ${filed}`);
-      row(`follow-up story ${filed}`);
-      pending.delete(key);
-      writeQueue(file, [...pending.values()]);
+    if (created) {
+      const n = numberOf(address);
+      if (n) {
+        entry.attempts = tried.attempts;
+        finish("filed", n);
+      }
+      // without a number the entry stays queued: the next run finds the story by its marker
+      lines.push(`standing decision ${entry.rule}: follow-up story ${n ? `#${n}` : "filed"}`);
+      row(`follow-up story ${n ? `#${n}` : "filed"}`);
       continue;
     }
-    // a lookup that failed is an attempt too; the entry stays in the queue until a later run files it
-    pending.set(key, { ...entry, attempts: entry.attempts + 1 });
-    writeQueue(file, [...pending.values()]);
     lines.push(`standing decision ${entry.rule}: follow-up story pending — ${why}`);
     row("follow-up story pending");
   }
-  writeFileAtomic(join(runDir, REPORT_FILE), ["### Accepted by a standing decision", "", ...report, ""].join("\n"));
+  if (rules.length) writeFileAtomic(join(runDir, REPORT_FILE), ["### Accepted by a standing decision", "", ...report, ""].join("\n"));
   return lines;
+}
+
+const DONE_KEEP_MS = 30 * 86_400_000;
+const MAX_DONE = 200;
+
+const DoneEntry = (d) =>
+  isObject(d) && typeof d.rule === "string" && RULE_RE.test(d.rule) && typeof d.at === "string" && typeof d.until === "string" &&
+  (d.outcome === "filed" || d.outcome === "gave-up") && Number.isInteger(d.attempts) && d.attempts >= 0 &&
+  (d.number === undefined || (d.outcome === "filed" && Number.isSafeInteger(d.number) && d.number > 0));
+
+const byUntilDesc = (a, b) => Date.parse(b.until) - Date.parse(a.until) || byText(a.rule, b.rule);
+
+/**
+ * Forgets old records. A `filed` record is dropped 30 days after its decision ended (at most 200 are kept; a story that is not
+ * remembered is found again by its marker). A `gave-up` record is never dropped: nothing in GitHub says that a follow-up was given up,
+ * and a renewal of the decision keeps its `at`, so dropping it would restart the attempts. One record per decision keeps this small.
+ */
+export function pruneDone(done, now) {
+  const filed = done.filter((d) => d.outcome === "filed" && Date.parse(d.until) + DONE_KEEP_MS >= now).sort(byUntilDesc).slice(0, MAX_DONE);
+  const gaveUp = done.filter((d) => d.outcome === "gave-up");
+  return [...filed, ...gaveUp];
+}
+
+/** The records of what was filed or given up (`<queue>.done`). A broken file throws. */
+export function readDone(file) {
+  let text;
+  try {
+    text = readFileSync(`${file}.done`, "utf8");
+  } catch (e) {
+    if (e?.code === "ENOENT") return [];
+    throw new Error("the records of follow-ups cannot be read", { cause: e });
+  }
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (e) {
+    throw new Error("the records of follow-ups are not valid JSON", { cause: e });
+  }
+  if (!isObject(data) || data.version !== 1 || !Array.isArray(data.done) || !data.done.every(DoneEntry)) {
+    throw new Error("the records of follow-ups have an unexpected shape");
+  }
+  return data.done;
+}
+
+function writeDone(file, entries) {
+  if (entries.length) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileAtomic(`${file}.done`, JSON.stringify({ version: 1, done: entries }, null, 2) + "\n");
+  } else rmSync(`${file}.done`, { force: true });
 }
 
 /** The queue of one repository: a file in the shared folder of the runs (FACTORY_STANDING_QUEUE), named by a hash of the repository. */
@@ -449,8 +547,17 @@ function writeQueue(file, entries) {
 }
 
 const TOOLS = dirname(fileURLToPath(import.meta.url));
-const story = (args, input) =>
-  execFileSync(process.execPath, [join(TOOLS, "story"), ...args], { encoding: "utf8", input, timeout: 75_000, maxBuffer: 64 * 1024 * 1024, env: process.env, stdio: ["pipe", "pipe", "ignore"] });
+const CREATE_TIMEOUT_SEC = 60;
+const PAGE_TIMEOUT_SEC = 30;
+const CREATE_MS = 75_000;
+const LIST_MS = 120_000;
+const story = (args, input, timeout) =>
+  execFileSync(process.execPath, [join(TOOLS, "story"), ...args], { encoding: "utf8", input, timeout, maxBuffer: 64 * 1024 * 1024, env: process.env, stdio: ["pipe", "pipe", "ignore"] });
+
+/** Every story, open and closed (all pages, or the call fails as a whole); each page has its own time limit. */
+export const listArgs = () => ["open-stories", "--state", "all", "--timeout-sec", String(PAGE_TIMEOUT_SEC)];
+/** `story create`: gh is stopped (with its children) after CREATE_TIMEOUT_SEC, inside the outer limit of the call. */
+export const createArgs = (title, label) => ["create", "--title", title, ...(label ? ["--label", label] : []), "--timeout-sec", String(CREATE_TIMEOUT_SEC)];
 
 function runStatic(runDir) {
   const decisions = activeDecisions(process.env.FACTORY_STANDING_DECISIONS ?? "");
@@ -488,14 +595,29 @@ function runStatic(runDir) {
 
 function runFollowups(runDir) {
   const accepted = readAccepted(runDir);
-  if (!accepted || !accepted.rules.length) return 0;
+  const rules = accepted?.rules ?? [];
+  // FACTORY_STANDING_QUEUE: the shared folder of the runs; a run without it keeps its queue in its own folder.
+  const queueDir = process.env.FACTORY_STANDING_QUEUE || runDir;
+  // A run without accepted rules still works off the repository's queue, but only when there is one: no lock, no call otherwise.
+  if (!rules.length && !existsSync(queueFile(queueDir, String(process.env.FACTORY_VAR_GITHUB_REPO ?? "").toLowerCase()))) return 0;
   // A follow-up story gets the watcher's trigger label, so it is picked up like any story.
-  const label = process.env.FACTORY_VAR_TRIGGER_LABEL ? ["--label", process.env.FACTORY_VAR_TRIGGER_LABEL] : [];
-  const lines = fileFollowUps(
-    // FACTORY_STANDING_QUEUE: the shared folder of the runs; a run without it keeps its queue in its own folder.
-    { rules: accepted.rules, places: accepted.places, env: process.env, runDir, queueDir: process.env.FACTORY_STANDING_QUEUE || runDir },
-    { openStories: () => story(["open-stories", "--limit", "1000", "--state", "all", "--timeout-sec", "60"]), create: (title, body) => story(["create", "--title", title, ...label], body) },
-  );
+  const label = process.env.FACTORY_VAR_TRIGGER_LABEL;
+  const deps = {
+    openStories: () => story(listArgs(), undefined, LIST_MS),
+    create: (title, body) => story(createArgs(title, label), body, CREATE_MS),
+  };
+  const opts = { rules, places: accepted?.places ?? [], env: process.env, runDir, queueDir };
+  let lines;
+  if (rules.length) lines = fileFollowUps(opts, deps);
+  else {
+    // nothing of this run is at stake: a busy or broken queue does not fail its step
+    try {
+      lines = fileFollowUps(opts, deps);
+    } catch (e) {
+      console.log(`standing decisions: the queue of follow-ups was not looked at (${e?.code ?? e?.message ?? "error"}) — a later run tries again`);
+      return 0;
+    }
+  }
   for (const l of lines) console.log(l);
   return 0;
 }

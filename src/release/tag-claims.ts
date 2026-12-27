@@ -12,6 +12,7 @@ import { validReleaseTagName } from "./tag-name.js";
  *   commits/<ab>/<sha>  one file per commit that is handled for good: "tagged <name>" or "refused <name>"
  *   objects/<ab>/<sha>  the commit an annotated tag object points at (never changes, so it is asked once)
  *   releases/<ab>/<sha> one file per commit whose GitHub release was tried for good (#1121): "made <name>", "left <name>" or "failed <name>"
+ *   links/<ab>/<sha>    the issues a release closes or checks (at most 100 per list), and refs/<ab>/<sha> the full lists when there are more
  */
 export interface TagWork {
   sha: string;
@@ -37,7 +38,7 @@ export interface ReleaseTagState {
 
 export const releaseTagsDir = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "release-tags");
 const dirOf = (repo: string) => join(releaseTagsDir(), createHash("sha256").update(githubKey(repo)).digest("hex"));
-const shaFile = (repo: string, kind: "commits" | "objects" | "releases" | "links", sha: string) => {
+const shaFile = (repo: string, kind: "commits" | "objects" | "releases" | "links" | "refs", sha: string) => {
   if (!validCommit(sha)) throw new Error("not a commit id");
   return join(dirOf(repo), kind, sha.slice(0, 2), sha);
 };
@@ -137,11 +138,15 @@ export interface TagReleaseRecord {
   unknownAt?: boolean;
 }
 
-const MAX_CLOSES = 100;
+/** The most issues a record or its links keep per list: an older Foundry reads no more (its validators refuse a longer list). */
+export const MAX_CLOSES = 100;
 const CLOSES_LINE = /^\s*closes\s+#(\d{1,15})\s*$/i;
 const CHECK_LINE = /^\s*fault check\s+#(\d{1,15})\s*$/i;
 
-/** The numbers a body names on whole lines that match `re`: no duplicates, ascending, at most 100. */
+/** The most references kept of a release: a pull request body holds at most 65,536 characters and a line needs at least 9. */
+export const MAX_REFS = 10_000;
+
+/** The numbers a body names on whole lines that match `re`: no duplicates, ascending, at most MAX_REFS. */
 function numbersOnLines(body: string, re: RegExp): number[] {
   const found = new Set<number>();
   for (const line of body.split("\n")) {
@@ -149,10 +154,10 @@ function numbersOnLines(body: string, re: RegExp): number[] {
     const n = m?.[1] ? Number.parseInt(m[1], 10) : 0;
     if (n > 0 && Number.isSafeInteger(n)) found.add(n);
   }
-  return [...found].sort((a, b) => a - b).slice(0, MAX_CLOSES);
+  return [...found].sort((a, b) => a - b).slice(0, MAX_REFS);
 }
 
-/** The issue numbers a release pull request body closes: whole `Closes #N` lines, no duplicates, ascending, at most 100. */
+/** The issue numbers a release pull request body closes: whole `Closes #N` lines, no duplicates, ascending, at most MAX_REFS. */
 export function closedIssues(body: string): number[] {
   return numbersOnLines(body, CLOSES_LINE);
 }
@@ -190,6 +195,8 @@ export interface TagLinks {
   madeAt: string;
   closes: number[];
   checks: number[];
+  /** The full lists are in `refs/<ab>/<sha>`; these hold only the first 100 (#1994). An older Foundry ignores this field. */
+  more?: boolean;
 }
 
 const validLinks = (v: unknown): v is TagLinks => {
@@ -208,13 +215,149 @@ export function readTagLinks(repo: string, sha: string): TagLinks | undefined {
   }
 }
 
+/** Whether the full lists of this tag are in the refs file already: the links said so, the refs are good, or a refs file is there but broken. */
+function priorMore(repo: string, sha: string, tag: { name: string; madeAt: string }): boolean {
+  const links = readTagLinks(repo, sha);
+  if (links?.more === true && sameTag(links, tag)) return true;
+  const r = readTagRefsChecked(repo, sha);
+  return r.kind === "unreadable" || r.kind === "damaged" || (r.kind === "ok" && sameTag(r.refs, tag));
+}
+
 /** Writes the record; when it names issues and a tag time, the links go to their own file first (a stop between the two loses neither). */
 export function writeTagRelease(repo: string, sha: string, rec: TagReleaseRecord): void {
-  if (rec.madeAt && (rec.closes?.length || rec.checks?.length)) {
-    const links: TagLinks = { name: rec.name, at: rec.at, madeAt: rec.madeAt, closes: rec.closes ?? [], checks: rec.checks ?? [] };
+  // The record and the links hold at most 100 per list, so an older Foundry still reads them; a longer list goes to its own file first.
+  const capped: TagReleaseRecord = { ...rec };
+  if (rec.closes) capped.closes = rec.closes.slice(0, MAX_CLOSES);
+  if (rec.checks) capped.checks = rec.checks.slice(0, MAX_CLOSES);
+  const overflow = !!rec.madeAt && ((rec.closes?.length ?? 0) > MAX_CLOSES || (rec.checks?.length ?? 0) > MAX_CLOSES);
+  if (rec.madeAt && overflow) {
+    writeTagRefs(repo, sha, { name: rec.name, madeAt: rec.madeAt, closes: rec.closes ?? [], checks: rec.checks ?? [] });
+  }
+  if (capped.madeAt && (capped.closes?.length || capped.checks?.length)) {
+    const more = overflow || priorMore(repo, sha, { name: capped.name, madeAt: capped.madeAt });
+    const links: TagLinks = { name: capped.name, at: capped.at, madeAt: capped.madeAt, closes: capped.closes ?? [], checks: capped.checks ?? [], ...(more ? { more: true } : {}) };
     if (validLinks(links)) writeAtomic(shaFile(repo, "links", sha), JSON.stringify(links));
   }
-  writeAtomic(shaFile(repo, "releases", sha), JSON.stringify(rec));
+  writeAtomic(shaFile(repo, "releases", sha), JSON.stringify(capped));
+}
+
+/**
+ * The full lists of a release that names more than 100 issues, in `refs/<ab>/<sha>`. Older Foundries never read or write it;
+ * it belongs to the links of the same name and tag time.
+ */
+export interface TagRefs {
+  name: string;
+  madeAt: string;
+  closes: number[];
+  checks: number[];
+}
+
+/** Strictly ascending: no duplicate issue numbers (the form `numbersOnLines` writes). */
+const ascending = (l: readonly number[]): boolean => l.slice(1).every((n, i) => n > (l[i] ?? 0));
+
+const validRefs = (v: unknown): v is TagRefs => {
+  const x = v as Partial<TagRefs> | null;
+  const list = (l: unknown): boolean => Array.isArray(l) && l.length <= MAX_REFS && l.every(isPr) && ascending(l);
+  return !!x && typeof x === "object" && typeof x.name === "string" && validReleaseTagName(x.name) && typeof x.madeAt === "string"
+    && !Number.isNaN(Date.parse(x.madeAt)) && list(x.closes) && list(x.checks);
+};
+
+/**
+ * Saves the full lists of a release before its tag is made (the pending record keeps only the first 100 of each, so an older
+ * Foundry can recover it). Invalid lists are refused before anything is written.
+ */
+export function writeTagRefs(repo: string, sha: string, refs: TagRefs): void {
+  if (!validRefs(refs)) throw new Error("the issue lists of the release are not valid");
+  writeAtomic(shaFile(repo, "refs", sha), JSON.stringify(refs));
+}
+
+/** What reading the refs file found: no file, a good one, one that cannot be read, or one whose content is not valid (#1994). */
+export type RefsRead = { kind: "none" } | { kind: "ok"; refs: TagRefs } | { kind: "unreadable" } | { kind: "damaged" };
+
+/** Like `readTagRefs`, but tells a missing file from a failed read and from damaged content. Never throws. */
+export function readTagRefsChecked(repo: string, sha: string): RefsRead {
+  let text: string;
+  try {
+    text = readFileSync(shaFile(repo, "refs", sha), "utf8");
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? { kind: "none" } : { kind: "unreadable" };
+  }
+  try {
+    const j: unknown = JSON.parse(text);
+    return validRefs(j) ? { kind: "ok", refs: j } : { kind: "damaged" };
+  } catch {
+    return { kind: "damaged" };
+  }
+}
+
+/** The full lists of a release, or undefined when there is none or the file is damaged. Never throws. */
+export function readTagRefs(repo: string, sha: string): TagRefs | undefined {
+  const r = readTagRefsChecked(repo, sha);
+  return r.kind === "ok" ? r.refs : undefined;
+}
+
+/** Why the full lists of a release cannot be used although they are needed (#1994). */
+export type RefsProblem = "missing" | "unreadable" | "damaged" | "other-tag";
+
+const sameTag = (a: { name: string; madeAt: string }, b: { name: string; madeAt: string }): boolean => a.name === b.name && a.madeAt === b.madeAt;
+const sameList = (a: readonly number[], b: readonly number[]): boolean => a.length === b.length && a.every((n, i) => n === b[i]);
+/** Every number of `small` is in `big` (the refs must hold what the links hold). */
+const holds = (big: readonly number[], small: readonly number[]): boolean => {
+  const s = new Set(big);
+  return small.every((n) => s.has(n));
+};
+
+/**
+ * Whether the full lists are needed and cannot be used. A file that is there but unreadable or damaged counts as needed
+ * (data written before the `more` marker has no other sign), and so does a file that does not hold what the links hold.
+ * A missing file or one of another tag counts only with the marker.
+ */
+export function tagRefsProblem(links: TagLinks, read: RefsRead): RefsProblem | undefined {
+  if (read.kind === "unreadable" || read.kind === "damaged") return read.kind;
+  if (read.kind === "ok") {
+    if (!sameTag(read.refs, links)) return links.more === true ? "other-tag" : undefined;
+    return holds(read.refs.closes, links.closes) && holds(read.refs.checks, links.checks) ? undefined : "damaged";
+  }
+  return links.more === true ? "missing" : undefined;
+}
+
+/** The full lists of a record from its stored body, when the body names more than 100 of either kind (a first tag names none). */
+function fullFromBody(rec: Pick<TagReleaseRecord, "body" | "first">): { closes: number[]; checks: number[] } | undefined {
+  if (!rec.body || rec.first) return undefined;
+  const closes = closedIssues(rec.body);
+  const checks = faultCheckIssues(rec.body);
+  return closes.length > MAX_CLOSES || checks.length > MAX_CLOSES ? { closes, checks } : undefined;
+}
+
+/** The full lists the stored body of the record gives, when the record belongs to these links (same name and tag time). */
+function bodyFull(rec: TagReleaseRecord | undefined, links: TagLinks): { closes: number[]; checks: number[] } | undefined {
+  if (!rec || rec.madeAt === undefined || !sameTag({ name: rec.name, madeAt: rec.madeAt }, links)) return undefined;
+  return fullFromBody(rec);
+}
+
+/**
+ * The body to keep on a finished record (#1994): the full lists are needed but cannot be used, and the body is the only copy.
+ * It first repairs the refs file from the body; only when that fails is the body returned. Never throws.
+ */
+export function keepForRecovery(repo: string, sha: string, rec: TagReleaseRecord): string | undefined {
+  try {
+    if (!rec.body) return undefined;
+    const full = fullFromBody(rec);
+    if (!full) return undefined;
+    // Without a tag time there is no file the lists could belong to: the body is the only copy.
+    if (!rec.madeAt) return rec.body;
+    const tag = { name: rec.name, madeAt: rec.madeAt };
+    // The refs must hold exactly the lists of the body, whatever the links say (a missing marker is no reason to skip it).
+    const exact = (): boolean => {
+      const r = readTagRefsChecked(repo, sha);
+      return r.kind === "ok" && sameTag(r.refs, tag) && sameList(r.refs.closes, full.closes) && sameList(r.refs.checks, full.checks);
+    };
+    if (exact()) return undefined;
+    writeTagRefs(repo, sha, { ...tag, ...full });
+    return exact() ? undefined : rec.body;
+  } catch {
+    return rec.body;
+  }
 }
 
 /** The commits whose release is still to be tried (a passing error or a stop kept them). */
@@ -236,7 +379,7 @@ export function waitingReleases(repo: string): { sha: string; rec: TagReleaseRec
 }
 
 /** A record that names issues it closes or checks, with the time the tag was made. */
-export type ClosingRelease = { sha: string; rec: TagReleaseRecord & { closes: number[]; checks: number[]; madeAt: string } };
+export type ClosingRelease = { sha: string; rec: TagReleaseRecord & { closes: number[]; checks: number[]; madeAt: string }; /** The full lists are needed but cannot be used: only the first 100 are here (#1994). */ incomplete?: RefsProblem };
 
 /** Every record that names issues it closes or checks, oldest tag first (any state: the quiet window starts at the tag). */
 export function releasesClosing(repo: string): ClosingRelease[] {
@@ -250,7 +393,19 @@ export function releasesClosing(repo: string): ClosingRelease[] {
         if (!links || !(links.closes.length || links.checks.length)) continue;
         // The state and the pull request come from the record when it is there; the links never depend on it.
         const rec = readTagRelease(repo, sha);
-        out.push({ sha, rec: { state: rec?.state ?? "made", ...(rec?.pr ? { pr: rec.pr } : {}), name: links.name, at: links.at, madeAt: links.madeAt, closes: links.closes, checks: links.checks } });
+        // The full lists count only when they belong to the same tag.
+        const read = readTagRefsChecked(repo, sha);
+        const problem = tagRefsProblem(links, read);
+        const refs = read.kind === "ok" && sameTag(read.refs, links) ? read.refs : undefined;
+        const usable = problem ? undefined : refs;
+        // The stored body of the same tag is the same text the lists came from: its lists win over a refs file that does not match them.
+        // Rebuilt in memory only; the repair itself is the tagger's.
+        const fromBody = bodyFull(rec, links);
+        let lists: { closes: number[]; checks: number[] } = usable ?? links;
+        let incomplete: RefsProblem | undefined;
+        if (fromBody && !(usable && sameList(usable.closes, fromBody.closes) && sameList(usable.checks, fromBody.checks))) lists = fromBody;
+        else if (problem && !fromBody) incomplete = problem;
+        out.push({ sha, rec: { state: rec?.state ?? "made", ...(rec?.pr ? { pr: rec.pr } : {}), name: links.name, at: links.at, madeAt: links.madeAt, closes: lists.closes, checks: lists.checks }, ...(incomplete ? { incomplete } : {}) });
       }
     }
   } catch {
