@@ -94,6 +94,11 @@ names one workspace or one repository) and the place. Once rows are set and the 
 groups decide your rights, on every visit and every action: a group you leave takes its rights away at once,
 and a person with no matching group gets no access. Hand-set grants of such an account are kept aside and come
 back when the groups stop deciding. Without rows, the provider's `roles` and `workspace` are used as before.
+Each change of the access that comes from groups writes a `grant-change` line to `audit.jsonl`. The change is
+saved together with that line as owed. If the audit log cannot be written, the change still applies (a removed
+group still takes its access away), the sign-in or check still succeeds, and the server log says
+`auth: audit.jsonl cannot-write`. The owed line is written at the next start of the server, or at the next
+sign-in or check once the log works again; it is written once.
 
 **With a directory (LDAP or Active Directory).** If an administrator installed the LDAP plugin (see
 [Directory sign-in](#directory-sign-in-ldap-and-active-directory)), you can sign in with your directory
@@ -8788,7 +8793,7 @@ How a grant applies:
 
 **Going back to an older version.** An older version (before named permissions) rejects the whole `users.json` when an account has a grant, a group access or a hand grant, so nobody could sign in. Before you go back, run `scf user downgrade` on this version, then stop the server and start the older one:
 
-1. `scf user downgrade` takes `grants`, `groupAccess` and `handGrants` out of every account. Each active person account that had one is **blocked** and its sessions end, because a block is the only way to narrow access on the older version, which does not know the grants. The removed fields are kept in `users-downgrade.json` in the data folder. That file holds no password hash and no token. The command prints the blocked e-mail addresses. An account that was not active keeps its status.
+1. `scf user downgrade` takes `grants`, `groupAccess`, `handGrants` and the owed group audit lines (`owedAudit`) out of every account. Each active person account that had one is **blocked** and its sessions end, because a block is the only way to narrow access on the older version, which does not know the grants. The removed fields are kept in `users-downgrade.json` in the data folder. That file holds no password hash and no token. The command prints the blocked e-mail addresses. An account that was not active keeps its status.
 2. Do not unblock the blocked accounts on the older version: it does not know their grants and would give them the full role.
 3. Once you are back on this version, run `scf user downgrade-undo`. It puts the fields back on the accounts that are still person accounts and have none of them. It never changes a status, so each account that is still blocked is listed: check it, then unblock it with `scf user unblock <e-mail>`. An entry it cannot restore (the account is gone, is now an admin or a service account, or has grants again) is skipped and stays in `users-downgrade.json`; the command exits 1. Fix the account by hand, or give the entry up with `scf user downgrade-undo --discard <id>` (the id is printed).
 
