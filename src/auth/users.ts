@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
 import { removeCredentialsLocked } from "../credentials/store.js";
-import { appendAuditLocked, prepareAuditLocked, type AccountAuditEvent, type AuditEvent, type PreparedAudit } from "./audit.js";
+import { appendAuditLocked, prepareAuditBatchLocked, prepareAuditLocked, type AccountAuditEvent, type AuditEvent, type PreparedAudit } from "./audit.js";
 import { COMMON_PASSWORDS } from "./common-passwords.js";
 import { checkRefinements, removeRefinementsLocked } from "../refinement/store.js";
 import { checkHelp, removeHelpLocked } from "../help/store.js";
@@ -13,13 +13,14 @@ import { removeLimitsLocked } from "./limits.js";
 import { removeReposLocked, watchersRemovedDetail } from "./repos.js";
 import { addSessionLocked, removeSessionsLocked, sessionId } from "./sessions.js";
 import { WORKSPACE_ID_RE } from "../workspaces/list.js";
+import { WORK_AUTHOR_ID_RE } from "../work-sources/contract.js";
 import { settleRoleAuditsLocked } from "./role-pending.js";
 import { ViewSchema, viewsFor, type View } from "./views.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile, type StoreError } from "./store.js";
 import { RESET_MAIL_BOOT, ResetMailNotKept, addResetMailLocked, dropResetMail, holdResetMail, otherResetMailsLocked, readResetMails, releaseResetMail, storeResetMailToken } from "./reset-mails.js";
 import { passwordFingerprint, readResetLinks, writeResetLinks, type ResetLink } from "./reset-links.js";
 
-export type UserErrorCode = "bad-name" | "bad-email" | "bad-password" | "email-taken" | "admin-exists" | "not-found" | "last-admin" | "bad-role" | "has-password" | "wrong-password" | "no-password" | "bad-limits" | "provider-account" | "service-account" | "name-taken" | "bad-answer" | "blocked" | "break-glass" | "changed";
+export type UserErrorCode = "bad-name" | "bad-email" | "bad-password" | "email-taken" | "admin-exists" | "not-found" | "last-admin" | "bad-role" | "has-password" | "wrong-password" | "no-password" | "bad-limits" | "provider-account" | "service-account" | "name-taken" | "bad-answer" | "blocked" | "break-glass" | "changed" | "bad-jira-account" | "jira-account-taken";
 
 /** A problem with what the caller asked for (not with the file). The message is safe to show. */
 export class UserError extends Error {
@@ -171,6 +172,8 @@ const UserSchema = z
     groupAccess: z.object({ workspaces: z.array(z.string().regex(WORKSPACE_ID_RE)).max(20) }).strict().optional(),
     /** Only with `groupAccess`: the grants an admin set by hand before the groups took over. Inactive while the groups decide; restored into `grants` when they stop. */
     handGrants: z.array(GrantSchema).max(20).optional(),
+    /** Only a person: the Jira account id an admin mapped to it (#1947). Written only when set. */
+    jiraAccountId: z.string().regex(WORK_AUTHOR_ID_RE).optional(),
   })
   .strict();
 
@@ -181,7 +184,7 @@ const UserSchema = z
 export function accountProblem(u: z.infer<typeof UserSchema>): string | undefined {
   if (u.kind === "service") {
     if (u.role !== "user") return "service with a role";
-    if (u.passwordHash !== undefined || u.passwordLink || u.source !== undefined || u.workspace !== undefined || u.breakGlass || u.view !== undefined || u.metricsSharing !== undefined || u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined) return "service with person fields";
+    if (u.passwordHash !== undefined || u.passwordLink || u.source !== undefined || u.workspace !== undefined || u.breakGlass || u.view !== undefined || u.metricsSharing !== undefined || u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.jiraAccountId !== undefined) return "service with person fields";
     if (u.scope === undefined) return "service without scope";
     if (u.email !== `${u.id}@${SERVICE_EMAIL_DOMAIN}`) return "service with a wrong e-mail";
     return undefined;
@@ -190,12 +193,18 @@ export function accountProblem(u: z.infer<typeof UserSchema>): string | undefine
 }
 
 const FileSchema = z
-  .object({ version: z.literal(1), users: z.array(UserSchema) })
+  .object({
+    version: z.literal(1),
+    users: z.array(UserSchema),
+    /** The audit line a Jira mapping change still owes (#1947; see setJiraAccount). Missing means none. */
+    pendingJiraAudit: z.object({ by: z.union([z.literal("cli"), z.uuid()]), time: z.iso.datetime(), userId: z.uuid() }).strict().optional(),
+  })
   .strict()
   .superRefine((f, ctx) => {
     const ids = new Set<string>();
     const emails = new Set<string>();
     const links = new Set<string>();
+    const jira = new Set<string>();
     let marks = 0;
     f.users.forEach((u, i) => {
       if (u.breakGlass && u.source === "provider") ctx.addIssue({ code: "custom", message: "break-glass on provider", path: ["users", i, "breakGlass"] });
@@ -208,6 +217,10 @@ const FileSchema = z
       if (u.passwordLink) {
         if (links.has(u.passwordLink.id)) ctx.addIssue({ code: "custom", message: "duplicate", path: ["users", i, "passwordLink", "id"] });
         links.add(u.passwordLink.id);
+      }
+      if (u.jiraAccountId !== undefined) {
+        if (jira.has(u.jiraAccountId)) ctx.addIssue({ code: "custom", message: "duplicate", path: ["users", i, "jiraAccountId"] });
+        jira.add(u.jiraAccountId);
       }
       const problem = accountProblem(u);
       if (problem) ctx.addIssue({ code: "custom", message: problem, path: ["users", i, "kind"] });
@@ -354,6 +367,93 @@ export function setView(id: string, view: View): User {
     if (!viewsFor(u.role).includes(view)) throw new UserError("bad-role", "this view is not open to your role");
     return u.view === view ? undefined : { next: { ...u, view } };
   });
+}
+
+// ---- Jira accounts (#1947) -------------------------------------------------------------------------
+
+/** `null` passes; a Jira account id is returned; anything else is a `bad-jira-account` error. */
+export function checkJiraAccountId(input: unknown): string | null {
+  if (input === null) return null;
+  if (typeof input === "string" && WORK_AUTHOR_ID_RE.test(input)) return input;
+  throw new UserError("bad-jira-account", "the Jira account id must be 1 to 128 letters, digits, colons, dashes or underscores");
+}
+
+/**
+ * Maps a Jira account id to a person account, or removes the mapping (`null`). One id belongs to one account. The same
+ * value writes nothing (`changed: false`). A real change is one `edit` line (with `by`); the line never holds the id.
+ *
+ * The owed line is saved in the same write as the mapping (`pendingJiraAudit`) and removed once it is in the log. A stop or
+ * a failed append in between leaves it there; the next call and the start of the server write it. A stop between the line
+ * and the removal writes the line twice (with the same time), never zero times.
+ */
+export function setJiraAccount(id: string, accountId: string | null, opts?: ChangeOptions): { user: User; changed: boolean } {
+  const wanted = checkJiraAccountId(accountId);
+  const by = opts?.by;
+  return withAuthLock(() => {
+    const file = settleJiraAuditLocked();
+    const u = file.users.find((o) => o.id === id);
+    if (!u) throw new UserError("not-found", "no such account");
+    noService(u);
+    if (wanted !== null && file.users.some((o) => o.id !== id && o.jiraAccountId === wanted)) throw new UserError("jira-account-taken", "this Jira account is mapped to another account");
+    if (u.jiraAccountId === (wanted ?? undefined)) return { user: u, changed: false };
+    const { jiraAccountId: _old, ...rest } = u;
+    const user: User = wanted === null ? rest : { ...rest, jiraAccountId: wanted };
+    const next: UsersFile = { ...file, users: file.users.map((o) => (o.id === id ? user : o)) };
+    if (by === undefined) {
+      writeJsonFile(usersPath(), next);
+      return { user, changed: true };
+    }
+    const time = new Date().toISOString();
+    const log = prepareAuditBatchLocked(by, [{ action: "edit", userId: id }], time); // a log that cannot be opened stops the change
+    try {
+      writeJsonFile(usersPath(), { ...next, pendingJiraAudit: { by, time, userId: id } });
+      log.write();
+    } finally {
+      log.close();
+    }
+    try {
+      writeJsonFile(usersPath(), next);
+    } catch {
+      // the change and its line are both written; the mark left here only writes the line again later
+    }
+    return { user, changed: true };
+  });
+}
+
+/** Writes the audit line an earlier mapping change still owes, and returns the file without it. Throws when it cannot. Only inside withAuthLock. */
+function settleJiraAuditLocked(): UsersFile {
+  const { pendingJiraAudit: owed, ...file } = read();
+  if (!owed) return file;
+  const log = prepareAuditBatchLocked(owed.by, [{ action: "edit", userId: owed.userId }], owed.time);
+  try {
+    log.write();
+  } finally {
+    log.close();
+  }
+  writeJsonFile(usersPath(), file);
+  return file;
+}
+
+/** Writes an owed audit line at the start of the server. Takes the lock itself, only when a line is owed. Never throws. */
+export function replayJiraAccountAudit(log?: (message: string) => void): void {
+  try {
+    if (read().pendingJiraAudit) withAuthLock(() => settleJiraAuditLocked());
+  } catch {
+    log?.("jira accounts: a pending audit line cannot be written");
+  }
+}
+
+/** The person account a Jira account id is mapped to; undefined for no mapping or a value that is not an id. */
+export function userByJiraAccount(accountId: string): User | undefined {
+  if (typeof accountId !== "string" || !WORK_AUTHOR_ID_RE.test(accountId)) return undefined;
+  return listUsers().find((u) => u.kind !== "service" && u.jiraAccountId === accountId);
+}
+
+/** The accounts that have a Jira account id, in file order. */
+export function listJiraAccounts(): { id: string; name: string; accountId: string }[] {
+  const out: { id: string; name: string; accountId: string }[] = [];
+  for (const u of listUsers()) if (u.jiraAccountId !== undefined) out.push({ id: u.id, name: u.name, accountId: u.jiraAccountId });
+  return out;
 }
 
 // ---- shared metrics (#887) -------------------------------------------------------------------------
