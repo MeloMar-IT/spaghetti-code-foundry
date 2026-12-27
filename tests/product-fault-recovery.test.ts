@@ -1,6 +1,6 @@
 // Recovery of the postmortem issue and the gap stories of a product fault (#1921): the search that reads further at each check, the
 // facts copy used by the postmortem, and the account saved before an issue is made. In-process store, no network.
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -351,6 +351,9 @@ describe("recovery of a product fault's postmortem", () => {
   it("when the save before a create fails, nothing is made and the error is thrown", async () => {
     const i = incident();
     i.postmortem = { file: postmortemFileName(i)!, at: NOW.toISOString(), repo: REPO, issue: 5 };
+    // The postmortem file is read before the stories are searched.
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, i.postmortem.file), "# Postmortem\n");
     const c: GapContext = {
       now: NOW, dir, target: REPO, policy: () => gapPolicyFor("delivery-handoff", "build"), timeoutMs: 1000, act: () => {},
       issueBody: async () => "",
