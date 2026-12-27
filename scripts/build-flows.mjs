@@ -775,6 +775,8 @@ const SPLIT_FORMAT = [
   "  parts of the same original are still open, do not propose new parts. Re-plan it against those parts, or ask",
   "  (NEEDS_INFO) for the changes to them you need.",
 ];
+// A split part may be this many percent over each size limit before it asks a person (#1975).
+const SPLIT_PART_ROOM_PCT = 25;
 // With `sized`, the plan states its size and the code areas it changes: too big → split; the areas
 // become locks so runs on different areas can code at the same time.
 const SIZE_RULES = [
@@ -782,6 +784,9 @@ const SIZE_RULES = [
   "Size limit: one issue must stay reviewable — at most {{vars.max_files}} files changed and about",
   "{{vars.max_code_lines}} lines of new or changed production code (tests and docs don't count). If your plan",
   "would exceed that, the issue is TOO_BIG: split it instead.",
+  `An issue that is itself a split part (a "Part N of M of #X" line) may be at most ${SPLIT_PART_ROOM_PCT}% over each limit:`,
+  "answer READY for it, without a MECHANICAL line. The Foundry checks that it is a split part; if it is not, the plan is",
+  "split as usual. Further over than that, answer as before (NEEDS_INFO).",
   "Exception: a change that only moves, renames or changes imports, with no behaviour change, is not split for",
   "size — splitting it does not make it smaller. Answer READY and add the line",
   "MECHANICAL: yes — <one sentence why the file limit does not apply> (do not give the issue's request as the reason).",
@@ -1035,7 +1040,8 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         ...(risk ? ["Keep the \"## Risk\" section and the RISK_SCORE / RISK_REASON lines, updated if the review changed",
           "the picture (never lower the score just because the reviewer scored lower)."] : []),
         ...(sized ? ["Keep the SIZE, AREAS and MECHANICAL lines, updated to the final plan (keep MECHANICAL only if it still applies). If the final plan is over the size limit",
-          "({{vars.max_files}} files / about {{vars.max_code_lines}} lines of production code) and has no `MECHANICAL: yes` line, answer TOO_BIG with a split instead."] : []),
+          "({{vars.max_files}} files / about {{vars.max_code_lines}} lines of production code) and has no `MECHANICAL: yes` line, answer TOO_BIG with a split instead",
+          `— unless the issue is a split part and the plan is at most ${SPLIT_PART_ROOM_PCT}% over each limit.`] : []),
         ...CITATION_LINES,
         "Keep the ## Asked and assumed section with its ASKED: and ASSUMED: lines, updated to the final plan.",
         "Keep the ## Security section of the draft (its list items, or the line none), updated to the final plan:",
@@ -2385,7 +2391,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'if [ -n "$FACTORY_VAR_REVIEW_PLAN_LABEL" ] && node "$FACTORY_TOOLS/story" labels 2>/dev/null | grep -qx "$FACTORY_VAR_REVIEW_PLAN_LABEL"; then',
       '  gate=yes; why="${why:+$why, and }the issue has the \\`$FACTORY_VAR_REVIEW_PLAN_LABEL\\` label"',
       'fi',
-      'size_note=$(printf \'%s\\n\' "$FACTORY_OUT_SIZE_GATE" | grep \'^over the size limit, but mechanical\' | tail -1)',
+      'size_note=$(printf \'%s\\n\' "$FACTORY_OUT_SIZE_GATE" | grep \'^over the size limit, but \' | tail -1)',
       'if printf \'%s\\n\' "$FACTORY_OUT_SIZE_GATE" | grep -q "^the owner\'s exception does not count"; then gate=yes; why="${why:+$why, and }the plan is over the size limit and the owner\'s exception did not count"; fi',
       'plan=$(printf \'%s\\n\' "$out" | sed \'/^PLAN_STATUS:/d; /^RISK_SCORE:/d; /^RISK_REASON:/d; /^MECHANICAL:/d\')',
       'reviewed=""; [ -n "$FACTORY_OUT_PLAN_REVIEW" ] && reviewed=" (checked against the code by $rn)"',
@@ -2643,7 +2649,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     id: "size_gate",
     type: "shell",
     repo_access: true,
-    description: "Plans over the size limit are split instead of built (unless the change is mechanical)",
+    description: "Plans over the size limit are split instead of built (unless the change is mechanical, or a split part at most 25% over)",
     run: [
       PICK_PLAN,
       'size=$(printf \'%s\\n\' "$out" | sed -n \'s/^SIZE: *//p\' | tail -1)',
@@ -2651,10 +2657,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'echo "planned size: ${files:-?} files, ${lines:-?} lines of production code (limit ${FACTORY_VAR_MAX_FILES} files, ${FACTORY_VAR_MAX_CODE_LINES} lines)"',
       'over=no; if [ -n "$files" ] && [ "$files" -gt "$FACTORY_VAR_MAX_FILES" ] || { [ -n "$lines" ] && [ "$lines" -gt "$FACTORY_VAR_MAX_CODE_LINES" ]; }; then over=yes; fi',
       '[ "$over" = yes ] || { echo "SIZE: ok"; exit 0; }',
-      'mech=$(printf \'%s\\n\' "$out" | grep -E \'^MECHANICAL: *[Yy][Ee][Ss]([^A-Za-z]|$)\' | tail -1)',
-      '[ -n "$mech" ] || { echo "SIZE: over"; exit 0; }',
-      'why=$(printf \'%s\\n\' "$mech" | sed \'s/^MECHANICAL: *[Yy][Ee][Ss] *//; s/^— *//; s/^- *//; s/^: *//\')',
-      'if printf \'%s\\n\' "$mech" | grep -qiE \'owner.s exception|one change\'; then',
+      // Did someone with write access write or last edit the issue text? Both exceptions below rest on that text.
+      // Sets `checked` to who was looked up; a failed lookup counts as no.
+      'trusted_text() {',
       '  ok=""; checked=""',
       '  case "$FACTORY_VAR_GITHUB_REPO" in',
       '  local:*) ok="the owner of this machine"; checked="a local repository" ;;',
@@ -2666,7 +2671,33 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '    case "$p" in admin|maintain|write) ok=$l; break ;; esac',
       '  done ;;',
       '  esac',
-      '  [ -n "$ok" ] || { echo "the owner\'s exception does not count: nobody with write access wrote or last edited the issue text (${checked:-could not check})"; echo "SIZE: over"; exit 0; }',
+      '  [ -n "$ok" ]',
+      '}',
+      // A split part may be SPLIT_PART_ROOM_PCT % over each limit (#1975). Only a plan inside that room asks split-family;
+      // a failed check, a parent that could not be read, or a "Part" line nobody with write access wrote (anyone can
+      // type one) leaves the limit as it is.
+      `room_files=$((FACTORY_VAR_MAX_FILES * (100 + ${SPLIT_PART_ROOM_PCT}) / 100)); room_lines=$((FACTORY_VAR_MAX_CODE_LINES * (100 + ${SPLIT_PART_ROOM_PCT}) / 100))`,
+      'if { [ -z "$files" ] || [ "$files" -le "$room_files" ]; } && { [ -z "$lines" ] || [ "$lines" -le "$room_lines" ]; }; then',
+      '  if fam=$(node "$FACTORY_TOOLS/split-family" 2>&1); then',
+      '    if printf \'%s\\n\' "$fam" | grep -q \'(could not read it)\'; then',
+      '      echo "could not check whether this issue is a split part (a parent could not be read); the size limit holds"',
+      '    elif [ "$(printf \'%s\\n\' "$fam" | grep \'^FAMILY:\' | tail -1)" = "FAMILY: part" ]; then',
+      '      if trusted_text; then',
+      `        echo "over the size limit, but within the room of a split part (at most ${SPLIT_PART_ROOM_PCT}% over: $room_files files, $room_lines lines) — built as one change"`,
+      '        echo "SIZE: room"',
+      '        exit 0',
+      '      fi',
+      '      echo "the room of a split part does not count: nobody with write access wrote or last edited the issue text (${checked:-could not check}); the size limit holds"',
+      '    fi',
+      '  else',
+      '    printf \'could not check whether this issue is a split part (%s); the size limit holds\\n\' "$(printf \'%s\\n\' "$fam" | head -1)"',
+      '  fi',
+      'fi',
+      'mech=$(printf \'%s\\n\' "$out" | grep -E \'^MECHANICAL: *[Yy][Ee][Ss]([^A-Za-z]|$)\' | tail -1)',
+      '[ -n "$mech" ] || { echo "SIZE: over"; exit 0; }',
+      'why=$(printf \'%s\\n\' "$mech" | sed \'s/^MECHANICAL: *[Yy][Ee][Ss] *//; s/^— *//; s/^- *//; s/^: *//\')',
+      'if printf \'%s\\n\' "$mech" | grep -qiE \'owner.s exception|one change\'; then',
+      '  trusted_text || { echo "the owner\'s exception does not count: nobody with write access wrote or last edited the issue text (${checked:-could not check})"; echo "SIZE: over"; exit 0; }',
       'fi',
       'echo "over the size limit, but mechanical — built as one change${why:+: $why}"',
       'echo "SIZE: mechanical"',
