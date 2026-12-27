@@ -15473,6 +15473,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `watchers.*.jira_assignee` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
 | `watchers.*.jira_transitions.started` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
 | `watchers.*.jira_transitions.done` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
+| `watchers.*.work_source` | Work-source watchers are set up by an admin in config.yaml only: they read a work source that a plugin supplies (#1967). |
 | `plugin_settings` | The settings of a plugin are drawn from the fields the plugin registers (#787), so there is no fixed control for them. |
 | `usage.prices.*.input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
 | `usage.prices.*.cached_input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
