@@ -8946,6 +8946,8 @@ When review findings are the top cause of send-back rounds (see "The top cause o
 
 A rule that does not help is taken out. When a rule's kind still comes back at the same rate or higher 14 days after the rule reached `develop`, the next proposal removes the line, and the run logs `REVIEW DROP:` with the kind, the stories before and after, and the date the rule was added. A dropped kind is not proposed again for 90 days. A kind that Claude or Codex could not write a good line for is not tried again for 30 days. A proposal branch that is not yet in `develop` holds new proposals back, and a pushed branch that has no pull request gets one. The pull request names kinds and counts only, never the text of a finding.
 
+The learning reads its records whole or not at all. A run file that exists but cannot be read (or is over 4 MiB) stops the learning for that day with `nothing — the counts are not complete`; nothing is proposed or removed until a later run can read it. A removal is made only when the line is still the one that was judged. Proposal branches are checked at most 10 per run; the rest are named as `REVIEW SCAN MORE`, and while any are still unchecked no new proposal is made. A proposal that merged after a run stopped early is recognised on the next run, so its dropped kind is not proposed again at once.
+
 ### Risky paths and chain tests
 
 A repository can mark its risky areas in `.claude-factory/config.yaml`. An area names the folders or

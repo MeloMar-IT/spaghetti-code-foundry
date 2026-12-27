@@ -6038,17 +6038,26 @@ const REVIEW_LEARN_STEPS = [
       '  mkdir -p "$d"',
       REVIEW_PR_OPEN,
       "  export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60",
+      // One deadline for the whole gate. The remote list goes to a file (never into a command); a failed write stops here, so a short list
+      // cannot let a proposal slip through. The tool settles the branches from the local history (no fetch) and names at most 10 to look up.
+      "  start=$(date +%s)",
       "  list=$(git ls-remote origin 'refs/heads/review-rules/proposal-*' 2>/dev/null) || { echo \"REVIEW LEARN: nothing — the remote could not be asked\"; exit 0; }",
-      "  names=$(printf '%s\\n' \"$list\" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\\(review-rules/proposal-[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | grep -v '\\.\\.' | LC_ALL=C sort)",
+      "  { printf '%s\\n' \"$list\" > \"$d/remote-proposals.tmp\" && mv -f \"$d/remote-proposals.tmp\" \"$d/remote-proposals.txt\"; } 2>/dev/null || { echo \"REVIEW LEARN: nothing — the list of proposal branches could not be saved\"; exit 0; }",
+      '  scan=$(node "$tool" scan "{{run.dir}}") || { echo "REVIEW LEARN: nothing — the proposal branches could not be checked"; printf \'%s\\n\' "$scan" | tail -1; exit 0; }',
+      "  names=$(printf '%s\\n' \"$scan\" | sed -n 's#^REVIEW SCAN: \\(review-rules/proposal-[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | grep -v '\\.\\.')",
+      "  more=$(printf '%s\\n' \"$scan\" | sed -n 's#^REVIEW SCAN MORE: \\([0-9]\\{1,6\\}\\)$#\\1#p' | head -1)",
       '  waits_on=""',
       "  for b in $names; do",
+      '    [ $(( $(date +%s) - start )) -lt 600 ] || { echo "REVIEW LEARN: nothing — checking the proposal branches took too long; the next daily run goes on"; exit 0; }',
+      // saved before the look-up: a branch that fails or hangs goes to the back of the line, and the next run goes on with the others
+      '    v=$(node "$tool" visit "{{run.dir}}" "$b") || { echo "REVIEW LEARN: nothing — the progress of the check could not be saved"; printf \'%s\\n\' "$v" | tail -1; exit 0; }',
       '    git fetch -q --no-tags --refmap= origin "+refs/heads/$b:refs/review-learn/probe" >/dev/null 2>&1 || { echo "REVIEW LEARN: nothing — $b could not be fetched"; exit 0; }',
-      // a branch that is in develop is settled
-      '    if git merge-base --is-ancestor refs/review-learn/probe "refs/remotes/origin/$dev" 2>/dev/null; then continue; fi',
+      // a branch that is in develop is settled; when that cannot be saved, a later run looks at it again
+      '    if git merge-base --is-ancestor refs/review-learn/probe "refs/remotes/origin/$dev" 2>/dev/null; then node "$tool" visit "{{run.dir}}" "$b" settled >/dev/null 2>&1 || :; continue; fi',
       '    if url=$(node "$FACTORY_TOOLS/story" pr-find "$b" --timeout-sec "${FACTORY_SKILL_PR_CALL_SEC:-60}" 2>"$d/pr-find.err") && [ -n "$url" ]; then',
       // a proposal that is in develop (merged, squash merged or closed with its line) is settled; an open or closed-unmerged one blocks
       '      s=$(node "$tool" settled "{{run.dir}}" "$b") || { echo "REVIEW LEARN: nothing — the state of $b could not be read; the next daily run tries again"; exit 0; }',
-      '      case "$s" in "REVIEW LEARN: settled"*) continue ;; esac',
+      '      case "$s" in "REVIEW LEARN: settled"*) node "$tool" visit "{{run.dir}}" "$b" settled >/dev/null 2>&1 || :; continue ;; esac',
       '      [ -n "$waits_on" ] || waits_on=$b',
       '    elif grep -qi "no pull requests found for branch" "$d/pr-find.err"; then',
       // pushed, but the pull request never opened: it is opened from the branch, with the body of its commit message; the branch is not changed
@@ -6061,6 +6070,8 @@ const REVIEW_LEARN_STEPS = [
       '    else echo "REVIEW LEARN: nothing — the pull request of $b could not be looked up; the next daily run tries again"; exit 0; fi',
       "  done",
       '  [ -z "$waits_on" ] || { echo "REVIEW LEARN: nothing — a proposal waits on $waits_on"; exit 0; }',
+      // branches left out of today's batch are not known to be settled: no new proposal until a later run has looked at them
+      '  [ -z "$more" ] || { echo "REVIEW LEARN: nothing — $more more proposal branches are not checked yet; the next daily run goes on"; exit 0; }',
       "fi",
       `${REVIEW_TOOL} choose "{{run.dir}}"`,
     ].join("\n"),
