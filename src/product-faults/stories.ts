@@ -49,7 +49,7 @@ export function pendingFaultStories(file: string = productFaultsFile()): number 
   }
 }
 
-export const FAULT_PROBLEM_COUNT = "The count of today's bug stories (monitor-stories.json in the data folder) cannot be read, so no story is made now. Fix the file; the Foundry tries again at the next check.";
+export const FAULT_PROBLEM_COUNT = "The count of today's bug stories (monitor-stories.json or monitor-findings.json in the data folder) cannot be read, so no story is made now. Fix the file; the Foundry tries again at the next check.";
 export { storyMadeId };
 export const faultLimitNote = (perDay: number, perCheck: number): string => `The limit of bug stories (${perDay} a day, ${perCheck} in a check) is used up. The story of this fault waits.`;
 export const faultHeldNote = (note: string): string => `Bug stories wait: ${note}.`;
@@ -221,6 +221,8 @@ export interface FaultStoryDeps {
   /** The monitor log files that hold `story-made` lines (default: the monitor's own) and the count file (default: monitor-stories.json). */
   logFiles?: string[];
   ledgerFile?: string;
+  /** The Reporter's findings, whose stories count too (default `monitor-findings.json`). */
+  findingsFile?: string;
   visibility?: (repo: string) => Promise<RepoVisibility>;
   /** Stories made today by every writer, and since `from` (default: the count file). Undefined: cannot be read, so no story is made. */
   madeToday?: (now: Date) => number | undefined;
@@ -285,7 +287,7 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
   if (!v.go) return holdAll(faultHeldNote(v.note));
 
   const { per_day, per_check } = config.monitor.report_limits;
-  const counts = { file: d.ledgerFile, logFiles: d.logFiles, now };
+  const counts = { file: d.ledgerFile, logFiles: d.logFiles, findingsFile: d.findingsFile, now };
   const since = (d.madeSince ?? ((from: Date) => countMade(from, counts)))(now);
   const today = (d.madeToday ?? ((n: Date) => countMade(startOfDay(n), counts)))(now);
   // Counts that cannot be read: nothing is made (fail closed); a story that may exist is still looked for.

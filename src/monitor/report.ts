@@ -492,7 +492,8 @@ export class Reporter {
     const queueOf = () => findings.filter((f) => f.due && !muted(f) && !open(f) && !muteOf(f)).sort((a, b) => RANK[a.severity] - RANK[b.severity] || Date.parse(a.due!) - Date.parse(b.due!));
     // A shared story is one story.
     // Every story made today (the Reporter's and the product faults', #1804) is counted in monitor-stories.json (#1852). A story of a finding
-    // that the count does not have yet (made in this check) is added by its report reference. A count that cannot be read uses up the day.
+    // that the count does not have yet (made in this check) is added by its report reference. The count also takes the stories saved in
+    // monitor-findings.json that are not in it yet (#1985). A count that cannot be read uses up the day.
     const ledgerMade = readMade(new Date(now.getFullYear(), now.getMonth(), now.getDate()), { now });
     const counted = new Set((ledgerMade ?? []).flatMap((e) => [...(e.id ? [e.id] : []), ...(e.repo !== undefined && e.issue !== undefined ? [storyMadeId(e.repo, e.issue)] : [])]));
     // The pending bug stories of product faults may already exist uncounted (a create whose answer got lost): they hold their places too (#1852).
