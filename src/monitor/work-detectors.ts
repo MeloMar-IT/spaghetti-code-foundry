@@ -473,7 +473,7 @@ const restartOverdue: Detector = {
  * tests that cannot be named. A failure counts once the story's own first fix has been tried, or its time has run out.
  * Runs the test environment stopped and reds of a batch are not test results of the story: they are left out. Failed static
  * checks are a group of their own, never compared with test names: they count with other failed static checks or with
- * tests that could not be named.
+ * tests that could not be named. The finding counts them apart (`stories_with_failed_static_checks`).
  */
 const developRed: Detector = {
   name: "develop-red",
@@ -515,13 +515,13 @@ const developRed: Detector = {
       }
       const stories = tests.size;
       const parts = alikeParts(tests);
-      if (stories < failures || parts.unknown + parts.shared < failures) continue;
+      if (stories < failures || parts.unknown + Math.max(parts.shared, parts.statics) < failures) continue;
       out.push({
         detector: "develop-red",
         fingerprint: `develop-red|${repo}`,
         severity: "critical",
         summary: `The tests after a merge into develop failed for ${stories === 1 ? "1 story" : `${stories} different stories in a row`}${repo ? ` in ${repo}` : ""}.`,
-        evidence: { counts: { failures_in_a_row: red.length, stories, stories_with_unnamed_tests: parts.unknown, stories_with_one_same_test: parts.shared }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(compareCodeUnits), ...(repo ? { repos: [repo] } : {}) },
+        evidence: { counts: { failures_in_a_row: red.length, stories, stories_with_unnamed_tests: parts.unknown, stories_with_one_same_test: parts.shared, ...(parts.statics ? { stories_with_failed_static_checks: parts.statics } : {}) }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(compareCodeUnits), ...(repo ? { repos: [repo] } : {}) },
         about: "project",
         ...(repo ? { repo } : {}),
       });
