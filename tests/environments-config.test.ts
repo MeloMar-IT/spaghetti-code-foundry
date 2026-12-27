@@ -208,10 +208,37 @@ describe("the store", () => {
     // 60 unrelated lines, about 9 KB: far past the 1 KB budget, and the matching line is not there
     writeFileSync(auditPath(), Array.from({ length: 60 }, (_, i) => auditLine("2020-01-01T00:00:00.000Z", `x${i}`, "environments: other")).join(""));
     const before = readFileSync(environmentsPath(), "utf8");
-    await expect(save("r2", list, ["r2"], { attempts: 2, lookup: { maxBytes: 1024, chunk: 256 } })).rejects.toBeInstanceOf(EnvironmentsBusy);
+    const beforeLock = vi.fn();
+    await expect(save("r2", list, ["r2"], { attempts: 3, beforeLock, lookup: { maxBytes: 1024, chunk: 256 } })).rejects.toBeInstanceOf(EnvironmentsBusy);
+    expect(beforeLock).toHaveBeenCalledTimes(1); // the byte budget is not retried
     expect(existsSync(environmentsPendingPath())).toBe(true);
     expect(readFileSync(environmentsPath(), "utf8")).toBe(before);
     expect(auditLines()).toHaveLength(60);
+  });
+
+  it("a used-up time limit is busy after one look", async () => {
+    leaveWritten(new Date().toISOString());
+    writeFileSync(auditPath(), auditLine("2020-01-01T00:00:00.000Z", "x", "environments: other"));
+    const before = readFileSync(environmentsPath(), "utf8");
+    const beforeLock = vi.fn();
+    await expect(save("r2", list, ["r2"], { attempts: 3, beforeLock, lookup: { deadline: AbortSignal.abort() } })).rejects.toBeInstanceOf(EnvironmentsBusy);
+    expect(beforeLock).toHaveBeenCalledTimes(1);
+    expect(existsSync(environmentsPendingPath())).toBe(true);
+    expect(readFileSync(environmentsPath(), "utf8")).toBe(before);
+    expect(auditLines()).toHaveLength(1);
+    expect((await save("r2", null)).changed).toBe(false); // with time, the next save settles it
+    expect(existsSync(environmentsPendingPath())).toBe(false);
+    expect(auditLines()).toHaveLength(2);
+  });
+
+  it("a leftover change that never happened is dropped even when the time limit is used up", async () => {
+    writeFileSync(
+      environmentsPendingPath(),
+      JSON.stringify({ version: 1, time: new Date().toISOString(), by: BY, id: "r1", detail: "environments: staging", after: JSON.stringify({ r1: { environments: list } }) }),
+    );
+    expect(await save("r2", null, ["r2"], { lookup: { deadline: AbortSignal.abort() } })).toEqual({ environments: [], changed: false });
+    expect(existsSync(environmentsPendingPath())).toBe(false);
+    expect(auditLines()).toEqual([]);
   });
 
   it("a line found early in a large log settles the record without reading the rest of the log", async () => {

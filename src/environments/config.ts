@@ -2,7 +2,7 @@ import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
-import { appendAuditLocked, snapshotAudit, tailAuditLocked, type AuditRecord, type AuditSnapshot } from "../auth/audit.js";
+import { SnapshotIncomplete, appendAuditLocked, snapshotAudit, tailAuditLocked, type AuditRecord, type AuditSnapshot } from "../auth/audit.js";
 import type { RepoRecord } from "../auth/repos.js";
 import { RepoError } from "../auth/repo-url.js";
 import { authLockHeld, dataHome, readJsonFile, StoreError, withAuthLock, writeJsonFile } from "../auth/store.js";
@@ -175,11 +175,14 @@ export class EnvironmentsBusy extends Error {}
 /** The most audit log a save reads, before the lock, to look for a leftover line. A larger read ends that try (see EnvironmentsBusy). */
 export const LOOKUP_MAX_BYTES = 32 * 1024 * 1024;
 
-/** Test seams: fewer tries, a hook between the look and the lock, and smaller limits for the look. */
+/** The most time one save spends on all its looks at the audit log. A look that runs out is not repeated (see EnvironmentsBusy). */
+export const LOOKUP_MAX_MS = 5_000;
+
+/** Test seams: fewer tries, a hook between the look and the lock, and smaller limits (or a given time limit) for the look. */
 export interface TestHooks {
   attempts?: number;
   beforeLock?: () => void;
-  lookup?: { maxBytes?: number; chunk?: number };
+  lookup?: { maxBytes?: number; chunk?: number; deadline?: AbortSignal };
 }
 
 /** One match function for the replay and the purge keeper, so they cannot drift apart. */
@@ -253,21 +256,26 @@ export async function setRepoEnvironments(
   opts?: TestHooks,
 ): Promise<{ environments: Environment[]; changed: boolean }> {
   const attempts = opts?.attempts ?? 3;
+  // one time limit for all the looks of this save (the timer is unref'd by AbortSignal.timeout)
+  const deadline = opts?.lookup?.deadline ?? AbortSignal.timeout(LOOKUP_MAX_MS);
   for (let i = 0; i < attempts; i++) {
     // a leftover record is looked up in the log before the lock (async, in chunks); under the lock only the new bytes are read
     let lookup: Lookup | undefined;
+    let incomplete = false;
     const pending = existsSync(environmentsPendingPath()) ? peekPending() : undefined;
     if (pending) {
       try {
-        const limit = { maxBytes: opts?.lookup?.maxBytes ?? LOOKUP_MAX_BYTES, done: (r: AuditRecord) => matchesPending(r, pending) };
+        const limit = { maxBytes: opts?.lookup?.maxBytes ?? LOOKUP_MAX_BYTES, signal: deadline, done: (r: AuditRecord) => matchesPending(r, pending) };
         lookup = { pending, snap: await snapshotAudit((r) => matchesPending(r, pending), opts?.lookup?.chunk, limit) };
-      } catch {
+      } catch (e) {
         lookup = undefined; // the locked step still drops a record that never happened, and otherwise the save tries again
+        incomplete = e instanceof SnapshotIncomplete;
       }
     }
     opts?.beforeLock?.();
     const res = withAuthLock(() => (replayPendingLocked(lookup) ? saveLocked(ids, list, by) : undefined));
     if (res) return res;
+    if (incomplete) break; // the same limit would stop the next look too: the record stays
   }
   throw new EnvironmentsBusy("the pending audit line of an earlier environments change could not be checked");
 }
