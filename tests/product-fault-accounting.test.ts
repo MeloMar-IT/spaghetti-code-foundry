@@ -1,6 +1,7 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { findingsFile } from "../src/monitor/findings.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { writeLog, type LogEntry, type Verdict } from "../src/monitor/guard.js";
@@ -237,6 +238,76 @@ describe("stories of the Reporter in the findings file (#1985)", () => {
     expect(await run({}, s)).toEqual({ made: 0, taken: 0 });
     expect(problemOf(f)).toBe(FAULT_PROBLEM_COUNT);
     expect(readFileSync(findings, "utf8")).toBe("{ broken");
+  });
+});
+
+describe("one count of the day limit for both writers (#1990)", () => {
+  const todayRef = { repo: "acme/app", issue: 7, at: NOW.toISOString() };
+
+  it("finding 1: a never-tried fault does not take the place of a pending create whose story exists", async () => {
+    const a = fault(1);
+    const b = fault(2);
+    write(a, b);
+    saveFaultStory(a.id, () => ({ at: NOW.toISOString(), pending: { at: NOW.toISOString() }, tried: "2026-01-10T10:00:00.000Z" }), NOW, file);
+    const s = memStore();
+    s.issues.push(markedIssue(a, 101));
+    left = 20;
+    expect(await run({ config: () => cfg({ per_day: 1, per_check: 3 }) }, s)).toEqual({ made: 1, taken: 1 });
+    expect(s.created).toHaveLength(0);
+    expect(stories().get(a.id)?.issue).toBe(101);
+    expect(stories().get(a.id)?.pending).toBeUndefined();
+    expect(problemOf(b)).toBe(faultLimitNote(1, 3));
+    expect(stories().get(b.id)?.tried).toBeUndefined();
+    left = 20;
+    await run({ config: () => cfg({ per_day: 1, per_check: 3 }) }, s);
+    expect(s.created).toHaveLength(0);
+  });
+
+  it("counts a Reporter story that only its finding still refers to", async () => {
+    const f = fault(1);
+    write(f);
+    const s = memStore();
+    await run({ config: () => cfg({ per_day: 1, per_check: 3 }), reported: () => [todayRef] }, s);
+    expect(s.created).toHaveLength(0);
+    expect(problemOf(f)).toBe(faultLimitNote(1, 3));
+  });
+
+  it("makes no story when the Reporter's references cannot be read", async () => {
+    const f = fault(1);
+    write(f);
+    const s = memStore();
+    await run({ reported: () => undefined }, s);
+    expect(s.created).toHaveLength(0);
+    expect(problemOf(f)).toBe(FAULT_PROBLEM_COUNT);
+  });
+
+  it("a reference already in the count is not counted twice", async () => {
+    const f = fault(1);
+    write(f);
+    writeFileSync(ledger, JSON.stringify({ version: 1, entries: [{ at: NOW.toISOString(), detector: "restart-loop", id: storyMadeId("acme/app", 7), repo: "acme/app", issue: 7 }] }));
+    const s = memStore();
+    await run({ config: () => cfg({ per_day: 2, per_check: 3 }), reported: () => [todayRef] }, s);
+    expect(s.created).toHaveLength(1);
+  });
+
+  it("the default reads the monitor findings file, and a damaged reference makes no story", async () => {
+    const f = fault(1);
+    write(f);
+    const ff = findingsFile();
+    mkdirSync(dirname(ff), { recursive: true });
+    const finding = (report: unknown) => ({ detector: "d", fingerprint: "d|1", severity: "minor", summary: "s", firstSeen: NOW.toISOString(), lastSeen: NOW.toISOString(), count: 1, gone: false, evidence: {}, report });
+    try {
+      writeFileSync(ff, JSON.stringify({ version: 1, findings: [finding({ repo: "acme/app", issue: 7, url: "https://example.invalid/7", at: NOW.toISOString(), seen: 1 })] }));
+      const s = memStore();
+      await run({ config: () => cfg({ per_day: 1, per_check: 3 }) }, s);
+      expect(s.created).toHaveLength(0);
+      expect(problemOf(f)).toBe(faultLimitNote(1, 3));
+      writeFileSync(ff, JSON.stringify({ version: 1, findings: [finding({ repo: "acme/app", issue: 7, at: "not a time" })] }));
+      await run({}, memStore());
+      expect(problemOf(f)).toBe(FAULT_PROBLEM_COUNT);
+    } finally {
+      rmSync(ff, { force: true });
+    }
   });
 });
 

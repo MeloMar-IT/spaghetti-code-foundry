@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
+import { loadRun, saveRun } from "../src/engine/state.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { WatcherManager } from "../src/queue/watchers.js";
@@ -42,9 +43,11 @@ const listing = (first: string) => {
     ],
   });
 };
-const watcher = (over: Record<string, unknown> = {}) =>
+/** The daily budget in USD the watcher is given (its `dailyBudget`); undefined: no cap. */
+let watcherUsd: number | undefined;
+const watcher = (over: Record<string, unknown> = {}, extra: { dailyBudget?: () => number | undefined } = {}) =>
   new Watcher(WatcherSchema.parse({ id: "rv", github_repo: "acme/app", source: "pr-review", exclude_labels: ["No-Review"], ...over }), {
-    scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: (l) => lines.push(l),
+    scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: (l) => lines.push(l), ...extra,
   });
 const reviewRuns = () => scheduler.list().filter((s) => s.flow === "pr-review");
 
@@ -103,6 +106,79 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
     await scheduler.idle();
     expect(reviewRuns()).toHaveLength(1);
     expect(w.status.lastActions.some((a) => a.includes("max_reviews_per_day"))).toBe(true);
+  });
+
+  it("reads more than 1000 open pull requests 1000 at a time, and starts again at page 1", async () => {
+    // Compact entries: one environment variable of 128 KB or more cannot be passed to a process on Linux.
+    const pr = (number: number, sha: string) => ({ number, draft: number !== 7, head: { ref: "f", sha } });
+    // 1000 drafts fill pages 1-10; PR 7 is the 1001st entry, on page 11
+    process.env.FAKE_GH_PULLS = JSON.stringify({ "acme/app": [...Array.from({ length: 1000 }, (_, i) => pr(2000 + i, sha("c"))), pr(7, head)] });
+    expect(process.env.FAKE_GH_PULLS.length).toBeLessThan(120_000);
+    const w = watcher({ id: "pg" });
+    const reads = (p: number) => gh.ghLog().split("\n").filter((l) => l.startsWith("gh api repos/acme/app/pulls?state=open") && l.endsWith(`per_page=100&page=${p}`)).length;
+    const mine = () => reviewRuns().filter((r) => r.source?.startsWith("watcher pg "));
+    const [p10, p11, p1] = [reads(10), reads(11), reads(1)];
+    await w.tick();
+    await scheduler.idle();
+    expect([reads(10) - p10, reads(11) - p11]).toEqual([1, 0]);
+    expect(mine()).toHaveLength(0);
+    expect(w.status.lastActions.some((a) => a.includes("each check reads the next"))).toBe(true);
+    await w.tick();
+    await scheduler.idle();
+    expect(reads(11) - p11).toBe(1);
+    expect(mine().map((r) => r.vars?.pr_head)).toEqual([head]);
+    const afterSecond = reads(1);
+    await w.tick();
+    await scheduler.idle();
+    expect(reads(1) - afterSecond).toBe(1);
+    expect(afterSecond - p1).toBe(1);
+  });
+
+  it("resumes a review that a daily budget stopped: the same run, once, when the budget has room", async () => {
+    listing(head);
+    const id = "bd";
+    const prefix = `watcher ${id} pr #`;
+    const mine = () => reviewRuns().filter((r) => r.source?.startsWith(prefix));
+    const runsDir = join(gh.tmp, "runs");
+    const w = watcher({ id }, { dailyBudget: () => watcherUsd });
+    try {
+      watcherUsd = undefined;
+      await w.tick();
+      await scheduler.idle();
+      expect(mine()).toHaveLength(1);
+      const { runId, source } = mine()[0]!;
+      expect(source).toMatch(prefix);
+      expect(scheduler.get(runId)).toMatchObject({ status: "succeeded" });
+      // A daily budget stops a run at a step boundary (the runner words it like this); the stored run is rewritten to that state,
+      // the way tests/watch.test.ts does, so the case does not depend on what the fake agents cost.
+      const stored = loadRun(runsDir, runId)!;
+      saveRun({ ...stored, status: "stopped", reason: "daily budget of $5 reached — resume tomorrow", finishedAt: new Date().toISOString(), state: { ...stored.state, next: "review" } });
+      expect(scheduler.get(runId)).toMatchObject({ status: "stopped" });
+
+      // the budget is still spent: the watcher resumes nothing
+      watcherUsd = 0;
+      await w.tick();
+      await scheduler.idle();
+      expect(scheduler.get(runId)).toMatchObject({ status: "stopped" });
+      expect(scheduler.queue().pending.some((p) => p.runId === runId)).toBe(false);
+      expect(mine().map((r) => r.runId)).toEqual([runId]);
+
+      // the budget has room again: the same run goes on and succeeds, once
+      watcherUsd = undefined;
+      await w.tick();
+      expect(w.status.lastActions.some((a) => a.includes(`review run ${runId} was stopped by a daily budget → resuming it`))).toBe(true);
+      await scheduler.idle();
+      expect(scheduler.get(runId)).toMatchObject({ status: "succeeded", source });
+      expect(mine().map((r) => r.runId)).toEqual([runId]);
+
+      // a later check does not resume it again
+      await w.tick();
+      await scheduler.idle();
+      expect(w.status.lastActions.filter((a) => a.includes("resuming it"))).toHaveLength(1);
+      expect(mine().map((r) => r.runId)).toEqual([runId]);
+    } finally {
+      watcherUsd = undefined;
+    }
   });
 
   it("starts nothing for a disabled watcher", async () => {
