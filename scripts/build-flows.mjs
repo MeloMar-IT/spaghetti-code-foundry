@@ -779,6 +779,8 @@ const SPLIT_FORMAT = [
 ];
 // A split part may be this many percent over each size limit before it asks a person (#1975).
 const SPLIT_PART_ROOM_PCT = 25;
+// split_gate shows the owner the family tree without the machine lines (FAMILY:, LOOKUP:); hotfixSplitGate swaps on it.
+const FAMILY_TREE_LINE = "tree=$(printf '%s\\n' \"$fam\" | sed '/^FAMILY:/d; /^LOOKUP:/d')";
 // With `sized`, the plan states its size and the code areas it changes: too big → split; the areas
 // become locks so runs on different areas can code at the same time.
 const SIZE_RULES = [
@@ -2573,7 +2575,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         "# A split part, or an issue with open parts of an earlier split, is always the owner's decision (tools/split-family).",
         'fam=$(node "$FACTORY_TOOLS/split-family" 2>&1) || fam=$(printf \'%s\\nFAMILY: unknown\' "$fam")',
         'family=$(printf \'%s\\n\' "$fam" | sed -n \'s/^FAMILY: *\\([a-z-]*\\).*/\\1/p\' | tail -1); family=${family:-unknown}',
-        'tree=$(printf \'%s\\n\' "$fam" | sed \'/^FAMILY:/d\')',
+        FAMILY_TREE_LINE,
         'if [ -n "$agreed" ] && [ "$family" = none ]; then echo "The owner already agreed to the split — creating the issues."; echo "GATE: no"; exit 0; fi',
         'if [ "$family" = none ] && [ "$risk" -le "$limit" ] && [ -z "$forced" ]; then echo "Split risk $risk/100 (≤ $limit) — creating the issues without asking."; echo "GATE: no"; exit 0; fi',
         'why="the split risk is $risk/100 (above $limit)"; [ -n "$forced" ] && why="the issue has the \\`$FACTORY_VAR_REVIEW_PLAN_LABEL\\` label"',
@@ -2730,13 +2732,18 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '  [ -n "$ok" ]',
       '}',
       // A split part may be SPLIT_PART_ROOM_PCT % over each limit (#1975). Only a plan inside that room asks split-family;
-      // a failed check, a parent that could not be read, or a "Part" line nobody with write access wrote (anyone can
+      // a failed check, a lookup that is not exactly "LOOKUP: ok" (a parent could not be read, an older tool), or a "Part" line nobody with write access wrote (anyone can
       // type one) leaves the limit as it is.
       `room_files=$((FACTORY_VAR_MAX_FILES * (100 + ${SPLIT_PART_ROOM_PCT}) / 100)); room_lines=$((FACTORY_VAR_MAX_CODE_LINES * (100 + ${SPLIT_PART_ROOM_PCT}) / 100))`,
       'if { [ -z "$files" ] || [ "$files" -le "$room_files" ]; } && { [ -z "$lines" ] || [ "$lines" -le "$room_lines" ]; }; then',
       '  if fam=$(node "$FACTORY_TOOLS/split-family" 2>&1); then',
-      '    if printf \'%s\\n\' "$fam" | grep -q \'(could not read it)\'; then',
-      '      echo "could not check whether this issue is a split part (a parent could not be read); the size limit holds"',
+      '    lookup=$(printf \'%s\\n\' "$fam" | grep \'^LOOKUP:\' | tail -1)',
+      '    if [ "$lookup" != "LOOKUP: ok" ]; then',
+      '      case "$lookup" in',
+      '      "LOOKUP: incomplete #"*) reason="${lookup#LOOKUP: incomplete } could not be read" ;;',
+      '      *) reason="the family check gave no lookup status" ;;',
+      '      esac',
+      '      echo "could not check whether this issue is a split part ($reason); the size limit holds"',
       '    elif [ "$(printf \'%s\\n\' "$fam" | grep \'^FAMILY:\' | tail -1)" = "FAMILY: part" ]; then',
       '      if trusted_text; then',
       `        echo "over the size limit, but within the room of a split part (at most ${SPLIT_PART_ROOM_PCT}% over: $room_files files, $room_lines lines) — built as one change"`,
@@ -4475,7 +4482,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // split_family_gate=split (issue-gitflow only): the owner lets splits of earlier splits go ahead without asking.
   const hotfixSplitGate = (gate) => {
     const g = structuredClone(gate);
-    g.run = swap(g.run, "tree=$(printf '%s\\n' \"$fam\" | sed '/^FAMILY:/d')", "tree=$(printf '%s\\n' \"$fam\" | sed '/^FAMILY:/d')\n" +
+    g.run = swap(g.run, FAMILY_TREE_LINE, FAMILY_TREE_LINE + "\n" +
       "# split_family_gate=split: the owner lets splits of earlier splits go ahead without asking (the risk limit still applies).\n" +
       '[ "${FACTORY_VAR_SPLIT_FAMILY_GATE:-ask}" = split ] && [ "$family" != none ] && { echo "Earlier splits ($family), and split_family_gate is split — not asking for that."; family=none; }');
     g.run = swap(g.run, '[ -z "$forced" ]; then', '[ -z "$forced" ] && [ ! -f "{{run.dir}}/hotfix" ]; then');

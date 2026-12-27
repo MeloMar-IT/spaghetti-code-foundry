@@ -5736,7 +5736,13 @@ shows `**Size:** over the size limit, but within the room of a split part`, and 
 further over than that is split as usual, and a story that is not a split part keeps the limits. The room counts
 only when the Foundry sees the issue as a split part and the `Part` line was written by someone with write access
 to the repository (the issue's author or the last person who edited the issue text); anyone can type the line in a
-comment. If the check fails, or a parent issue cannot be read, the limit holds.
+comment. The room limits are whole numbers, rounded down: 15 files × 125% is 18 (18.75), and 800 lines × 125% is 1000.
+
+The room is used only when the Foundry reads the whole family of the issue. `tools/split-family` prints a `LOOKUP:` status:
+`LOOKUP: ok` when every issue of the Part chain could be read. If it names an issue (for example `#99 could not be read`),
+or the check gives no status at all (an older tool), or the check fails, the size limit holds. The run log says which
+of these happened, for example `could not check whether this issue is a split part (#99 could not be read); the size limit holds`.
+A readable issue whose title happens to read "(could not read it)" does not count as unreadable.
 
 When an issue is built **as one change** after all, and it is a split parent or its text says `Build #N as one change`
 (N is the split parent), the Foundry closes the open parts of that split before it codes. This happens after the plan

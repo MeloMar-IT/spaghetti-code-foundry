@@ -2322,7 +2322,7 @@ steps:
       # A split part, or an issue with open parts of an earlier split, is always the owner's decision (tools/split-family).
       fam=$(node "$FACTORY_TOOLS/split-family" 2>&1) || fam=$(printf '%s\nFAMILY: unknown' "$fam")
       family=$(printf '%s\n' "$fam" | sed -n 's/^FAMILY: *\([a-z-]*\).*/\1/p' | tail -1); family=${family:-unknown}
-      tree=$(printf '%s\n' "$fam" | sed '/^FAMILY:/d')
+      tree=$(printf '%s\n' "$fam" | sed '/^FAMILY:/d; /^LOOKUP:/d')
       if [ -n "$agreed" ] && [ "$family" = none ]; then echo "The owner already agreed to the split — creating the issues."; echo "GATE: no"; exit 0; fi
       if [ "$family" = none ] && [ "$risk" -le "$limit" ] && [ -z "$forced" ]; then echo "Split risk $risk/100 (≤ $limit) — creating the issues without asking."; echo "GATE: no"; exit 0; fi
       why="the split risk is $risk/100 (above $limit)"; [ -n "$forced" ] && why="the issue has the \`$FACTORY_VAR_REVIEW_PLAN_LABEL\` label"
