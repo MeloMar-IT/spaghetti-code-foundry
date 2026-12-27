@@ -75,6 +75,42 @@ function forHead(history: readonly ReviewHistoryEntry[], watcherId: string, pr: 
   return dedupe(history).filter((h) => h.source === source);
 }
 
+/** Every entry for this head, before dedupe: a queued job that shares a stored run's id is still seen. */
+function rawForHead(history: readonly ReviewHistoryEntry[], watcherId: string, pr: number, head: string): ReviewHistoryEntry[] {
+  const source = reviewSource(watcherId, pr, head);
+  return history.filter((h) => h.source === source);
+}
+
+/** The step that posts the review and resolves the fixed comments (flows/pr-review.yaml). */
+export const POST_STEP = "post_review";
+
+/**
+ * The failed runs of this head, newest first, when every entry of the head failed (none queued, running, waiting or done,
+ * and no queued job, such as a resume, shares a run's id). Otherwise none.
+ */
+export function failedRunsForHead(history: readonly ReviewHistoryEntry[], watcherId: string, pr: number, head: string): string[] {
+  const raw = rawForHead(history, watcherId, pr, head);
+  if (raw.some((r) => r.status !== "failed")) return [];
+  return dedupe(raw)
+    .sort((a, b) => (a.startedAt < b.startedAt ? 1 : a.startedAt > b.startedAt ? -1 : 0))
+    .map((r) => r.runId);
+}
+
+/**
+ * Can this failed run go on at its posting step? Only when it reached that step and has not had its one more try
+ * (fewer than MAX_ATTEMPTS_PER_HEAD records of it), and it can be resumed at all (its flow and state are stored).
+ */
+export function resumeAtPost(run: { status: string; history?: readonly { id: string }[]; flowDef?: unknown; state?: unknown }): boolean {
+  if (run.status !== "failed" || !run.flowDef || !run.state) return false;
+  const n = postAttempts(run);
+  return n >= 1 && n < MAX_ATTEMPTS_PER_HEAD;
+}
+
+/** How many records of the posting step a run has (each time it reached that step). */
+export function postAttempts(run: { history?: readonly { id: string }[] }): number {
+  return (run.history ?? []).filter((h) => h.id === POST_STEP).length;
+}
+
 function dedupe(history: readonly ReviewHistoryEntry[]): ReviewHistoryEntry[] {
   const byId = new Map<string, ReviewHistoryEntry>();
   for (const h of history) if (!byId.has(h.runId) || h.status !== "queued") byId.set(h.runId, h);
@@ -87,6 +123,7 @@ function dedupe(history: readonly ReviewHistoryEntry[]): ReviewHistoryEntry[] {
  * the flow itself ends early when GitHub already has its review).
  */
 export function headNeedsRun(history: readonly ReviewHistoryEntry[], watcherId: string, pr: number, head: string): boolean {
+  if (rawForHead(history, watcherId, pr, head).some((r) => r.status !== "failed")) return false; // also a queued resume of a failed run
   const runs = forHead(history, watcherId, pr, head);
   if (runs.some((r) => r.status !== "failed")) return false;
   return runs.length < MAX_ATTEMPTS_PER_HEAD;
