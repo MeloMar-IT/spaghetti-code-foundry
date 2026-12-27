@@ -249,8 +249,9 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
   every try, so only the last try's requests count.
 - **Shell steps on a plugin code platform.** A shell step with `repo_access: true` on a repository whose code
   platform a plugin supplies gets `$FACTORY_CODE_PLATFORM` (the platform's name) and `$FACTORY_PLATFORM_REQUESTS`,
-  a folder that only this step can use. Only `story pr-open` and `story pr-merge` work there; every other
-  `pr-` and `ci-` command exits with an error. They fail in a step that runs in a Docker image or a run
+  a folder that only this step can use. Only `story pr-open`, `pr-merge`, `pr-checks`, `pr-reviews`,
+  `pr-comment` (without `--marker`) and `ci-last` work there; `ci-failed-run`, `ci-run` and `ci-failed-log`
+  exit with an error, and every other `pr-` and `ci-` command does too. They fail in a step that runs in a Docker image or a run
   container, because the folder is not shared with it.
 - **When requests run.** After the final try, only when the step has succeeded (its checks included).
   The engine reads the file once, at most 64 KiB and 20 requests, and only a plain file. It carries
