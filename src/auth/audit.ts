@@ -449,9 +449,19 @@ export interface AuditSnapshot {
   records: AuditRecord[];
 }
 
-/** The limits of a snapshot read: `maxBytes` is the most the read may take in (an error past it); `done` ends the read early. */
+/** A read that stopped at a limit (its bytes or its time), not because the log is unreadable. */
+export class SnapshotIncomplete extends Error {
+  constructor(readonly reason: "bytes" | "deadline") {
+    super(`the audit log look stopped at its limit (${reason})`);
+    this.name = "SnapshotIncomplete";
+  }
+}
+
+/** The limits of a snapshot read: `maxBytes` is the most the read may take in (SnapshotIncomplete past it); `done` ends the read early. */
 export interface SnapshotLimit {
   maxBytes?: number;
+  /** Stops the read when it fires (SnapshotIncomplete "deadline"), also while a read is still pending. */
+  signal?: AbortSignal;
   /** Stops the read after the chunk in which a kept line satisfies it. The snapshot then holds the lines read so far. */
   done?: (r: AuditRecord) => boolean;
 }
@@ -465,44 +475,72 @@ export interface SnapshotLimit {
 export async function snapshotAudit(keep: (r: AuditRecord) => boolean, chunk = 64 * 1024, limit?: SnapshotLimit): Promise<AuditSnapshot> {
   const file = auditPath();
   const unreadable = () => new StoreError("unreadable", file, "cannot be read");
-  // lstat: a dangling symlink is an unreadable entry, not a missing file
-  let st: Awaited<ReturnType<typeof lstat>>;
+  const signal = limit?.signal;
+  if (signal?.aborted) throw new SnapshotIncomplete("deadline");
+  // The abort settles the wait by itself: destroying an fs stream waits for a read the OS already started, so the
+  // deadline must not depend on it. The abandoned promise gets a catch, so a late failure is not unhandled.
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    if (!signal) return;
+    onAbort = () => reject(new SnapshotIncomplete("deadline"));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  aborted.catch(() => undefined);
+  const within = <T>(p: Promise<T>): Promise<T> => {
+    if (!signal) return p;
+    p.catch(() => undefined);
+    return Promise.race([p, aborted]);
+  };
   try {
-    st = await lstat(file);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ino: 0, at: 0, records: [] };
-    throw unreadable();
-  }
-  if (!st.isFile()) throw unreadable();
-  const records: AuditRecord[] = [];
-  let at = 0;
-  if (st.size > 0) {
-    const cutter = lineCutter();
-    const stream = createReadStream(file, { start: 0, end: st.size - 1, highWaterMark: chunk });
-    let pos = 0;
+    // lstat: a dangling symlink is an unreadable entry, not a missing file
+    let st: Awaited<ReturnType<typeof lstat>>;
     try {
-      for await (const data of stream as AsyncIterable<Buffer>) {
-        const nl = data.lastIndexOf(10);
-        if (nl !== -1) at = pos + nl + 1;
-        let hit = false;
-        for (const line of cutter.push(data)) {
-          const r = recordOf(line);
-          if (r && keep(r)) {
-            records.push(r);
-            if (limit?.done?.(r)) hit = true;
-          }
-        }
-        pos += data.length;
-        if (hit) break; // what is needed is found: the rest of the log is not read
-        if (limit?.maxBytes !== undefined && pos > limit.maxBytes) throw unreadable();
-      }
-    } catch {
+      st = await within(lstat(file));
+    } catch (e) {
+      if (e instanceof SnapshotIncomplete) throw e;
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ino: 0, at: 0, records: [] };
       throw unreadable();
-    } finally {
-      stream.destroy();
     }
+    if (!st.isFile()) throw unreadable();
+    const records: AuditRecord[] = [];
+    let at = 0;
+    if (st.size > 0) {
+      const cutter = lineCutter();
+      const stream = createReadStream(file, { start: 0, end: st.size - 1, highWaterMark: chunk });
+      stream.on("error", () => undefined); // the failure is seen through the iterator; a late one is not unhandled
+      const it = (stream as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
+      let pos = 0;
+      try {
+        for (;;) {
+          const next = await within(it.next());
+          if (next.done) break;
+          const data = next.value;
+          if (signal?.aborted) throw new SnapshotIncomplete("deadline");
+          const nl = data.lastIndexOf(10);
+          if (nl !== -1) at = pos + nl + 1;
+          let hit = false;
+          for (const line of cutter.push(data)) {
+            const r = recordOf(line);
+            if (r && keep(r)) {
+              records.push(r);
+              if (limit?.done?.(r)) hit = true;
+            }
+          }
+          pos += data.length;
+          if (hit) break; // what is needed is found: the rest of the log is not read
+          if (limit?.maxBytes !== undefined && pos > limit.maxBytes) throw new SnapshotIncomplete("bytes");
+        }
+      } catch (e) {
+        if (e instanceof SnapshotIncomplete) throw e;
+        throw unreadable();
+      } finally {
+        stream.destroy();
+      }
+    }
+    return { ino: st.ino, at, records };
+  } finally {
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
   }
-  return { ino: st.ino, at, records };
 }
 
 /** The most a tail may hold; a log that grew more is snapshotted again, so the lock is held only briefly. */

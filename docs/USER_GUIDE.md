@@ -1885,6 +1885,7 @@ An admin sets the list with `PUT /api/admin/repos/:id/environments`, or in the *
 
 - `workflow`, `smoke`, `watch_minutes` and `production` are checked and stored; later parts of the Foundry use them. They change nothing on this page yet.
 - A bad list gets 400 with the field that is wrong, for example `environments.0.name: …`. `null`, `[]` or empty text clears the list.
+- A save that finishes a leftover change from an earlier save checks the audit log first, for at most 5 seconds in all. If that check runs out of time or reads more than 32 MB, the save answers 503 "try again in a moment" and the leftover change stays pending; the next save checks again.
 - The list covers every record of the same GitHub repository, and each save writes an audit line.
 - Only an admin can change it. The owner of the repository and admins can read it, as for the **Environments** section of the repository page.
 
@@ -1930,7 +1931,7 @@ If the environments do not arrive within 60 seconds, the section shows "The envi
 
 A preview environment lets you look at a change on a real server before you approve it. An admin names one environment of a repository for previews; when a story run waits for your check, the Foundry starts that environment's deploy workflow for the run's branch. Nothing changes for a repository that names none.
 
-**Set it.** An admin picks the **Preview environment** in the admin editor of the repository, or sends `preview_environment` with `PUT /api/admin/repos/:id/environments` next to the `environments` list (`"preview_environment": "staging"`, or `null` to clear it). The name must be an environment of the list that has a `workflow`; any other value gets 400 and nothing is saved. The setting is audited like the list.
+**Set it.** An admin picks the **Preview environment** in the admin editor of the repository, or sends `preview_environment` with `PUT /api/admin/repos/:id/environments` next to the `environments` list (`"preview_environment": "staging"`, or `null` to clear it). The name must be an environment of the list that has a `workflow`; any other value gets 400 and nothing is saved. The setting is audited like the list. The list and the setting are saved together: if the server stops in the middle of a save, the setting is finished when the server starts again. If the list is saved but the setting cannot be set, the save answers 500 with "the environments are saved, but the preview environment is not set yet"; the list is kept and the setting is set at the next start.
 
 **What starts.** A run is a candidate when it waits for a person (a question or an approval), its branch is a feature branch that is on GitHub (not `develop` or `main`), and the repository names a preview environment with a workflow. The Foundry then dispatches that workflow for the branch with two inputs: `ref` (the branch's commit) and `environment` (`preview-<issue>`, for example `preview-1791`). It uses the repository's deploy token, as for **Deploy**. Starting a preview needs no extra approval: it is the run's own check. Each start is audited as `preview-start` with the text "preview started by the Foundry", the run, the environment, the branch and the commit.
 
@@ -9093,6 +9094,10 @@ The host is a lower-case host name, without `https://`, a path or a port. `githu
 **Runs are not supported yet.** A run whose repository is on an Enterprise host is refused before its first step, with "Runs there are not supported yet: you can connect and test it under My repositories." This is also true when a flow names the host with the variable `github_host`. A repository with the same `owner/name` on github.com keeps working as before. A refused run is not started and has no workspace.
 
 **Before a rollback.** An older version of the Foundry cannot read an Enterprise `github-token` record or a `config.yaml` with `github_enterprise`. Before you go back, remove the hosts from the list and the Enterprise repositories from My repositories.
+
+**Which repositories count as Enterprise.** The Foundry keeps a separate record, `repo-enterprise.json` in the data folder, of the repositories it connected on an Enterprise host. Only those count. A GitLab or plain git repository with the same `owner/name` does not block a github.com run, and removing a host from `config.yaml` does not change which repositories are marked. Do not edit `repo-enterprise.json` by hand.
+
+**If the Foundry stops while a repository is being added.** The record is saved first, with its token after it. If the Foundry stops in between, the next time it reads My repositories it takes the half-saved record back, so the repository is not listed without its token. Add it again. If the record cannot be taken back (for example the disk is full), a new add answers "an earlier add was cut off and could not be taken back yet; try again once the disk is writable" until the disk is writable again.
 
 ### Approved connectors
 

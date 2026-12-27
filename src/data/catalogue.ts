@@ -88,6 +88,9 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "credentials.json","stored credentials", { ...SECRET, ...VERSIONED }),
   item("essential", "secrets.json", "encrypted tokens and credential keys (systems without the Keychain)", { ...SECRET, ...VERSIONED }),
   item("essential", "repos.json", "connected repositories", { ...PERSONAL, v: 2, field: "version" }),
+  item("essential", "repo-enterprise.json", "which repositories are on a GitHub Enterprise Server host, and which keep the sign-in marker (ids only)", VERSIONED),
+  // essential: it belongs to repos.json and credentials.json, so it never stays behind when they are copied
+  item("essential", "repo-add.pending.json", "a repository add that a stop cut off before its token was saved, taken back at the next read (ids only, never the token)", { ...PERSONAL, ...VERSIONED }),
   item("essential", "sonar-off.json", "repositories kept out of SonarQube", VERSIONED),
   item("essential", "sonar-hold.json", "repositories whose daily release is held on new serious SonarQube findings", VERSIONED),
   // essential: it belongs to sonar-hold.json and repos.json, so it never stays behind when they are copied

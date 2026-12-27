@@ -593,6 +593,43 @@ describe("following a preview", () => {
     await s.tick();
     expect(view()?.state).toBe("queued");
   });
+
+  describe("when the deployments cannot be read (#1914)", () => {
+    const down = (): void => {
+      reader.deployments = async () => {
+        throw new Error("down");
+      };
+    };
+
+    it("still finds out that the workflow run failed", async () => {
+      const s = await started();
+      down();
+      gh.runs.set(4242, { id: 4242, status: "completed", conclusion: "failure" });
+      await s.tick();
+      expect(view()).toMatchObject({ state: "failed", reason: PREVIEW_FAILED });
+    });
+
+    it("calls a failed run failed, not slow, at the last look after 20 minutes", async () => {
+      const s = await started();
+      down();
+      gh.runs.set(4242, { id: 4242, status: "completed", conclusion: "failure" });
+      now = START + PREVIEW_MS;
+      await s.tick();
+      expect(view()).toMatchObject({ state: "failed", reason: PREVIEW_FAILED });
+    });
+
+    it("stays queued, with no reason, while the run is in progress or cannot be read", async () => {
+      const s = await started();
+      down();
+      gh.runs.set(4242, { id: 4242, status: "in_progress" });
+      await s.tick();
+      expect(view()?.state).toBe("queued");
+      gh.runs.delete(4242); // the run read throws
+      await s.tick();
+      expect(view()?.state).toBe("queued");
+      expect(view()).not.toHaveProperty("reason");
+    });
+  });
 });
 
 describe("a start that was cut off, and the load", () => {
