@@ -1065,7 +1065,7 @@ The review agents apply your own rules. The clone step writes them to `rules.md`
 
 The pull request cannot change its own rules: the `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` and `.claude/` folders of the pull request (at any depth) are taken out of `repo/` before the review starts. Their changes stay in `pr.diff` and, when they were cut from the checkout, in `head-instructions/` as material to read, never as rules.
 
-The rules are passed as files and variables, never in a shell command. A rule that exists but cannot be read stops the run before anything is reviewed; repair it and start the run again. An admin sets the repository's rules with `PUT /api/admin/repos/:id/review-rules` (see the API table).
+The rules are passed as files and variables, never in a shell command. A rule that exists but cannot be read stops the run before anything is reviewed; repair it and start the run again. Team rules that `scf workspaces downgrade` has saved aside count as one that cannot be read until `scf workspaces downgrade-undo` puts them back (see "Going back to an older version" under Workspaces). An admin sets the repository's rules with `PUT /api/admin/repos/:id/review-rules` (see the API table).
 
 ### Review a whole repository
 
@@ -11499,6 +11499,15 @@ sandbox denies every runs folder.
 run or a resume in it fails with `WORKSPACE_REMOVED`, and answers, parking and archiving are refused. Cancelling
 a run still works, and `scf clean` can still remove its old runs. Put the workspace back in the list to use it again.
 
+**Going back to an older version.** The version before team review rules (#1733) refuses the whole `config.yaml` when a workspace has `review_rules`, so no team would start. Before you go back, run `scf workspaces downgrade` on this version, then stop the server and start the older one:
+
+1. `scf workspaces downgrade` saves the `review_rules` of every workspace to `workspaces-downgrade.json` in the data folder and flushes it to disk. Only then does it take the field out of `config.yaml`, in place: the comments and the other settings stay. It prints what it took out, and writes nothing when no workspace has rules. Running it again is safe. It refuses to overwrite a saved text that differs from the current one, and it changes nothing when `config.yaml` changes while it runs.
+2. Once you are back on this version, run `scf workspaces downgrade-undo`. It puts each workspace's rules back, only where the workspace has no rules in `config.yaml` now. It writes `config.yaml` first and removes an entry from the side file only when `config.yaml` is confirmed on disk. An entry it cannot place (the workspace is no longer in `config.yaml`, or has other rules now) is skipped and stays in the side file; the command exits 1. Fix the cause, or give the entry up with `scf workspaces downgrade-undo --discard <id>` (the id is printed).
+
+While `workspaces-downgrade.json` exists and a team has no rules in `config.yaml`, a pull-request review of that team's repositories stops before anything is reviewed, as for a rule that cannot be read. `scf serve` and `scf ui` print a reminder while the file exists. The side file holds the rule text, so it is part of a data bundle like `config.yaml`.
+
+**Plugins.** A plugin that supplies the workspace list (`api.workspaces`) is not changed by the command, and the side file is not read for it. When `config.yaml` loads plugins, the command says so. If the plugin's `list()` returns `review_rules`, make it leave them out before you start the older version (see [PLUGIN_API.md](PLUGIN_API.md#workspaces)).
+
 ### Plugins
 
 A plugin adds behaviour to the Foundry without a change to its code. List them in `config.yaml`:
@@ -12658,6 +12667,8 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf user downgrade-undo [--discard <id>]` | Put the saved fields back after a downgrade. Never changes a status. Exits 1 when an entry was skipped or an account is still blocked. `--discard <id>` gives up one entry that cannot be restored |
 | `scf watchers downgrade` | Move the `pr-review` watchers and the `max_reviews_per_day` and `connectors` options out of `repo-watchers.json` into `repo-watchers-downgrade.json`, so the version before `pr-review` can read the file (see "Going back to an older version" under the pull request review source in chapter 6). Writes nothing when there is nothing to take |
 | `scf watchers downgrade-undo [--discard <id>]` | Put the saved watchers and options back and remove `repo-watchers-downgrade.json`. An entry that cannot be restored is reported and kept, and the command exits 1. `--discard <id>` gives up one entry. Run it on this version |
+| `scf workspaces downgrade` | Save the `review_rules` of every workspace to `workspaces-downgrade.json` and take them out of `config.yaml`, so the version before team review rules can read the file (see "Going back to an older version" under Workspaces). Writes nothing when no workspace has rules |
+| `scf workspaces downgrade-undo [--discard <id>]` | Put the saved team review rules back. An entry that cannot be restored is reported and kept, and the command exits 1. `--discard <id>` gives up one entry. Run it on this version |
 | `scf admin ai-accounts` | List the shared AI accounts with their kind, fingerprint, state and users; never a secret (admin); see "Shared AI accounts" in chapter 7 |
 | `scf admin ai-account-add <name> --kind <kind>` | Store a shared AI account; the secret is asked for with hidden input and never shown again (admin) |
 | `scf admin ai-account-remove <id or name>` | Remove a shared AI account and its secret; refused while someone is assigned to it (admin). A name that looks like an id: `name:<name>`. If an old key stays in the Keychain the answer is 500 and names the account's id: retry with `scf admin ai-account-remove <id>` (the record is already gone, so the name no longer finds it) |
