@@ -81,6 +81,8 @@ export interface PostmortemRef {
   gapsListed?: true;
   /** When the work on the gaps failed last. */
   gapsTriedAt?: string;
+  /** Since when a run record that the gap stories need is missing (#1973). Older versions leave it out. */
+  runsMissingSince?: string;
 }
 export const GAP_KINDS = ["detector", "chain-test", "retry", "cause-test", "early-signal"] as const;
 export type GapKind = (typeof GAP_KINDS)[number];
@@ -274,6 +276,7 @@ const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
     ...(gaps ? { gaps } : {}),
     ...(v.gapsListed === true ? { gapsListed: true as const } : {}),
     ...(isTime(v.gapsTriedAt) ? { gapsTriedAt: v.gapsTriedAt } : {}),
+    ...(isTime(v.runsMissingSince) ? { runsMissingSince: v.runsMissingSince } : {}),
   };
 };
 

@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { githubKey } from "../auth/repo-url.js";
 import { writeAtomic } from "../engine/policy-store.js";
 import { acquireLock, releaseLock } from "../home-migrate.js";
-import { findingsFile, readFindings } from "./findings.js";
+import { findingsFile, readFindings, STORY_COUNT_DAYS } from "./findings.js";
 import { guardFile, LOCK_WAIT_MS, logFile, olderLogFile, writeLog, type LogEntry } from "./guard.js";
 
 /**
@@ -15,7 +15,7 @@ import { guardFile, LOCK_WAIT_MS, logFile, olderLogFile, writeLog, type LogEntry
  */
 
 export const LEDGER_VERSION = 1;
-export const LEDGER_KEEP_DAYS = 7;
+export const LEDGER_KEEP_DAYS = STORY_COUNT_DAYS;
 export const MAX_LEDGER_ENTRIES = 2000;
 const MAX_ID = 40;
 const MAX_DETECTOR = 80;
@@ -31,7 +31,12 @@ export interface LedgerEntry {
   id?: string;
   repo?: string;
   issue?: number;
+  /** The reservation this story replaces. In memory only, never stored (#2001). */
+  settles?: string;
 }
+
+/** The id of a place held before a story is made (#2001). */
+export const RESERVATION_RE = /^rs-[0-9a-f]{24}$/;
 
 export type LedgerRead = { ok: true; entries: LedgerEntry[] } | { ok: false };
 
@@ -49,12 +54,13 @@ const isTime = (v: unknown): v is string => typeof v === "string" && !Number.isN
 /** The entry, or undefined when a field is malformed. */
 function tidyEntry(v: unknown): LedgerEntry | undefined {
   if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
-  const { at, detector, id, repo, issue } = v as Record<string, unknown>;
+  const { at, detector, id, repo, issue, settles } = v as Record<string, unknown>;
+  if (settles !== undefined && !(typeof settles === "string" && RESERVATION_RE.test(settles))) return undefined;
   if (!isTime(at) || typeof detector !== "string" || detector.length > MAX_DETECTOR) return undefined;
   if (id !== undefined && !(typeof id === "string" && id.length >= 1 && id.length <= MAX_ID)) return undefined;
   if (repo !== undefined && !(typeof repo === "string" && repo.length <= MAX_REPO)) return undefined;
   if (issue !== undefined && !(typeof issue === "number" && Number.isSafeInteger(issue) && issue >= 1)) return undefined;
-  return { at, detector, ...(id !== undefined ? { id } : {}), ...(repo !== undefined ? { repo } : {}), ...(issue !== undefined ? { issue } : {}) };
+  return { at, detector, ...(id !== undefined ? { id } : {}), ...(repo !== undefined ? { repo } : {}), ...(issue !== undefined ? { issue } : {}), ...(settles !== undefined ? { settles } : {}) };
 }
 
 /** Reads the file. A missing file is empty; one that cannot be read or understood is not ok. Never throws, never writes. */
@@ -91,7 +97,7 @@ export function readLedger(file = storyLedgerFile()): LedgerRead {
  * Adds the entries that are not there yet (an entry with an `id` is written once). Returns how many were added. Throws when an entry is
  * malformed, when the lock is not free in `waitMs`, or when the file exists and cannot be read: a broken file is never overwritten.
  */
-export function addEntries(list: readonly LedgerEntry[], o: { now?: Date; file?: string; waitMs?: number } = {}): number {
+export function addEntries(list: readonly LedgerEntry[], o: { now?: Date; file?: string; waitMs?: number; drop?: readonly string[] } = {}): number {
   const checked = list.map((e) => {
     const t = tidyEntry(e);
     if (!t) throw new Error("a story entry is malformed");
@@ -114,10 +120,14 @@ export function addEntries(list: readonly LedgerEntry[], o: { now?: Date; file?:
       }
       fresh.push(e);
     }
-    if (!fresh.length) return 0;
+    // Only a reservation is ever dropped (#2001): the ids named by the caller and the ones the new entries replace.
+    const drop = new Set([...(o.drop ?? []), ...checked.flatMap((e) => (e.settles ? [e.settles] : []))].filter((id) => RESERVATION_RE.test(id)));
+    const dropped = cur.entries.some((e) => e.id !== undefined && drop.has(e.id));
+    if (!fresh.length && !dropped) return 0;
     const from = (o.now ?? new Date()).getTime() - LEDGER_KEEP_DAYS * DAY_MS;
     const kept = [...cur.entries, ...fresh]
-      .filter((e) => Date.parse(e.at) >= from)
+      .filter((e) => (e.id === undefined || !drop.has(e.id)) && Date.parse(e.at) >= from)
+      .map(({ settles: _settles, ...rest }) => rest)
       .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
       .slice(-MAX_LEDGER_ENTRIES);
     writeAtomic(file, JSON.stringify({ version: LEDGER_VERSION, entries: kept }, null, 1) + "\n");
@@ -129,6 +139,23 @@ export function addEntries(list: readonly LedgerEntry[], o: { now?: Date; file?:
 
 /** Adds one entry; true when it is new. Throws like `addEntries`. */
 export const addToLedger = (e: LedgerEntry, o: { now?: Date; file?: string; waitMs?: number } = {}): boolean => addEntries([e], o) > 0;
+
+/**
+ * Holds a place in the count before a story is made (#2001). It is an ordinary entry (`rs-<24 hex>`, a detector and a repository), so an
+ * older version reads it and counts it. Synchronous. Throws like `addEntries`: then no story may be made. Returns the id.
+ */
+export function reserveStory(r: { detector: string; repo: string; fingerprint?: string }, o: { now?: Date; file?: string; waitMs?: number } = {}): string {
+  const now = o.now ?? new Date();
+  const id = `rs-${sha([now.toISOString(), r.detector, r.repo, r.fingerprint ?? "", randomUUID()].join("|")).slice(0, 24)}`;
+  addToLedger({ at: now.toISOString(), detector: r.detector.slice(0, MAX_DETECTOR), id, repo: r.repo.slice(0, MAX_REPO) }, { ...o, now });
+  return id;
+}
+
+/** Gives back a reservation of a story that was not made. Throws on a malformed id or a failed write; the reservation then keeps counting. */
+export function releaseReservation(id: string, o: { now?: Date; file?: string; waitMs?: number } = {}): void {
+  if (!RESERVATION_RE.test(id)) throw new Error("not a reservation id");
+  addEntries([], { ...o, drop: [id] });
+}
 
 /** The `story-made` lines of the log files. Not ok when a file exists and cannot be read (then nothing can be said about its lines). Never throws. */
 export function readLogStories(files: readonly string[] = [olderLogFile(), logFile()]): { ok: true; entries: LedgerEntry[] } | { ok: false } {
@@ -153,7 +180,8 @@ export function readLogStories(files: readonly string[] = [olderLogFile(), logFi
         const issue = typeof j.issue === "number" && Number.isSafeInteger(j.issue) && j.issue >= 1 ? j.issue : undefined;
         const id = repo !== undefined && issue !== undefined ? storyMadeId(repo, issue)
           : typeof j.id === "string" && j.id.length >= 1 && j.id.length <= MAX_ID ? j.id : `ln-${sha(line).slice(0, 24)}`;
-        const e = tidyEntry({ at: j.at, detector: typeof j.detector === "string" ? j.detector : "", id, repo, issue });
+        const settles = typeof j.reservation === "string" && RESERVATION_RE.test(j.reservation) ? j.reservation : undefined;
+        const e = tidyEntry({ at: j.at, detector: typeof j.detector === "string" ? j.detector : "", id, repo, issue, settles });
         if (e) entries.push(e);
       } catch {
         // a broken line is not an entry
@@ -180,7 +208,9 @@ export function readFindingStories(file = findingsFile(), now = new Date()): { o
     const entries: LedgerEntry[] = [];
     for (const raw of data.findings) {
       if (!raw || typeof raw !== "object") return { ok: false };
-      const { report, detector } = raw as Record<string, unknown>;
+      const { report, detector, unaccountedAt } = raw as Record<string, unknown>;
+      // The findings reader found a reference it could not count and left this mark, also after the reference itself was saved away (#2001).
+      if (unaccountedAt !== undefined && !(isTime(unaccountedAt) && Date.parse(unaccountedAt) < window)) return { ok: false };
       if (report === undefined) continue;
       if (!report || typeof report !== "object") return { ok: false };
       const rep = report as Record<string, unknown>;
@@ -206,6 +236,8 @@ export interface MadeOptions {
   /** The Reporter's findings file (default `monitor-findings.json`). */
   findingsFile?: string;
   now?: Date;
+  /** How long to wait for the lock when entries are moved into the file (default: the usual wait). */
+  waitMs?: number;
 }
 
 /**
@@ -220,25 +252,34 @@ export function readMade(from: Date, o: MadeOptions = {}): LedgerEntry[] | undef
   if (!log.ok) return undefined;
   const found = readFindingStories(o.findingsFile, o.now);
   if (!found.ok) return undefined;
+  // A log line that names a reservation settles it: the story it replaces is counted by the line (#2001).
+  const settled = new Set(log.entries.flatMap((e) => (e.settles ? [e.settles] : [])));
+  const live = cur.entries.filter((e) => e.id === undefined || !settled.has(e.id));
+  const drop = cur.entries.flatMap((e) => (e.id !== undefined && settled.has(e.id) ? [e.id] : []));
   const have = new Set(cur.entries.flatMap((e) => { const k = ledgerKey(e); return k ? [k] : []; }));
   const window = (o.now ?? new Date()).getTime() - LEDGER_KEEP_DAYS * DAY_MS;
   const extra: LedgerEntry[] = [];
-  for (const e of [...log.entries, ...found.entries]) {
+  let fromFindings = false;
+  for (const e of [...log.entries, ...found.entries.map((x) => ({ ...x, fromFindings: true }))]) {
     const k = ledgerKey(e);
     if (!k || have.has(k) || Date.parse(e.at) < window) continue;
     have.add(k);
-    extra.push(e);
+    const { fromFindings: ff, ...entry } = e as LedgerEntry & { fromFindings?: boolean };
+    if (ff) fromFindings = true;
+    extra.push(entry);
   }
-  if (extra.length) {
+  if (extra.length || drop.length) {
     try {
-      addEntries(extra, { now: o.now, file: o.file });
+      addEntries(extra, { now: o.now, file: o.file, waitMs: o.waitMs, drop });
     } catch {
-      // the count stands; the next read tries again
+      // A story only the findings file knows must be in the count: the Reporter's next save may erase that reference. Cannot move it: unknown.
+      // A log line stays in the log: the count stands and the next read tries again.
+      if (fromFindings) return undefined;
     }
   }
   const since = from.getTime();
   const once = new Set<string>();
-  const all = [...cur.entries, ...extra].filter((e) => {
+  const all = [...live, ...extra].filter((e) => {
     const k = ledgerKey(e);
     if (!k) return true;
     if (once.has(k)) return false;
@@ -288,7 +329,7 @@ export const countMade = (from: Date, o: MadeOptions = {}): number | undefined =
  * Counts a made story in the file, then writes its `story-made` line, only when the story is new. The id is the repository and issue when
  * there is no id. Returns true when newly counted. Throws when it cannot be counted (nothing is logged then).
  */
-export function recordStoryMade(e: LogEntry, o: { at?: Date; now?: Date; file?: string; logFile?: string; onLogError?: (m: string) => void } = {}): boolean {
+export function recordStoryMade(e: LogEntry, o: { at?: Date; now?: Date; file?: string; logFile?: string; waitMs?: number; onLogError?: (m: string) => void } = {}): boolean {
   const at = o.at ?? o.now ?? new Date();
   const detector = (e.detector ?? "").slice(0, MAX_DETECTOR);
   const id = e.id ?? (e.repo !== undefined && e.issue !== undefined ? storyMadeId(e.repo, e.issue) : `ln-${sha([at.toISOString(), detector, e.fingerprint ?? "", e.repo ?? "", e.issue ?? ""].join("|")).slice(0, 24)}`);
@@ -296,8 +337,32 @@ export function recordStoryMade(e: LogEntry, o: { at?: Date; now?: Date; file?: 
     at: at.toISOString(), detector, id,
     ...(e.repo !== undefined ? { repo: e.repo.slice(0, MAX_REPO) } : {}),
     ...(e.issue !== undefined ? { issue: e.issue } : {}),
+    ...(e.reservation !== undefined && RESERVATION_RE.test(e.reservation) ? { settles: e.reservation } : {}),
   };
-  const added = addToLedger(entry, { now: o.now, file: o.file });
+  const added = addToLedger(entry, { now: o.now, file: o.file, waitMs: o.waitMs });
   if (added) writeLog({ ...e, id }, { now: at, file: o.logFile, onError: o.onLogError });
   return added;
+}
+
+/** How the Reporter keeps the count: the place before a story, giving it back, and the story itself. `log` gets one line for each failure. */
+export function storyCounter(log: (m: string) => void, o: { waitMs?: number } = {}): { reserve: (r: { detector: string; repo: string; fingerprint?: string }) => string; release: (id: string) => void; made: (e: LogEntry) => void } {
+  return {
+    reserve: (r) => reserveStory(r, o),
+    release: (id) => {
+      try {
+        releaseReservation(id, o);
+      } catch (err) {
+        log(`a held place of the day limit could not be given back; it counts until the day ends: ${(err as Error).message}`);
+      }
+    },
+    made: (e) => {
+      try {
+        recordStoryMade(e, { ...o, onLogError: log });
+      } catch (err) {
+        // The story stands. The line still goes to the log, with the same id and the place it held: the next read of the count settles both.
+        log(`a bug story could not be counted in monitor-stories.json (its held place keeps counting, and the findings file and the log keep it; the next count settles it): ${(err as Error).message}`);
+        writeLog({ ...e, id: e.id ?? (e.repo !== undefined && e.issue !== undefined ? storyMadeId(e.repo, e.issue) : undefined) }, { onError: log });
+      }
+    },
+  };
 }

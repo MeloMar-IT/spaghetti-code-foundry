@@ -5,10 +5,12 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { AUTONOMY_LEVELS } from "../src/governance/autonomy.js";
 import { NO_NAMES } from "../src/monitor/clean.js";
 import { gapPolicyFor } from "../src/monitor/gap-stories.js";
+import type { RunSummary } from "../src/engine/state.js";
 import { gapMarker } from "../src/monitor/gaps.js";
 import type { IncidentSources } from "../src/monitor/incident-check.js";
 import { readIncidents, saveIncidents, type Incident } from "../src/monitor/incidents.js";
 import { checkPostmortems } from "../src/monitor/postmortem-check.js";
+import { failedRun as runRecord } from "./helpers/failed-run.js";
 import { fakeGithub, type FakeIssue } from "./helpers/fake-github.js";
 
 const NOW = new Date("2026-06-10T12:00:00.000Z");
@@ -20,6 +22,10 @@ const incident = (over: Partial<Incident> = {}): Incident => ({
   seenAt: NOW.toISOString(), summary: "3 runs of acme/app failed in a row.", evidence: {}, ...over,
 });
 
+/** A run that failed at `step` with `error`, `minutes` before NOW. */
+const failedRun = (error: string, minutes: number, step: string): RunSummary =>
+  runRecord({ runId: `run-${minutes}`, step, error, at: new Date(NOW.getTime() - minutes * 60_000).toISOString() });
+
 describe("stories for the gaps of a postmortem", () => {
   let gh: ReturnType<typeof fakeGithub>;
   let file: string;
@@ -27,6 +33,7 @@ describe("stories for the gaps of a postmortem", () => {
   let logs: string[];
   let level: (typeof AUTONOMY_LEVELS)[number];
   let epic: number | undefined;
+  let runs: Record<string, RunSummary>;
 
   beforeAll(() => {
     gh = fakeGithub();
@@ -39,6 +46,7 @@ describe("stories for the gaps of a postmortem", () => {
     const dir = mkdtempSync(join(gh.tmp, "case-"));
     file = join(dir, "monitor-incidents.json");
     logs = [];
+    runs = {};
     level = "delivery-handoff";
     epic = 1038;
     sources = {
@@ -52,7 +60,7 @@ describe("stories for the gaps of a postmortem", () => {
   });
 
   const check = (now = NOW, target: string | undefined = A) =>
-    checkPostmortems({ now, load: () => undefined, findings: [], target, epic, sources, log: (l) => logs.push(l), act: () => {} });
+    checkPostmortems({ now, load: (d) => runs[d], findings: [], target, epic, sources, log: (l) => logs.push(l), act: () => {} });
   const ref = () => readIncidents(file).file.incidents[0]!.postmortem!;
   const stories = () => gh.createdBodies().filter((b) => b.labels.includes("postmortem-gap"));
   const fileText = () => readFileSync(join(sources.postmortemsDir!, readdirSync(sources.postmortemsDir!)[0]!), "utf8");
@@ -158,5 +166,28 @@ describe("stories for the gaps of a postmortem", () => {
     await check(later(1));
     expect(stories()).toHaveLength(2);
     expect(stories()[0]!.body).not.toContain("Epic");
+  });
+
+  const withEvidence = (evidence: Incident["evidence"]) => saveIncidents({ version: 1, incidents: [incident({ evidence })] }, file);
+
+  it("names the failed step and a redacted error in each story (#1973)", async () => {
+    // A fake token and a fake home path; the injected redactor removes them the way the live redactor removes real ones.
+    const secret = "fake-token-for-test";
+    sources.clean = {
+      scan: async (t) => t,
+      redactor: () => ({ redact: (t: string) => t.replaceAll(secret, "<token>").replaceAll("/Users/alice/app", "<path>") }),
+    };
+    runs = { r1: failedRun("exit code 1", 30, "test"), r2: failedRun(`token ${secret} in /Users/alice/app`, 10, "test") };
+    withEvidence({ runs: ["r1", "r2"], steps: ["test"] });
+    await check();
+    expect(stories()).toHaveLength(2);
+    for (const s of stories()) {
+      expect(s.body).toContain("### What failed");
+      expect(s.body).toContain("Step `test`");
+      expect(s.body).toContain("<token>");
+      expect(s.body).toContain("<path>");
+      expect(s.body).not.toContain(secret);
+      expect(s.body).not.toContain("/Users/");
+    }
   });
 });

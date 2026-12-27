@@ -7,6 +7,7 @@ import { REPO_METHODS, type RepoRecord, RepoError, addRepo, allowRemotePush, che
 import { checkRepoSettings } from "../auth/repo-settings.js";
 import { checkReviewRulesBody, readReviewRules, setRepoReviewRules } from "../auth/review-rules.js";
 import { checkStandingInput, readStandingDecisions, standingAuditDetail, standingKeyOf, standingView, writeStandingDecisions } from "../repos/standing-decisions.js";
+import { acceptanceAuditDetail, acceptanceView, checkAcceptanceSettings, readAcceptance, settingsOf, writeAcceptanceSettings } from "../repos/review-acceptance.js";
 import { localHasRemote, localRepoName } from "../auth/local-repo.js";
 import { RecipeError, parseRecipe } from "../release/recipe.js";
 import { readyView } from "../refinement/ready-list.js";
@@ -821,6 +822,21 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
     const rec = guardedRepos(ctx, () => getRepo(seg[1]!));
     if (!rec || (rec.owner !== user.id && user.role !== "admin")) throw new HttpError(404, "no such repository");
     return send(res, 200, readyView(rec.definitionOfReady)), true;
+  }
+  if (seg.length === 3 && seg[2] === "review-acceptance" && (method === "GET" || method === "PUT")) {
+    const rec = guardedRepos(ctx, () => getRepo(seg[1]!));
+    if (!rec || (rec.owner !== user.id && user.role !== "admin")) throw new HttpError(404, "no such repository");
+    const key = standingKeyOf(rec);
+    if (!key) throw new HttpError(409, "this repository has no name its runs use");
+    if (method === "GET") return send(res, 200, acceptanceView(key, guardedRepos(ctx, () => readAcceptance(key)))), true;
+    const body: unknown = await readJson(req);
+    const settings = guardedRepos(ctx, () => {
+      const next = checkAcceptanceSettings(body, settingsOf(readAcceptance(key)));
+      writeAcceptanceSettings(key, next);
+      return next;
+    });
+    auditAction(ctx.diagLog, user.id, "repo-change", rec.id, acceptanceAuditDetail(settings));
+    return send(res, 200, acceptanceView(key, guardedRepos(ctx, () => readAcceptance(key)))), true;
   }
   if (seg.length === 3 && seg[2] === "run-image" && (method === "GET" || method === "PUT")) {
     const rec = guardedRepos(ctx, () => getRepo(seg[1]!));

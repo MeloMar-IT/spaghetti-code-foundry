@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -136,13 +136,19 @@ export function sameSigning(a: SigningMap, b: SigningMap): boolean {
   return ka.length === kb.length && ka.every((id, i) => id === kb[i] && JSON.stringify(tidy(a[id] ?? {})) === JSON.stringify(tidy(b[id] ?? {})));
 }
 
-/** Writes the entries, only when they differ from the file's (no file is made for an empty map). Only inside withAuthLock. */
-export function writeSigningLocked(map: SigningMap): void {
+/** The entries with no empty ones, sorted by id. */
+function entriesOf(map: SigningMap): SigningMap {
   const next: SigningMap = {};
   for (const id of ids(map)) {
     const e = tidy(map[id] ?? {});
     if (Object.keys(e).length) next[id] = e;
   }
+  return next;
+}
+
+/** Writes the entries, only when they differ from the file's (no file is made for an empty map). Only inside withAuthLock. */
+export function writeSigningLocked(map: SigningMap): void {
+  const next = entriesOf(map);
   if (sameSigning(readSigning(), next)) return;
   if (!ids(next).length && !existsSync(signingPath())) return;
   writeJsonFile(signingPath(), { version: 1, repos: next });
@@ -159,23 +165,29 @@ export function signingFileData(map: SigningMap): { version: 1; repos: SigningMa
 }
 
 /**
- * The stricter of the states, the first one first: signing on if any has it on, and the union of their signers. A union
- * over MAX_SIGNERS is not written (the file would not read back): then the signers of the first state that has any are
- * kept, which is one state the files held, never a list that no state had.
+ * The stricter of the states, the first one first: signing on if any has it on, and only the signers that every state
+ * allows (in the order of the first). That never brings back a removed signer, never adds one, and always fits MAX_SIGNERS.
  */
 export function stricterSigning(...maps: SigningMap[]): SigningMap {
   const out: SigningMap = {};
   const all = [...new Set(maps.flatMap((m) => ids(m)))].sort((a, b) => (a < b ? -1 : 1));
   for (const id of all) {
     const es = maps.map((m) => m[id] ?? {});
-    const union: string[] = [];
-    for (const e of es) for (const s of e.signers ?? []) if (!union.includes(s)) union.push(s);
-    const signers = union.length <= MAX_SIGNERS ? union : (es.find((e) => (e.signers?.length ?? 0) > 0)?.signers ?? []);
+    const signers = (es[0]?.signers ?? []).filter((s) => es.every((e) => e.signers?.includes(s) === true));
     const key = es.find((e) => e.signing_key !== undefined)?.signing_key;
     const required = es.some((e) => e.require_signed === true);
     out[id] = tidy({ ...(key !== undefined ? { signing_key: key } : {}), ...(required ? { require_signed: true as const } : {}), signers });
   }
   return out;
+}
+
+/** The sorted ids of the repositories whose allowed signers differ between the maps (compared as sets). */
+export function signerConflicts(...maps: SigningMap[]): string[] {
+  const all = [...new Set(maps.flatMap((m) => ids(m)))].sort((a, b) => (a < b ? -1 : 1));
+  return all.filter((id) => {
+    const sets = new Set(maps.map((m) => [...new Set(m[id]?.signers ?? [])].sort((a, b) => (a < b ? -1 : 1)).join("\n")));
+    return sets.size > 1;
+  });
 }
 
 // ---- the records ------------------------------------------------------------------------------------
@@ -217,6 +229,10 @@ export const signingUnresolvedPath = (id: string): string => join(dataHome(), si
 
 const Ids = z.array(z.string().min(1).max(100)).max(100_000);
 const Sha = z.string().regex(/^[0-9a-f]{64}$/);
+/** `kept`: the id of the file that holds the original record. `conflicts`: the repositories whose allowed signers differed. */
+const DecidedSchema = z.object({ kept: z.string().regex(/^[0-9a-f-]{36}$/), conflicts: z.array(z.uuid()).max(100_000).optional() });
+export type SigningDecided = z.infer<typeof DecidedSchema>;
+
 export const PendingSigningSchema = z.object({
   version: z.literal(1),
   /** The entries before the save and the ones it ends with. */
@@ -233,6 +249,8 @@ export const PendingSigningSchema = z.object({
   holdAfter: Ids.optional(),
   /** Set only in a copy (export or backup): `repos.json` was still the file named for the save's start or end. */
   copyOf: z.enum(["before", "after"]).optional(),
+  /** Set by a recovery that found no explanation: before and after are the entries to keep (see decideSigningPendingLocked). */
+  decided: DecidedSchema.optional(),
 });
 
 export type PendingSigning = z.infer<typeof PendingSigningSchema>;
@@ -252,6 +270,22 @@ export function clearSigningPendingLocked(): void {
   } catch (e) {
     throw new StoreError("cannot-write", signingPendingPath(), `cannot be removed (${(e as NodeJS.ErrnoException).code ?? "error"})`);
   }
+}
+
+/**
+ * Turns a record that the files do not explain into a decided one (#1826), before the signing file is written. First a copy
+ * of the record is kept (its name comes from its content, so a second try makes no second copy), then the record is replaced
+ * in one write. The decided record has the entries to keep as its before and its after, so a restart, an import and an
+ * older version (which does not know `decided`) all settle it without bringing back a removed signer.
+ */
+export function decideSigningPendingLocked(p: PendingSigning, settled: SigningSettled): SigningDecided {
+  const hex = createHash("sha256").update(JSON.stringify(p)).digest("hex");
+  const id = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20, 32)].join("-");
+  if (!existsSync(signingUnresolvedPath(id))) writeJsonFile(signingUnresolvedPath(id), p);
+  const decided: SigningDecided = { kept: id, ...(settled.conflicts ? { conflicts: settled.conflicts } : {}) };
+  const map = entriesOf(settled.map);
+  writeSigningPendingLocked({ version: 1, before: map, after: map, reposBefore: p.reposBefore, reposAfter: p.reposBefore, reposFileBefore: p.reposFileBefore, decided });
+  return decided;
 }
 
 /** Moves the record to a new name, never over an earlier one; returns that file name. */
@@ -275,6 +309,8 @@ export interface SigningSettled {
   map: SigningMap;
   /** The hold ids to use; only when the record covers the hold, and then not for `left` and `waiting`. */
   hold?: Set<string>;
+  /** The repositories whose allowed signers differ between the states; only for `left`, and only when there are any. */
+  conflicts?: string[];
 }
 
 /** What a left-over record means, from the signing file and `repos.json` now (undefined: unreadable). */
@@ -282,8 +318,16 @@ export function settlePendingSigning(p: PendingSigning, current: SigningMap, rep
   const covers = p.holdAfter !== undefined;
   const completed = (): SigningSettled => ({ outcome: "completed", map: p.after, ...(covers ? { hold: new Set(p.holdAfter) } : {}) });
   const undone = (): SigningSettled => ({ outcome: "undone", map: p.before, ...(covers ? { hold: new Set(p.holdBefore ?? []) } : {}) });
-  // the file's own state first: when the signers of the two states do not fit together, the file's list is kept
-  const left = (outcome: "left" | "waiting"): SigningSettled => ({ outcome, map: outcome === "left" ? stricterSigning(current, p.before, p.after) : current });
+  // an earlier recovery decided this record: the same answer again, whatever it had written when it stopped
+  if (p.decided) {
+    const { conflicts } = p.decided;
+    return { outcome: "left", map: stricterSigning(current, p.after), ...(conflicts?.length ? { conflicts } : {}) };
+  }
+  const left = (outcome: "left" | "waiting"): SigningSettled => {
+    if (outcome !== "left") return { outcome, map: current };
+    const conflicts = signerConflicts(current, p.before, p.after);
+    return { outcome, map: stricterSigning(current, p.before, p.after), ...(conflicts.length ? { conflicts } : {}) };
+  };
   if (sameSigning(current, p.after)) {
     // the signing file is the last write of a change that leaves `repos.json` alone
     if (p.reposBefore === p.reposAfter) return completed();

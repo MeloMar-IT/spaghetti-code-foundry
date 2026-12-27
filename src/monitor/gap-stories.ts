@@ -7,7 +7,7 @@ import type { AutonomyLevel } from "../governance/autonomy.js";
 import type { RestIssue } from "../github.js";
 import { storeFor } from "../stories/store.js";
 import { ownMarked, requiredLogin } from "./own-issues.js";
-import { gapHash, gapLines, gapsOf, gapStory, withGaps } from "./gaps.js";
+import { gapHash, gapLines, gapsOf, gapStory, NO_COMMON_CAUSE_INTRO, NO_COMMON_CAUSE_LINE, withGaps, type GapEvidence, type GapFailure } from "./gaps.js";
 import type { GapRef, GapScan, Incident, PostmortemRef } from "./incidents.js";
 import { isPostmortemFileName } from "./postmortem.js";
 import { GAP_LABEL, gapStoryLabels, storiesByMarker } from "./report.js";
@@ -40,6 +40,8 @@ export interface GapContext {
   act: (msg: string) => void;
   /** The text of the postmortem issue made again from the file. */
   issueBody: (i: Incident, file: string) => Promise<string>;
+  /** What the runs of the incident say. Throws when that cannot be told now: the gaps stay pending. */
+  evidence?: (i: Incident) => Promise<GapEvidence>;
 }
 
 /** Open stories with the gap label are read up to this many pages (100 each); more is too many to be sure. A product fault's first search reads this many pages too. */
@@ -121,7 +123,7 @@ async function openGapStories(c: GapContext): Promise<Map<string, RestIssue>> {
 }
 
 /** Makes or links the story of every gap that has none. Throws when a gap stays without one. */
-async function storiesFor(c: GapContext, i: Incident, ref: PostmortemRef): Promise<void> {
+async function storiesFor(c: GapContext, i: Incident, ref: PostmortemRef, evidence: GapEvidence): Promise<void> {
   const gaps = ref.gaps!;
   const todo = gaps.filter((g) => g.issue === undefined);
   if (!todo.length) return;
@@ -166,9 +168,14 @@ async function storiesFor(c: GapContext, i: Incident, ref: PostmortemRef): Promi
   delete ref.gapScan;
   let labelsMade = false;
   let by: string | undefined;
+  let failures: readonly GapFailure[] | undefined;
   for (const g of left) {
+    // Different causes: no story is made, not even for an attempt saved before a run with another cause came in.
+    if (evidence.mixed) continue;
+    // Read once, before the attempt is saved: when it throws, no story is made and the gap stays pending.
+    failures ??= await evidence.failures();
     const labels = gapStoryLabels(policy.buildLabel, policy.allowed);
-    const story = gapStory(i, g.kind, { postmortem: `#${ref.issue}`, ...(policy.allowed && c.epic !== undefined ? { epic: c.epic } : {}) });
+    const story = gapStory(i, g.kind, { postmortem: `#${ref.issue}`, failures, ...(policy.allowed && c.epic !== undefined ? { epic: c.epic } : {}) });
     // A product fault: the login is required before the first write call (a label counts). Without a readable one this throws and
     // no story is made; the gaps stay pending (#2004).
     if (product && by === undefined) by = await requiredLogin(c.target, c.timeoutMs);
@@ -191,13 +198,20 @@ async function storiesFor(c: GapContext, i: Incident, ref: PostmortemRef): Promi
     c.save();
     c.act(`gap story #${made.number} filed (${ref.file})`);
   }
+  // The gaps without a story are dropped: their lines say why. Stories found above stay linked.
+  if (evidence.mixed) {
+    ref.gaps = gaps.filter((g) => g.issue !== undefined);
+    c.save();
+    c.act(`no gap story for ${ref.file}: the runs had no common cause`);
+  }
 }
 
 /** Writes the Gaps section into the file, once it differs. */
-function listInFile(c: GapContext, i: Incident, ref: PostmortemRef): void {
+function listInFile(c: GapContext, i: Incident, ref: PostmortemRef, mixed: boolean): void {
   const path = join(c.dir, ref.file);
   const text = readFileSync(path, "utf8");
-  const next = withGaps(text, gapLines(i, ref.gaps!, ref.repo));
+  const lines = [...gapLines(i, ref.gaps!, ref.repo), ...(mixed ? [NO_COMMON_CAUSE_LINE] : [])];
+  const next = withGaps(text, lines, mixed ? NO_COMMON_CAUSE_INTRO : undefined);
   if (next === text) return;
   const tmp = `${path}.${process.pid}.tmp`;
   try {
@@ -220,13 +234,18 @@ export async function fileGaps(c: GapContext, i: Incident): Promise<void> {
     ref.gaps = gapsOf(i);
     c.save();
   }
-  await storiesFor(c, i, ref);
-  listInFile(c, i, ref);
+  // Decided before the search for stories: also when an open story covers every gap, the postmortem says why none was filed.
+  // A decision that is in the file already stays, also when the run records are gone by now.
+  const decided = readFileSync(join(c.dir, ref.file), "utf8").split("\n").includes(NO_COMMON_CAUSE_LINE);
+  const evidence = (decided ? undefined : await c.evidence?.(i)) ?? { mixed: decided, failures: async () => [] };
+  await storiesFor(c, i, ref, evidence);
+  listInFile(c, i, ref, evidence.mixed);
   const body = await c.issueBody(i, ref.file);
   await storeFor(ref.repo).edit(ref.issue, { body }, c.timeoutMs);
   ref.gapsListed = true;
   delete ref.gapsTriedAt;
   delete ref.gapScan;
+  delete ref.runsMissingSince;
   c.save();
   c.act(`gaps listed in postmortem issue #${ref.issue} (${ref.file})`);
 }

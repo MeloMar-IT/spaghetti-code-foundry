@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { writeLog } from "../src/monitor/guard.js";
-import { addEntries, addToLedger, countMade, ledgerKey, placesTaken, readLedger, readMade, recordStoryMade, storyMadeId, type LedgerEntry } from "../src/monitor/story-ledger.js";
+import { loadFindings, saveFindings } from "../src/monitor/findings.js";
+import { addEntries, addToLedger, countMade, ledgerKey, placesTaken, RESERVATION_RE, readLedger, readMade, recordStoryMade, releaseReservation, reserveStory, storyMadeId, type LedgerEntry } from "../src/monitor/story-ledger.js";
 
 // The count file of the bug stories (#1852): unit tests with temporary files, no server and no process.
 
@@ -208,6 +209,93 @@ describe("the accounting of a report the findings reader would drop (#1985 revie
     writeFindingsFile({ ...finding(), report: { repo: "acme/shop", issue: "7", at: "2026-01-10T03:00:00.000Z" } });
     expect(countMade(DAY, made())).toBeUndefined();
     expect(existsSync(FINDINGS())).toBe(true);
+  });
+});
+
+describe("a place held before the story is made (#2001)", () => {
+  const holdLock = () => {
+    const lock = join(dir, "monitor-stories.lock");
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), String(process.pid));
+    return lock;
+  };
+  const story = { event: "story-made", detector: "monitor", repo: "acme/shop", issue: 7 } as const;
+
+  it("writes an ordinary version 1 entry that an older version counts, and never a settles field", () => {
+    const id = reserveStory({ detector: "monitor", repo: "acme/shop", fingerprint: "fp" }, { file, now: NOW });
+    expect(RESERVATION_RE.test(id)).toBe(true);
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBe(1);
+    const raw = JSON.parse(readFileSync(file, "utf8")) as { version: number; entries: Record<string, unknown>[] };
+    expect(raw.version).toBe(1);
+    expect(raw.entries).toHaveLength(1);
+    expect(Object.keys(raw.entries[0]!).sort((a, b) => (a < b ? -1 : 1))).toEqual(["at", "detector", "id", "repo"]);
+  });
+
+  it("is replaced by the story entry in one write", () => {
+    const id = reserveStory({ detector: "monitor", repo: "acme/shop" }, { file, now: NOW });
+    expect(recordStoryMade({ ...story, reservation: id }, { now: NOW, file, logFile: log })).toBe(true);
+    expect(entries().map((e) => e.id)).toEqual([storyMadeId("acme/shop", 7)]);
+    expect(entries()[0]).not.toHaveProperty("settles");
+    expect(readFileSync(log, "utf8")).toContain(`"reservation":"${id}"`);
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBe(1);
+  });
+
+  it("keeps counting when the count fails, and the log line with the reservation settles it later", () => {
+    const id = reserveStory({ detector: "monitor", repo: "acme/shop" }, { file, now: NOW });
+    const lock = holdLock();
+    expect(() => recordStoryMade({ ...story, reservation: id }, { now: NOW, file, logFile: log, waitMs: 0 })).toThrow(/locked/);
+    rmSync(lock, { recursive: true });
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBe(1);
+    // what the watcher does after the failure: the line goes to the log with the same id and the reservation
+    writeLog({ ...story, id: storyMadeId("acme/shop", 7), reservation: id }, { file: log, now: NOW });
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBe(1);
+    expect(entries().map((e) => e.id)).toEqual([storyMadeId("acme/shop", 7)]);
+  });
+
+  it("settles a reservation whose story is in the file already", () => {
+    const id = reserveStory({ detector: "monitor", repo: "acme/shop" }, { file, now: NOW });
+    addToLedger({ at: NOW.toISOString(), detector: "monitor", id: storyMadeId("acme/shop", 7), repo: "acme/shop", issue: 7 }, { file, now: NOW });
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBe(2);
+    writeLog({ ...story, id: storyMadeId("acme/shop", 7), reservation: id }, { file: log, now: NOW });
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBe(1);
+    expect(entries().map((e) => e.id)).toEqual([storyMadeId("acme/shop", 7)]);
+  });
+
+  it("is given back by its id only, and nothing else is ever dropped", () => {
+    const id = reserveStory({ detector: "monitor", repo: "acme/shop" }, { file, now: NOW });
+    addEntries([entry("pf-1")], { file, now: NOW });
+    addEntries([], { file, now: NOW, drop: ["pf-1"] });
+    expect(entries().map((e) => e.id)).toContain("pf-1");
+    releaseReservation(id, { file, now: NOW });
+    expect(entries().map((e) => e.id)).toEqual(["pf-1"]);
+    expect(() => releaseReservation("pf-1", { file, now: NOW })).toThrow(/reservation/);
+    expect(entries().map((e) => e.id)).toEqual(["pf-1"]);
+  });
+
+  it("throws when the place cannot be held, and nothing is written", () => {
+    holdLock();
+    expect(() => reserveStory({ detector: "monitor", repo: "acme/shop" }, { file, now: NOW, waitMs: 0 })).toThrow(/locked/);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("fails closed when a story only the findings file has cannot be moved into the count, but not for a log-only line", () => {
+    writeFindingsFile(finding({ repo: "acme/shop", issue: 7, at: "2026-01-10T03:00:00.000Z" }));
+    const lock = holdLock();
+    expect(countMade(DAY, { ...made(), waitMs: 0 })).toBeUndefined();
+    rmSync(lock, { recursive: true });
+    rmSync(FINDINGS());
+    writeLog({ event: "story-made", detector: "monitor", repo: "acme/shop", issue: 8 }, { file: log, now: new Date("2026-01-10T03:00:00.000Z") });
+    holdLock();
+    expect(countMade(DAY, { ...made(), waitMs: 0 })).toBe(1);
+  });
+
+  it("keeps counting a report with a bad optional field through a load and a save of the findings", () => {
+    writeFindingsFile({ ...finding(), report: { repo: "acme/shop", issue: 7, at: "2026-01-10T03:00:00.000Z", url: "https://example.invalid/7", seen: 1, lookedAt: "not a time" } });
+    const loaded = loadFindings(FINDINGS());
+    saveFindings(loaded.findings, FINDINGS());
+    const raw = JSON.parse(readFileSync(FINDINGS(), "utf8")) as { findings: { report?: { repo: string; issue: number } }[] };
+    expect(raw.findings[0]?.report).toMatchObject({ repo: "acme/shop", issue: 7 });
+    expect(countMade(DAY, made())).toBe(1);
   });
 });
 

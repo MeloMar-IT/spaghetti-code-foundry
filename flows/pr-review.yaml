@@ -119,6 +119,8 @@ steps:
       { "findings": [ { "id": "F1", "category": "correctness", "severity": "high", "title": "…", "detail": "what is wrong and how it can be hit", "refs": ["src/app.ts:42"] } ], "fixed": [ { "comment": "C1", "reason": "why it is fixed" } ] }
       - `id` is F1, F2, … `severity` is critical, high, medium or low. `refs` are `path:line` relative to `repo/` (not `repo/path`), at least one,
         only lines that exist. Put the line the problem is on first: when that line is one the pull request adds, the finding becomes a comment on it.
+      - `category` is one of security, correctness, error-handling, data-loss, tests, performance, rules, style, other. The Foundry counts which
+        kinds people act on, and stops posting a kind they rarely accept (never security, correctness, error-handling or data-loss).
       - `fixed` is optional: the open comments (C1, C2, …) whose problem is fixed, each once, with a reason of 1 to 1000 characters.
       No problem found: { "findings": [] }.
   - id: check_review

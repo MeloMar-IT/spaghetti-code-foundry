@@ -38,6 +38,8 @@ import {
   readSigningPending,
   sameSigning,
   setAsideSigningPendingLocked,
+  decideSigningPendingLocked,
+  signingUnresolvedName,
   settlePendingSigning,
   signingOf,
   signingPath,
@@ -369,8 +371,9 @@ export type SigningRecovery = "none" | SigningOutcome;
 
 /**
  * Finishes or undoes what a stopped save left of the signing settings (#1818). Safe to repeat: the record goes only after
- * the files are written. A record that the files do not explain is set aside, and the stricter state is written first, so
- * a half applied "off" is never kept.
+ * the files are written. For a record that the files do not explain, a copy is kept, the stricter state is recorded as the
+ * decision, and only then written: a half applied "off" is never kept, a removed signer never comes back, and a stop or a
+ * failed write in between ends the same way at the next try (#1826). Allowed signers that did not agree are logged.
  */
 function recoverSigningLocked(): SigningRecovery {
   if (!existsSync(signingPendingPath())) return "none";
@@ -386,11 +389,16 @@ function recoverSigningLocked(): SigningRecovery {
   if (!pending) return "none";
   const settled: SigningSettled = settlePendingSigning(pending, readSigning(), reposNow());
   if (settled.outcome === "waiting") return settled.outcome;
+  const decided = settled.outcome === "left" ? (pending.decided ?? decideSigningPendingLocked(pending, settled)) : undefined;
   writeSigningLocked(settled.map);
-  if (settled.outcome === "left") {
-    const kept = setAsideSigningPendingLocked();
+  if (decided) {
+    const kept = signingUnresolvedName(decided.kept);
     console.error(`signing: an unfinished change of the signing settings does not match the files; the stricter state is kept, see ${kept}`);
-    return settled.outcome;
+    if (settled.conflicts?.length) {
+      console.error(
+        `signing: the allowed signers of ${settled.conflicts.join(", ")} differ between the states of an unfinished change; only the signers all of them allow are kept, add the others again by hand; see ${kept}`,
+      );
+    }
   }
   if (settled.hold) writeSonarHoldLocked(settled.hold);
   clearSigningPendingLocked();

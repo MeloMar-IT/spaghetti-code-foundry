@@ -36,7 +36,11 @@ export interface WorkComment {
   createdAt: string;
   /** Written through this source by the Foundry. */
   mine: boolean;
+  /** The source's id of the author (e.g. a Jira account id), when it has one. */
+  authorId?: string;
 }
+/** The characters of an author id (1 to 128 letters, digits, `:`, `_` or `-`). */
+export const WORK_AUTHOR_ID_RE = /^[A-Za-z0-9:_-]{1,128}$/;
 /** What a plugin gives `api.workSource`. Every function may be synchronous or return a promise. */
 export interface WorkSource {
   readonly name: string;
@@ -141,6 +145,7 @@ const CommentSchema = z.object({
   body: text(MAX_TEXT),
   createdAt: date,
   mine: z.boolean(),
+  authorId: z.string().regex(WORK_AUTHOR_ID_RE).optional(),
 });
 const ReadSchema = z.object({ item: ItemSchema, comments: z.array(CommentSchema).max(MAX_COMMENTS) });
 const PostedSchema = z.object({ id: label(100) });

@@ -4598,6 +4598,20 @@ A status blocks a merge only when GitHub requires it. Once per repository, add t
 - **Retries.** A failed run is tried again on the next check, up to the same limit as any failed review. After that, push a new commit or start the review by hand.
 - **Other reviews of the repository.** The `pending` status is set while the run holds the repository's `@pr-review` lock, the same lock that posts a review. If the lock is not free in time (10 minutes by default), the run fails with `error` and sets no `pending`, so a finished review's status is never overwritten. The lock is released when the run fails too, and a release that fails stops the run with a message that names the lock.
 
+#### Which review comments people accept
+
+Each line comment that the review posts has a kind: security, correctness, error handling, data loss, tests, performance, rules, style or other. The Foundry counts, per repository, how many comments of each kind it posted and how many people accepted or rejected them.
+
+- **Accepted** when a later push resolves the thread with a fix, when someone with write access gives the comment a 👍, or when they reply with thanks, agreement or a `/fix` request.
+- **Rejected** when someone with write access resolves the thread without a change, gives it a 👎, hides it, or replies that it is not a bug, a false positive or by design.
+
+Only people with write access count; anyone else's reaction or reply is ignored. The outcomes are read at the start of a later review run and saved when that run ends. A failed save is tried again at the next start of the Foundry.
+
+- **Rates.** The rate of a kind is accepted ÷ (accepted + rejected), in percent. Comments that nobody has decided yet count as posted only.
+- **Dropping (on by default).** A kind stops being posted for that repository when it has at least **minComments** decided comments (default 20) and its rate is below **minRate** (default 20 %). Security, correctness, error handling and data loss are never dropped, whatever their rate. The review body says how many findings were left out and of which kinds; those findings are not counted in the merge check. A dropped kind gets no new comments, so it stays dropped until you change the settings.
+- **Settings.** `PUT /api/repos/:id/review-acceptance` takes `drop` (true or false), `minRate` (1 to 100) and `minComments` (5 to 1,000). A key you leave out keeps its value. The owner of the repository or an admin may change them; each change writes an audit line. The next review run uses the new settings.
+- **View.** `GET /api/repos/:id/review-acceptance` shows the posted, accepted and rejected counts and the rate for each kind, and whether it is dropped now. It is in the table of routes above.
+
 ### Fix a review comment with /fix
 
 On a pull request that a watcher of source `pr-review` reviewed, you can ask the Foundry to fix a finding instead of fixing it yourself. Reply in the review comment's thread with a line that starts with `/fix` (any capitals), and add a note under it if you like:
@@ -5094,6 +5108,12 @@ fault sooner"). Its stories are filed in the fault's own repository, once for ea
 - **Below that level:** the story still gets the labels above, but no build label and no epic line, and
   **Your turn** shows it as "waiting for you — a story for a gap". Add the build label yourself to have it
   built, or raise the autonomy level. The item stays until you press Dismiss.
+- **What failed:** a story for a "Runs failed in a row" incident has a "What failed" section. It lists each
+  failed step (at most 5) with a short error line from its newest run. Tokens, local paths and account names
+  are removed from both. A value that cannot be cleaned is shown as "(left out)".
+- **Different causes:** when the runs of such an incident failed for different reasons, no gap story is filed
+  and the Gaps section says so. A run that does not say why it failed does not count as a different cause.
+  Stories that already exist stay linked.
 - **The list:** the postmortem file gets a `## Gaps` section and the postmortem issue is edited to match.
   Each gap is listed with its story number.
 
@@ -5205,6 +5225,7 @@ monitor:
   **Tried before** section with the facts and the line it takes. **Needs you** shows one line per
   earlier story with what it tried. Changed files are read from the fix commit; a commit that
   cannot be read in time is retried later: after 3 failed reads the monitor tries again every 6 hours, and the log says once that the tries ran out. A run read without a fix commit is not read again. At most 10 such commits are read per check: the stories never tried come first, then those tried longest ago, so a story whose run cannot be read does not keep the others from being read.
+- **The daily count is kept before a story.** The monitor holds a place in `monitor-stories.json` before it asks GitHub for a story, so a crash or a failed count cannot lose it. If that place cannot be saved, no story is made now and the Reporter's note says so. A place is given back only when GitHub refused the story; after a timeout or an unreadable answer it keeps counting, because the story may exist. A story that the findings file knows but the count file cannot take in makes the count unknown, so no story is made until it can be counted.
 - **Two tries, then a person.** The monitor counts the bug stories it made for a finding. After
   two that did not fix it, it makes no third: the finding *needs you*, the log says so once
   (`story-skipped`, reason `two_tries`), and **Needs you** on **Today** shows one item for it. A story that
@@ -8401,7 +8422,13 @@ public key per line)**, a text area with at most 50 keys. A key line is accepted
 The server refuses a signing key that is not an `ssh-key` credential of the repository's owner (400). The
 settings are kept in `repo-signing.json` in the data folder, beside `repos.json`, and removing the repository
 removes them. A save that stops half way is put right at the next start or read: signing stays on if either side
-had it on. A file that cannot be explained is kept as `repo-signing.unresolved.<id>.json` for a person to look at.
+had it on, and the allowed signers are only those that every state of the save allows, so a signer removed in the
+save does not come back (#1826). A file that cannot be explained is kept as `repo-signing.unresolved.<id>.json` for
+a person to look at. When the allowed signers of the two states differ, the log names the repositories, and a person
+adds back by hand any signer that should stay.
+The dialog's key list (**Signing key**) loads with a time limit of 15 seconds. When the load fails or stalls, the
+dialog shows "The credentials did not load in time." (or the error) and offers **Load the keys again**; closing the
+dialog cancels the load.
 When a repository has a signing key, a shell step of a flow that is marked `sign: true` signs its commits and
 annotated tags with that key (#1819). No other step gets the key. The flow author sets `sign: true` on the
 step (see `docs/FLOW_AUTHORING.md`). The run stops before the step's script runs, with the reason shown, when
@@ -8658,6 +8685,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/roles/:name` | yes | no | secret | delete a custom role; 409 for a built-in role and for a role that is still granted to an account (take the grants away first); writes the audit line `role-delete` |
 | `PUT /api/users/:id/grants` | yes | no | secret | set the roles of one person for a workspace or a repository (`grants`: a list of at most 20 like `{"role":"reader","workspace":"default"}` or `{"role":"reader","repo":"<repository id>"}`; `[]` takes them all away); a grant only narrows what the account's role gives; 409 for an admin or a service account; a change that changes nothing writes nothing; writes the audit line `grant-change` |
 | `GET /api/users/platform-logins` | yes | no | secret | the GitHub login linked to each account that has one (`logins`: id, name, login, and `from`: `admin` or `provider`); used by `platform_access.enabled`; never grantable |
+| `GET /api/users/jira-accounts` | yes | no | secret | the Jira account id mapped to each person account that has one (`accounts`: id, name, accountId); never grantable |
+| `PUT /api/users/:id/jira-account` | yes | no | secret | map a Jira account id to a person account (`accountId`: a Jira account id, or `null` to remove it; no other key); 400 for a bad id or body, 404 for an unknown account, 409 for a service account or an id mapped to another account; the same value writes nothing (`changed: false`); writes the audit line `edit` |
 | `PUT /api/users/:id/platform-login` | yes | no | secret | link a GitHub login to an account (`login`: a GitHub login, or `null` to remove the link; no other key); 404 for an unknown account, 409 for a provider account (its login comes from the identity provider) or while an earlier change waits for its audit line, 400 for a bad login; the same value writes nothing; writes the audit line `platform-login-change` with the account id and `set`, `changed` or `removed`, never the login; the login is not in the answer |
 | `GET /api/service-accounts` | yes | no | secret | list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token |
 | `POST /api/service-accounts` | yes | no | secret | add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400 |
@@ -8680,6 +8709,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/repos/:id/publish-remote` | yes | no | secret | Yes, publish for the plain push to the folder's remote (only the owner of the local project): `{ dryRun: true, settings? }` shows the remote of the develop and of the main branch (addresses without sign-in), the branches and the tags, and answers a single-use `confirm` token; `{ confirm, settings? }` then saves the settings and turns `pushRemote` on in one step; 409 when the token does not fit, the remotes or the settings changed since the check, or the folder has no remote; writes an audit line |
 | `POST /api/repos/:id/test` | yes | yes | admin | test the connection of your repository (an admin: any repository); the result is saved as its connection status |
 | `GET /api/repos/:id/ready` | yes | yes | summary | the Definition of Ready of your repository (an admin: any repository) |
+| `GET /api/repos/:id/review-acceptance` | yes | yes | summary | how often people act on each kind of pull request review comment on your repository (an admin: any repository): posted, accepted, rejected, rate and whether the kind is no longer posted; security is never dropped |
+| `PUT /api/repos/:id/review-acceptance` | yes | yes | admin | turn dropping of rarely accepted comment kinds on or off for your repository (an admin: any repository): { drop, minRate? 1-100, minComments? 5-1000 }; writes an audit line |
 | `GET /api/repos/:id/epics` | yes | yes | summary | the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository) |
 | `GET /api/campaigns` | yes | yes | summary | your campaigns (one change written once, with the repositories it applies to), newest first, without their text; only those in your workspaces (an admin: the campaigns of all accounts, and `damaged`, the number of campaign files that cannot be read) |
 | `POST /api/campaigns` | yes | yes | summary | make a campaign in state `draft`: `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories as `repos` (at most 200 names, `owner/name` or `local:…`) or `search` (part of a name, any case, over your repositories); optional `workspace` (one of yours); a repository that is not yours or not in your workspaces answers 400 like an unknown one; at most 500 campaigns per account; optional header `Idempotency-Key` (8 to 200 visible ASCII characters): a repeat with the same key and body answers with the same campaign, the same key with another body answers 422 |
@@ -8873,6 +8904,10 @@ How a grant applies:
 3. Once you are back on this version, run `scf user downgrade-undo`. It puts the fields back on the accounts that are still person accounts and have none of them. It never changes a status, so each account that is still blocked is listed: check it, then unblock it with `scf user unblock <e-mail>`. An entry it cannot restore (the account is gone, is now an admin or a service account, or has grants again) is skipped and stays in `users-downgrade.json`; the command exits 1. Fix the account by hand, or give the entry up with `scf user downgrade-undo --discard <id>` (the id is printed).
 
 `scf user downgrade` refuses to run again while `users-downgrade.json` exists, while a role or grant change still waits for its audit line, and when `config.yaml` has an `identity` section (the older version rejects that section too: copy it aside, remove it, and put it back after `downgrade-undo`). While `users-downgrade.json` exists, this version refuses to write a grant to `users.json`, and `scf serve` and `scf ui` print a reminder to run `downgrade-undo`. Custom roles in `roles.json` are ignored by the older version.
+
+**Jira accounts (#1947, part 1 of 3 of #1746).** An admin maps a Jira account id to a person account, so that later steps can tell who a Jira commenter is. `PUT /api/users/:id/jira-account` with `{"accountId":"<id>"}` maps it; `{"accountId":null}` removes the mapping. `GET /api/users/jira-accounts` lists the mapped accounts (`accounts`: id, name and `accountId`). Both are admin only. An id is 1 to 128 letters, digits, colons, dashes or underscores. The answers are 400 for a bad id or body, 404 for an unknown account, and 409 for a service account or an id that another account already has; the same value answers `changed: false` and writes nothing. A real change writes one `edit` audit line, which never holds the id. The mapping is stored as `jiraAccountId` in `users.json`; a file without it loads unchanged. The Jira plugin reads each comment's author id into `authorId`, so the id is there for a later step to use.
+
+**Going back to an older version (Jira accounts).** An older version cannot read `users.json` while any account has a Jira mapping. Before you go back, remove every mapping: list them with `GET /api/users/jira-accounts` and send `{"accountId":null}` to each `PUT /api/users/:id/jira-account`. Check that the list is empty before you start the older version.
 
 
 ### SonarQube
