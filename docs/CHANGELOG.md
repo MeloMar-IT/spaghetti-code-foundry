@@ -4,6 +4,13 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1944, follow-up of the reliability review of #1745), the Jira watcher's fairness and its read and delivery checks, in `src/queue/jira-watch.ts`.
+  - **A ticket that cannot start no longer hides the next ones.** A listed ticket with no run that cannot be read, or whose label is gone, is skipped for this check and does not stop the list from growing. Each ticket is read at most once per check. When the list is full and the watcher still starts nothing, it logs once that later tickets wait. Tickets beyond the 800th are still not reached while the first 800 all have a run or cannot start (a cursor is needed; not done here).
+  - **Failing runs do not use up the posting allowance.** Runs are visited in this order: runs that have not failed before, then runs that failed before (fewest failures first), oldest first within each group.
+  - **A ticket that cannot be read after a status change is an error.** The watcher throws "the ticket cannot be read" instead of reporting that the ticket did not move, and nothing is recorded as a successful transition.
+  - Tests: `tests/jira-watch.test.ts` ("recovery and fairness": an unreadable ticket, a ticket without its label read once, `maxPerTick` over a longer list, the "later tickets wait" message, healthy runs before failed ones, an unreadable ticket after the status change in both branches).
+  - Not done here, from the same review: a null read still marks undelivered comments as delivered (no pending state yet); marker recovery still reads only the oldest 5,000 comments; the chain test `tests/jira-watch-chain.test.ts` still accepts a failed run. Not checked here: the full `npm test`, `npm run website`, and the gate checks.
+  - Docs: `docs/USER_GUIDE.md` ("Jira watcher").
 - Fixed (#1912, follow-up of the reliability review of #1758), four findings in the standing decisions' follow-up stories (`tools/standing-decisions.mjs`, `tools/story`).
   - **Queued follow-ups are tried by later runs.** A run with no accepted rule now works off the repository's queue, so a pending follow-up is retried even when the later runs are clean or their decisions have expired. With no queue, it makes no call. A busy or broken queue there logs "was not looked at" and does not fail the step.
   - **A given-up or filed follow-up is remembered.** Records are kept in `<queue>.done` (version 1, a separate file, so an older writer that rewrites the queue cannot erase them). A given-up rule is not recreated with zero attempts, and a renewal keeps its decision's start. Filed records are pruned 30 days after the decision ends (at most 200); given-up records are kept (up to 1000).
