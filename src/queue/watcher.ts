@@ -191,6 +191,9 @@ export interface WatcherDeps {
   containersUp?: () => Promise<boolean>;
 }
 
+/** The failure times kept per run of failed checks: the watcher-error limit is at most 1000 checks, so one more than that. */
+export const MAX_ERROR_TIMES = 1001;
+
 export interface WatcherStatus {
   id: string;
   lastTick?: string;
@@ -209,6 +212,8 @@ export interface WatcherStatus {
   errorSince?: string;
   /** How many checks in a row failed (kept while they keep failing). */
   errorCount?: number;
+  /** When each of the checks in a row failed, oldest first (at most MAX_ERROR_TIMES; #1989: the watcher-error threshold time). */
+  errorAts?: string[];
   /** The pull request that pauses new work (pause_while_pr_open). */
   pausedBy?: { number: number; url?: string; title?: string; createdAt?: string };
 }
@@ -580,6 +585,7 @@ export class Watcher {
         this.status.lastError = undefined;
         this.status.errorSince = undefined;
         this.status.errorCount = undefined;
+        this.status.errorAts = undefined;
         this.status.lastOk = new Date().toISOString();
         emitLiveTelemetry("watcher", "watcher.checked", { ...this.teleLabels(), durationMs: Math.max(0, Date.now() - checkStartedAt), outcome: "ok" });
       }
@@ -588,6 +594,8 @@ export class Watcher {
       this.status.lastError = errorLine((e as Error).message);
       this.status.errorSince ??= new Date().toISOString();
       this.status.errorCount = (this.status.errorCount ?? 0) + 1;
+      // The real time of each failure: a kicked check or a slow one does not come at the watcher's interval (#1989).
+      this.status.errorAts = [...(this.status.errorAts ?? []), new Date().toISOString()].slice(0, MAX_ERROR_TIMES);
       this.d.log(`[${this.cfg.id}] ! ${this.status.lastError}`);
     } finally {
       clearTimeout(timer);

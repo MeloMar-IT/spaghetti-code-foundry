@@ -11832,7 +11832,7 @@ counted, 2 may be bad; if 1 was, half of the budget is left. A target with no ev
 | Stories done without help | A story (a GitHub issue) delivered by one run: no earlier run failed, and no resume or approval by a person. A story whose newest run failed is bad. | 90% |
 | Release installed in time | A commit of `main` that the self-update installed within 24 hours of first seeing it. An install holds every earlier commit, so it ends their wait too. | 95% |
 | develop and main not red | A minute in which no watched repository had a develop or main branch red for more than 1 hour. | 99% |
-| Fault found in time | A fault the monitor found within 60 minutes of its first evidence. | 90% |
+| Fault found in time | A fault the monitor found within 60 minutes of when it could first be found. | 90% |
 | Server answers its health route | A minute in which the server's heartbeat was written at least once. | 99.5% |
 
 The defaults are in `reliability` in `config.yaml` (and on the Settings page, under their own names): `stories_unaided`,
@@ -11845,9 +11845,11 @@ makes an incident for a red branch only after an hour.
   and `reliability-up.json`, which the self-update and the heartbeat write from this version on. Minutes before the first record
   are not counted, and the current minute is not counted. A restart that takes longer than a minute counts as down.
 - **What is left out.** Each target says in its definition what it does not count (stories still in progress, a commit still
-  within its limit, a fault with no time of evidence). The Table view has the definition of each target.
-- **The first evidence of a fault** is the earliest time the monitor noted when it first saw the fault. Faults seen before this
-  version have no such time and are not counted.
+  within its limit, a fault with no time it could first be found). The Table view has the definition of each target.
+- **When a fault could first be found** is the time its detector says the fault became one: when its condition passed the
+  detector's limit, when the N-th event happened, or when the later event that makes it a fault happened. A detector that gives
+  no such time uses the earliest time of its evidence that is not in the future. The monitor works this out when it first sees
+  the fault and keeps it for later checks. Faults first seen before this version have no such time and are not counted.
 - **Read-only.** The card reads `GET /api/reliability`. Only the override below changes anything.
 
 ### The error budget changes what is built first
@@ -15008,10 +15010,10 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `reliability.stories_unaided` | **Target: stories done without help:** The share of stories (0 to 1) that should reach done with no failed run, resume or approval by a person; what it leaves is the error budget. | `0.9` | number from 0 to 1 | at once | Settings |
 | `reliability.release_installed` | **Target: release installed in time:** The share of commits of main (0 to 1) the self-update should install within the hours below. | `0.95` | number from 0 to 1 | at once | Settings |
 | `reliability.branches_green` | **Target: develop and main not red:** The share of minutes (0 to 1) in which no watched develop or main branch should be red for more than 1 hour. | `0.99` | number from 0 to 1 | at once | Settings |
-| `reliability.fault_found` | **Target: fault found in time:** The share of faults (0 to 1) the monitor should find within the minutes below of their first evidence. | `0.9` | number from 0 to 1 | at once | Settings |
+| `reliability.fault_found` | **Target: fault found in time:** The share of faults (0 to 1) the monitor should find within the minutes below of the moment the fault could first be found. | `0.9` | number from 0 to 1 | at once | Settings |
 | `reliability.health_up` | **Target: server answers:** The share of minutes (0 to 1) in which the server should answer its health route. | `0.995` | number from 0 to 1 | at once | Settings |
 | `reliability.release_hours` | **Release install limit (hours):** How long after the self-update first sees a commit of main its install may take before it counts as late. | `24` | number from 1 to 720 | at once | Settings |
-| `reliability.found_minutes` | **Fault found limit (minutes):** How long after its first evidence a fault may take to be found before it counts as late. | `60` | whole number from 1 to 1440 | at once | Settings |
+| `reliability.found_minutes` | **Fault found limit (minutes):** How long after the moment it could first be found a fault may take to be found before it counts as late. | `60` | whole number from 1 to 1440 | at once | Settings |
 
 ### Settings: backup
 

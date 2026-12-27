@@ -189,6 +189,19 @@ export const when = (r: RunSummary) => Date.parse(r.finishedAt ?? r.startedAt);
 export const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 /** The newest `n` of a list of times, as ISO text. */
 export const latest = (times: number[], n = 5) => [...times].sort((a, b) => b - a).slice(0, n).map(iso);
+/** The `n`-th oldest of a list of times (1 = the oldest), or undefined when the list is shorter or has no finite time. Takes the full list. */
+export function nthOldest(times: readonly number[], n: number): number | undefined {
+  const sorted = times.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+  return sorted[Math.max(1, Math.trunc(n)) - 1];
+}
+/**
+ * `reportableAt` of a finding (#1989): the earliest of the given moments, when its condition became a fault this detector
+ * reports. Nothing finite: no field, so the newest evidence is used.
+ */
+export function reportable(dues: readonly (number | undefined)[]): { reportableAt?: string } {
+  const finite = dues.filter((x): x is number => typeof x === "number" && Number.isFinite(x));
+  return finite.length ? { reportableAt: iso(Math.min(...finite)) } : {};
+}
 
 /** The failed step of a run, and its error (or the run's reason without the "step … failed:" prefix). */
 export function failure(run: RunSummary): { step: string; error: string; record?: RunSummary["history"][number] } {
@@ -227,7 +240,7 @@ const restartLoop: Detector = {
   run({ now, config, runs }) {
     const { resumes, within_minutes } = config.restart_loop;
     const from = now.getTime() - within_minutes * 60_000;
-    const groups = new Map<string, { flow: string; steps: string[]; runs: number; max: number; total: number; times: number[] }>();
+    const groups = new Map<string, { flow: string; steps: string[]; runs: number; max: number; total: number; times: number[]; due: number[] }>();
     // Per run: its resumes inside the window. A run over the threshold belongs to a group of flow + the set of steps.
     const hits = runs.flatMap((run) => {
       const log = (Array.isArray(run.resumeLog) ? run.resumeLog : []).filter((e) => Date.parse(e.at) >= from && Date.parse(e.at) <= now.getTime());
@@ -236,14 +249,18 @@ const restartLoop: Detector = {
     for (const { run, log } of hits) {
       const steps = uniq(log.map((e) => e.from)).sort(compareCodeUnits);
       const key = `${run.flow}|${steps.join("+")}`;
-      const g = groups.get(key) ?? { flow: run.flow, steps, runs: 0, max: 0, total: 0, times: [] };
+      const g = groups.get(key) ?? { flow: run.flow, steps, runs: 0, max: 0, total: 0, times: [], due: [] };
       g.runs++;
       g.max = Math.max(g.max, log.length);
       g.total += log.length;
-      g.times.push(...log.map((e) => Date.parse(e.at)));
+      const at = log.map((e) => Date.parse(e.at));
+      g.times.push(...at);
+      // The loop exists from the resume that made it more than `resumes` (#1989).
+      g.due.push(nthOldest(at, resumes + 1) ?? Number.NaN);
       groups.set(key, g);
     }
     return [...groups].map(([key, g]) => ({
+      ...reportable(g.due),
       detector: "restart-loop",
       fingerprint: `restart-loop|${key}`,
       severity: "critical" as const,
@@ -260,16 +277,20 @@ const watcherError: Detector = {
   repair: "auto",
   description: "A watcher's check failed many times in a row. It finds no new work until the cause is fixed.",
   run({ config, watchers }) {
-    const groups = new Map<string, { kind: string; ids: string[]; checks: number; since: number[]; lines: string[] }>();
+    const groups = new Map<string, { kind: string; ids: string[]; checks: number; since: number[]; lines: string[]; due: number[] }>();
     for (const { cfg, status } of watchers) {
       const error = status.lastError;
       if (!cfg.enabled || !error || (status.errorCount ?? 0) <= config.watcher_error.checks || GITHUB_LIMIT_RE.test(error)) continue;
       const ex = explainError(error, "watcher");
       const kind = ex.why === NOT_EXPLAINED ? errorKind(error) : ex.what;
-      const g = groups.get(kind) ?? { kind, ids: [], checks: 0, since: [], lines: [] };
+      const g = groups.get(kind) ?? { kind, ids: [], checks: 0, since: [], lines: [], due: [] };
       g.ids.push(cfg.id);
       g.checks = Math.max(g.checks, status.errorCount ?? 0);
       if (status.errorSince) g.since.push(Date.parse(status.errorSince));
+      // The fault exists from the failure after the `checks`-th one, at its real time (#1989). A status without the times
+      // (from before them) gives no time: the earliest evidence then stands.
+      const failures = (status.errorAts ?? []).map((x) => Date.parse(x));
+      g.due.push(failures[config.watcher_error.checks] ?? Number.NaN);
       g.lines.push(cleanLine(error).slice(0, 300));
       groups.set(kind, g);
     }
@@ -280,6 +301,7 @@ const watcherError: Detector = {
       summary: `${plural(g.ids.length, "watcher")} failed ${g.checks} checks in a row: ${kind}.`,
       evidence: { counts: { watchers: g.ids.length, failed_checks: g.checks }, times: latest(g.since), watchers: g.ids.sort(compareCodeUnits), lines: uniq(g.lines).slice(0, 5) },
       about: "foundry" as const,
+      ...reportable(g.due),
     }));
   },
 };
@@ -381,6 +403,7 @@ const watcherSilent: Detector = {
         summary: `Watcher ${cfg.id} finished no check for ${Math.round(silent / 60_000)} minutes (its interval is ${cfg.every}).`,
         evidence: { counts: { silent_minutes: Math.round(silent / 60_000), interval_minutes: Math.round(every / 60_000) }, times: [last], watchers: [cfg.id] },
         about: "foundry",
+        ...reportable([Date.parse(last) + config.watcher_silent.intervals * every]),
         ...(cfg.github_repo ? { repo: cfg.github_repo } : {}),
       });
     }
@@ -441,6 +464,8 @@ const unexplainedFailureDetector: Detector = {
       summary: `A run of flow ${g.flow} failed${g.step ? ` at step ${g.step}` : ""} with an error the Foundry cannot explain.`,
       evidence: { counts: { failures: g.times.length }, times: latest(g.times), steps: g.step ? [g.step] : [], lines: [...new Set([g.line, ...g.more].filter(Boolean))].slice(0, 5), flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
       about: "project" as const,
+      // The fault exists once the condition reached its count: the N-th oldest failure of the full list (#1989).
+      ...reportable([nthOldest(g.times, config.unexplained_failure.runs)]),
       ...(g.repo ? { repo: g.repo } : {}),
     }));
   },
