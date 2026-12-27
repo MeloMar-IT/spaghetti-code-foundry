@@ -7519,9 +7519,19 @@ const PR_CLONE = {
   description: "Clone the repository into repo/, fetch the pull request, check out its head (detached), and find the lines it adds; the clone cannot push",
   run: swap(
     swap(
-      swap(REFINE_CLONE.run, PR_BRANCH_OLD, PR_FETCH),
-      'git -C repo checkout -q "$branch" || { echo "could not check out $branch"; exit 1; }',
-      'git -C repo checkout -q --detach refs/pr-review/head || { echo "could not check out the pull request"; exit 1; }',
+      swap(
+        swap(REFINE_CLONE.run, PR_BRANCH_OLD, PR_FETCH),
+        'git -C repo checkout -q "$branch" || { echo "could not check out $branch"; exit 1; }',
+        'git -C repo checkout -q --detach refs/pr-review/head || { echo "could not check out the pull request"; exit 1; }',
+      ),
+      '[ "$ok" = yes ] || { echo "set the variable github_repo to owner/name"; exit 1; }',
+      [
+        '[ "$ok" = yes ] || { echo "set the variable github_repo to owner/name"; exit 1; }',
+        // A try of this step that stopped half way left repo/ behind: the copy is thrown away and cloned again (#1894).
+        // No trailing slash: a link named repo is removed as a link and never followed.
+        "rm -rf repo",
+        'if [ -e repo ] || [ -L repo ]; then echo "could not remove repo/ left by an earlier try of this step"; exit 1; fi',
+      ].join("\n"),
     ),
     'echo "branch: $branch"',
     [
