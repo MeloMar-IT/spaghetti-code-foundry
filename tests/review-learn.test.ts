@@ -8,7 +8,18 @@ import {
   dueKinds,
   findingKind,
   isProposalBranch,
+  markerText,
   notHelping,
+  parseRemoteProposals,
+  proposalMarkers,
+  scanBatch,
+  SCAN_MAX,
+  stillJudged,
+  currentScanState,
+  parseScanState,
+  withSettled,
+  withVisit,
+  type ScanState,
   parseCandidates,
   parseRecord,
   parseRunInfo,
@@ -322,5 +333,120 @@ describe("settings and branch names", () => {
     expect(proposalBranch("a..b")).toBeUndefined();
     expect(isProposalBranch("review-rules/proposal-r1")).toBe(true);
     expect(isProposalBranch("review-rules/other")).toBe(false);
+  });
+});
+
+// ── reliability follow-up of #1756 (#1901) ──
+describe("stillJudged", () => {
+  const drop: Drop = { kind: "error-handling", before: 3, after: 4, days: 20, since: "2026-06-10", text: "Handle every error that you catch." };
+  const rule: LearnedRule = { rule: "error-handling", text: drop.text, count: 3, since: "2026-01-01" };
+  const eff = "2026-06-10T08:00:00Z";
+  it("accepts the same rule on the same day, 14 days or older", () => {
+    expect(stillJudged(drop, rule, eff, NOW)).toBe(true);
+  });
+  it.each([
+    ["another count", { ...rule, count: 5 }, eff],
+    ["another text", { ...rule, text: "Handle all errors." }, eff],
+    ["another kind", { ...rule, rule: "locking" }, eff],
+    ["another effective day", rule, "2026-06-11T08:00:00Z"],
+    ["under 14 days", rule, ago(13)],
+    ["no effective time", rule, undefined],
+  ] as const)("refuses %s", (_name, r, e) => {
+    expect(stillJudged(drop, r, e, NOW)).toBe(false);
+  });
+  it("takes the UTC day of an offset time", () => {
+    expect(stillJudged(drop, rule, "2026-06-10T00:30:00+01:00", NOW)).toBe(false);
+    expect(stillJudged(drop, rule, "2026-06-10T01:30:00+01:00", NOW)).toBe(true);
+  });
+});
+
+describe("proposalMarkers", () => {
+  it("finds the run ids in several bodies", () => {
+    const log = `Review: x\n\n<!-- ${markerText("r1")} -->\n\nbody\n<!-- ${markerText("20261226-1_a.b")} -->\n`;
+    expect([...proposalMarkers(log)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))).toEqual(["20261226-1_a.b", "r1"]);
+  });
+  it("ignores review-rules text without the marker, and an empty log", () => {
+    expect(proposalMarkers("we talk about review-rules here\nrun=r1 review-rules").size).toBe(0);
+    expect(proposalMarkers("").size).toBe(0);
+  });
+  it("stays fast on a long line without a marker", () => {
+    const t = Date.now();
+    expect(proposalMarkers(`claude-factory run=${"a".repeat(200_000)}`).size).toBe(0);
+    expect(Date.now() - t).toBeLessThan(2000);
+  });
+});
+
+describe("parseRemoteProposals", () => {
+  const sha = "a".repeat(40);
+  it("keeps valid proposal branches, once, in plain order", () => {
+    const text = [`${sha}\trefs/heads/review-rules/proposal-b`, `${sha}\trefs/heads/review-rules/proposal-a`, `${"b".repeat(40)}\trefs/heads/review-rules/proposal-a`, ""].join("\n");
+    expect(parseRemoteProposals(text)).toEqual([
+      { branch: "review-rules/proposal-a", sha: "b".repeat(40) },
+      { branch: "review-rules/proposal-b", sha },
+    ]);
+  });
+  it("drops bad names, other refs and short shas", () => {
+    const text = [
+      `${sha}\trefs/heads/review-rules/proposal-a..b`,
+      `${sha}\trefs/heads/review-rules/proposal-a b`,
+      `${sha}\trefs/heads/other/proposal-a`,
+      `${sha}\trefs/tags/review-rules/proposal-a`,
+      `abc123\trefs/heads/review-rules/proposal-a`,
+      `${sha}\trefs/heads/review-rules/proposal-$(x)`,
+    ].join("\n");
+    expect(parseRemoteProposals(text)).toEqual([]);
+  });
+});
+
+describe("scanBatch", () => {
+  const remote = (n: number, sha = "a".repeat(40)) => Array.from({ length: n }, (_, i) => ({ branch: `review-rules/proposal-b${String(i).padStart(2, "0")}`, sha }));
+  const fresh = (n: number) => currentScanState(undefined, REPO, "develop", remote(n));
+  const names = (n: number) => remote(n).map((p) => p.branch);
+  /** One run that gets through `done` branches of its batch, then stops; the state goes through its file form. */
+  const oneRun = (state: ScanState, done: number, seen: Set<string>): ScanState => {
+    let next = state;
+    for (const b of scanBatch(state).slice(0, done)) {
+      seen.add(b);
+      next = withVisit(next, b);
+    }
+    const read = parseScanState(JSON.stringify({ version: 1, ...next }));
+    if (!read) throw new Error("the state cannot be read back");
+    return read;
+  };
+  it("returns every name when there are at most 10, and nothing for none", () => {
+    expect(scanBatch(fresh(7))).toEqual(names(7));
+    expect(scanBatch(fresh(0))).toEqual([]);
+  });
+  it("goes on where the last run ended, then with the longest waiting", () => {
+    const second = oneRun(fresh(12), SCAN_MAX, new Set());
+    expect(scanBatch(second)).toEqual([...names(12).slice(10), ...names(12).slice(0, 8)]);
+  });
+  it.each([
+    ["full batches", SCAN_MAX, 3],
+    ["runs that stop after two branches", 2, 13],
+    ["runs that stop at the first branch, because it fails", 1, 25],
+  ])("covers every one of 25 branches with %s", (_name, done, runs) => {
+    const seen = new Set<string>();
+    let state = fresh(25);
+    for (let i = 0; i < runs; i++) state = oneRun(state, done, seen);
+    expect(seen.size).toBe(25);
+  });
+  it("leaves out a settled branch until its tip changes, and forgets a branch that is gone", () => {
+    const settled = withSettled(withVisit(fresh(3), names(3)[1] ?? ""), remote(1));
+    expect(scanBatch(settled)).toEqual([names(3)[2], names(3)[1]]);
+    expect(scanBatch(currentScanState(settled, REPO, "develop", remote(1)))).toEqual([]);
+    expect(scanBatch(currentScanState(settled, REPO, "develop", remote(1, "b".repeat(40))))).toEqual(names(1));
+    expect(scanBatch(currentScanState(settled, REPO, "main", remote(1)))).toEqual(names(1));
+    expect(scanBatch(currentScanState(settled, "github.com/acme/other", "develop", remote(1)))).toEqual(names(1));
+    expect(currentScanState(settled, REPO, "develop", remote(2)).branches).toHaveLength(2);
+  });
+  it.each([
+    ["no JSON", "{"],
+    ["another version", JSON.stringify({ version: 2, ...fresh(1) })],
+    ["a bad branch name", JSON.stringify({ version: 1, repo: REPO, develop: "develop", branches: [{ branch: "main", turn: 0 }] })],
+    ["a bad turn", JSON.stringify({ version: 1, repo: REPO, develop: "develop", branches: [{ branch: names(1)[0], turn: -1 }] })],
+    ["a bad tip", JSON.stringify({ version: 1, repo: REPO, develop: "develop", branches: [{ branch: names(1)[0], turn: 0, settled: "abc" }] })],
+  ])("reads no state from %s", (_name, text) => {
+    expect(parseScanState(text)).toBeUndefined();
   });
 });

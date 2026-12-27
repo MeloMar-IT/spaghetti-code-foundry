@@ -43,6 +43,8 @@ export interface RuleFacts {
 
 export const ruleRef = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
 export const seenFile = (repo: string): string => `${SEEN_PREFIX}${ruleRef(repo)}.json`;
+/** The progress of the scan of a repository's proposal branches (#1901, `ScanState` in src/review-learn.ts). The server does not read it. */
+export const scanFile = (repo: string): string => `scan-${ruleRef(repo)}.json`;
 export const submittedFile = (id: string, runId: string): string => `${SUBMITTED_PREFIX}${id}-${runId}.json`;
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);

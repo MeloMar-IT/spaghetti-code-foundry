@@ -1071,7 +1071,7 @@ export class AnswerRefused extends Error {
 }
 
 /** Saves an answer with a stopped run that no engine runs. Throws AnswerRefused and writes nothing when it cannot. `undo` puts the old bytes of run.json back. */
-export function saveAnswer(runsDir: string, runId: string, text: string, by: string): { run: RunSummary; undo: () => void } {
+export function saveAnswer(runsDir: string, runId: string, text: string, by: string, comments?: string[]): { run: RunSummary; undo: () => void } {
   const s = loadRun(runsDir, runId);
   if (!s || s.status !== "stopped" || !s.flowDef || !s.state?.next) throw new AnswerRefused("state", "this run did not stop with questions");
   let clean: string;
@@ -1082,7 +1082,7 @@ export function saveAnswer(runsDir: string, runId: string, text: string, by: str
   }
   if (Buffer.byteLength(clean) > answerRoom(s)) throw new AnswerRefused("size", `the task and all answers together can be at most ${TASK_MAX_BYTES} bytes`);
   const before = readFileSync(runFile(s.runDir));
-  s.answers = [...(Array.isArray(s.answers) ? s.answers : []), { at: new Date().toISOString(), text: clean, by }];
+  s.answers = [...(Array.isArray(s.answers) ? s.answers : []), { at: new Date().toISOString(), text: clean, by, ...(comments?.length ? { comments: [...comments] } : {}) }];
   saveRun(s);
   return { run: s, undo: () => writeFileSync(runFile(s.runDir), before) };
 }

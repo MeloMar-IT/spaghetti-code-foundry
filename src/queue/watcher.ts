@@ -28,7 +28,7 @@ import { asksQuestions, countQuestions, firstLine, releaseAtFor, runClosedIssue,
 import { flowRetired } from "../run-gate.js";
 import { LABEL_WORDS } from "../words.js";
 import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } from "../release/auto-build.js";
-import { effectiveVars } from "../engine/runner.js";
+import { AnswerRefused, effectiveVars } from "../engine/runner.js";
 import { closedDependencies, DEPS_MARK, dependencies, droppedBlockers, foundryDependsOn, openDependencies, splitDeps, type DoneRule } from "./deps.js";
 import { buildLabelFor } from "../monitor/build-label.js";
 import { parseInterval } from "./interval.js";
@@ -67,6 +67,7 @@ import { checkFixCommands } from "./pr-fix-watch.js";
 import { FixBacklogFile, prFixBacklogFile, type FixBacklog } from "./pr-fix-backlog.js";
 import { JIRA_SOURCE_NAME, JiraPostLog, checkJira, jiraLockKey, jiraPostsFile, jiraRunSource, jiraRuns, jiraTrigger } from "./jira-watch.js";
 import { suppliedWorkSource } from "../work-sources/contract.js";
+import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
 import { fixSource } from "../review/pr-fix.js";
 import { MAX_ATTEMPTS_PER_HEAD, POST_STEP, budgetStoppedReview, failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
@@ -116,6 +117,7 @@ export const DEFAULT_FLOWS: Partial<Record<WatcherConfig["source"], string>> = {
   schedule: "release-daily",
   "pr-review": "pr-review",
   jira: "jira-story",
+  "work-source": "jira-story", // its steps take the task from $FACTORY_TASK, so they fit any work source (#1967)
   // pr-feedback and ci-failures have no shipped flow any more: such a watcher names its own.
 };
 
@@ -641,6 +643,7 @@ export class Watcher {
     else if (this.cfg.source === "ci-failures") await this.tickCi();
     else if (this.cfg.source === "pr-review") await this.tickPrReviews(token);
     else if (this.cfg.source === "jira") await this.tickJira(token);
+    else if (this.cfg.source === "work-source") await this.tickWorkSource(token);
     else await this.tickSchedule(token);
   }
 
@@ -3753,6 +3756,65 @@ export class Watcher {
       runLink: (id) => appLink(this.d.publicUrl?.(), `#/runs/${id}`),
       alive: () => token === this.tickToken && !this.retired,
       now: () => Date.now(),
+    });
+  }
+
+  /** What this process knows about the status labels of this watcher's runs (see work-source-watch.ts). */
+  private workLabels = new Map<string, string>();
+  private workPosts?: JiraPostLog;
+  private workCursor = { value: 0 };
+  private workListAt: WorkListPosition = { offset: 0, first: new Set() };
+  private workFailures = new Map<string, WorkFailure>();
+
+  /** One check of a work-source watcher (#1967): the labels, questions and answers of its runs, then new `jira-story` runs for the items with the build label. */
+  private async tickWorkSource(token: number) {
+    const name = this.cfg.work_source ?? "";
+    const source = suppliedWorkSource(name);
+    if (!source) throw new Error(`no plugin supplies the work source "${name}": load the plugin that supplies it (see the user guide, "Plugin work source watcher")`);
+    const posts = (this.workPosts ??= openWorkPostLog(workPostsFile(this.cfg.id)));
+    const sch = this.d.scheduler;
+    const once = (msg: string) => {
+      if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+    };
+    await checkWorkSource({
+      source, watcherId: this.cfg.id, repo: this.repo, label: this.cfg.label, labels: this.L, excludeLabels: this.cfg.exclude_labels,
+      removeOnDone: this.cfg.remove_on_done, maxPerTick: this.cfg.max_per_tick,
+      runs: () => workRuns(sch),
+      getRun: (id) => sch.get(id),
+      job: (id) => (sch.isActive(id) ? "active" : sch.isQueued(id) ? "queued" : undefined),
+      isLocked: (key) => sch.isLocked(key),
+      holdReason: () => {
+        const { flow } = loadFlow(this.flowName(), this.d.repo);
+        return reviewLimitReason({ today: 0, repoLeft: this.projectLeftNow(), ownerLeft: this.ownerBudgetLeft(), budgetLeft: this.budgetLeft() })
+          ?? (refusalFor(this.refusals(), this.repo, flow.name) ? "a run of this flow would be refused (see Your turn)" : undefined);
+      },
+      start: ({ itemId, task }) => {
+        const { flow } = loadFlow(this.flowName(), this.d.repo);
+        return this.queue({
+          kind: "run", flow, repo: this.d.repo, task,
+          vars: { ...this.cfg.vars, github_repo: this.repo, work_source: name, work_item: String(itemId) },
+        }, { lockKey: workLockKey(this.repo, name, itemId), source: workRunSource(this.cfg.id, name, itemId) });
+      },
+      answer: ({ runId, itemId, text, by, comments }) => {
+        if (this.retired) throw new Error("this watcher was stopped");
+        try {
+          sch.answer(runId, text, by, { lockKey: workLockKey(this.repo, name, itemId), source: workRunSource(this.cfg.id, name, itemId) }, comments);
+        } catch (e) {
+          if (e instanceof AnswerRefused && e.kind === "size") return "too long";
+          throw e;
+        }
+        return "saved";
+      },
+      replay: (runId) => {
+        const run = sch.get(runId);
+        const itemId = Number.parseInt(run?.vars?.work_item ?? "", 10);
+        if (!run || !Number.isSafeInteger(itemId)) throw new Error(`run ${runId} has no work item`);
+        this.queue({ kind: "resume", runId }, { lockKey: workLockKey(this.repo, name, itemId), source: workRunSource(this.cfg.id, name, itemId) });
+      },
+      posts, labelSet: this.workLabels, cursor: this.workCursor, listAt: this.workListAt, failures: this.workFailures,
+      act: (m) => this.act(m), actOnce: once,
+      runLink: (id) => appLink(this.d.publicUrl?.(), `#/runs/${id}`),
+      alive: () => token === this.tickToken && !this.retired,
     });
   }
 
