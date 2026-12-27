@@ -3,7 +3,7 @@ import { RepoWatcherSchema, WatcherSchema } from "../src/config.js";
 import { localWatcherProblem } from "../src/repos/watchers.js";
 import { DEFAULT_FLOWS, loadWatcherFlow } from "../src/queue/watcher.js";
 import {
-  headNeedsRun, reviewCandidate, reviewLimitReason, reviewSource, reviewsToday, shouldReview,
+  failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, reviewCandidate, reviewLimitReason, reviewSource, reviewsToday, shouldReview,
   type ReviewCandidate, type ReviewHistoryEntry,
 } from "../src/queue/pr-review-watch.js";
 import { SHARE_SOURCES } from "../src/metrics-share/report.js";
@@ -97,6 +97,23 @@ describe("headNeedsRun and reviewsToday", () => {
     expect(headNeedsRun([failed, run({ runId: "r2", status: "succeeded" })], "rv", 7, HEAD)).toBe(false);
   });
 
+  it("no new run while a resume of the head's failed run is queued", () => {
+    expect(headNeedsRun([run({ status: "failed" }), run({ status: "queued" })], "rv", 7, HEAD)).toBe(false);
+  });
+
+  it("failedRunsForHead: the failed runs of the head, newest first; none when anything else is there", () => {
+    const old = run({ runId: "old", status: "failed", startedAt: "2026-03-10T08:00:00" });
+    const recent = run({ runId: "new", status: "failed", startedAt: "2026-03-10T10:00:00" });
+    expect(failedRunsForHead([old, recent], "rv", 7, HEAD)).toEqual(["new", "old"]);
+    const elsewhere = [
+      run({ runId: "o1", status: "failed", source: reviewSource("rv", 7, OTHER) }), run({ runId: "o2", status: "failed", source: reviewSource("rv", 8, HEAD) }),
+      run({ runId: "o3", status: "failed", source: reviewSource("other", 7, HEAD) }),
+    ];
+    expect(failedRunsForHead([...elsewhere, old], "rv", 7, HEAD)).toEqual(["old"]);
+    for (const status of ["succeeded", "running", "waiting", "queued"]) expect(failedRunsForHead([old, run({ runId: "x", status })], "rv", 7, HEAD)).toEqual([]);
+    expect(failedRunsForHead([old, run({ runId: "old", status: "queued" })], "rv", 7, HEAD)).toEqual([]);
+  });
+
   it("returning to an earlier head is still known (the history is not capped)", () => {
     const history = [run({ runId: "a" }), run({ runId: "b", source: reviewSource("rv", 7, OTHER) })];
     expect(headNeedsRun(history, "rv", 7, HEAD)).toBe(false);
@@ -112,6 +129,29 @@ describe("headNeedsRun and reviewsToday", () => {
       run({ runId: "chore", source: "watcher rv schedule" }),
     ];
     expect(reviewsToday(history, "rv", now)).toBe(2);
+  });
+});
+
+describe("resumeAtPost", () => {
+  const rec = (...ids: string[]) => ids.map((id) => ({ id }));
+  const base = { status: "failed", flowDef: {}, state: {} };
+  it("a failed run with one posting record can go on, once", () => {
+    expect(resumeAtPost({ ...base, history: rec("read_pr", "review", "post_review") })).toBe(true);
+    expect(resumeAtPost({ ...base, history: rec("review", "post_review", "post_review") })).toBe(false);
+  });
+  it("not a run that failed before the posting step, a run that did not fail, or one that cannot be resumed", () => {
+    expect(resumeAtPost({ ...base, history: rec("read_pr", "review") })).toBe(false);
+    expect(resumeAtPost({ ...base, status: "succeeded", history: rec("post_review") })).toBe(false);
+    expect(resumeAtPost({ ...base })).toBe(false);
+    expect(resumeAtPost({ status: "failed", history: rec("post_review") })).toBe(false);
+  });
+});
+
+describe("postAttempts", () => {
+  it("counts the posting records of a run, and none when it has no history", () => {
+    expect(postAttempts({ history: [{ id: "review" }, { id: "post_review" }, { id: "post_review" }] })).toBe(2);
+    expect(postAttempts({ history: [{ id: "read_pr" }] })).toBe(0);
+    expect(postAttempts({})).toBe(0);
   });
 });
 

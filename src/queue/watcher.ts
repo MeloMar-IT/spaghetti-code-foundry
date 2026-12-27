@@ -68,7 +68,7 @@ import { FixBacklogFile, prFixBacklogFile, type FixBacklog } from "./pr-fix-back
 import { JIRA_SOURCE_NAME, JiraPostLog, checkJira, jiraLockKey, jiraPostsFile, jiraRunSource, jiraRuns, jiraTrigger } from "./jira-watch.js";
 import { suppliedWorkSource } from "../work-sources/contract.js";
 import { fixSource } from "../review/pr-fix.js";
-import { headNeedsRun, reviewCandidate, reviewLimitReason, reviewSource, reviewsToday, shouldReview, type ReviewHistoryEntry } from "./pr-review-watch.js";
+import { MAX_ATTEMPTS_PER_HEAD, POST_STEP, failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, reviewCandidate, reviewLimitReason, reviewSource, reviewsToday, shouldReview, type ReviewHistoryEntry } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
 import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
@@ -3519,6 +3519,33 @@ export class Watcher {
     return [...stored, ...queued];
   }
 
+  /**
+   * Resumes this process queued at a posting step, per run id. A resume that never starts leaves no record, so it is
+   * counted here (not persisted: a restart gives the run new tries).
+   */
+  private postResumeTries = new Map<string, number>();
+
+  /**
+   * For the newest failed run of this head: `resume` when it goes on at its posting step now, and `hold` when it reached
+   * that step at all. A held head gets no fresh run: a fresh run would stop at ALREADY_REVIEWED and record success
+   * while the fixed comments stay open.
+   */
+  private postRecoveryFor(history: ReviewHistoryEntry[], pr: { number: number; headRefOid: string }): { resume?: RunSummary; hold: boolean } {
+    try {
+      const sch = this.d.scheduler;
+      const id = failedRunsForHead(history, this.cfg.id, pr.number, pr.headRefOid)[0];
+      if (!id) return { hold: false };
+      const run = sch.get(id);
+      if (!run || run.archivedAt || flowRetired(run) || run.vars?.github_repo !== this.repo) return { hold: false };
+      if (sch.isActive(id) || sch.isQueued(id) || postAttempts(run) === 0) return { hold: false };
+      if (resumeAtPost(run) && (this.postResumeTries.get(id) ?? 0) < MAX_ATTEMPTS_PER_HEAD) return { resume: run, hold: true };
+      return { hold: true };
+    } catch (e) {
+      this.d.log(`[${this.cfg.id}] ! could not look at a failed review run of PR #${pr.number}: ${errorLine((e as Error).message)}`);
+      return { hold: true }; // unknown state: no fresh run
+    }
+  }
+
   /** One review run per open pull request a person opened, once per head commit (see pr-review-watch.ts). */
   // (The list is read in pages of 100, at most REVIEW_PAGES of them, every check: a check costs that many calls at most.)
   private async tickPrReviews(token: number) {
@@ -3533,30 +3560,50 @@ export class Watcher {
     const prs = listed.entries.flatMap((raw) => reviewCandidate(raw, this.repo) ?? []).sort((a, b) => a.number - b.number);
     const history = this.runHistory(`watcher ${this.cfg.id} pr #`);
     const today = reviewsToday(history, this.cfg.id);
-    let started = 0;
+    let started = 0; // all runs and resumes queued by this check (max_per_tick)
+    let fresh = 0; // new reviews only (max_reviews_per_day); a resume is not a new review
+    let freshStopped = false;
     for (const pr of prs) {
       if (started >= this.cfg.max_per_tick) break;
-      const verdict = shouldReview(pr, { excludeLabels: this.cfg.exclude_labels, headNeedsRun: headNeedsRun(history, this.cfg.id, pr.number, pr.headRefOid) });
+      const recovery = this.postRecoveryFor(history, pr);
+      const resume = recovery.resume;
+      const verdict = shouldReview(pr, { excludeLabels: this.cfg.exclude_labels, headNeedsRun: !!resume || (!recovery.hold && headNeedsRun(history, this.cfg.id, pr.number, pr.headRefOid)) });
       if (!verdict.review) continue;
+      if (freshStopped && !resume) continue;
       const lockKey = `${this.repo}#${pr.number}`;
       if (this.d.scheduler.isLocked(lockKey)) continue;
       const why = reviewLimitReason({
-        cap: this.cfg.max_reviews_per_day, today: today + started,
+        cap: resume ? undefined : this.cfg.max_reviews_per_day, today: today + fresh,
         repoLeft: this.projectLeftNow(), ownerLeft: this.ownerBudgetLeft(), budgetLeft: this.budgetLeft(),
       });
       if (why) {
         const msg = `no new reviews: ${why}`;
         if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
-        break;
+        freshStopped = true; // a later pull request may still need a resume, which the cap does not stop
+        continue;
       }
       const { flow } = loadFlow(this.flowName(), this.d.repo);
       if (refusalFor(this.refusals(), this.repo, flow.name)) continue; // it would be refused again (#922)
+      if (resume) {
+        try {
+          this.queue({ kind: "resume", runId: resume.runId, from: POST_STEP }, { lockKey, source: reviewSource(this.cfg.id, pr.number, pr.headRefOid) });
+        } catch (e) {
+          const msg = `PR #${pr.number}: review run ${resume.runId} could not be resumed at ${POST_STEP}: ${errorLine((e as Error).message)}`;
+          if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+          continue;
+        }
+        this.postResumeTries.set(resume.runId, (this.postResumeTries.get(resume.runId) ?? 0) + 1);
+        this.act(`PR #${pr.number} head ${pr.headRefOid.slice(0, 12)} → review run ${resume.runId} goes on at ${POST_STEP} (its posting step failed)`);
+        started++;
+        continue;
+      }
       const runId = this.queue({
         kind: "run", flow, task: "", repo: this.d.repo,
         vars: { ...this.cfg.vars, github_repo: this.repo, pr: String(pr.number), pr_head: pr.headRefOid },
       }, { lockKey, source: reviewSource(this.cfg.id, pr.number, pr.headRefOid) });
       this.act(`PR #${pr.number}${pr.fork ? " (from a fork)" : ""} head ${pr.headRefOid.slice(0, 12)} → review run ${runId}`);
       started++;
+      fresh++;
     }
     await this.tickFixCommands(token, prs, !listed.more);
   }
