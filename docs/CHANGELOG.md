@@ -4,6 +4,14 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Added (#1988, part 3 of 3 of #1863), a runner-driven test of the security learning chain of the daily release. Test code only; no product code changed.
+  - **The real flow runs.** `tests/security-learn-flow.test.ts` runs `release-daily` through `runFlow`, with story folders whose `security-learn/findings.json` comes from the real fast-scan tool (`tests/helpers/security-stories.ts`). It checks the step order (`security_learn_reconcile → security_learn → security_learn_write → security_learn → security_learn_check → security_learn_pr`), one `security-rules/<run>` branch on the bare remote whose commit changes only `CLAUDE.md`, one `gh pr create` with the right base, head, title and body, and the store rule ends `done`.
+  - **Restart is covered.** A run stopped after `security_learn_write` and resumed through `resumeRun` ends with one branch, one pull request and the store `done`; the writer step appears once in the history.
+  - **Sandbox case.** `tests/security-learn-sandbox-run.test.ts` has a new case that drives the shipped `security_learn`, `security_learn_write` and `security_learn_check` steps through the sandbox and the engine channel. The sandboxed step cannot read the story folders. This case is partial: the reconcile and pull-request steps are stand-ins, the store ends `claimed`, and push, mark and pull-request delivery are covered only by the host flow test.
+  - **Fakes.** `tests/fixtures/fake-claude.mjs` takes `FAKE_SECURITY_LEARN` for the writer's answer; `tests/fixtures/fake-codex.mjs` takes `FAKE_CODEX_SECURITY_CHECK` for the checker's answer (`FAIL` fails the turn). No real services are used.
+  - Not covered: a run stopped inside `security_learn_pr` after the push. From the code, that run would leave the rule `pushed` until the next daily run's reconcile opens the pull request; this may need its own test.
+  - Not checked here: the full `npm test` and `npm run website`. `tests/security-learn-steps.test.ts` ran at 20.6 s against its 20 s budget (it has a `test-budget:` reason).
+
 ## 0.14.0 — 2026-12-27
 
 - Fixed (#2004, part 2 of #1995, follow-up of the reliability review of #1921), a product-fault postmortem issue and its gap stories need a readable sign-in login before they are made. The "best effort" login of #1921 no longer applies.

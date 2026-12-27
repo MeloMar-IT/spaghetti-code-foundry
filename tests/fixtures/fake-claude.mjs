@@ -30,6 +30,7 @@
 // The fix round of the reliability review (a prompt with "A reliability review of your change found the problems below"): adds a line to reliability-fix.txt; FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets its prompt.
 // The fix of a failing test step ("The tests fail. Fix the code") writes feature.txt; FAKE_FIX_NOOP=1 does nothing, FAKE_FIX_NEEDS=<text> writes only when the prompt holds that text.
 // The one fix step of issue-gitflow (a prompt with "Everything they found is in ONE list"): adds a line to findings-fix.txt; FAKE_FIX_FINDINGS_CAPTURE (a file path) gets its prompt.
+// FAKE_SECURITY_LEARN (#1988): the answer of the writing turn of the learned security rules ("RULE 1: …"; a backslash and n is a new line).
 // Probes for the OS sandbox tests: "READ <path>", "CHILD READ <path>", "CHILD WRITE <path> <text>" (see the lines above).
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -268,6 +269,8 @@ if (process.env.FAKE_SONAR_FIX && prompt.startsWith("SonarQube fix:")) {
 if (process.env.FAKE_SONAR_FIX_SAY && prompt.startsWith("SonarQube fix:")) sonarSay = process.env.FAKE_SONAR_FIX_SAY.replaceAll("\\n", "\n");
 // FAKE_SONAR_LEARN: the answer of the learning turn of release-daily (a prompt that starts "SonarQube learning:"; a backslash and n is a new line).
 if (process.env.FAKE_SONAR_LEARN && prompt.startsWith("SonarQube learning:")) sonarSay = process.env.FAKE_SONAR_LEARN.replaceAll("\\n", "\n");
+// FAKE_SECURITY_LEARN: the answer of the writing turn of the learned security rules (a prompt that starts "Security learning: the scanner rules below"; a backslash and n is a new line).
+if (process.env.FAKE_SECURITY_LEARN && prompt.startsWith("Security learning: the scanner rules below")) sonarSay = process.env.FAKE_SECURITY_LEARN.replaceAll("\\n", "\n");
 // FAKE_SONAR_SKILL: the answer of the skill choice of release-daily (a prompt that starts "SonarQube skill choice:"; a backslash and n is a new line).
 if (process.env.FAKE_SONAR_SKILL && prompt.startsWith("SonarQube skill choice:")) sonarSay = process.env.FAKE_SONAR_SKILL.replaceAll("\\n", "\n");
 // FAKE_HANG_IMPLEMENT: the coding turn ("Implement GitHub issue below") leaves half-done.txt in the folder and hangs until it is killed (a time-out).
