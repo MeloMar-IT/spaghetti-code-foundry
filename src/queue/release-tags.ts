@@ -8,7 +8,7 @@ import { firstTagNotes, makeTagRelease, storyNotes } from "../release/tag-releas
 import { validCommit } from "../release/build-claims.js";
 import { storeFor } from "../stories/store.js";
 import {
-  closedIssues, faultCheckIssues, isTagHandled, markTagCommit, readTagRelease, waitingReleases, writeTagRelease, readTagObject, readTagState, writeTagObject, writeTagState, type ReleaseTagState, type TagWork,
+  closedIssues, faultCheckIssues, isTagHandled, markTagCommit, MAX_CLOSES, readTagRelease, waitingReleases, writeTagRefs, writeTagRelease, readTagObject, readTagState, writeTagObject, writeTagState, type ReleaseTagState, type TagWork,
 } from "../release/tag-claims.js";
 import { dayIn, DEFAULT_RELEASE_TAG, nextTagName, releaseTagMatcher, releaseTagPrefix, releaseTagProblem } from "../release/tag-name.js";
 import { firstLine, GH_TIMEOUT_MS, inOrder, readMain } from "./release-trigger.js";
@@ -316,7 +316,9 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
         const madeAt = now().toISOString();
         const closes = first || !item.body ? [] : closedIssues(item.body);
         const checks = first || !item.body ? [] : faultCheckIssues(item.body);
-        const rec = { at: item.at.toISOString(), madeAt, ...(closes.length ? { closes } : {}), ...(checks.length ? { checks } : {}), ...(item.body ? { body: item.body } : {}), ...(first ? { first: true } : {}) };
+        // A longer list is saved whole before the tag (#1908); the pending record keeps 100 of each, which an older Foundry can recover.
+        if (closes.length > MAX_CLOSES || checks.length > MAX_CLOSES) writeTagRefs(repo, item.sha, { name, madeAt, closes, checks });
+        const rec = { at: item.at.toISOString(), madeAt, ...(closes.length ? { closes: closes.slice(0, MAX_CLOSES) } : {}), ...(checks.length ? { checks: checks.slice(0, MAX_CLOSES) } : {}), ...(item.body ? { body: item.body } : {}), ...(first ? { first: true } : {}) };
         save((s) => { s.pending = { sha: item.sha, name, day: item.day, ...pr, rec }; });
         try {
           const message = first
