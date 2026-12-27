@@ -42,6 +42,7 @@ import { cleanRuns } from "./clean.js";
 import { controlsReportText, runEval, runSafetyEvals } from "./evals.js";
 import { Scheduler } from "./queue/scheduler.js";
 import { DEFAULT_FLOWS, Watcher, loadWatcherFlow } from "./queue/watcher.js";
+import { PreviewEnvService } from "./environments/preview.js";
 import { currentPlatform } from "./platform/index.js";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
@@ -651,14 +652,17 @@ async function main(argv: string[]): Promise<number> {
       const scheduler = new Scheduler({ runsDir, config: () => config });
       const statusComments = new StatusComments(cfg.github_repo, (m) => log(`[${cfg.id}] ${m}`), { publicUrl: () => config.server.public_url, installId: () => ensureInstall(factoryHome())?.id });
       const watcher = new Watcher(cfg, { scheduler, runsDir, repo, dailyBudget: () => config.daily_budget_usd, publicUrl: () => config.server.public_url, log, statusComments });
+      // Checks the saved "ready" previews itself (memory only, writes nothing), so the status comments can show their links (#1914).
+      const previews = new PreviewEnvService({ candidates: () => [], home: process.env.FACTORY_HOME ?? factoryHome(), log: (m) => log(`[${cfg.id}] ${m}`), verifyOnly: true });
       if (values.once) {
+        await previews.tick();
         await watcher.tick();
         if (watcher.status.lastError) throw new Error(watcher.status.lastError);
         await scheduler.idle();
         return 0;
       }
       let stopping = false;
-      process.on("SIGINT", () => {
+      const onSignal = (): void => {
         if (stopping) {
           for (const a of scheduler.queue().active) scheduler.cancel(a.runId, { kind: "cli" });
           log("cancelling running runs (they resume on the next start)…");
@@ -669,9 +673,14 @@ async function main(argv: string[]): Promise<number> {
         watcher.stop();
         const n = scheduler.queue().active.length;
         log(n ? `\nstopped watching; waiting for ${n} running run(s) — Ctrl+C again to cancel them` : "\nstopped");
-        void scheduler.idle().then(() => exitAfterTelemetry(0));
-      });
+        // the check of the previews ends first (it may be reading from GitHub)
+        previews.stop().then(() => scheduler.idle()).then(() => exitAfterTelemetry(0)).catch(() => exitAfterTelemetry(1));
+      };
+      process.on("SIGINT", onSignal);
+      process.on("SIGTERM", onSignal);
       log(`watching ${github_repo} (${cfg.source}) every ${cfg.every} with flow ${cfg.flow} — Ctrl+C to stop`);
+      previews.start();
+      await previews.tick(); // the first comments can show the verified links
       watcher.start();
       return new Promise<number>(() => {});
     }

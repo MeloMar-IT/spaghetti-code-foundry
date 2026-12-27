@@ -1,10 +1,12 @@
 // Verification of saved "ready" previews (#1791): every ordering as a row of a table. The records are written to the file,
 // `tick()` is called directly, the clock is a number.
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { nextStep } from "../src/next-step.js";
+import { statusBody } from "../src/queue/status-comment.js";
 import type { DeployGitHub } from "../src/environments/deploy-github.js";
 import { PreviewEnvService, VERIFY_FIRST_MS, VERIFY_MAX_MS } from "../src/environments/preview.js";
 import { previewDeploysPath, previewOf, previewRecordOf, readPreviews, type PreviewRecord } from "../src/environments/preview-store.js";
@@ -194,5 +196,98 @@ describe("verifying a saved ready preview", () => {
     now += DAY;
     await service.tick();
     expect(reads).toBe(done);
+  });
+});
+
+describe("a process that only verifies (scf watch, #1914)", () => {
+  let candidateCalls = 0;
+  const verifyOnly = (rd: DeploymentReader = reader): PreviewEnvService =>
+    new PreviewEnvService({
+      home, reader: rd, now: () => now, github: () => github, paused: () => false, verifyOnly: true,
+      token: async () => ({ state: "stored", value: "fake" }),
+      candidates: () => {
+        candidateCalls++;
+        return [];
+      },
+    });
+  const bytes = (): string => readFileSync(previewDeploysPath(), "utf8");
+
+  beforeEach(() => {
+    candidateCalls = 0;
+    service = make(); // so afterEach has a service to stop
+  });
+
+  it("shows a saved ready preview with its link in a status comment after one check, and starts nothing", async () => {
+    save([{ c: "A" }], 0);
+    env = ["A:ok"];
+    service = verifyOnly();
+    expect(previewOf(REPO, 12)?.state).toBe("queued");
+    await service.tick();
+    expect(previewOf(REPO, 12)).toMatchObject({ state: "ready", url: link("A") });
+    const issueUrl = `https://github.com/${REPO}/issues/12`;
+    const next = nextStep("questions", { repo: REPO, issue: 12, title: "T", runId: "r1" }, { watched: true, issueUrl });
+    const body = statusBody(next, issueUrl, undefined, undefined, undefined, undefined, previewOf(REPO, 12), 12);
+    expect(body).toContain(`- **Preview:** [preview-12](${link("A")})`);
+    expect(candidateCalls).toBe(0);
+    expect(sent).toEqual([]);
+  });
+
+  it("writes nothing: a starting record, an old queued record and a new link are left as they are", async () => {
+    save([{ c: "B", state: "queued", url: undefined }, { c: "A", commit: "c".repeat(40), state: "starting", url: undefined }, { c: "A" }], 21 * MIN);
+    env = ["A:new"];
+    service = verifyOnly();
+    const before = bytes();
+    await service.tick();
+    expect(reads).toBeGreaterThan(0);
+    expect(bytes()).toBe(before);
+    expect(previewOf(REPO, 12, { commit: SHAS.A })?.state).toBe("queued");
+    expect(candidateCalls).toBe(0);
+    expect(sent).toEqual([]);
+  });
+
+  it("checks at most 30 environments a check; the rest are shown after the next one", async () => {
+    const at = new Date(START).toISOString();
+    const issues: Record<string, unknown> = {};
+    for (let n = 1; n <= 31; n++) {
+      issues[String(n)] = {
+        commits: [{ id: randomUUID(), issue: n, runId: "run-1", environment: "preview", githubEnvironment: `preview-${n}`, workflow: "preview.yml", branch: `feature/${n}`, commit: SHAS.A, by: "cli", startedAt: at, checkedAt: at, state: "ready", url: link("A"), ghRunId: 1 }],
+      };
+    }
+    writeFileSync(previewDeploysPath(), JSON.stringify({ version: 1, repos: { [REPO]: issues } }));
+    env = ["A:ok"];
+    service = verifyOnly();
+    const shown = (): number => Array.from({ length: 31 }, (_, i) => previewOf(REPO, i + 1)?.state).filter((s) => s === "ready").length;
+    await service.tick();
+    expect(shown()).toBe(30);
+    await service.tick();
+    expect(shown()).toBe(31);
+  });
+
+  it("stop() waits for a read that is still pending, and writes nothing", async () => {
+    save([{ c: "A" }], 0);
+    let release: () => void = () => undefined;
+    let started: () => void = () => undefined;
+    const reading = new Promise<void>((r) => (started = r));
+    const slow: DeploymentReader = {
+      deployments: async () => {
+        started();
+        await new Promise<void>((r) => (release = r));
+        return [{ id: 1, sha: SHAS.A, created_at: "2030-01-01T00:00:00Z" }];
+      },
+      statuses: reader.statuses,
+    };
+    env = ["A:ok"];
+    service = verifyOnly(slow);
+    const before = bytes();
+    const tick = service.tick();
+    await reading;
+    let stopped = false;
+    const stopping = service.stop().then(() => (stopped = true));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(stopped).toBe(false);
+    release();
+    await Promise.all([stopping, tick]);
+    expect(stopped).toBe(true);
+    expect(bytes()).toBe(before);
   });
 });

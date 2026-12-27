@@ -6,7 +6,7 @@ import type { RepoRecord } from "../auth/repos.js";
 import { RepoError } from "../auth/repo-url.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
 import { idsOfRecord } from "../containers/run-docker.js";
-import type { Environment } from "./config.js";
+import { readEnvironmentsFile, type Environment } from "./config.js";
 
 /**
  * Preview environments (#1791, part 4 of 7 of #1637). Two files, both outside `repos.json` and `environments.json` (their schemas
@@ -15,6 +15,8 @@ import type { Environment } from "./config.js";
  * - `preview-deploys.json`: the newest previews per story, by GitHub repository (lower case) and issue: one record per commit, 20 at most.
  * A record or setting and its audit line are two writes. The audit line is owed in the file itself (`pending`, `pendingAudit`)
  * until it is written, and its operation id is in the line, so a replay never writes a second one.
+ * A save of the list with a preview environment first saves an intent (`intents`, by record id) in the settings file; settling it
+ * applies the setting only when the stored list is the one saved, and removes the intent in the same write (#1914).
  */
 
 export const MAX_PREVIEWS_PER_ISSUE = 20;
@@ -37,27 +39,47 @@ const PendingSettingSchema = z.strictObject({
 });
 type PendingSetting = z.infer<typeof PendingSettingSchema>;
 
+/**
+ * A save of the environments list together with a preview environment (#1914): written before the list, so a cut-off save is
+ * finished or dropped at the next start. Kept per record id; an entry that this version cannot read is kept and never applied.
+ */
+const IntentSchema = z.strictObject({
+  op: z.uuid(),
+  time: z.iso.datetime(),
+  by: z.string().min(1).max(100),
+  id: z.string().min(1).max(100),
+  all: z.array(z.string().min(1).max(100)).max(100),
+  name: z.string().min(1).max(100).nullable(),
+  /** `JSON.stringify` of the list the request saves (`null` clears it). */
+  list: z.string().max(1_000_000),
+});
+export type PreviewIntent = z.infer<typeof IntentSchema>;
+
 const SettingsFileSchema = z.object({
   version: z.literal(1),
   repos: z.record(z.string().min(1).max(100), z.unknown()),
   pending: z.unknown().optional(),
+  intents: z.record(z.string().min(1).max(100), z.unknown()).optional(),
 });
 
 interface SettingsFile {
   repos: Record<string, unknown>;
   pending?: PendingSetting;
+  /** Raw entries: every write keeps them, also the ones this version cannot read. */
+  intents?: Record<string, unknown>;
 }
 
 function readSettingsFile(): SettingsFile {
   const f = readJsonFile(previewEnvironmentsPath(), SettingsFileSchema, { version: 1 as const, repos: {} });
   const p = PendingSettingSchema.safeParse(f.pending);
-  return { repos: f.repos, ...(p.success ? { pending: p.data } : {}) };
+  return { repos: f.repos, ...(p.success ? { pending: p.data } : {}), ...(f.intents ? { intents: f.intents } : {}) };
 }
 
 function writeSettingsFile(f: SettingsFile): void {
   const repos: Record<string, unknown> = {};
   for (const id of Object.keys(f.repos).sort(byText)) repos[id] = f.repos[id];
-  writeJsonFile(previewEnvironmentsPath(), { version: 1, repos, ...(f.pending ? { pending: f.pending } : {}) });
+  const hasIntents = f.intents !== undefined && Object.keys(f.intents).length > 0;
+  writeJsonFile(previewEnvironmentsPath(), { version: 1, repos, ...(f.pending ? { pending: f.pending } : {}), ...(hasIntents ? { intents: f.intents } : {}) });
 }
 
 function settingAudited(p: PendingSetting): boolean {
@@ -77,13 +99,113 @@ function replaySettingLocked(): void {
   const f = readSettingsFile();
   if (!f.pending) return;
   if (!settingAudited(f.pending)) appendAuditLocked(f.pending.by, { action: "repo-change", result: "ok", target: f.pending.id, detail: f.pending.detail });
-  writeSettingsFile({ repos: f.repos });
+  writeSettingsFile({ repos: f.repos, ...(f.intents ? { intents: f.intents } : {}) });
 }
 
-/** The audit lines of a setting change that was cut off are written (at start-up). Never throws. */
-export function replayPreviewEnvironmentPending(): void {
+const readIntent = (f: SettingsFile, id: string): PreviewIntent | undefined => {
+  if (!f.intents || !Object.hasOwn(f.intents, id)) return undefined;
+  const p = IntentSchema.safeParse(f.intents[id]);
+  return p.success ? p.data : undefined;
+};
+
+/** Does `environments.json` hold the list of the intent (for `null`: no entry of the repository)? */
+function listStored(intent: PreviewIntent, stored: Record<string, unknown>): boolean {
+  if (intent.list === "null") return [...intent.all, intent.id].every((i) => !Object.hasOwn(stored, i));
+  return Object.hasOwn(stored, intent.id) && JSON.stringify(stored[intent.id]) === `{"environments":${intent.list}}`;
+}
+
+/** The records of the repository without the preview setting, plus `name` for `id`. Throws when there would be too many. */
+function reposWith(f: SettingsFile, ids: { id: string; all: readonly string[] }, name: string | null): Record<string, unknown> {
+  const repos = { ...f.repos };
+  for (const i of [...ids.all, ids.id]) delete repos[i];
+  if (name !== null) {
+    repos[ids.id] = name;
+    if (Object.keys(repos).length > MAX_IDS) throw new RepoError("limit", "too many repositories name a preview environment");
+  }
+  return repos;
+}
+
+/**
+ * Inside withAuthLock: removes the intent at `id`; with `apply` and a stored list that matches it, the preview setting changes
+ * in the same write (the audit line follows, owed in the file until it is written). A failed read of `environments.json` throws
+ * before any write, so the intent stays.
+ */
+function settleIntentLocked(f: SettingsFile, id: string, intent: PreviewIntent, apply: boolean): { applied: boolean } {
+  const doApply = apply && listStored(intent, readEnvironmentsFile());
+  const intents = { ...f.intents };
+  delete intents[id];
+  if (!doApply) {
+    writeSettingsFile({ repos: f.repos, intents });
+    return { applied: false };
+  }
+  const repos = reposWith(f, intent, intent.name);
+  if (JSON.stringify(repos) === JSON.stringify(f.repos)) {
+    writeSettingsFile({ repos: f.repos, intents });
+    return { applied: true };
+  }
+  const op = randomUUID();
+  const pending: PendingSetting = { op, by: intent.by, id: intent.id, detail: `${previewSettingDetail(intent.name)}, op ${op}` };
+  writeSettingsFile({ repos, intents, pending });
+  appendAuditLocked(intent.by, { action: "repo-change", result: "ok", target: intent.id, detail: pending.detail });
+  writeSettingsFile({ repos, intents });
+  return { applied: true };
+}
+
+/**
+ * Saves the intent of a repository (before its list is saved); another repository's intent is kept. An intent of the same
+ * repository that is still unsettled is settled first, so it is never overwritten; when that cannot be done, nothing is saved.
+ */
+export function recordPreviewIntent(ids: { id: string; all: readonly string[] }, list: Environment[] | null, name: string | null, by: string): PreviewIntent {
+  return withAuthLock(() => {
+    replaySettingLocked();
+    const f = readSettingsFile();
+    if (f.intents && Object.hasOwn(f.intents, ids.id)) {
+      const earlier = readIntent(f, ids.id);
+      // an entry this version cannot read cannot be settled here: it is not overwritten either
+      if (!earlier) throw new RepoError("bad-settings", "the preview environment of this repository is waiting to be settled; try again in a moment");
+      settleIntentLocked(f, ids.id, earlier, true);
+    }
+    const again = readSettingsFile();
+    const intent: PreviewIntent = { op: randomUUID(), time: new Date().toISOString(), by, id: ids.id, all: [...ids.all], name, list: JSON.stringify(list) };
+    writeSettingsFile({ repos: again.repos, intents: { ...again.intents, [ids.id]: intent } });
+    return intent;
+  });
+}
+
+/** Ends the intent of `id` that has this `op`: applies it when asked and the stored list matches, else drops it. Another op changes nothing. */
+export function settlePreviewIntent(id: string, op: string, apply: boolean): { applied: boolean } {
+  return withAuthLock(() => {
+    replaySettingLocked();
+    const f = readSettingsFile();
+    const intent = readIntent(f, id);
+    if (!intent || intent.op !== op) return { applied: false };
+    return settleIntentLocked(f, id, intent, apply);
+  });
+}
+
+/**
+ * At start-up: the audit lines of a setting change that was cut off are written, and every intent written at or before
+ * `intentsBefore` (ms) is settled as applied when its list is stored, else dropped. A later intent may belong to a request that
+ * is still running and is not touched. An intent that cannot be settled stays. Never throws.
+ */
+export function replayPreviewEnvironmentPending(intentsBefore?: number): void {
   try {
-    withAuthLock(replaySettingLocked);
+    withAuthLock(() => {
+      replaySettingLocked();
+      if (intentsBefore === undefined) return;
+      for (const id of Object.keys(readSettingsFile().intents ?? {})) {
+        // an audit line still owed by the last settlement is written first; when that fails, recovery stops, so the
+        // next settlement cannot overwrite the owed line (the replay throws out of the loop)
+        replaySettingLocked();
+        try {
+          const f = readSettingsFile();
+          const intent = readIntent(f, id);
+          if (intent && Date.parse(intent.time) <= intentsBefore) settleIntentLocked(f, id, intent, true);
+        } catch {
+          // this intent stays and is tried at the next start
+        }
+      }
+    });
   } catch {
     // tried again at the next change or start
   }
@@ -132,19 +254,14 @@ export function setPreviewEnvironment(ids: { id: string; all: readonly string[] 
   return withAuthLock(() => {
     replaySettingLocked();
     const f = readSettingsFile();
-    const before = JSON.stringify(f.repos);
-    const repos = { ...f.repos };
-    for (const i of [...ids.all, ids.id]) delete repos[i];
-    if (name !== null) {
-      repos[ids.id] = name;
-      if (Object.keys(repos).length > MAX_IDS) throw new RepoError("limit", "too many repositories name a preview environment");
-    }
-    if (JSON.stringify(repos) === before) return { changed: false };
+    const repos = reposWith(f, ids, name);
+    if (JSON.stringify(repos) === JSON.stringify(f.repos)) return { changed: false };
+    const intents = f.intents ? { intents: f.intents } : {};
     const op = randomUUID();
     const pending: PendingSetting = { op, by, id: ids.id, detail: `${previewSettingDetail(name)}, op ${op}` };
-    writeSettingsFile({ repos, pending });
+    writeSettingsFile({ repos, pending, ...intents });
     appendAuditLocked(by, { action: "repo-change", result: "ok", target: ids.id, detail: pending.detail });
-    writeSettingsFile({ repos });
+    writeSettingsFile({ repos, ...intents });
     return { changed: true };
   });
 }
