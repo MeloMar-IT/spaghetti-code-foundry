@@ -4,6 +4,12 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2022), the commit guard stopped a run on a nested git repository inside a folder that `.gitignore` already ignores (for example `/.test-reports/*`), although that folder is never committed. Code: `src/commit-guard.ts` (`ignoredFolder`, new, runs `git check-ignore --no-index`; `untracked` passes `--no-empty-directory`; the nested-repository check skips a candidate only when it is ignored and HEAD and the index have no paths under it). Any other `check-ignore` status throws before `git add -A`, so nothing is staged.
+  - A nested repository that would really be added still stops the commit, as before.
+  - Tests: `tests/commit-guard.test.ts` (four cases: an ignored nested repository, one next to a visible one, an ignored one that HEAD tracks, `check-ignore` failing) and `tests/commit-guard-git.test.ts` (the `/.test-reports/*` form, `vendor/lib` still refused, `out/cache/*` next to a visible `out/a.txt`).
+  - Not checked here: the real-git cases in `tests/commit-guard-git.test.ts` did not run in the sandbox (`git-gate: the folder is outside the workspace`), and the full `npm test` and `npm run website` were not run.
+  - Docs: `docs/USER_GUIDE.md` (what a run commits).
+
 ## 0.14.0 — 2026-12-27
 
 - Fixed (#2004, part 2 of #1995, follow-up of the reliability review of #1921), a product-fault postmortem issue and its gap stories need a readable sign-in login before they are made. The "best effort" login of #1921 no longer applies.
