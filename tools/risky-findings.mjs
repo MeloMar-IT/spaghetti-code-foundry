@@ -404,9 +404,9 @@ function answersText(state) {
 // The story tool is the only way to GitHub: it is started with an argument list (never a shell), the text goes through stdin.
 const STORY = join(dirname(fileURLToPath(import.meta.url)), "story");
 const LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
-function storyCall(args, input) {
+function storyCall(args, input, timeout = 120_000) {
   return execFileSync(process.execPath, [STORY, ...args], {
-    encoding: "utf8", input, timeout: 120_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024 * 1024, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    encoding: "utf8", input, timeout, killSignal: "SIGKILL", maxBuffer: 256 * 1024 * 1024, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
   });
 }
 /**
@@ -458,7 +458,14 @@ function storyLogin(local) {
 }
 
 // A follow-up story gets the watcher's trigger label (FACTORY_VAR_TRIGGER_LABEL), so it is picked up like any story.
-const createStory = ({ title, body }) => storyCall(["create", "--title", title, ...(process.env.FACTORY_VAR_TRIGGER_LABEL ? ["--label", process.env.FACTORY_VAR_TRIGGER_LABEL] : [])], body);
+// `--timeout-sec` makes the story tool stop `gh` and every process it started (the whole process group) at that limit. It is well below the
+// outer limit of the call (+ 30 s), so a creation reported as failed cannot still make an issue later and a retry cannot make a duplicate.
+const CREATE_TIMEOUT_SEC = 90;
+export const followUpCreateArgs = (title, label, timeoutSec = CREATE_TIMEOUT_SEC) =>
+  ["create", "--title", title, ...(label ? ["--label", label] : []), "--timeout-sec", String(timeoutSec)];
+export function createStory({ title, body }, timeoutSec = CREATE_TIMEOUT_SEC) {
+  return storyCall(followUpCreateArgs(title, process.env.FACTORY_VAR_TRIGGER_LABEL, timeoutSec), body, (timeoutSec + 30) * 1000);
+}
 
 /**
  * `follow-up`: the run's one follow-up story, from reliability-followup.md. A story an earlier try made is found again by its marker.
@@ -487,7 +494,7 @@ function followUpCommand(dir) {
   const repo = process.env.FACTORY_VAR_GITHUB_REPO ?? "";
   const local = repo.startsWith("local:");
   const url = makeFollowUpStory(state, { title, body }, {
-    login: () => storyLogin(local), list: () => listAllIssues(repo), create: createStory, save: () => save(dir, state),
+    login: () => storyLogin(local), list: () => listAllIssues(repo), create: (story) => createStory(story), save: () => save(dir, state),
   }, { runId: process.env.FACTORY_RUN_ID });
   rmSync(pendingFile, { force: true });
   console.log(`FOLLOW_UP_STORY: ${url}`);
@@ -503,7 +510,7 @@ function passOverCommand(dir) {
   const io = {
     login: () => storyLogin(local),
     list: () => listAllIssues(repo),
-    create: createStory,
+    create: (story) => createStory(story),
     comments: () => {
       const view = JSON.parse(storyCall(["comments-labels"]));
       if (!view || !Array.isArray(view.comments)) throw new Error("the comments of the issue could not be read");

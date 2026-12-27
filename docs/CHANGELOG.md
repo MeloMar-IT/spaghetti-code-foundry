@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1950): the reliability review's follow-up and pass-over issues are created with a 90 s time limit on `gh` itself (`story create --timeout-sec 90`). At the limit `gh` and every process it started are stopped, so a creation reported as failed should not make an issue later. Known gap: when `story` takes 40 s or more to start, its outer 120 s limit can stop it first, and that limit does not reach `gh`.
 - Fixed (#1912, follow-up of the reliability review of #1758), four findings in the standing decisions' follow-up stories (`tools/standing-decisions.mjs`, `tools/story`).
   - **Queued follow-ups are tried by later runs.** A run with no accepted rule now works off the repository's queue, so a pending follow-up is retried even when the later runs are clean or their decisions have expired. With no queue, it makes no call. A busy or broken queue there logs "was not looked at" and does not fail the step.
   - **A given-up or filed follow-up is remembered.** Records are kept in `<queue>.done` (version 1, a separate file, so an older writer that rewrites the queue cannot erase them). A given-up rule is not recreated with zero attempts, and a renewal keeps its decision's start. Filed records are pruned 30 days after the decision ends (at most 200); given-up records are kept (up to 1000).
