@@ -77,6 +77,7 @@ const VAR_INFO = {
   static_check_cmd: { label: "Static check command", help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks.", kind: "text" },
   scan_cmds: { label: "Fast scanner commands", help: "One command per line. After the tests of a story pass, each command runs and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or to its output. Findings in the files the story changed go to the fix step, within its rounds. Advisory: findings left over never stop the story. Empty: none.", kind: "list", separator: "line" },
   merge_gate_cmds: { label: "Security gate scanners", help: "One command per line, at most 10. Before a story is merged, each runs on the base and the head commit and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or its output. A finding the change adds at or above the gate level blocks the merge, and so does a scanner without a usable result. Empty: no gate.", kind: "list", separator: "line" },
+  merge_approval_gate: { label: "Outside approval gate", help: "The name of an outside gate that a plugin supplies (api.outsideGate). Before a story, hotfix, back-merge or version commit reaches develop or main, the gate is asked about the exact commit; only a yes for that commit lets it through. A new commit needs a new yes. Empty: no outside approval.", kind: "text" },
   merge_gate_level: { label: "Security gate level", help: "The lowest SARIF level of a new finding that blocks the merge: error, warning or note.", kind: "choice", choices: ["error", "warning", "note"] },
   deps_check: { label: "Dependency check", help: "After each agent change, the dependencies a story adds (npm, Maven, Gradle, pip, Go) are checked for known vulnerabilities with osv-scanner, before the tests. A check that cannot finish fails the step. If osv-scanner is not installed, one line says so and the story goes on. no or off = off.", kind: "yes_no" },
   deps_licences_allowed: { label: "Allowed licences", help: "SPDX ids (for example MIT, Apache-2.0), separated by commas. When set, a new dependency with any other licence is a finding. Empty: no allow list.", kind: "list", separator: "comma" },
@@ -1144,6 +1145,42 @@ const GATE_RESCAN = [
   GATE_ON,
   `if [ "$code" -eq 0 ] && [ "$gate_on" = yes ] && [ -s "{{run.dir}}/develop-tested" ] && ! ${GATE_APPROVED}; then echo "MERGE_RESCAN: the tested commit is not the one the security gate scanned"; fi`,
 ].join("\n");
+
+// The outside approval before a commit reaches develop or main (#1722). Is merge_approval_gate set? Blanks do not count. The setting reaches
+// the shell only as $FACTORY_VAR_MERGE_APPROVAL_GATE and is only tested for emptiness; the engine checks the name before it asks.
+const APPROVAL_ON = 'appr_on=yes; [ -n "$(printf \'%s\' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d \' \\t\\r\\n\')" ] || appr_on=no';
+// The commit the outside gate said yes to is the commit the step is about to push (`tip`). The server keeps the approval (merge-approval-commit,
+// never in the files a container step can write); in a run container the step reads the server's read-only copy that the environment names.
+const APPROVAL_TIP_OK = (tip) => `[ "$appr_on" = no ] || { [ -n "${tip}" ] && [ "$(cat "\${FACTORY_MERGE_APPROVAL_FILE:-{{run.dir}}/merge-approval-commit}" 2>/dev/null)" = "${tip}" ]; }`;
+const APPROVAL_STEP_SEC = 86400;
+// Two steps: `<id>_facts` (off: goes on to `offTarget`; on: writes the facts of the change, which the engine checks against HEAD) and `<id>`
+// (the approval step: asks the gate about exactly that commit, and waits). A refusal, no answer or a bad fact stops the run: no on_failure.
+const mergeApprovalSteps = (id, ontoCode, offTarget, onSuccess, description) => [
+  {
+    id: `${id}_facts`,
+    type: "shell",
+    jump_only: true,
+    max_visits: 10,
+    description: `Outside approval: ${description}. With no merge_approval_gate it only says so`,
+    run: [
+      ontoCode,
+      APPROVAL_ON,
+      'if [ "$appr_on" = no ]; then echo "outside approval: off — no approval gate is set (merge_approval_gate)"; echo "MERGE_APPROVAL: off"; exit 0; fi',
+      'node "$FACTORY_TOOLS/merge-approval.mjs" facts "{{run.dir}}" "$onto"',
+    ].join("\n"),
+    routes: [{ if: "^MERGE_APPROVAL: off\\s*$", goto: offTarget }],
+    on_success: id,
+  },
+  {
+    id,
+    type: "approval",
+    jump_only: true,
+    max_visits: 10,
+    message: "Merge commit for {{vars.github_repo}}#{{vars.issue}}?",
+    outside: { gate: "{{vars.merge_approval_gate}}", wait_for: "approval", exact_commit: true, every_sec: 60, wait_sec: APPROVAL_STEP_SEC },
+    on_success: onSuccess,
+  },
+];
 
 // The security gate before the merge (#1720): the scanners of merge_gate_cmds run on the base and the head commit; a new finding at or
 // above merge_gate_level, or a scanner without a usable result, fails the run. No repo_access: the scanners never get the repository's
@@ -2718,7 +2755,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '# Keep develop up to date with main (merged pull requests from elsewhere, hotfixes). Only when develop is free soon:',
       '# another run may hold it for hours while it tests a merge, and this step must not run out of time waiting.',
       '# Skipping is safe: the next run that finds develop free merges main.',
-      'if [ "$off" != yes ] && [ "$(git rev-list --count "origin/$dev..origin/$main")" -gt 0 ]; then',
+      '# With merge_approval_gate set (#1722) no commit reaches develop without the outside gate\'s yes: this merge is left out (skipping is safe).',
+      'if [ -n "$(printf \'%s\' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d \' \\t\\r\\n\')" ]; then echo "note: $main is not merged into $dev here (merge_approval_gate is set: every commit that reaches $dev needs the outside approval)"',
+      'elif [ "$off" != yes ] && [ "$(git rev-list --count "origin/$dev..origin/$main")" -gt 0 ]; then',
       '  if "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec "${FACTORY_DEVELOP_SYNC_WAIT_SEC:-300}" >/dev/null; then',
       '    git fetch -q origin && git checkout -q -B "$dev" "origin/$dev"',
       '    publish() { if [ "$loc" = yes ]; then node "$FACTORY_TOOLS/local-branch" update "$dev" >/dev/null; else git push -q origin "$dev"; fi; }',
@@ -2851,9 +2890,11 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       HOT_ONLY,
       '[ "$(git branch --show-current)" = "$FACTORY_VAR_MAIN_BRANCH" ] || { echo "not on $FACTORY_VAR_MAIN_BRANCH"; exit 1; }',
       'rm -f "{{run.dir}}/main-tested"; tested=$(git rev-parse HEAD)',
-      swap(withPurge(testsRunRetry), 'exit "$code"', verifyCheck + '\nif [ "$code" -eq 0 ]; then printf \'%s\\n\' "$tested" > "{{run.dir}}/main-tested"; fi\nexit "$code"'),
+      // A verdict of GitHub for this commit leaves the step early: it records the tested commit too, or push_main refuses a hotfix that passed.
+      swap(swap(withPurge(testsRunRetry), 'exit "$code"', verifyCheck + '\nif [ "$code" -eq 0 ]; then printf \'%s\\n\' "$tested" > "{{run.dir}}/main-tested"; fi\nexit "$code"'),
+        '  exit "${code}"', '  if [ "$code" -eq 0 ]; then printf \'%s\\n\' "$tested" > "{{run.dir}}/main-tested"; fi\n  exit "${code}"'),
     ].join("\n"),
-    on_success: "push_main",
+    on_success: "hotfix_approval_facts",
     on_failure: "red_main",
   };
   const redMain = {
@@ -2881,6 +2922,10 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '# With merge_gate_cmds set, only the merge result the security gate approved is pushed (merged_main_scan_gate writes it to merge-gate/approved).',
       GATE_ON,
       `[ "$gate_on" = no ] || ${GATE_APPROVED} || { echo "the security gate did not approve this merge result of $main (merge_gate_cmds is set) — nothing was pushed to $main"; exit 1; }`,
+      '# With merge_approval_gate set (#1722), only the merge result on main that the outside gate said yes to is pushed (hotfix_approval).',
+      APPROVAL_ON,
+      'head=$(git rev-parse HEAD)',
+      `${APPROVAL_TIP_OK("$head")} || { echo "the outside approval did not say yes to commit $head of $main (merge_approval_gate is set) — nothing was pushed to $main"; exit 1; }`,
       '# If main moved meanwhile, merge again (the secret scan of the push could not even look at a main we do not have).',
       'git fetch -q origin "$main" 2>/dev/null; if ! git merge-base --is-ancestor "origin/$main" HEAD; then echo "$main moved meanwhile — merging again"; echo "MOVED"; exit 0; fi',
       'out=$(git push origin "$main" 2>&1); code=$?; printf \'%s\\n\' "$out"',
@@ -3040,6 +3085,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '# With merge_gate_cmds set, only the merge result the security gate approved is pushed (merged_back_scan_gate writes it to merge-gate/approved).',
       GATE_ON,
       `[ "$gate_on" = no ] || ${GATE_APPROVED} || behind "the security gate did not approve this merge result of $dev, so nothing was pushed"`,
+      '# With merge_approval_gate set (#1722), only the commit the outside gate said yes to is pushed (backmerge_approval).',
+      APPROVAL_ON,
+      `${APPROVAL_TIP_OK("$tested")} || behind "the outside approval did not say yes to commit \${tested:-?} (merge_approval_gate is set), so nothing was pushed"`,
       '[ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"',
       '# A repair of the merge after the reliability approval is checked again (risky_gate_back sends it back; this is for a resumed run).',
       'out=$(' + RISKY_APPROVAL + ' check "{{run.dir}}" stale); rcode=$?; [ "$rcode" -eq 0 ] || { printf \'%s\\n\' "$out"; behind "the reliability approval is out of date after a repair of the merge, so nothing was pushed"; }',
@@ -3151,7 +3199,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       ...RISKY_GATE("merge_develop", "events", "carry; "),
     ].join("\n"),
     routes: [{ if: "^RISKY_RECHECK:", goto: "risky_check" }],
-    on_success: "push_develop",
+    // the outside approval (#1722) names the merge commit that push_develop pushes: it asks right before the push
+    on_success: "merge_approval_facts",
   };
   // Hotfix: this run holds develop from the merge of main to the push, so nothing is fixed here: the chain tests (a shorter
   // deadline) and one reliability review run on the repaired merge. A blocking finding, a failed chain test or no proof
@@ -3163,7 +3212,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     description: "Hotfix: before develop is pushed, a repair of the merge of main goes back to the chain tests and the reliability review",
     run: RISKY_GATE("push_back", "stale").join("\n"),
     routes: [{ if: "^RISKY_RECHECK:", goto: "risky_check_back" }],
-    on_success: "push_back",
+    // the outside approval (#1722) asks about main merged into develop, with any repair, before it is pushed; with no setting it goes on to push_back
+    on_success: "backmerge_approval_facts",
   };
   const riskyCheckBack = riskyCheckStep("risky_check_back", { ok: "reliability_review_back", none: "risky_approve", missing: "risky_back_stop", after: "risky_back_stop", sec: 1800, failTo: "risky_back_stop" });
   const reliabilityReviewBack = reliabilityReviewStep("reliability_review_back", {
@@ -3268,6 +3318,15 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const mergeGate = (id, description, onSuccess, hotfixRoute, target, back) => mergeGateStep(id, description, onSuccess, hotfixRoute, target, back, "fail");
   const mergeScanGate = mergeGate("merge_scan_gate", "Security gate: scan the base and the head commit; a new finding at or above the level, or a scanner without a result, blocks the merge", "pretest_merge", true, "develop", false);
   const fixScanGate = mergeGate("fix_scan_gate", "Security gate again after a fix made during the merge: scan the new head before it is merged", "merge_develop", false, "develop", false);
+  const DEV_ONTO = 'onto="$FACTORY_VAR_DEVELOP_BRANCH"';
+  // The outside approval (#1722) names the commit that is pushed, so it sits right before the push: after the merge, its tests and
+  // the risky gate. A move of develop makes a new merge, which the flow tests and asks about again. The approval of a hotfix sits after
+  // test_main for the same reason.
+  const approvalSteps = [
+    ...mergeApprovalSteps("merge_approval", DEV_ONTO, "push_develop", "push_develop", "ask the outside gate about the exact merge commit on develop that is tested and pushed"),
+    ...mergeApprovalSteps("hotfix_approval", 'onto="$FACTORY_VAR_MAIN_BRANCH"', "push_main", "push_main", "ask the outside gate about the exact merge commit on main that is tested and pushed"),
+    ...mergeApprovalSteps("backmerge_approval", DEV_ONTO, "push_back", "push_back", "ask the outside gate about main merged into develop (with any repair) before develop is pushed"),
+  ];
   // The merge result on develop (feature, develop and any conflict resolution) is scanned against develop as it was fetched (#1720).
   // push_develop pushes only the commit this gate approved (merge-gate/approved), so a repair made after the scan cannot reach develop.
   const mergedScanGate = mergeGate("merged_scan_gate", "Security gate on the merge result: scan what the merge adds to develop, including any conflict resolution", "test_develop", false, "develop", false);
@@ -3802,10 +3861,13 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '# Only the commit that test_develop passed is pushed (it is recorded in develop-tested); anything else is refused.',
       'f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null); tested=$(cat "{{run.dir}}/develop-tested" 2>/dev/null)',
       'refuse() { echo "$1 — nothing was pushed to $dev."; echo "' + UNTESTED + '"; exit 1; }',
+      '# With merge_approval_gate set (#1722), only a commit the outside gate said yes to is pushed; a batch commit is never approved.',
+      APPROVAL_ON,
       '# A signed batch that lost a story is made again by sign_rebuild and tested again first; until then this is not the commit to push.',
       'node "$FACTORY_TOOLS/develop-batch.mjs" signed-due "{{run.dir}}" || { echo "a signed rebuild of the batch is due, so this is not the commit to push — nothing was pushed to $dev. Resume this run at sign_rebuild (scf resume $FACTORY_RUN_ID --from sign_rebuild)."; exit 1; }',
       '# Tested and pushed by the story that led a batch: nothing to push, once git shows the work really is in develop.',
       'if [ -s "{{run.dir}}/batch-landed" ]; then',
+      '  [ "$appr_on" = no ] || refuse "a batch commit has no outside approval (merge_approval_gate is set)"',
       '  read -r c id stories < "{{run.dir}}/batch-landed"',
       '  git fetch -q origin "$dev" || refuse "cannot fetch $dev"',
       '  tip=$(git rev-parse -q --verify "refs/heads/$f")',
@@ -3823,6 +3885,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '[ -z "$(git status --porcelain --untracked-files=no)" ] || refuse "$dev has changes that are not committed, so it is not the tested commit (they are kept)"',
       'tip=""; [ -n "$f" ] && tip=$(git rev-parse -q --verify "refs/heads/$f")',
       '[ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$tested" || refuse "$f has commits that are not in $dev"',
+      '# The commit pushed is the one the outside gate said yes to: the tested merge commit (merge_approval, right before this step).',
+      `${APPROVAL_TIP_OK("$tested")} || refuse "the outside approval did not say yes to commit \${tested:-?} (merge_approval_gate is set)"`,
       '# A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop',
       '# sends it back; this is for a run that was resumed at this step).',
       'out=$(' + RISKY_APPROVAL + ' check "{{run.dir}}" events); rcode=$?; [ "$rcode" -eq 0 ] || { printf \'%s\\n\' "$out"; refuse "the reliability approval is missing or out of date"; }',
@@ -4299,6 +4363,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     fixDevelop,
     commitDevelopFix,
     fixScanGate,
+    ...approvalSteps,
     riskyGateDevelop,
     pushDevelop,
     waitLocalTree,
@@ -4325,7 +4390,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   gitflowSteps.find((x) => x.id === "push_feature").on_success = "merge_scan_gate";
   gitflowSteps.find((x) => x.id === "push_develop").on_success = "report";
   // risky_approve goes back to where a recheck came from (the story's flows have only final_guard).
-  gitflowSteps.find((x) => x.id === "risky_approve").routes.push({ if: "^NEXT: merge_develop\\s*$", goto: "merge_develop" }, { if: "^NEXT: push_back\\s*$", goto: "push_back" });
+  gitflowSteps.find((x) => x.id === "risky_approve").routes.push({ if: "^NEXT: merge_develop\\s*$", goto: "merge_develop" }, { if: "^NEXT: push_back\\s*$", goto: "backmerge_approval_facts" });
   // Static checks (copies: other flows use the same step objects).
   const STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
   const SCAN_NOTE = "Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression.";
@@ -4411,7 +4476,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
     risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
     max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
-    revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", github_tests: "yes", static_check_cmd: "auto", scan_cmds: "", merge_gate_cmds: "", merge_gate_level: "error", flow_check: "yes", deps_check: "yes", deps_licences_allowed: "", deps_licences_refused: "", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
+    revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", github_tests: "yes", static_check_cmd: "auto", scan_cmds: "", merge_gate_cmds: "", merge_approval_gate: "", merge_gate_level: "error", flow_check: "yes", deps_check: "yes", deps_licences_allowed: "", deps_licences_refused: "", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
     test_sizes: "yes", test_activity: "yes", test_size_rules: "",
     test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
     hotfix_labels: "bug", hotfix_prefix: "hotfix/",
@@ -5282,6 +5347,8 @@ const SONAR_DELIVER_STEPS = (() => {
       run: [
         'dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}/sonar-deliver"',
         'no() { echo "SONAR DELIVER: not delivered — $1"; exit 0; }',
+        '# The fixes would reach develop with no yes of the outside gate (#1722): they are not delivered, and the release goes on.',
+        '[ -z "$(printf \'%s\' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d \' \\t\\r\\n\')" ] || no "the repository needs an outside approval before a merge (merge_approval_gate)"',
         'mkdir -p "$d" || exit 1',
         'n=$(($(cat "$d/merges" 2>/dev/null || echo 0) + 1)); echo "$n" > "$d/merges" || exit 1; [ "$n" -le 3 ] || no moved',
         `kept=$(${SONAR_FIX_TOOL} kept "{{run.dir}}") || exit 1; set -- $kept; f="$1"; good="$2"`,
@@ -5359,7 +5426,8 @@ const VERSION_STEPS = (() => {
     description: "The version commit on the newest develop must pass the story's tests before it is pushed",
     run: swap(tests.run, UNTESTED, VERSION_NOT),
     routes: [{ if: "^NOT_ON_DEVELOP\\s*$", goto: VERSION_END }],
-    on_success: "version_push",
+    // the version commit is a commit that reaches develop: with merge_approval_gate set the outside gate is asked about it first (#1722)
+    on_success: "version_approval_facts",
     on_failure: VERSION_END,
   });
   Object.assign(push, {
@@ -5494,6 +5562,7 @@ const VERSION_STEPS = (() => {
       on_failure: VERSION_END,
     },
     tests,
+    ...mergeApprovalSteps("version_approval", 'onto="$FACTORY_VAR_DEVELOP_BRANCH"', "version_push", "version_push", "ask the outside gate about the tested version commit before it is pushed to develop"),
     push,
     {
       // No on_failure: an unknown checkout must not be released.
@@ -5963,7 +6032,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", release_pr_sign_in: "", raise_version: "auto", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", security_learn_stories: "3", review_learn_stories: "3", review_learn_size: "30", static_check_cmd: "auto", delete_merged_branches: "yes", github_tests: "yes", merge_gate_cmds: "", merge_gate_level: "error" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", release_pr_sign_in: "", raise_version: "auto", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", security_learn_stories: "3", review_learn_stories: "3", review_learn_size: "30", static_check_cmd: "auto", delete_merged_branches: "yes", github_tests: "yes", merge_gate_cmds: "", merge_approval_gate: "", merge_gate_level: "error" },
   steps: [
     clone,
     SONAR_SKILL_PENDING,
@@ -6395,6 +6464,8 @@ write("release-daily", {
       run: [
         'loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes; [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; } ;; esac',
         '[ "$loc" = yes ] || { echo "this step is only for a local project"; exit 1; }',
+        '# A person\'s yes is not the outside gate\'s yes (#1722): with merge_approval_gate set, main is not updated here.',
+        '[ -z "$(printf \'%s\' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d \' \\t\\r\\n\')" ] || { echo "the repository needs an outside approval before a merge (merge_approval_gate): a local release is not delivered, and main was not changed"; exit 1; }',
         'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; rd="{{run.dir}}"',
         'sha=$(cat "$rd/final-sha" 2>/dev/null); case "$sha" in ""|*[!0-9a-f]*) echo "the tested commit is not known; the next daily check asks again"; exit 1 ;; esac',
         // The tag name of an earlier visit is kept in final-tag and never cleared. Its local copy goes first; the fetch brings back the owner's tags.

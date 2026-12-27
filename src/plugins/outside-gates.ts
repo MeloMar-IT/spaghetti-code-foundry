@@ -13,9 +13,35 @@ export const OUTSIDE_GATE_TIMEOUT_MS = 10_000;
 export const MAX_WAITING_GATE_CALLS = 8;
 export const MAX_CHECK_RESULTS = 50;
 export const OUTSIDE_GATE_NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
-export const OUTSIDE_WAITS = ["approval", "checks"] as const;
+/** A flow field that names the gate by a setting: exactly `{{vars.<name>}}`, nothing around it. */
+export const GATE_VAR_RE = /^\{\{vars\.[a-z][a-z0-9_]{0,63}\}\}$/;
+export const OUTSIDE_WAITS =["approval", "checks"] as const;
 export type OutsideWait = (typeof OUTSIDE_WAITS)[number];
 type Answer<T> = T | PromiseLike<T>;
+
+/** The commit of a change: lower-case hex, 40 (SHA-1) or 64 (SHA-256) characters. */
+export const OUTSIDE_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+export const OUTSIDE_CHANGE_GATES_MAX = 10;
+const COUNT_MAX = 10_000_000;
+
+/** One finding or state of the security gate for the change: a rule id, a level and a key. No path, code or message text. */
+export interface OutsideChangeGate {
+  name: string;
+  state: "passed" | "off";
+  accepted: number;
+  rule?: string;
+  severity?: string;
+  key?: string;
+}
+/** The facts of the change an approval is about (#1722). `commit` is the commit a yes must name. */
+export interface OutsideChange {
+  commit: string;
+  base: string;
+  files: number;
+  added: number;
+  removed: number;
+  gates: OutsideChangeGate[];
+}
 
 /** What a gate is asked. Ids and counts only: no task, issue text, prompt, output or path. */
 export interface OutsideGateRequest {
@@ -30,6 +56,8 @@ export interface OutsideGateRequest {
   repository?: string;
   issue?: number;
   branch?: string;
+  /** Only for a step with `exact_commit`: what the approval is about. */
+  change?: OutsideChange;
 }
 /** One check result a gate reports. */
 export interface OutsideCheckResult {
@@ -42,6 +70,8 @@ export interface OutsideGateAnswer {
   state: "pending" | "passed" | "refused";
   reason?: string;
   checks?: OutsideCheckResult[];
+  /** The commit a yes is for. With `request.change` a yes counts only when this is `change.commit`. */
+  commit?: string;
 }
 /** What a plugin gives `api.outsideGate`. */
 export interface OutsideGate {
@@ -110,7 +140,61 @@ const AnswerSchema = z.object({
   state: z.enum(["pending", "passed", "refused"]),
   reason: z.string().max(MAX_RAW_TEXT).optional(),
   checks: z.array(CheckSchema).max(MAX_CHECK_RESULTS).optional(),
+  commit: z.string().regex(OUTSIDE_COMMIT_RE).optional(),
 });
+
+// a rule id, a level or a key: short, one token, no slash (so no path)
+const token = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/);
+const count = z.number().int().min(0).max(COUNT_MAX);
+const ChangeSchema = z
+  .object({
+    commit: z.string().regex(OUTSIDE_COMMIT_RE),
+    base: z.string().regex(OUTSIDE_COMMIT_RE),
+    files: count,
+    added: count,
+    removed: count,
+    gates: z
+      .array(
+        z
+          .object({
+            name: z.string().regex(OUTSIDE_GATE_NAME_RE),
+            state: z.enum(["passed", "off"]),
+            accepted: count,
+            rule: token.optional(),
+            severity: token.optional(),
+            key: token.optional(),
+          })
+          .strict(),
+      )
+      .max(OUTSIDE_CHANGE_GATES_MAX),
+  })
+  .strict();
+
+/** A checked copy of the facts of a change; undefined when `value` is not valid. Never throws. */
+export function parseOutsideChange(value: unknown): OutsideChange | undefined {
+  try {
+    const p = ChangeSchema.safeParse(value);
+    if (!p.success) return undefined;
+    const d = p.data;
+    return {
+      commit: d.commit,
+      base: d.base,
+      files: d.files,
+      added: d.added,
+      removed: d.removed,
+      gates: d.gates.map((g) => ({
+        name: g.name,
+        state: g.state,
+        accepted: g.accepted,
+        ...(g.rule === undefined ? {} : { rule: g.rule }),
+        ...(g.severity === undefined ? {} : { severity: g.severity }),
+        ...(g.key === undefined ? {} : { key: g.key }),
+      })),
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 /** Why `value` is not a valid answer, as "<field>: <reason>"; undefined when it is valid. Never throws. */
 export function outsideGateAnswerProblem(value: unknown): string | undefined {
@@ -134,6 +218,7 @@ export function parseOutsideGateAnswer(value: unknown): OutsideGateAnswer | unde
     const d = p.data;
     const out: OutsideGateAnswer = { state: d.state };
     if (d.reason !== undefined || d.state === "refused") out.reason = cleanReason(d.reason);
+    if (d.commit !== undefined) out.commit = d.commit;
     if (d.checks) {
       out.checks = d.checks.map((c) => ({ name: c.name, state: c.state, ...(c.summary === undefined ? {} : { summary: cleanReason(c.summary) }) }));
     }
@@ -156,6 +241,7 @@ const RequestSchema = z
     repository: label(300).optional(),
     issue: z.number().int().positive().optional(),
     branch: label(300).optional(),
+    change: ChangeSchema.optional(),
   })
   .strict();
 
@@ -163,6 +249,7 @@ function checkRequest(r: unknown): OutsideGateRequest {
   const p = RequestSchema.safeParse(r);
   if (!p.success) throw new TypeError("the request is not valid");
   const d = p.data;
+  const change = d.change === undefined ? undefined : parseOutsideChange(d.change);
   return {
     wait: d.wait,
     runId: d.runId,
@@ -174,6 +261,7 @@ function checkRequest(r: unknown): OutsideGateRequest {
     ...(d.repository === undefined ? {} : { repository: d.repository }),
     ...(d.issue === undefined ? {} : { issue: d.issue }),
     ...(d.branch === undefined ? {} : { branch: d.branch }),
+    ...(change === undefined ? {} : { change }),
   };
 }
 

@@ -100,6 +100,8 @@ function whyNot(strict = false) {
   if (env.FACTORY_REQUIRE_SIGNED === "yes") return "signed commits are required, so each story is checked and merged on its own";
   if ((env.FACTORY_VAR_GITHUB_REPO || "").startsWith("local:")) return "a local project is merged one story at a time";
   if (env.FACTORY_VAR_REUSE_TEST_RESULTS === "no") return "reuse_test_results is off";
+  // The outside gate says yes to one story's own merge commit (#1722): a commit with other stories in it is never offered or made.
+  if ((env.FACTORY_VAR_MERGE_APPROVAL_GATE || "").trim()) return "an outside approval is needed for each merge (merge_approval_gate)";
   if (existsSync(own("hotfix"))) return "a hotfix is never batched";
   if (existsSync(own("batch-never"))) return "this story had merge conflicts or already left a batch";
   if (existsSync(own("baseline-red.json"))) return "the tests were red before this change";

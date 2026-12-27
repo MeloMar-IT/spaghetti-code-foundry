@@ -291,6 +291,7 @@ describe("the generated flow", () => {
   it("puts the gate between the push and the merge, for a story and for a hotfix", () => {
     expect(step("push_feature").on_success).toBe("merge_scan_gate");
     expect(goto("push_feature", "HOTFIX: yes")).toBe("merge_scan_gate");
+    // the outside approval (#1722) names the commit that is pushed, so it is not asked here: the story goes on to the tests as before
     expect(step("merge_scan_gate").on_success).toBe("pretest_merge");
     expect(goto("merge_scan_gate", "HOTFIX: yes")).toBe("merge_main");
     expect(goto("feature_branch", "FINISHED_BEFORE")).toBe("merge_scan_gate");
@@ -308,6 +309,15 @@ describe("the generated flow", () => {
     expect(step("commit_develop_fix").on_success).toBe("fix_scan_gate");
     expect(step("fix_scan_gate").on_success).toBe("merge_develop");
     expect(goto("merge_develop", "MERGE_CHANGED")).toBe("merge_scan_gate");
+  });
+
+  it("asks the outside gate about the merge commit right before push_develop, and the hotfix before push_main", () => {
+    expect(step("risky_gate_develop").on_success).toBe("merge_approval_facts");
+    expect(goto("merge_approval_facts", "MERGE_APPROVAL: off")).toBe("push_develop");
+    expect(step("merge_approval").on_success).toBe("push_develop");
+    expect(step("test_main").on_success).toBe("hotfix_approval_facts");
+    expect(goto("hotfix_approval_facts", "MERGE_APPROVAL: off")).toBe("push_main");
+    expect(step("hotfix_approval").on_success).toBe("push_main");
   });
 
   it.each(["merge_scan_gate", "fix_scan_gate", "merged_scan_gate"])("%s has no repository access and reads the scanners from the environment only", (id) => {

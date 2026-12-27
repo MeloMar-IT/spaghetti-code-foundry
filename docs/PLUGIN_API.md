@@ -823,6 +823,13 @@ export function register(api) {
   `"refused"`. `reason` is one line, cut to 200 characters; a missing reason shows as `no reason given`.
   `checks` is a list of up to 50 results, each with `name` (1 to 100 characters), `state` (`"passed"`,
   `"failed"` or `"pending"`) and an optional `summary`.
+- **Exact commit (#1722).** A step with `outside.exact_commit: true` (the merge approvals of `issue-gitflow`
+  and `release-daily`, which take the gate name from `{{vars.merge_approval_gate}}`) adds `request.change`:
+  `commit` (the commit a yes must name), `base`, `files`, `added`, `removed` and up to 10 `gates` entries, each
+  with `name`, `state` (`passed` or `off`), `accepted` and optional `rule`, `severity` and `key`. These are
+  counts and ids only: no path, code or message text. The answer may name `commit`; with `request.change` a
+  `passed` counts only when its `commit` is `change.commit`, and any other commit, or none, is still pending.
+  Both fields are optional, so a gate that ignores them works as before.
 - **Limits.** Each call has 10 seconds. The `signal` is aborted at the deadline; stop your work when it fires.
   At most 8 calls may be waiting at once; a call beyond that is refused without asking.
 - **What the step does.** The Foundry asks at once, then every `every_sec` of the step (default 30 s, 5 to 3600),
