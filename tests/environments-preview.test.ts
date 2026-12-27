@@ -48,6 +48,9 @@ class FakeGh implements DeployGitHub {
     if (!this.runs.has(runId)) throw new GitHubFailed("failed");
     return this.runs.get(runId);
   }
+  async listRuns(): Promise<unknown> {
+    return { total_count: 0, workflow_runs: [] };
+  }
 }
 
 /** The deployments of preview-12 as GitHub says them: newest first, each with its newest status. */

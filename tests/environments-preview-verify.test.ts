@@ -102,6 +102,7 @@ const github: DeployGitHub = {
   contains: async () => false,
   dispatch: async (_r, _w, body) => (sent.push(body.inputs.ref!), {}),
   run: async () => ({}),
+  listRuns: async () => ({}),
 };
 
 function make(): PreviewEnvService {
