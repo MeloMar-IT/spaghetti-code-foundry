@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1999, follow-up of the reliability review of #1965): each case of `tests/monitor-fault-budget.test.ts` uses its own temporary folder, so a retried case does not reuse the findings, faults or investigation files of the failed attempt. The fake GitHub is still set up once for the file. A new case checks that two calls get separate folders and each makes its own checkout.
 - Fixed (#1993, follow-up of the reliability review of #1903): `tests/batch-red-resume.test.ts` gives every retry attempt its own abort controller and deadline timer (made together in `beforeEach`), checks the signal is live when an attempt starts, and cleans up safely after an attempt that failed early.
 - Fixed (#1994, follow-up of the reliability review of #1908): a release that names more than 100 issues no longer loses the extra ones silently when its full list is missing or damaged.
   - **The links file says when the full lists are needed.** `TagLinks` has a `more` marker, set whenever the full lists exist or are needed. A later rewrite with only the first 100 keeps it. Older Foundries ignore the field.
