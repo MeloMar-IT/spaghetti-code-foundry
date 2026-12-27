@@ -51,9 +51,16 @@ const watcher = (over: Record<string, unknown> = {}, extra: { dailyBudget?: () =
   });
 const reviewRuns = () => scheduler.list().filter((s) => s.flow === "pr-review");
 
+// A scheduler on the shared runs folder and queue file; a second one built the same way is a restart.
+const makeScheduler = () =>
+  new Scheduler({
+    runsDir: join(gh.tmp, "runs"), queueFile: join(gh.tmp, "queue.json"), claudeBin,
+    config: () => ConfigSchema.parse({ protected_branches: [], concurrency: 2 }),
+  });
+
 beforeAll(() => {
   gh = fakeGithub();
-  scheduler = new Scheduler({ runsDir: join(gh.tmp, "runs"), config: () => ConfigSchema.parse({ protected_branches: [], concurrency: 2 }), claudeBin });
+  scheduler = makeScheduler();
   // refs/pull/7/head on the fake remote: main plus one new file
   const work = mkdtempSync(join(gh.tmp, "w-"));
   const git = (...a: string[]) => execFileSync("git", a, { cwd: work, stdio: "pipe", encoding: "utf8" });
@@ -141,6 +148,12 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
     const mine = () => reviewRuns().filter((r) => r.source?.startsWith(prefix));
     const runsDir = join(gh.tmp, "runs");
     const w = watcher({ id }, { dailyBudget: () => watcherUsd });
+    const oldScheduler = scheduler;
+    let release = () => {};
+    let release2 = () => {};
+    let unsubscribe: (() => void) | undefined;
+    let closed = false;
+    let handedOver = false;
     try {
       watcherUsd = undefined;
       await w.tick();
@@ -163,21 +176,63 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
       expect(scheduler.queue().pending.some((p) => p.runId === runId)).toBe(false);
       expect(mine().map((r) => r.runId)).toEqual([runId]);
 
-      // the budget has room again: the same run goes on and succeeds, once
+      // the budget has room again: the watcher queues the same run. The scheduler is held, so the queued resume stays visible.
+      const pendingOf = (s: Scheduler) => s.queue().pending.filter((p) => p.runId === runId);
+      const lockKey = "acme/app#7";
+      release = () => {};
+      const held = new Promise<void>((r) => (release = r));
+      oldScheduler.holdUntil(held);
       watcherUsd = undefined;
       await w.tick();
+      expect(w.status.lastError).toBeUndefined();
       expect(w.status.lastActions.some((a) => a.includes(`review run ${runId} was stopped by a daily budget → resuming it`))).toBe(true);
+      expect(pendingOf(oldScheduler)).toHaveLength(1);
+      expect(pendingOf(oldScheduler)[0]).toMatchObject({ kind: "resume", lockKey, source });
+      expect(oldScheduler.isLocked(lockKey)).toBe(true);
+
+      // restart: a new scheduler on the same queue file and a new watcher; the queued resume comes back with its lock and source
+      oldScheduler.close();
+      closed = true;
+      scheduler = makeScheduler();
+      release2 = () => {};
+      const held2 = new Promise<void>((r) => (release2 = r));
+      scheduler.holdUntil(held2);
+      handedOver = true;
+      release(); // the closed scheduler starts nothing
+      expect(pendingOf(scheduler)).toHaveLength(1);
+      expect(pendingOf(scheduler)[0]).toMatchObject({ kind: "resume", lockKey, source });
+      expect(scheduler.isLocked(lockKey)).toBe(true);
+      const starts: { id: string; locked: boolean }[] = [];
+      const current = scheduler;
+      unsubscribe = current.onStarted((started) => starts.push({ id: started, locked: current.isLocked(lockKey) }));
+      const w2 = watcher({ id }, { dailyBudget: () => watcherUsd });
+      await w2.tick();
+      expect(w2.status.lastError).toBeUndefined();
+      expect(w2.status.lastActions.some((a) => a.includes("resuming it"))).toBe(false);
+      expect(pendingOf(scheduler)).toHaveLength(1);
+      expect(mine().map((r) => r.runId)).toEqual([runId]);
+
+      // the resume starts with the lock held, and the run ends as the same run with its source
+      release2();
       await scheduler.idle();
+      expect(starts.filter((s) => s.id === runId)).toEqual([{ id: runId, locked: true }]);
       expect(scheduler.get(runId)).toMatchObject({ status: "succeeded", source });
       expect(mine().map((r) => r.runId)).toEqual([runId]);
 
       // a later check does not resume it again
-      await w.tick();
+      await w2.tick();
       await scheduler.idle();
-      expect(w.status.lastActions.filter((a) => a.includes("resuming it"))).toHaveLength(1);
+      expect(w2.status.lastError).toBeUndefined();
+      expect(w2.status.lastActions.some((a) => a.includes("resuming it"))).toBe(false);
+      expect(starts.filter((s) => s.id === runId)).toHaveLength(1);
+      expect(starts).toHaveLength(1);
       expect(mine().map((r) => r.runId)).toEqual([runId]);
     } finally {
       watcherUsd = undefined;
+      unsubscribe?.();
+      release();
+      release2();
+      if (!handedOver && !closed) await oldScheduler.idle();
     }
   });
 
