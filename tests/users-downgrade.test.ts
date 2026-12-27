@@ -129,6 +129,18 @@ describe("prepareDowngrade", () => {
     expect(readSessions().map((s) => s.userId)).toEqual([BOB]);
   });
 
+  it("takes the SCIM state of a provider account out, blocks it, and gives the state back on undo (#1709)", () => {
+    const change = "66666666-6666-4666-8666-666666666666";
+    put([person(ADMIN, "Admin", { role: "admin" }), person(PIA, "Pia", { source: "provider", workspace: "default", passwordHash: undefined, scim: { change } })]);
+    expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(false);
+    const r = prepareDowngrade();
+    expect(r.blocked.map((a) => a.id)).toEqual([PIA]);
+    expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(true);
+    expect(stored(PIA)).not.toHaveProperty("scim");
+    undoDowngrade();
+    expect(stored(PIA)).toMatchObject({ status: "blocked", scim: { change } });
+  });
+
   it("keeps the removed fields in the sidecar and no secret", () => {
     put(standard());
     prepareDowngrade();

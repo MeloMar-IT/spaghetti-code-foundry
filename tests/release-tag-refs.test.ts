@@ -272,6 +272,35 @@ describe("references of a release beyond 100", () => {
     expect(readTagRefs(REPO, SHA)?.closes).toEqual(upTo(150));
   });
 
+  it("a finished record that keeps its body after a failed repair gets the marker from the body (#2002)", () => {
+    big();
+    const rec = readTagRelease(REPO, SHA);
+    if (!rec) throw new Error("no record");
+    const links = readTagLinks(REPO, SHA);
+    if (!links) throw new Error("no links");
+    const { more: _m, ...old } = links;
+    writeFileSync(linksFile(), JSON.stringify(old));
+    rmSync(refsFile());
+    writeTagRelease(REPO, SHA, { ...rec, state: "made", closes: upTo(100), checks: upTo(100), body: bodyOf(150, 120) });
+    expect(readTagLinks(REPO, SHA)?.more).toBe(true);
+    expect(readTagRefsChecked(REPO, SHA)).toEqual({ kind: "none" });
+    const first = releasesClosing(REPO)[0];
+    expect(first?.rec.closes).toEqual(upTo(150));
+    expect(first?.rec.checks).toEqual(upTo(120));
+    expect(first?.incomplete).toBeUndefined();
+    writeTagRelease(REPO, SHA, { ...rec, state: "made", closes: upTo(100), checks: upTo(100) });
+    expect(readTagLinks(REPO, SHA)?.more).toBe(true);
+    expect(releasesClosing(REPO)[0]?.incomplete).toBe("missing");
+  });
+
+  it("a short body or a first-tag body does not set the marker (#2002)", () => {
+    writeTagRelease(REPO, SHA, { state: "made", name: NAME, at: AT, madeAt: MADE, closes: [1], body: bodyOf(5, 0) });
+    expect(readTagLinks(REPO, SHA)?.more).toBeUndefined();
+    writeTagRelease(REPO, SHA, { state: "made", name: NAME, at: AT, madeAt: MADE, closes: [1], first: true, body: bodyOf(150, 0) });
+    expect(readTagLinks(REPO, SHA)?.more).toBeUndefined();
+    expect(releasesClosing(REPO)[0]?.incomplete).toBeUndefined();
+  });
+
   it("refuses invalid oversized lists before writing anything", () => {
     const closes = [...upTo(100), 0];
     expect(() => writeTagRelease(REPO, SHA, { state: "wait", name: NAME, at: AT, madeAt: MADE, closes })).toThrow();
