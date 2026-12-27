@@ -4,6 +4,11 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tested (#2013, follow-up of the reliability review of #1847), the three findings on the provider grant audit (`src/auth/provider-users.ts`, `src/auth/grant-lines.ts`). Test code only; no product code changed.
+  - **Repeated clean-up failures.** `tests/provider-grant-audit.test.ts` now fails every write of `users.json` from a chosen write on (the mock's `sticky` switch). A test checks that repeated failed clean-ups write one `grant-change` line, that unchanged refreshes keep reporting `auditFailed`, and that once writes work the owed entry is cleared with no second line. A first sign-in whose clean-up fails is covered the same way.
+  - **Bounded log read after a purge.** Two tests move the stored mark forward through old lines, append the line, then let retention (`purgeAudit`) rewrite the log so it stays larger than the stored offset. They check that the file identity changed and the line sits below the stored offset. Replay and an unchanged refresh then clear the entry with no second line.
+  - **Not checked here:** the file passes alone (23 tests). The full `npm run build && npm test` and `factory-check` were not run.
+  - Tests: `tests/provider-grant-audit.test.ts`.
 - Fixed (#2002, follow-up of the reliability review of #1994): a release that names more than 100 issues keeps its full lists when its refs file could not be written.
   - **The marker follows the stored body.** When a finished record keeps its `body` because the refs file could not be repaired, its links now get `more: true` if the body names more than 100 closes or fault checks. Before, the links had no marker, so if the body was later lost, `releasesClosing` returned the first 100 with no warning. Now it reports `incomplete: "missing"`. First-tag bodies are skipped.
   - **Only the existing parsers read the body.** The body is read with the same issue-number parsers as before (`closedIssues`, `faultCheckIssues`). The body is pull-request text from outside the Foundry, but the change adds no new input path and no new permission.
