@@ -172,7 +172,17 @@ export async function applyRepoRequests(c: RepoRequestsContext, res: StepResult)
     section += `- ${text}\n`;
   }
   const output = `${checked.output}\n\n## Repository operations\n${section}`;
-  if (!failure) return { ...checked, output };
+  if (!failure) return { ...checked, output, repoRequestsRun: done };
   const error = failure.refusal === "policy" ? failure.output : `repository operation ${failure.name} ${failure.outcome}${failure.reason ? `: ${failure.reason}` : ""}`;
-  return { ...checked, ok: false, output, error };
+  return { ...checked, ok: false, output, error, repoRequestsRun: done };
+}
+
+/**
+ * Whether a try of this step may have had a repository or connector effect that a retry would repeat: the broker was asked
+ * to carry out requests (`repoRequestsRun`), or the step has connectors (a write can run during the attempt). False for a
+ * crashed `repo_ops` step with neither: requests run only after the step succeeded.
+ */
+export function repoEffectsMayHaveRun(step: ClaudeStep, res: Pick<StepResult, "repoRequestsRun">): boolean {
+  if (!stepRepoOps(step)) return false;
+  return (res.repoRequestsRun ?? 0) > 0 || (step.connectors?.length ?? 0) > 0;
 }

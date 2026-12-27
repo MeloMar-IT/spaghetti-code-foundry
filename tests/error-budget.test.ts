@@ -31,7 +31,7 @@ describe("when one more bad event would use up a budget (#1527)", () => {
   /** `n` fault records of the last day, the first `late` of them found too late. */
   const faults = (n: number, late: number): ReliabilityInput => ({
     ...empty(),
-    findings: Array.from({ length: n }, (_, i) => ({ firstSeen: ago(HOUR), evidenceAt: ago(i < late ? 5 * HOUR : HOUR) })),
+    findings: Array.from({ length: n }, (_, i) => ({ firstSeen: ago(HOUR), detectableAt: ago(i < late ? 5 * HOUR : HOUR) })),
   });
   const edges = (input: ReliabilityInput) => edgeTargets(computeReliability(input, DEFAULT_SETTINGS));
 
@@ -51,7 +51,7 @@ describe("when one more bad event would use up a budget (#1527)", () => {
 
   it.each([[15, true], [19, true], [20, false]])("is right about the next late fault after %i faults", (n, spends) => {
     const next = faults(n, 1);
-    const after = { ...next, findings: [...next.findings, { firstSeen: ago(HOUR), evidenceAt: ago(5 * HOUR) }] };
+    const after = { ...next, findings: [...next.findings, { firstSeen: ago(HOUR), detectableAt: ago(5 * HOUR) }] };
     expect(spentTargets(computeReliability(after, DEFAULT_SETTINGS)).length > 0).toBe(spends);
   });
 
