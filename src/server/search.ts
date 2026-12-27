@@ -14,7 +14,7 @@ import { boardFor } from "./board.js";
 import { HttpError, NAME_RE, send } from "./http.js";
 import { indexReady, nextFor, ownRecord, queuedJobNext } from "./next.js";
 import { hidePaths, userRecord } from "./user-view.js";
-import { briefInScope, callerWorkspaces, runInScope, scopedRepos, sessionInScope, sessionPlatformRefusal } from "./workspace-scope.js";
+import { briefInScope, callerWorkspaces, runInScope, scopedRepos, seesWork, sessionInScope, sessionPlatformRefusal } from "./workspace-scope.js";
 import type { ApiContext, Route } from "./server.js";
 
 export type SearchType = "run" | "issue" | "refinement" | "repo" | "flow";
@@ -231,7 +231,7 @@ function runGroup(env: Env, sel: Sel): Out {
   for (const p of ctx.scheduler.queue().pending) {
     if (p.kind !== "run" || dirs.has(p.runId) || ("ids" in sel && !sel.ids.includes(p.runId))) continue;
     const who = queuedOwner(ctx, p.runId);
-    if (!admin && !runInScope(ctx, user, p.runId)) continue;
+    if (!runInScope(ctx, user, p.runId)) continue;
     const task = firstLine(p.task);
     const hide = { repo: p.repo, workdir: ctx.opts.repo };
     const shownJob = (text: string) => cut(admin ? clean(text) : hidePaths(clean(text), hide));
@@ -274,6 +274,7 @@ function issueGroup(env: Env, sel: Sel): Out {
   for (const r of boardCached(env.ctx).repos) {
     for (const col of r.columns) {
       for (const card of col.cards) {
+        if (!seesWork(env.ctx, env.user, { repo: r.repo, runId: card.runId })) continue; // the board is kept for all accounts, the access decider (#1710) is not
         const title = env.clean(card.title || "") || `#${card.issue}`;
         const href = card.runId ? `#/runs/${card.runId}` : `#/board/${encodeURIComponent(r.repo)}`;
         const hit = hitOf("issue", { id: `${r.repo}#${card.issue}`, title, href, status: card.next?.status, repo: safeRepo(r.repo), owner: card.ownerName, at: card.since });
@@ -299,7 +300,7 @@ function repoTitle(url: string): string {
 }
 
 function repoGroup(env: Env, sel: Sel): Out {
-  const cands = (env.admin ? listAllRepos() : scopedRepos(env.user, listRepos(env.user.id))).map((r) => {
+  const cands = scopedRepos(env.user, env.admin ? listAllRepos() : listRepos(env.user.id)).map((r) => {
     const title = env.clean(repoTitle(r.url));
     const hit = hitOf("repo", { id: r.id, title, href: r.owner === env.user.id ? "#/repos" : "#/all-repos", owner: env.admin ? env.ownerName(r.owner) : undefined, at: r.added });
     return cand(sel, hit, { text: [title] });

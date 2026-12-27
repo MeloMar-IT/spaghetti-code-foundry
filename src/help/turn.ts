@@ -278,6 +278,11 @@ export interface HelpDeps {
   after?: (done: { asker: Asker; conversation: string; message: string }) => Promise<void>;
   /** The daily budget of an account, in USD, or undefined when it has none: it caps every call of an answer that looks things up. */
   accountBudget?: (owner: string) => number | undefined;
+  /**
+   * The answers of the server's access decider (#1710) for a turn. `scope` runs a turn with its own set of them; `settle` asks for
+   * every answer the synchronous reads in `check` need, before they are made.
+   */
+  access?: { scope: (turn: () => Promise<void>) => Promise<void>; settle: (check: () => unknown) => Promise<unknown> };
   now?: () => Date;
 }
 
@@ -750,7 +755,8 @@ export class HelpTurns {
     while (!this.stopped && this.queue.length > 0 && this.running.size < this.deps.config().help.max_parallel) {
       const job = this.queue.shift()!;
       this.running.add(job);
-      void this.run(job)
+      const { access } = this.deps;
+      void (access ? access.scope(() => this.run(job)) : this.run(job))
         .catch(() => this.deps.log?.("help: a turn ended with an unexpected error"))
         .finally(() => {
           this.running.delete(job);
@@ -830,6 +836,14 @@ export class HelpTurns {
     }
     if (cap !== undefined && cap < FLOOR_USD) return this.fail(job, "limit");
 
+    if (this.deps.access) {
+      await this.deps.access.settle(() => {
+        this.deps.evidence?.(job.input);
+        resolveContext({ id: job.owner, role: job.role }, job.input.context, this.deps.resolve);
+        if (job.input.simple === true) this.deps.projects?.(job.owner);
+      });
+      if (job.stop.signal.aborted) return;
+    }
     let sources: Source[] = [];
     try {
       sources = this.deps.evidence?.(job.input) ?? [];

@@ -830,6 +830,25 @@ export function ownerEnterpriseRecord(userId: string, name: string): boolean {
   });
 }
 
+/**
+ * Every record of a GitHub repository (on github.com or a GitHub Enterprise Server) or a local project by its name, whoever owns
+ * it. Only for the places the access decider is asked about (#1710): a grant or an ownership check must never use it. Throws like
+ * read().
+ */
+export function findReposNamed(name: string): RepoRecord[] {
+  if (isLocalRepoName(name)) {
+    const rec = findLocalRepo(name);
+    return rec ? [rec] : [];
+  }
+  if (!validGithubName(name)) return [];
+  const path = githubKeyOn(GITHUB_HOST, name).slice(GITHUB_HOST.length);
+  return read().repos.filter((r) => {
+    if (r.method === "local") return false;
+    const p = tryParseRepoUrl(r.url);
+    return p !== undefined && p.key.endsWith(path) && (p.github !== undefined || githubRepoOf(r.url, [p.host]) !== undefined);
+  }).map((r) => ({ ...r }));
+}
+
 /** The account's record of a GitHub repository (as findOwnedRepo) or of a connected local project (`local:<slug>-<id8>`). Throws like read(). */
 export function findOwnedProject(userId: string, name: string): RepoRecord | undefined {
   if (isLocalRepoName(name)) {

@@ -318,7 +318,7 @@ export function replyAction(owner: string, conversation: string, message: string
 }
 
 /** The permission of the same button on the run's page, and that the run is the account's own (an admin too). */
-function mayAct(ctx: ApiContext, fresh: User, verb: "resume" | "cancel", runId: string): void {
+export function mayAct(ctx: ApiContext, fresh: User, verb: "resume" | "cancel", runId: string): void {
   const seg = ["runs", runId, verb];
   const rule = findRule("POST", seg);
   try {
@@ -330,7 +330,7 @@ function mayAct(ctx: ApiContext, fresh: User, verb: "resume" | "cancel", runId: 
   if (ctx.scheduler.ownerOf(runId) !== fresh.id) throw new ActionRefused("not-owner", 404, "run not found");
 }
 
-const verbOf = (action: string): "resume" | "cancel" => (action === "cancel-run" ? "cancel" : "resume");
+export const verbOf = (action: string): "resume" | "cancel" => (action === "cancel-run" ? "cancel" : "resume");
 export const defOf = (id: string): ActionDef => {
   const def = ACTIONS.find((a) => a.id === id);
   if (!def) throw new ActionRefused("not-found", 404, "no such action in this answer");

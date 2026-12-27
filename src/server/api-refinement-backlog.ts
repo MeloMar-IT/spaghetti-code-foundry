@@ -10,6 +10,8 @@ import { isLocalRepoName } from "../auth/local-name.js";
 import { guardedAsync } from "./api-refinement.js";
 import { GH_TIMEOUT_MS, labelsOf, whatHappened, whyBuilding } from "./api-refinement-import.js";
 import { sessionUser } from "./api-auth.js";
+import { askPermissionsAt } from "./access-check.js";
+import { placesOfName } from "./access-scope.js";
 import { findScopedRepo } from "./workspace-scope.js";
 import { HttpError, send } from "./http.js";
 import { asOwnedRepo } from "./repo-sign-in.js";
@@ -35,6 +37,8 @@ export const refinementBacklogRoutes: Route = async (ctx, req, res, seg, method,
     if (rec && viewer.id !== user.id) rec = findOwnedRepo(user.id, given);
     const name = rec ? githubNameOf(rec.url) : undefined;
     if (name === undefined) throw new RefinementError("not-yours", "that is not one of your GitHub repositories");
+    // the repository is in the query, so the access decider (#1710) is asked here
+    await askPermissionsAt(viewer, ["see-work"], placesOfName(name, viewer.id));
     const timeout = ctx.opts.ghTimeoutMs ?? GH_TIMEOUT_MS;
 
     return await asOwnedRepo(ctx, user.id, name, async () => {

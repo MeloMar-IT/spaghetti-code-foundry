@@ -120,6 +120,7 @@ export function register(api) {
 - `api.check(point, fn)` adds a check before a run or a step. See [Checks before a run or a step](#checks-before-a-run-or-a-step).
 - `api.identityProvider({ resolve })` supplies the identity provider: who signs in, with their role and workspace. See [Identity provider](#identity-provider).
 - `api.directory(directory)` supplies a directory (LDAP, Active Directory) that checks a password for sign-in. See [Directory](#directory).
+- `api.accessDecider({ decide })` supplies the connector to your RBAC or policy system: it is asked for each API call. See [Access decider](#access-decider).
 - `api.workSource(source)` supplies a named source of work items. See [Work sources](#work-sources).
 - `api.outsideGate(gate)` supplies a named gate that answers an `approval` step with `outside:`. See [Outside gates](#outside-gates).
 - `api.noticeChannel(channel)` supplies a channel that gets the notices, next to desktop and Slack. See [Notice channels](#notice-channels).
@@ -503,6 +504,49 @@ one in `plugins/ldap/`, and the hand-written LDAP client there is an example of 
 Groups and roles are read the same way for an identity provider and a directory: see the rows of
 `identity.group_roles` in [Identity provider](#identity-provider). The directory is not a source of
 `platformLogin`: the answer has no such key, so a directory account gets no GitHub login from the directory.
+
+## Access decider
+
+`api.accessDecider({ decide })` connects the Foundry to your company's RBAC or policy system (#1710).
+It may be called once, and only while `register(api)` runs. With no decider, permissions work as
+before. Detect it with `typeof api.accessDecider === "function"`.
+
+```js
+export function register(api) {
+  api.accessDecider({
+    decide(question, signal) {                       // sync or async; returns { decision }
+      const { account, permission, place } = question;
+      const ok = policy.allows(account.id, permission, place.workspace, place.repository);
+      return { decision: ok ? "allow" : "deny" };
+    },
+  });
+}
+```
+
+- **`question`** is a frozen copy: `account` (`id`, `kind` `"person"` or `"service"`, `role` `"admin"` or
+  `"user"`), `permission` (the permission of the route) and `place` (`workspace`, and `repository` when the
+  call names one). It has no name, e-mail or token.
+- **`signal`** is aborted at the deadline, and when a client disconnects from a request that passes its
+  signal on (the feed and notice long-polls). Stop your work when it fires.
+- **The answer** must be exactly `{ decision: "allow" }` or `{ decision: "deny" }`. Any other key or value
+  is refused.
+- **When it is asked.** For each API call that passed the Foundry's own checks (sign-in, role, workspace,
+  repository access). A `deny` always wins: nothing the Foundry allows locally overrides it. The question
+  also applies to admins and to the break-glass account.
+- **Only the route's permission is asked.** A permission that a handler checks inside its own code (for
+  example `start-work` and `release` in `POST runs`) is not sent to the decider.
+- **Limits.** `decide` has 5 seconds. At most 32 calls can be waiting at once; a call beyond that is
+  refused without asking.
+- **Failure.** A throw, a rejection, a timeout, an invalid answer or the waiting limit refuses the call:
+  the answer is `403` with the text "your company's access system could not be asked; try again later"
+  (a deny gives "your company's access system does not allow this here"). The problem is listed once,
+  in fixed words (`scf plugins`, `GET /api/plugins`). No text from your system reaches logs, problems or
+  responses.
+- **Lockout.** A decider that is broken or slow refuses every API call, for everyone. To recover, remove
+  the plugin from `config.yaml` and restart the server.
+- **Wrong use stops the start.** A second `accessDecider` call (in this plugin or another), a call after
+  `register(api)` has ended, or a decider without `decide()` gives a `PluginLoadError` that names the
+  plugin. A call after the whole start has finished is only listed as a problem.
 
 ## Work sources
 

@@ -162,7 +162,9 @@ import { containerTarget } from "../containers/requests.js";
 import { DependencyHealth, diskState, serverDependencyChecks } from "../health/dependencies.js";
 import { DependencyRepair, PERIODS_FILE, containerServiceControl, indexedStaleRuns, type ServiceControl } from "../health/repair.js";
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
-import { authorize, findRule, ruleKey, type Rule } from "./permissions.js";
+import { authorizeAsking, findRule, ruleKey, type Rule } from "./permissions.js";
+import { prepareSight } from "./access-check.js";
+import { ownAccessScope } from "./access-scope.js";
 import { sinceRoutes } from "./since.js";
 import { turnIssues, yourTurnRoutes } from "./your-turn.js";
 import { USER_ERROR, movedText } from "./user-view.js";
@@ -890,7 +892,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     throw new HttpError(503, STARTING, { "retry-after": "5" });
   }
 
-  async function apiRequest(req: IncomingMessage, res: ServerResponse, method: string, seg: string[], call?: ServiceCall) {
+  /** One request, with its own answers of the access decider (#1710). */
+  function apiRequest(req: IncomingMessage, res: ServerResponse, method: string, seg: string[], call?: ServiceCall): Promise<void> {
+    return ownAccessScope(() => answerRequest(req, res, method, seg, call));
+  }
+
+  async function answerRequest(req: IncomingMessage, res: ServerResponse, method: string, seg: string[], call?: ServiceCall): Promise<void> {
     // The guard comes first: without a session nothing is answered, not even the moved-folder message with its path.
     const as = asParam(req);
     if (as !== undefined && method !== "GET") throw new HttpError(403, READ_ONLY);
@@ -912,7 +919,18 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       where = rule.path;
       // the GitHub reads for platform access (#1711) happen here, so that authorize() and the list filters stay synchronous
       await preparePlatformAccess(user);
-      authorize(ctx, user, rule, seg);
+      // a request that disconnects aborts the call to the access decider (#1710)
+      const gone = new AbortController();
+      const onClose = (): void => gone.abort();
+      res.on("close", onClose);
+      try {
+        await authorizeAsking(ctx, user, rule, seg, gone.signal);
+        // the answers that the filters of a list need are asked here too, so that they can stay synchronous
+        await prepareSight(ctx, user, rule, seg, gone.signal);
+      } finally {
+        res.off("close", onClose);
+      }
+      if (gone.signal.aborted) return;
       checkServiceRepos(ctx, user, rule, seg, new URL(req.url ?? "/", "http://x").searchParams);
       const moved = method === "GET" ? undefined : homeMoved();
       if (moved) throw new HttpError(503, movedText(moved, admin));

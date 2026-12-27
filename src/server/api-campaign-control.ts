@@ -11,7 +11,7 @@ import {
 import { readCampaign, setCampaignState } from "../campaigns/store.js";
 import { actorOf } from "../evidence/record.js";
 import { publishGrantsOf, type PublishBinding, type PublishGrants, type PublishReason } from "../repos/publish-grants.js";
-import { canSeeCampaign, guardedCampaigns, guardedCampaignsAsync, NO_CAMPAIGN, startDeps, unlockLogger, viewWith, visibleCampaign } from "./api-campaigns.js";
+import { askCampaign, canSeeCampaign, guardedCampaigns, guardedCampaignsAsync, mayWriteCampaign, NO_CAMPAIGN, startDeps, unlockLogger, viewWith, visibleCampaign } from "./api-campaigns.js";
 import { HttpError, readJson, send } from "./http.js";
 import type { ApiContext, Route } from "./server.js";
 
@@ -40,7 +40,7 @@ const NO_AUDIT = "the audit log cannot be written, so nothing was done; try agai
 const busy = new Set<string>();
 
 const wrongState = (text: string): HttpError => new HttpError(409, text);
-const mayOf = (user: Who) => (c: Campaign) => canSeeCampaign(user, c, "write");
+const mayOf = mayWriteCampaign;
 const lines = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
 
 /**
@@ -265,6 +265,7 @@ export const campaignControlRoutes: Route = async (ctx, req, res, seg, method, u
   const log = ctx.diagLog;
   const id = seg[1]!;
   const body = await readJson(req);
+  if (!(await guardedCampaignsAsync(log, () => askCampaign(res, user, id)))) return true;
   if (seg[2] === "pause") return send(res, 200, guardedCampaigns(log, () => pauseFor(user, id, body, log))), true;
   if (seg[2] === "resume") return send(res, 200, guardedCampaigns(log, () => resumeFor(user, id, body, log))), true;
   const answer = await guardedCampaignsAsync(log, async () => {
