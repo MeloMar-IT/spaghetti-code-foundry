@@ -327,6 +327,24 @@ describe("bug story state in findings", () => {
       });
     });
 
+    it("keeps the place a story held (#2021) on a full and on a reduced report, and drops a malformed one alone", () => {
+      const rs = `rs-${"a".repeat(24)}`;
+      withFile([{ ...base()[0]!, report: { ...report, reservation: rs } }], (file) => {
+        const first = loadFindings(file).findings;
+        expect(first[0]!.report?.reservation).toBe(rs);
+        saveFindings(first, file);
+        expect(loadFindings(file).findings[0]!.report?.reservation).toBe(rs);
+      });
+      withFile([{ ...base()[0]!, report: { ...report, reservation: "nope", fixCommit: sha } }], (file) => {
+        const r = loadFindings(file).findings[0]!.report!;
+        expect(r.fixCommit).toBe(sha);
+        expect(r).not.toHaveProperty("reservation");
+      });
+      withFile([{ ...base()[0]!, report: { ...report, reservation: rs, lookedAt: "x" } }], (file) => {
+        expect(loadFindings(file).findings[0]!.report).toEqual({ repo: report.repo, issue: report.issue, url: report.url, at: report.at, seen: report.seen, reservation: rs });
+      });
+    });
+
     it("earlier loads with and without url and closedAt; a malformed one is dropped, the entry stays", () => {
       const earlier = [{ repo: "a/b", issue: 3 }, { repo: "a/b", issue: 4, url: "https://github.com/a/b/issues/4", closedAt: T }, { repo: "a/b", issue: 5, url: 7, closedAt: "x" }];
       withFile([{ ...base()[0]!, earlier }], (file) => {

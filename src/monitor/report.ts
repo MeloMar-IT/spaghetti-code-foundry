@@ -213,9 +213,9 @@ export async function storyEvidence(f: { detector: string; repo?: string; eviden
   };
 }
 /** The reference of a story made just now, with the cause it was made for. */
-function newStory(f: Finding, target: string, issue: RestIssue, stamp: string, tried?: StoryAttempt): StoryRef {
+function newStory(f: Finding, target: string, issue: RestIssue, stamp: string, tried?: StoryAttempt, reservation?: string): StoryRef {
   const cause = causeOf(f);
-  return { repo: target, issue: issue.number, url: issue.html_url, at: stamp, seen: 0, lookedAt: stamp, ...(cause ? { cause } : {}), ...(tried && (tried.title || tried.cause) ? { attempt: tried } : {}) };
+  return { repo: target, issue: issue.number, url: issue.html_url, at: stamp, seen: 0, lookedAt: stamp, ...(reservation ? { reservation } : {}),...(cause ? { cause } : {}), ...(tried && (tried.title || tried.cause) ? { attempt: tried } : {}) };
 }
 
 /** What a story tried, to be kept with it (#1360): its title and, for a buildable story, its cleaned cause. Texts are cut to what is stored. */
@@ -371,7 +371,7 @@ export class Reporter {
       delete f.due;
       delete f.skipped;
       delete f.investigation;
-      f.report = newStory(f, target, issue, stamp, attemptOf(story.title));
+      f.report = newStory(f, target, issue, stamp, attemptOf(story.title), held);
       save(f);
       return { ok: true, made: true, issue: issue.number, url: issue.html_url };
     } catch (e) {
@@ -816,7 +816,7 @@ export class Reporter {
         recordRepair(bugStoryMade({ detector: f.detector, repo: target, issue: issue.number }));
         f.tries = triesOf(f) + 1;
         delete f.needsYou;
-        f.report = newStory(f, target, issue, stamp, attemptOf(parts?.title ?? story.title, parts?.cause));
+        f.report = newStory(f, target, issue, stamp, attemptOf(parts?.title ?? story.title, parts?.cause), held);
         delete f.due;
         delete f.skipped;
         delete f.investigation;
