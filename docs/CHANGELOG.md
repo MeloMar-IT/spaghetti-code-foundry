@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Added (#1713, part 12 of 12 of #1631, SIEM): a plugin can add an audit sink with `api.auditSink(sink)` (plugin API `0.12`). The sink gets each line of `audit.jsonl` after it is written, as the exact JSON text, in file order and in batches of up to 100 lines or 256 KiB; a failed or slow send is retried after 1 s, doubling up to 60 s, with a 10 s deadline per send. The audit write never waits for a sink. Lines that the audit clean-up removes before they were sent are counted and shown as a problem. A line can be sent more than once, for example after a restart. `plugins/siem-https` sends the lines as HTTPS NDJSON with a bearer token from the Credentials page (`token_secret`); plain `http` is allowed only to this computer. Docs: `docs/PLUGIN_API.md` ("Audit sinks"). Code: `src/audit-sinks/`, `src/auth/audit.ts`, `src/plugins/load.ts`, `plugins/siem-https/`.
 - Fixed (#1845): the automatic version raise also makes the data fixture of the new version (`scripts/make-bundle-fixture.ts`, where the repository has it), so the release tests no longer fail for a missing fixture. Flow steps `version_fixture` (no repository access, no signing key) and `version_commit`.
 
 ## 0.11.0 — 2026-12-25

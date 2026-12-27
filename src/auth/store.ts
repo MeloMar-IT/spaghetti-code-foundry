@@ -169,9 +169,9 @@ export function writeJsonFile(path: string, data: unknown, beforeRename?: (tmp: 
 /**
  * Replaces the file with what `fill` writes, through `<path>.tmp` (created 0600) and a rename. Only inside
  * withAuthLock. A StoreError from `fill` comes out as it is; any other error is `cannot-write`. The old file stays as
- * it was on every failure, and no `.tmp` is left.
+ * it was on every failure, and no `.tmp` is left. `beforeRename` gets the written temporary file, as in writeJsonFile.
  */
-export function replaceFileLocked(path: string, fill: (write: (bytes: Uint8Array) => void) => void): void {
+export function replaceFileLocked(path: string, fill: (write: (bytes: Uint8Array) => void) => void, beforeRename?: (tmp: string) => void): void {
   if (!held) throw new Error("replaceFileLocked must run inside withAuthLock");
   if (dirname(path) !== dirname(held)) throw new Error("replaceFileLocked: the file is not in the locked folder");
   const tmp = `${path}.tmp`;
@@ -188,6 +188,7 @@ export function replaceFileLocked(path: string, fill: (write: (bytes: Uint8Array
     });
     closeSync(fd);
     fd = undefined;
+    beforeRename?.(tmp);
     if (!lockHeldByUs(held)) throw new StoreError("locked", held, "was taken over while writing; try again");
     renameSync(tmp, path);
   } catch (e) {

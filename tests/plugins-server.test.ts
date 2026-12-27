@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { startServer } from "../src/server/server.js";
 import { signInAs, type TestSession } from "./helpers/session.js";
 
@@ -43,7 +43,7 @@ describe("plugins at server start", () => {
       expect(r.status).toBe(200);
       const text = await r.text();
       expect(text).not.toContain("SECRET-OPT");
-      expect(JSON.parse(text)).toMatchObject({ apiVersion: "0.11", plugins: [{ label: "order-a.mjs", version: "1.0.0" }, { label: "order-b.mjs", version: "2.0.0" }], problems: [] });
+      expect(JSON.parse(text)).toMatchObject({ apiVersion: "0.12", plugins: [{ label: "order-a.mjs", version: "1.0.0" }, { label: "order-b.mjs", version: "2.0.0" }], problems: [] });
       const user = await signInAs(s.base, { email: "user@example.com", role: "user", name: "User" });
       expect((await call(s.base, user, "GET", "/api/plugins")).status).toBe(403);
       expect((await fetch(`${s.base}/api/plugins`)).status).toBe(401);
@@ -64,8 +64,8 @@ describe("plugins at server start", () => {
     const dir = mkdtempSync(join(tmpdir(), "factory-plugins-new-"));
     try {
       const file = join(dir, "needs-new.mjs");
-      writeFileSync(file, 'export const apiVersion = "0.12";\nexport function register() { throw new Error("must not run"); }\n');
-      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.12, but this Foundry has plugin API 0\.11/);
+      writeFileSync(file, 'export const apiVersion = "0.13";\nexport function register() { throw new Error("must not run"); }\n');
+      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.13, but this Foundry has plugin API 0\.12/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -145,6 +145,28 @@ describe("plugins at server start", () => {
       expect(await (await call(s.base, admin, "GET", "/api/health")).json()).not.toHaveProperty("pluginProblems");
     } finally {
       s.close();
+    }
+  });
+
+  it("sends the audit lines to an audit sink while the server runs, and goes on where it stopped at the next start (#1713)", async () => {
+    const { writeAudit } = await import("../src/auth/audit.js");
+    const got = () => ((globalThis as { __scfAuditLines?: string[] }).__scfAuditLines ??= []);
+    const targets = () => got().map((l) => (JSON.parse(l) as { target?: string }).target).filter((t) => t?.startsWith("sink-"));
+    const line = (target: string) => writeAudit("cli", { action: "sign-in", result: "ok", target });
+    const first = await start([fx("audit-sink.mjs")]);
+    try {
+      expect(first.ctx.plugins!.plugins[0]!.registered).toEqual([{ point: "audit-sink", name: "fixture" }]);
+      line("sink-1");
+      await vi.waitFor(() => expect(targets()).toEqual(["sink-1"]), { timeout: 10_000 });
+    } finally {
+      await first.close();
+    }
+    line("sink-2");
+    const second = await start([fx("audit-sink.mjs")]);
+    try {
+      await vi.waitFor(() => expect(targets()).toEqual(["sink-1", "sink-2"]), { timeout: 10_000 });
+    } finally {
+      await second.close();
     }
   });
 

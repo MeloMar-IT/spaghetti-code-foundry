@@ -10,6 +10,7 @@ import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform, type CodePl
 import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource } from "../work-sources/contract.js";
 import { disposeNoticeChannels, readNoticeChannel, supplyNoticeChannel, type NoticeChannel } from "../notice-channels/contract.js";
 import { disposeAlertSources, readAlertSource, supplyAlertSource, type AlertSource } from "../alert-sources/contract.js";
+import { auditSinkProblems, disposeAuditSinks, readAuditSink, supplyAuditSink, type AuditSink } from "../audit-sinks/contract.js";
 import { disposeUsage, subscribeUsage } from "../usage/hub.js";
 import type { UsageHandler } from "../usage/schema.js";
 import { disposeWorkspaces, supplyWorkspaces, suppliedWorkspaces, type WorkspaceStore } from "../workspaces/list.js";
@@ -21,7 +22,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.11";
+export const PLUGIN_API_VERSION = "0.12";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -102,6 +103,14 @@ export interface PluginApi {
    * in the problem list. Detect it with `typeof api.alertSource === "function"`.
    */
   readonly alertSource: (source: AlertSource) => void;
+  /**
+   * Supplies an audit sink (#1713): `sink.send(lines, signal)` gets each line of audit.jsonl after it is written, by the server or
+   * a command, as the exact JSON text, in file order, in batches, and answers true (delivered) or false. A slow sink never delays an
+   * audit write: lines wait in audit.jsonl and are retried, also after a restart, so a line can come twice; lines that the clean-up
+   * removes first are counted and reported. Only the running server sends. Once per plugin, and only while register(api) runs; an
+   * invalid sink stops the start. Detect it with `typeof api.auditSink === "function"`.
+   */
+  readonly auditSink: (sink: AuditSink) => void;
 }
 export interface Registration {
   point: string;
@@ -256,6 +265,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeCodePlatforms(owner);
     disposeNoticeChannels(owner);
     disposeAlertSources(owner);
+    disposeAuditSinks(owner);
     disposePluginHosts(owner);
     disposeOutsideGates(owner);
     life.disposed = true;
@@ -329,6 +339,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let suppliesNoticeChannel = false;
     let suppliesGate = false;
     let suppliesAlertSource = false;
+    let suppliesAuditSink = false;
     let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
     const api: PluginApi = Object.freeze({
       version: PLUGIN_API_VERSION,
@@ -558,6 +569,26 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         usage.push({ point: "alert-source", name });
       },
+      auditSink: (sink: AuditSink): void => {
+        if (!open) throw new Error("auditSink(sink) can only be called while register(api) runs");
+        if (suppliesAuditSink) throw new Error("auditSink(sink) can only be called once");
+        const read = readAuditSink(sink);
+        if ("problem" in read) throw new TypeError(`auditSink(sink): ${read.problem}`);
+        suppliesAuditSink = true;
+        const copy = read.sink;
+        const name = copy.name;
+        const r = supplyAuditSink({
+          owner,
+          plugin: label,
+          sink: copy,
+          log: (m) => deps.log?.(`plugin ${label}: ${m}`),
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `auditSink(sink): plugin "${r.taken}" supplies the audit sink "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "audit-sink", name });
+      },
     });
     let failed: PluginLoadError | undefined;
     try {
@@ -607,6 +638,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeCodePlatforms(owner);
       disposeNoticeChannels(owner);
       disposeAlertSources(owner);
+      disposeAuditSinks(owner);
       disposePluginHosts(owner);
       disposeOutsideGates(owner);
     },
@@ -636,7 +668,7 @@ export function readFilePlugins(path = join(process.env.FACTORY_HOME ?? factoryH
 
 /** The plugin problems: those recorded at runtime, and a difference between the loaded list and the file. Never file content or options. */
 export function pluginProblems(reg: PluginRegistry, inFile: readonly PluginEntry[] | undefined): PluginProblem[] {
-  const out = [...reg.problems];
+  const out = [...reg.problems, ...auditSinkProblems()];
   if (inFile === undefined) out.push({ plugin: "config.yaml", reason: "cannot be read; the plugin list could not be checked" });
   else if (!isDeepStrictEqual(reg.entries, inFile)) out.push({ plugin: "config.yaml", reason: "lists other plugins than the ones loaded at the start; restart the server to load them" });
   return out;

@@ -142,6 +142,7 @@ import { configBackupRoutes } from "./api-config-backups.js";
 import { serviceLineRoutes } from "./api-service-line.js";
 import { promotionRoutes } from "./api-promotions.js";
 import { AUDIT_SWEEP_MS, auditSweeper, type AuditRecord } from "../auth/audit.js";
+import { startAuditDelivery } from "../audit-sinks/contract.js";
 import { copilotPurgeKeeperLocked } from "../auth/copilot-token-pending.js";
 import { resolveMailIntents } from "../mail/intents.js";
 import { replayRoleAudits } from "../auth/roles.js";
@@ -803,6 +804,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (!retired()) deploysOf(ctx, retired).resume();
     // previews of waiting stories (#1791): started and followed by one sweep; a start waits while the install is import-paused
     if (!retired()) previewServiceOf(ctx, retired).start();
+    // Audit sinks of plugins (#1713) go on where they stopped; before the clean-up, so it knows which lines are not sent yet.
+    startAuditDelivery({ off: queueWaits });
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     replayRoleAudits(ctx.diagLog);
