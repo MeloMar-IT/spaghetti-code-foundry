@@ -229,19 +229,29 @@ describe("red_develop", () => {
     const fake = join(tmp, "fake");
     mkdirSync(fake);
     writeFileSync(join(fake, "node"), `#!/bin/sh\ncase "$1 $2" in */area-lock\\ release) echo "area-lock: cannot write" >&2; exit 1;; esac\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
-    writeFileSync(join(runDir, "batch.json"), JSON.stringify({ id: "b1", started: new Date().toISOString(), items: [{ commit: git("rev-parse", "HEAD") }] }));
+    // the story's own merge is the first item of the batch; a batch commit on top of it is HEAD and the last item
+    const own = git("rev-parse", "HEAD");
+    git("commit", "--allow-empty", "-qm", "Merge #7: y (batch)");
+    const top = git("rev-parse", "HEAD");
+    expect(top).not.toBe(own);
+    writeFileSync(join(runDir, "batch.json"), JSON.stringify({ id: "b1", started: new Date().toISOString(), items: [{ runId: "r1", commit: own }, { runId: "r7", commit: top }] }));
     writeFileSync(join(runDir, "tests.log"), "FAIL  a.test.ts > t\nAssertionError: x\n");
     const r = await step("red_develop", { outputs: [["test_develop", FINISHED]], fakeTools: fake });
     expect(r.exitCode).toBe(1);
     expect(r.output.split("\n").some((l) => l === "RETEST")).toBe(false);
     expect(batchRed([{ id: "test_develop", ok: false }, { id: "red_develop", output: r.output }] as unknown as RunSummary["history"], 0)).toBe(true);
+    // the drop moved develop back to the story's own merge; the batch commit was written down
+    expect(git("rev-parse", "HEAD")).toBe(own);
+    expect(existsSync(join(runDir, "batch.json"))).toBe(false);
+    expect(readFileSync(join(runDir, "batch-red-commit"), "utf8").trim()).toBe(top);
     // the step runs again (a resume): batch.json is gone, but the tested commit was written down, so it is still the batch's red
-    git("commit", "--allow-empty", "-qm", "the story's own merge"); // the batch drop moves HEAD
     const again = await step("red_develop", { outputs: [["test_develop", FINISHED]] });
     expect(again.exitCode, again.output).toBe(0);
     expect(again.output).toMatch(/^RETEST\s*$/m);
     expect(again.output).not.toContain("fix attempt");
     expect(batchRed([{ id: "test_develop", ok: false }, { id: "red_develop", output: again.output }] as unknown as RunSummary["history"], 0)).toBe(true);
+    expect(git("rev-parse", "HEAD")).toBe(own);
+    expect(existsSync(join(runDir, "red-decision"))).toBe(false);
   });
 
   it("a release of the develop lock that fails stops before the fixer, and the step runs again to give it up", async () => {

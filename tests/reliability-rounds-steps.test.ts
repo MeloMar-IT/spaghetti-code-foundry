@@ -203,7 +203,7 @@ describe("risky_round counts the round", () => {
   });
 
   it("a round that cannot be written fails the step", async () => {
-    mkdirSync(`${file()}.tmp`);
+    mkdirSync(`${file()}.new`);
     const r = await run("risky_round", [REVIEW]);
     expect(r.exitCode).not.toBe(0);
     expect(existsSync(file())).toBe(false);

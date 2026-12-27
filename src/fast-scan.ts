@@ -25,13 +25,32 @@ export const SCAN_SENT_MAX = 20_000;
 const STDERR_MAX = 64 * 1024;
 
 /** The commands of the setting: one per line, without blank lines and `#` lines. `off`, `no` or `none` alone: none. */
-export function scanCommands(value: string | undefined): string[] {
+export function scanCommands(value: string | undefined): { commands: string[]; omitted: number } {
   const lines = (value ?? "")
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l !== "" && !l.startsWith("#"));
-  if (lines.length === 1 && /^(?:off|no|none)$/i.test(lines[0] ?? "")) return [];
-  return lines.slice(0, SCAN_COMMANDS_MAX);
+  if (lines.length === 1 && /^(?:off|no|none)$/i.test(lines[0] ?? "")) return { commands: [], omitted: 0 };
+  return { commands: lines.slice(0, SCAN_COMMANDS_MAX), omitted: Math.max(0, lines.length - SCAN_COMMANDS_MAX) };
+}
+
+/** The problem line for commands past the limit. It says "incomplete" itself: the verdict hides its own summary when problems exist. */
+export function omittedCommandsLine(n: number): string {
+  return `scanners: ${n} command${n === 1 ? "" : "s"} after the first ${SCAN_COMMANDS_MAX} ${n === 1 ? "was" : "were"} skipped — at most ${SCAN_COMMANDS_MAX} scanners run, the scan is incomplete`;
+}
+
+/** One git call of the scan may take 2 minutes. */
+export const SCAN_GIT_TIMEOUT_MS = 120_000;
+
+/** The limit of the next git call: its own limit, or what is left of the scan if less. 0 means: do not start it. */
+export function scanGitTimeoutMs(remainingMs: number): number {
+  if (!Number.isFinite(remainingMs)) return 0;
+  return Math.max(0, Math.min(SCAN_GIT_TIMEOUT_MS, Math.trunc(remainingMs)));
+}
+
+/** The one line when a git call stopped the scan before any scanner ran. */
+export function scanSkippedLine(reason: string): string {
+  return `scanners: skipped — ${reason} — the scan is incomplete, no scanner ran`;
 }
 
 /** The deadline of one scanner: a positive whole number of milliseconds up to the default, else the default. */

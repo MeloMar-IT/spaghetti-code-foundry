@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { existsSync, statfsSync } from "node:fs";
+import { statfsSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { basename } from "node:path";
 import { runsArchiveDir } from "./engine/state.js";
 
@@ -51,7 +52,7 @@ export interface DiskInput extends DiskSpace {
   runsBytes?: number;
   /** The biggest folders (run folders, and the folders of the data folder), biggest first. Names only, no paths. */
   biggest?: { name: string; bytes: number }[];
-  /** Size of the whole data folder. */
+  /** Size of the data folder on its own disk (disks mounted inside it are not counted). */
   dataBytes?: number;
   /** Used space outside the data folder, estimated when the sizes were read (total - free - data). */
   otherBytes?: number;
@@ -112,10 +113,15 @@ export function duFailure(err: (Error & { code?: unknown; killed?: boolean; sign
   return `du exited with code ${String(err.code)}`;
 }
 
+/** The arguments of `du`. With `sameDisk`, `-x` keeps it on the disk of `dir` (no mounted folders). */
+export function duArgs(dir: string, depth: 0 | 1 | 2, sameDisk = false): string[] {
+  return ["-k", ...(sameDisk ? ["-x"] : []), "-d", String(depth), dir];
+}
+
 /** `du -k -d N` of a folder. Never rejects; a failure gives an unknown reading. */
-export function duReading(dir: string, depth: 0 | 1 | 2, maxBuffer: number, timeoutMs: number, bin = "du"): Promise<DuReading> {
+export function duReading(dir: string, depth: 0 | 1 | 2, maxBuffer: number, timeoutMs: number, bin = "du", sameDisk = false): Promise<DuReading> {
   return new Promise((resolve) => {
-    execFile(bin, ["-k", "-d", String(depth), dir], { timeout: timeoutMs, maxBuffer }, (err, stdout) => {
+    execFile(bin, duArgs(dir, depth, sameDisk), { timeout: timeoutMs, maxBuffer }, (err, stdout) => {
       resolve(parseDu(dir, String(stdout ?? ""), duFailure(err)));
     });
   });
@@ -141,7 +147,8 @@ export function sizesOf(runs: DuReading, data: DuReading, runsName: string, arch
   if (runs.ok) for (const e of runs.entries) if (e.rel.length === 1) named.push({ name: `runs/${e.rel[0]}`, bytes: e.bytes });
   if (data.ok) for (const e of data.entries) if (e.rel.length === 1 && e.rel[0] !== runsName) named.push({ name: e.rel[0]!, bytes: e.bytes });
   const biggest = named.sort((a, b) => b.bytes - a.bytes).slice(0, 5);
-  const runsBytes = runs.ok ? runs.total : data.ok ? data.entries.find((e) => e.rel.length === 1 && e.rel[0] === runsName)?.bytes : undefined;
+  // No fallback to the data reading: it stays on its own disk (du -x), so its runs entry may not count mounts.
+  const runsBytes = runs.ok ? runs.total : undefined;
   const out: DiskSizesValue = { runsBytes, biggest };
   if (runParts) out.runParts = runParts;
   if (data.ok) out.dataBytes = data.total;
@@ -157,20 +164,59 @@ export function sizesOf(runs: DuReading, data: DuReading, runsName: string, arch
   return out;
 }
 
+export type DuReader = (dir: string, depth: 0 | 1 | 2, maxBuffer: number, sameDisk: boolean) => Promise<DuReading>;
+export type LookAt = (path: string) => Promise<unknown>;
+
+/** The error code of a caught value, or "unknown". Never reads the message (it holds a path). */
+function codeOf(err: unknown): string {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code)) return code;
+  }
+  return "unknown";
+}
+
+/** Reads runs-archive/. Only a missing folder (ENOENT) is empty; any other failure is an unknown reading. Never rejects. */
+export async function archiveReading(dir: string, look: LookAt, read: (dir: string) => Promise<DuReading>): Promise<DuReading> {
+  try {
+    await look(dir);
+  } catch (err) {
+    if (codeOf(err) === "ENOENT") return { ok: true, total: 0, entries: [] };
+    return { ok: false, entries: [], why: `it could not be looked at (${codeOf(err)})` };
+  }
+  try {
+    return await read(dir);
+  } catch (err) {
+    return { ok: false, entries: [], why: `it could not be read (${codeOf(err)})` };
+  }
+}
+
+/** The sizes with an injected du reader and an injected stat. Never throws. */
+export function diskSizesWith(read: DuReader, look: LookAt): DiskSizes {
+  return async (dataDir, runsDir) => {
+    // runs-archive/ sits beside the runs folder, which may be outside the data folder.
+    // The data folder is read on its own disk only (du -x), so the residual "used outside" compares like with like.
+    const safe = async (dir: string, depth: 0 | 1 | 2, maxBuffer: number, sameDisk: boolean): Promise<DuReading> => {
+      try {
+        return await read(dir, depth, maxBuffer, sameDisk);
+      } catch (err) {
+        return { ok: false, entries: [], why: `it could not be read (${codeOf(err)})` };
+      }
+    };
+    const [runs, data, arch] = await Promise.all([
+      safe(runsDir, 2, 32 * 1024 * 1024, false),
+      safe(dataDir, 1, 16 * 1024 * 1024, true),
+      archiveReading(runsArchiveDir(runsDir), look, (d) => safe(d, 0, 1024 * 1024, false)),
+    ]);
+    return sizesOf(runs, data, basename(runsDir), arch);
+  };
+}
+
 /** The real sizes: the data folder, the runs folder and its parts, runs-archive/, and the biggest folders. Never throws. */
-export const readDiskSizes: DiskSizes = async (dataDir, runsDir) => {
-  // runs-archive/ sits beside the runs folder, which may be outside the data folder. A missing archive is empty, not unknown.
-  const archiveDir = runsArchiveDir(runsDir);
-  const archive: Promise<DuReading> = existsSync(archiveDir)
-    ? duReading(archiveDir, 0, 1024 * 1024, 120_000)
-    : Promise.resolve({ ok: true, total: 0, entries: [] });
-  const [runs, data, arch] = await Promise.all([
-    duReading(runsDir, 2, 32 * 1024 * 1024, 120_000),
-    duReading(dataDir, 1, 16 * 1024 * 1024, 120_000),
-    archive,
-  ]);
-  return sizesOf(runs, data, basename(runsDir), arch);
-};
+export const readDiskSizes: DiskSizes = diskSizesWith(
+  (dir, depth, maxBuffer, sameDisk) => duReading(dir, depth, maxBuffer, 120_000, "du", sameDisk),
+  (p) => stat(p),
+);
 
 export interface DiskWatchOptions {
   dataDir: string;

@@ -23,7 +23,7 @@ export interface FakeIssue {
 }
 
 /** A review thread as the fake gh prints it (the shape the store reads). */
-export interface FakeThread { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number }
+export interface FakeThread { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number; mine?: boolean }
 
 /** A planted thread: one comment by `foundry-owner` in review 1, unresolved, unless `o` says otherwise. */
 export function fakeThread(id: string, o: Partial<FakeThread> = {}): FakeThread {
@@ -165,7 +165,7 @@ export function fakeGithub() {
     setPrView: (v: { number: number; state: string; title: string; body: string; baseRefName: string; headRefOid: string }) => writeFileSync(`${ghLog}.pr-view.json`, JSON.stringify(v)),
     /** The reviews of the pull request: planted by a test, and kept by the fake review POST. */
     prReviews: (): { body: string; commitId: string; login: string; id?: number }[] => (existsSync(`${ghLog}.pr-reviews.json`) ? (JSON.parse(readFileSync(`${ghLog}.pr-reviews.json`, "utf8")) as { body: string; commitId: string; login: string; id?: number }[]) : []),
-    setPrReviews: (list: { body: string; commitId: string; login: string; id?: number }[]) => writeFileSync(`${ghLog}.pr-reviews.json`, JSON.stringify(list)),
+    setPrReviews: (list: { body: string; commitId: string; login: string; id?: number | string | null }[]) => writeFileSync(`${ghLog}.pr-reviews.json`, JSON.stringify(list)),
     /** The review threads of the pull request (flat, as the fake gh prints them): planted by a test, and changed by the fake resolve. */
     prThreads: (): FakeThread[] => (existsSync(`${ghLog}.pr-threads.json`) ? (JSON.parse(readFileSync(`${ghLog}.pr-threads.json`, "utf8")) as FakeThread[]) : []),
     setPrThreads: (list: FakeThread[]) => {

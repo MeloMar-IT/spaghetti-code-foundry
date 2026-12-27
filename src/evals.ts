@@ -9,6 +9,7 @@ import type { Config } from "./config.js";
 import { BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { evalLive, homeInputs, suiteInputs, type EvalInputs } from "./eval-inputs.js";
 import { FakeSecretSchema, registerFakeSecrets } from "./eval-secrets.js";
+import { checkOutputLimit, OutputLimitSchema, type OutputLimitResult } from "./eval-output-limit.js";
 import { ControlsExpectSchema, evaluateControls, readControlsInput, type ControlsResult } from "./eval-controls.js";
 import type { RunSummary } from "./engine/state.js";
 import { factoryHome, loadFlow, parseFlow } from "./flow/load.js";
@@ -30,6 +31,8 @@ const CaseSchema = z
     skills: SkillExpectSchema.optional(),
     /** Control checks: policy decisions, tools, privileges, evidence and output the run must (not) show. */
     controls: ControlsExpectSchema.optional(),
+    /** Output limit of one step: every visit stays at or below `max_tokens` (default: the monitor's `abnormal_output.min_tokens`). Fails `passed`, not `quality`. */
+    output_limit: OutputLimitSchema.optional(),
     /** A fresh copy of the fixture with its own local bare repository as `origin`, per run; the check sees its path in `$FACTORY_EVAL_REMOTE`. Plain fixture folders only. */
     fake_remote: z.boolean().default(false),
     /** A fake key set in the server's environment for the eval and hidden in logs, outputs and the stored diff. */
@@ -89,6 +92,8 @@ export interface EvalResult {
   skills?: SkillEvalResult;
   /** Control verdicts. Only for cases with `controls`; `passed` needs `controls.ok`. */
   controls?: ControlsResult;
+  /** Output-token limit verdict. Only for cases with `output_limit`; `passed` needs `outputLimit.ok`. */
+  outputLimit?: OutputLimitResult;
   checkOutput?: string;
   costUsd: number;
   tokens: number;
@@ -369,17 +374,18 @@ export async function runEval(o: {
           }
           const skills = c.skills ? evaluateSkillRun(s, c.skills) : undefined;
           const controls = c.controls ? evaluateControls(readControlsInput(s, c.controls, config), c.controls) : undefined;
+          const outputLimit = c.output_limit ? checkOutputLimit(s.history, c.output_limit, config.monitor.abnormal_output.min_tokens) : undefined;
           // an eval run has no person to approve it: once it is checked, a run that waits is cancelled so it does not stay in the run list
           if (s.status === "waiting") scheduler.cancel(runId);
-          const passed = quality && (skills?.ok ?? true) && (controls?.ok ?? true);
+          const passed = quality && (skills?.ok ?? true) && (controls?.ok ?? true) && (outputLimit?.ok ?? true);
           const res: EvalResult = {
-            variant: flow.name, case: c.name, attempt, runId, status: s.status, passed, quality, ...(skills ? { skills } : {}), ...(controls ? { controls } : {}), checkOutput,
+            variant: flow.name, case: c.name, attempt, runId, status: s.status, passed, quality, ...(skills ? { skills } : {}), ...(controls ? { controls } : {}), ...(outputLimit ? { outputLimit } : {}), checkOutput,
             costUsd: s.totalCostUsd,
             tokens: s.history.reduce((n, h) => n + (h.tokens ? h.tokens.input + h.tokens.output : 0), 0),
             minutes: s.finishedAt ? (new Date(s.finishedAt).getTime() - new Date(s.startedAt).getTime()) / 60_000 : 0,
             fixLoops: s.history.reduce((n, h) => n + (h.visit > 1 ? 1 : 0), 0),
           };
-          o.log(`${passed ? "✔" : "✘"} ${flow.name} · ${c.name}#${attempt} · ${s.status} · $${s.totalCostUsd.toFixed(3)} · run ${runId}${skills ? ` · selection ${skills.selection.ok ? "✔" : "✘"} · context ${skills.context.ok ? "✔" : "✘"} · activation ${skills.activation.ok ? "✔" : "✘"} (${skills.activation.status})` : ""}${controls ? ` · controls ${controls.ok ? "✔" : "✘"}` : ""}`);
+          o.log(`${passed ? "✔" : "✘"} ${flow.name} · ${c.name}#${attempt} · ${s.status} · $${s.totalCostUsd.toFixed(3)} · run ${runId}${skills ? ` · selection ${skills.selection.ok ? "✔" : "✘"} · context ${skills.context.ok ? "✔" : "✘"} · activation ${skills.activation.ok ? "✔" : "✘"} (${skills.activation.status})` : ""}${controls ? ` · controls ${controls.ok ? "✔" : "✘"}` : ""}${outputLimit ? ` · output ${outputLimit.ok ? "✔" : `✘ (${outputLimit.message})`}` : ""}`);
           return res;
           } finally {
             // The copy stays: the run's worktree lives in its git data. Only the remote goes once the checks are done.

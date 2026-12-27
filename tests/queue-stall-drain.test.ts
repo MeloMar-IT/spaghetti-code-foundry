@@ -182,6 +182,66 @@ describe("the monitor during a real drain (#1606)", () => {
   });
 });
 
+describe("a slot that frees during a real drain (#1837)", () => {
+  it("keeps restart-overdue quiet until 60 minutes after the drain began, although the last start and the queued job are older, and reports it after", async () => {
+    rmSync(repairStateFile(), { force: true });
+    rmSync(repairFile(), { force: true });
+    resetRepairMemory();
+    // Only Date is faked: the scheduler stamps new Date() and takes no clock.
+    const base = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now: base });
+    stops.push(() => vi.useRealTimers());
+    const { tmp, scheduler, submit, ctx } = setup(2);
+    const a = submit();
+    const b = submit();
+    const c = submit();
+    expect(scheduler.queue().active.map((r) => r.runId)).toEqual([a, b]);
+    expect(scheduler.queue().pending.map((p) => p.runId)).toEqual([c]);
+
+    vi.setSystemTime(base + 40 * MIN);
+    const safe = safeRestartFor(ctx, { supervised: () => true, everyMs: 3_600_000, beforeExit: () => {}, exit: () => {}, log: () => {} });
+    stops.push(() => safe.stop());
+    expect(safe.request("test")).toBe("started");
+    expect(scheduler.draining).toBe(true);
+    expect(Date.parse(ctx.restart.since)).toBe(base + 40 * MIN);
+
+    const end = engine.ends.get(b);
+    if (!end) throw new Error("run b has not started");
+    end();
+    await scheduler.wait(b);
+    const { active, pending } = scheduler.queue();
+    expect(active.map((r) => r.runId)).toEqual([a]);
+    expect(pending).toMatchObject([{ runId: c, draining: true }]);
+    expect(pending.every((p) => !p.waitingFor && !p.limit && !p.capped)).toBe(true);
+    // The last start and the queued job are 40 minutes older than the drain.
+    expect(Date.parse(scheduler.lastStart() ?? "")).toBe(base);
+    expect(Date.parse(pending[0]?.enqueuedAt ?? "")).toBe(base);
+
+    const file = join(tmp, "monitor-findings.json");
+    const cfg = ConfigSchema.parse({}).monitor;
+    const monitor = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+      scheduler, watchers: () => [], thresholds: () => cfg, restart: () => ctx.restart, log: () => {}, file, now: () => new Date(),
+    });
+    const open = () => loadFindings(file).findings.filter((f) => !f.gone).map((f) => f.fingerprint);
+    const bad = (fps: string[]) => fps.filter((x) => x === "queue-stalled" || x.startsWith("monitor-blind|") || x.startsWith("repair-failed|"));
+    const overdue = () => loadFindings(file).findings.find((f) => f.fingerprint === "restart-overdue");
+
+    vi.setSystemTime(base + 99 * MIN); // drain + 59
+    await monitor.tick(true);
+    expect(monitor.status.lastError).toBeUndefined();
+    expect(open()).not.toContain("restart-overdue");
+    expect(bad(open())).toEqual([]);
+
+    vi.setSystemTime(base + 101 * MIN); // drain + 61
+    await monitor.tick(true);
+    expect(monitor.status.lastError).toBeUndefined();
+    const found = overdue();
+    expect(found).toMatchObject({ gone: false, summary: expect.stringMatching(/nothing started for 61 minutes/) });
+    expect(found?.evidence.counts).toMatchObject({ stalled_minutes: 61, waited_minutes: 61, free_slots: 1, held_jobs: 1 });
+    expect(bad(open())).toEqual([]);
+  });
+});
+
 describe("a side-by-side start that leaves the server unable to restart", () => {
   /** A restart for a changed setting waits when a new version is tried next to the server, and that start ends badly. */
   function badStart(updates: boolean) {

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { StoreError } from "../src/auth/store.js";
@@ -289,5 +289,98 @@ describe("campaignRepoNames", () => {
     createCampaign(input(BOB), () => [{ name: "bob/app", repoId: "b" }]);
     expect(campaignRepoNames(ANN)).toEqual(["acme/app"]);
     expect(campaignRepoNames(BOB)).toEqual(["bob/app"]);
+  });
+});
+
+describe("idempotency keys (#1781)", () => {
+  const key = (k = "key-number-one", request = "a".repeat(64)) => ({ key: k, request });
+  const keyed = (owner: string, k: ReturnType<typeof key>, o: { now?: Date; limit?: number } = {}, resolve: () => typeof REPO = () => REPO) =>
+    createCampaign(input(owner), resolve, { ...o, key: k });
+  // each test makes one owner's keys file at most (the folder is emptied before each test)
+  const keysFile = () => join(campaignsDir(), "keys", readdirSync(join(campaignsDir(), "keys")).filter((n) => n.endsWith(".json"))[0]!);
+
+  it("a repeat returns the same campaign: one file, replayed, no repository lookup", () => {
+    const first = keyed(ANN, key());
+    const resolve = vi.fn(() => REPO);
+    const again = keyed(ANN, key(), {}, resolve);
+    expect(first.ok && again.ok && again.campaign.id === first.campaign.id).toBe(true);
+    expect(again.ok && again.replayed).toBe(true);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(listCampaigns()).toHaveLength(1);
+  });
+  it("another request with the same key is refused; another owner makes its own campaign", () => {
+    keyed(ANN, key());
+    expect(keyed(ANN, key("key-number-one", "b".repeat(64)))).toEqual({ ok: false, why: "key-reused" });
+    const bob = keyed(BOB, key());
+    expect(bob.ok && !bob.replayed).toBe(true);
+    expect(listCampaigns()).toHaveLength(2);
+  });
+  it("a deleted campaign, or one whose file never came to be, is made again", () => {
+    const first = keyed(ANN, key());
+    if (!first.ok) throw new Error("not made");
+    deleteCampaign(first.campaign.id, () => true);
+    const second = keyed(ANN, key());
+    expect(second.ok && second.campaign.id !== first.campaign.id && !second.replayed).toBe(true);
+    if (!second.ok) throw new Error("not made");
+    rmSync(fileOf(second.campaign.id)); // a stop between the key and the campaign
+    const third = keyed(ANN, key());
+    expect(third.ok && third.campaign.id !== second.campaign.id).toBe(true);
+    expect(listCampaigns()).toHaveLength(1);
+  });
+  it("a refusal at the limit saves no key; a repeat at the limit still answers", () => {
+    keyed(ANN, key("first-key-1"), { limit: 1 });
+    expect(keyed(ANN, key("second-key-2"), { limit: 1 })).toEqual({ ok: false, why: "limit" });
+    expect(keyed(ANN, key("first-key-1"), { limit: 1 })).toMatchObject({ ok: true, replayed: true });
+    expect(JSON.parse(readFileSync(keysFile(), "utf8")).keys).toHaveLength(1);
+  });
+  it("the keys file is private, holds no raw key, and drops a key after a day", () => {
+    const t0 = new Date("2026-03-01T00:00:00Z");
+    keyed(ANN, key("raw-looking-value"), { now: t0 });
+    const file = keysFile();
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(readFileSync(file, "utf8")).not.toContain("raw-looking-value");
+    const later = new Date(t0.getTime() + 24 * 3600_000 + 1);
+    const again = keyed(ANN, key("raw-looking-value"), { now: later });
+    expect(again.ok && again.replayed).toBeUndefined();
+    expect(JSON.parse(readFileSync(file, "utf8")).keys).toHaveLength(1);
+  });
+  it("a retry of a campaign whose file is damaged writes nothing and makes no second campaign", () => {
+    const first = keyed(ANN, key("damaged-retry-1"));
+    if (!first.ok) throw new Error("not made");
+    const file = fileOf(first.campaign.id);
+    const keysBefore = readFileSync(keysFile(), "utf8");
+    writeFileSync(file, "{broken");
+    expect(() => keyed(ANN, key("damaged-retry-1"))).toThrow(StoreError);
+    expect(readFileSync(file, "utf8")).toBe("{broken");
+    expect(readFileSync(keysFile(), "utf8")).toBe(keysBefore);
+    expect(readdirSync(campaignsDir()).filter((n) => n.endsWith(".json"))).toEqual([`${first.campaign.id}.json`]);
+  });
+  it("a live key is never dropped: at capacity a new keyed create is refused and an early key still replays", () => {
+    const early = keyed(ANN, key("early-key-001"));
+    if (!early.ok) throw new Error("not made");
+    // churn: each keyed draft is deleted again, so only the keys fill up (one live key per create)
+    for (let i = 1; i < 500; i += 1) {
+      const r = keyed(ANN, key(`churn-key-${String(i).padStart(3, "0")}`));
+      if (!r.ok) throw new Error("not made");
+      deleteCampaign(r.campaign.id, () => true);
+    }
+    expect(() => keyed(ANN, key("over-capacity-1"))).toThrow(StoreError);
+    expect(keyed(ANN, key("early-key-001"))).toMatchObject({ ok: true, replayed: true, campaign: { id: early.campaign.id } });
+  });
+  it("a damaged keys file is kept and the create fails with a StoreError (no second campaign)", () => {
+    keyed(ANN, key());
+    const file = keysFile();
+    writeFileSync(file, "{not json");
+    let err: unknown;
+    try {
+      keyed(ANN, key());
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(StoreError);
+    expect((err as Error).message).not.toContain("/");
+    expect(readFileSync(file, "utf8")).toBe("{not json");
+    expect(listCampaigns()).toHaveLength(1);
+    expect(createCampaign(input(ANN), () => REPO).ok).toBe(true);
   });
 });

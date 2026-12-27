@@ -47,6 +47,19 @@ const SIGNED_CHECK = (base, tip, what = "merged") => [
   '  [ "$sc_n" -eq 0 ] || { echo "UNSIGNED:$sc_bad"; echo "Nothing was ' + what + ': this repository requires signed commits, and the commits above have no good SSH signature of its key or of an allowed signer. Sign them, then run the story again."; exit 1; }',
   'fi',
 ];
+// The daily push (#1910): with signing on (FACTORY_SIGNING=on, only a step that signs has it), every commit the push would send
+// (`HEAD --not --remotes=origin`, against refs the step just fetched) needs a good SSH signature, the same test as SIGNED_CHECK.
+const SIGNED_PUSH = [
+  'if [ "${FACTORY_SIGNING:-}" = on ]; then',
+  '  sp_list=$(git rev-list HEAD --not --remotes=origin) || { echo "could not list the commits to push — nothing was pushed"; exit 1; }',
+  '  sp_bad=""; sp_n=0',
+  '  for sp_c in $sp_list; do',
+  '    if [ "$(git log -1 --format=%G? "$sp_c" 2>/dev/null)" = G ] && git cat-file commit "$sp_c" | sed \'/^$/q\' | grep -q \'^gpgsig -----BEGIN SSH SIGNATURE-----$\'; then continue; fi',
+  '    sp_n=$((sp_n + 1)); [ "$sp_n" -gt 20 ] || sp_bad="$sp_bad $(git rev-parse --short "$sp_c")"',
+  '  done',
+  '  [ "$sp_n" -eq 0 ] || { echo "UNSIGNED:$sp_bad"; echo "Nothing was pushed: signing is on for this repository, and the commits above have no good SSH signature of its key or of an allowed signer."; exit 1; }',
+  'fi',
+];
 // How every test step runs the tests: in a test slot, under the silence watchdog (tools/test-env silence).
 // test-slot records the run for the run page: "full" for the whole suite (`$suite`, when the step set it), "below" for less.
 const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
@@ -333,6 +346,57 @@ for (const [tool, label] of [["jira", "Jira"], ["linear", "Linear"]]) {
   });
 }
 
+// ── jira-story (#1745): a Jira ticket the Jira watcher found → pull request on a GitHub repository ──
+// The watcher reads and writes Jira through the Jira plugin; the run never sees a Jira token. The ticket text is the run's task and reaches
+// steps as $FACTORY_TASK or as prompt text only, never inside a shell command.
+{
+  const s = [
+    { id: "pull_ticket", type: "shell", on_failure: "fail", description: "The Jira ticket the watcher read (the task of the run)", run: "printf '%s\\n' \"$FACTORY_TASK\"\n" },
+    ...steps("pull-repo", "plan", "code", "run-tests", "code-review", "commit", "push", "open-pr"),
+  ];
+  // Questions are shown on the run page (the watcher also posts them on the ticket); answer there, then resume the run.
+  delete patch(s, "ask_for_info", {
+    run: 'printf \'%s\\n\' "$FACTORY_OUT_PLAN" | sed -E \'/^(PLAN_STATUS|ROUTE):/d\'',
+    on_success: "stop",
+    resume_from: "pull_ticket",
+    description: "Show Claude's questions and stop; answer on the run page, then resume the run",
+  }).repo_access;
+  patch(s, "address_review", { on_success: "run_tests" });
+  const commit = s.find((x) => x.id === "commit");
+  commit.run = swap(commit.run, "git add -A", STAGE_WORK);
+  const openPr = s.find((x) => x.id === "open_pr");
+  openPr.run = swap(
+    openPr.run,
+    'title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null || echo "$FACTORY_TASK")',
+    "title=$(printf '%s\\n' \"$FACTORY_TASK\" | head -n 1 | sed 's/^# //' | cut -c1-200)",
+  );
+  // The ticket text is already in the ticket step's output: no second copy as "extra instructions".
+  for (const x of s) {
+    if (x.type === "claude" && typeof x.prompt === "string") {
+      x.prompt = x.prompt.replace(/\n*Extra instructions: \{\{task\}\}\n/g, "\n").replace(/\n\{\{task\}\}\n/g, "\n");
+    }
+    if (typeof x.prompt === "string" && x.prompt.includes("{{task}}")) throw new Error(`build-flows: jira-story step ${x.id} still has {{task}}`);
+    if (x.type === "shell" && (x.run.includes("{{task}}") || x.run.includes("{{steps."))) throw new Error(`build-flows: jira-story shell step ${x.id} has template text from a ticket`);
+  }
+  write("jira-story", {
+    title: "Jira ticket → code → pull request",
+    lines: [
+      "started by a `source: jira` watcher (config.yaml); the watcher posts the progress on the ticket",
+      "",
+      "pull ticket → clone → plan ─┬─ unclear → show questions → stop (resumes when answered on the run page)",
+      "                            └─ ready → code → tests ⟲ fix → review ⟲ address (→ tests) → commit → push → open PR",
+    ],
+  }, {
+    description: "Jira ticket (found by a Jira watcher) → plan (or ask for info) → code → tests → review → commit, push, pull request",
+    workspace: "empty",
+    defaults: { model: "claude-sonnet-5-5", timeout_sec: 1800 },
+    limits: { max_cost_usd: 20 },
+    vars: { github_repo: "owner/repo", ticket: "", jira_issue: "", test_cmd: "auto" },
+    var_info: { ticket: RUN_SET, jira_issue: RUN_SET },
+    steps: s,
+  });
+}
+
 // ── pr-feedback: address review comments on a factory PR ──
 write("pr-feedback", {
   title: "Address review comments on a pull request",
@@ -382,9 +446,17 @@ write("pr-feedback", {
       description: "Failed job logs of CI run ci_run (set by the ci-failures watcher)",
       run: [
         'case "$FACTORY_VAR_CI_RUN" in *[!0-9]*|"") echo "set var ci_run to a GitHub Actions run id"; exit 1;; esac',
-        'node "$FACTORY_TOOLS/story" ci-run "$FACTORY_VAR_CI_RUN"',
+        'node "$FACTORY_TOOLS/story" ci-run "$FACTORY_VAR_CI_RUN" || { echo "could not read the summary of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
         'echo; echo "=== failed job logs (tail) ==="',
-        'node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" 2>&1 | tail -200',
+        // The log goes to a private temporary file, not into memory, so the exit status of the command is kept (plain sh has no pipefail).
+        'logf=$(mktemp "${TMPDIR:-/tmp}/ci-log.XXXXXX") || { echo "could not create a temporary file"; exit 1; }',
+        "trap 'rm -f \"$logf\"' EXIT",
+        // A termination signal exits through the EXIT trap, so the file is removed also when the run is cancelled.
+        "trap 'exit 143' TERM",
+        "trap 'exit 130' INT HUP",
+        'node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" >"$logf" 2>&1; rc=$?',
+        'tail -200 "$logf" || { echo "could not print the failed job logs of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
+        '[ "$rc" -eq 0 ] || { echo "could not read the failed job logs of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
       ].join("\n"),
     },
     {
@@ -584,6 +656,10 @@ const TEST_RULES = [
 // Every call that clones or fetches over the network goes through tools/git-retry: a cut connection is tried again
 // (5 s, 15 s, 45 s), anything else fails at once. After the last try a failed fetch fails the step: it never passes for success.
 const RETRY = '"$FACTORY_TOOLS/git-retry" ';
+// What gh prints when GitHub refuses (never tried again) and when it fails for a moment (tried again); the release pull request,
+// the skill pull request and the reliability question use them.
+const GH_REFUSED = "HTTP (40[134]|422)|rate limit";
+const GH_SHORT_FAILURE = "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF";
 const FETCH_ORIGIN = RETRY + 'git fetch -q origin';
 const FETCH_OR_FAIL = FETCH_ORIGIN + ' || { echo "could not fetch origin"; exit 1; }';
 const CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" .; else ' + RETRY + 'gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi';
@@ -655,9 +731,20 @@ const CHECK_SKILLS = [
 ].join("\n");
 
 // The one "**Security:** …" line of the plan comment, from the plan text and the canonical skill line (#1715).
-// Only for the comment: never on stdout (plan-carry and the risk parsing read that). It never fails the step.
-const SECURITY_SUMMARY =
-  'sec=$(printf \'%s\\n%s\\n\' "$out" "$skill_line" | node "$FACTORY_TOOLS/plan-security.mjs" 2>/dev/null) || sec=""';
+// Only for the comment: never on stdout (plan-carry and the risk parsing read that). It never fails the step: a summary
+// that cannot be made (the helper fails, exits non-zero or prints nothing) is shown as "unavailable", and one line on
+// stderr (the step log) gives the exit status and at most 300 bytes of the helper's stderr. No temporary file: the helper's
+// output and its exit status come through one pipe, and `tail -c` keeps at most 4000 bytes of it in memory.
+const SECURITY_SUMMARY = [
+  'res=$( { printf \'%s\\n%s\\n\' "$out" "$skill_line" | node "$FACTORY_TOOLS/plan-security.mjs" 2>&1; sec_r=$?; echo; echo "SEC_RC=$sec_r"; } | tail -c 4000 )',
+  'sec_rc=$(printf \'%s\\n\' "$res" | sed -n \'s/^SEC_RC=\\([0-9][0-9]*\\)$/\\1/p\' | tail -1)',
+  'sec=$(printf \'%s\\n\' "$res" | grep -m1 \'^\\*\\*Security:\\*\\*\' || true)',
+  'if [ "$sec_rc" != 0 ] || [ -z "$sec" ]; then',
+  '  sec_msg=$(printf \'%s\\n\' "$res" | grep -v \'^SEC_RC=\' | tr -c \'[:print:]\' \' \' | head -c 300)',
+  '  echo "security summary: unavailable (exit ${sec_rc:-?}): $sec_msg" >&2',
+  '  sec=\'**Security summary unavailable** — the reason is in the log of this step.\'',
+  'fi',
+].join("\n");
 
 // Opus plans (xhigh), Codex checks the plan against the code, Opus revises in a fresh session;
 // unclear / non-code / too-big issues are sent back with questions. `post` is the step after a
@@ -1108,7 +1195,7 @@ write("issue-plan", {
         '  echo "remove the planned label and add \\`$FACTORY_VAR_READY_LABEL\\` again._"',
         '  echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID plan -->"; } )',
         'comment_hash=$(printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/plan-comment" hash) || { printf \'%s\\n\' "$comment_hash"; exit 1; }',
-        'posted=$(printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment) || { printf \'%s\\n\' "$posted"; exit 1; }',
+        'posted=$(printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment --marker "<!-- claude-factory run=$FACTORY_RUN_ID plan -->") || { printf \'%s\\n\' "$posted"; exit 1; }',
         // Only the CHECK / NO_CHECKS lines of the plan are printed, at column 0 and outside code fences (awk keeps the
         // fence state), never the plan text: the plan may hold comment links, which planCommentRefOf reads. Codex's notes
         // are not in $out, so they cannot add checks. src/engine/plan-checks.ts reads these lines.
@@ -1654,13 +1741,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // The review loop is over: what it found is recorded, and what did not block becomes one follow-up story for the run (once).
   // Then the code of the working tree is recorded as approved.
   const RISKY_APPROVE_LINES = [
-    'node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"',
-    'f="{{run.dir}}/reliability-followup.md"',
-    'if [ -s "$f" ]; then',
-    '  if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")"); then',
-    '    node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"',
-    '  else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi',
-    "fi",
+    // The follow-up story is made only after a settle that succeeded (#1830): a failed settle leaves no text to publish.
+    // The story ends with a run marker: a story an earlier try made is found again, not made twice (#1898).
+    'if node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}"; then node "$FACTORY_TOOLS/risky-findings.mjs" follow-up "{{run.dir}}" || echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; else echo "reliability findings: no follow-up story was made, because the findings were not recorded"; fi',
     RISKY_APPROVAL + ' approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }',
   ];
   const riskyApprove = {
@@ -1836,15 +1919,25 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
           'if ! printf \'%s\\n\' "$out" | grep -q \'^QUESTION: ask \'; then printf \'%s\\n\' "$out"; echo "NEXT: risky_round"; exit 0; fi',
           // A rounds question that the watcher took twice already is for a person: its first line asks the person.
           'first="$FACTORY_FIRST_QUESTIONS"; if printf \'%s\\n\' "$out" | grep -q \'^QUESTION_FOR: person$\'; then first="$FACTORY_FIRST_QUESTIONS_PERSON"; fi',
-          'view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }',
-          'printf \'%s\' "$view" | ' + RF + ' posted "{{run.dir}}"; pc=$?',
           'body=$( { echo "$first"; echo',
           '  ' + RF + ' comment "{{run.dir}}"; } ) || { echo "reliability question: the comment could not be made"; exit 1; }',
-          'case "$pc" in',
-          '  0) ;; # already on the issue: not posted again',
-          '  1) printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment >/dev/null || { echo "reliability question: the comment could not be posted"; exit 1; } ;;',
-          '  *) echo "reliability question: it could not be checked whether the question is on the issue — nothing was posted"; exit 1 ;;',
-          "esac",
+          // A short GitHub failure of the post is tried again here, in this one run of the step (#1839): before every try the issue is read
+          // again and the question's own marker is looked for, so it is never posted twice and no fix round is used.
+          'set -- ${FACTORY_GH_POST_WAITS:-20 60}; perr="{{run.dir}}/reliability-post.err"',
+          "while :; do",
+          '  view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }',
+          '  printf \'%s\' "$view" | ' + RF + ' posted "{{run.dir}}"; pc=$?',
+          '  case "$pc" in',
+          '    0) break ;; # already on the issue: not posted again',
+          "    1) ;;",
+          '    *) echo "reliability question: it could not be checked whether the question is on the issue — nothing was posted"; exit 1 ;;',
+          "  esac",
+          '  if printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment >/dev/null 2>"$perr"; then break; fi',
+          '  tail -n 3 "$perr" >&2',
+          `  if grep -Eiq "${GH_REFUSED}" "$perr" || ! grep -Eiq "${GH_SHORT_FAILURE}" "$perr"; then echo "reliability question: the comment could not be posted (not a short GitHub failure, so not tried again)"; exit 1; fi`,
+          '  if [ "$#" -eq 0 ]; then echo "reliability question: GitHub is failing — the comment could not be posted, even after waiting and trying again. Resume the run from reliability_question when GitHub works again; the question is never posted twice."; exit 1; fi',
+          '  echo "reliability question: GitHub failed for a moment — looking again in $1 s whether the question is on the issue, then posting it"; sleep "$1"; shift',
+          "done",
           RF + ' asked "{{run.dir}}" || { echo "reliability question: the question was posted but could not be recorded — the run stops here, a retry does not post it again"; exit 1; }',
           'printf \'%s\\n\' "$body"',
         ].join("\n"),
@@ -2176,7 +2269,12 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         // no file is no finding; a file that cannot be read is an error: the commit never goes out without its findings
         'open=""; if [ -e "{{run.dir}}/security-open.txt" ]; then open=$(cat "{{run.dir}}/security-open.txt") || { echo "security review: the open findings cannot be read — nothing is committed"; exit 1; }; fi',
         '[ -n "$open" ] && set -- "$@" -m "$open"',
-        'git commit -q "$@"',
+        // #1910: a failed commit stops the run; nothing staged is fine only when this run's commit is already there (a resume).
+        'if git diff --cached --quiet; then',
+        '  if git log -1 --format=%B 2>/dev/null | grep -qF "Spaghetti Code Foundry run $FACTORY_RUN_ID"; then echo "already committed by this run:"; git log --oneline -1; exit 0; fi',
+        '  echo "there is nothing to commit — nothing is committed or pushed"; exit 1',
+        'fi',
+        'git commit -q "$@" || { echo "the commit failed (a hook, the identity, the signing key or the disk) — nothing is committed or pushed; the work is kept"; exit 1; }',
         "git log --oneline -1",
       ].join("\n"),
       routes: [{ if: "^RISKY_RECHECK:", goto: "risky_check" }],
@@ -2185,10 +2283,25 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       id: "push",
       type: "shell",
       repo_access: true,
+      // #1910: the rebase writes the commits again, so it signs them; this step runs no tests, it only checks the signatures.
+      sign: true,
+      description: "Rebases onto the remote branch (signed when signing is on) and pushes; with signing on only well-signed commits go out.",
       run: [
+        'if g=$(git rev-parse --git-path rebase-merge) && { [ -d "$g" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; }; then',
+        '  git rebase --abort >/dev/null 2>&1 || { echo "a rebase left by an earlier attempt could not be aborted — nothing was pushed"; exit 1; }',
+        'fi',
         "branch=$(git branch --show-current)",
-        'if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then git pull -q --rebase origin "$branch"; fi',
-        'git push -q -u origin HEAD && echo "pushed $branch"',
+        '[ -n "$branch" ] || { echo "the workspace is on no branch — nothing was pushed"; exit 1; }',
+        'git fetch -q --prune origin "+refs/heads/*:refs/remotes/origin/*" || { echo "could not fetch from origin — nothing was pushed"; exit 1; }',
+        'git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; rc=$?',
+        'case "$rc" in',
+        '  0) git rebase -q ${FACTORY_SIGNING:+-S} "origin/$branch" || { git rebase --abort >/dev/null 2>&1 || echo "the abort of the rebase failed too — check the workspace"; echo "the rebase onto origin/$branch failed (see above) — nothing was pushed; the commit is kept"; exit 1; } ;;',
+        '  2) ;;',
+        '  *) echo "could not ask the remote about $branch — nothing was pushed"; exit 1 ;;',
+        'esac',
+        ...SIGNED_PUSH,
+        'git push -q -u origin HEAD || { echo "the push of $branch failed — nothing was pushed"; exit 1; }',
+        'echo "pushed $branch"',
       ].join("\n"),
     },
     {
@@ -2294,7 +2407,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'printf \'%s\\n\' "$FACTORY_OUT_REVISE_GATE" | grep -q "^SKIPPED" && reviewed=" (checked against the code by $rn — low risk, so the coder works in $rn\'s notes below)"',
       '[ -n "$unchecked" ] && reviewed=" (not checked against the code: the reviewer could not run)"',
       'if [ "$gate" = yes ]; then first="$FACTORY_FIRST_APPROVE_PLAN"; else first="$FACTORY_FIRST_NOTHING"; fi',
-      '{ echo "$first"; echo',
+      'if [ "$gate" = yes ]; then marker="<!-- claude-factory run=$FACTORY_RUN_ID approval -->"; else marker="<!-- claude-factory run=$FACTORY_RUN_ID plan -->"; fi',
+      'body=$( { echo "$first"; echo',
       '  echo "🤖 **Spaghetti Code Foundry plan**$reviewed"; echo; echo "**Risk: $risk/100**${reason:+ — $reason}"; echo',
       '  [ -n "$sec" ] && { echo "$sec"; echo; }',
       '  [ -n "$size_note" ] && { echo "**Size:** $size_note"; echo; }',
@@ -2305,11 +2419,12 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '  if [ "$gate" = yes ]; then',
       '    echo "✋ **A human decides before coding starts:** $why."',
       '    echo; echo "_${FACTORY_NEXT_APPROVE_PLAN}_"',
-      '    echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID approval -->"',
       '  else',
       '    echo "_Coding starts now; the result goes into the Foundry pull request, where you review it._"',
-      '    echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID plan -->"',
-      '  fi; } | node "$FACTORY_TOOLS/story" comment >/dev/null',
+      '  fi',
+      '  echo; echo "$marker"; } )',
+      // A failed read, post or edit fails the step before any success output (no `set -e` in shell steps).
+      'posted=$(printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment --marker "$marker") || { printf \'%s\\n\' "$posted"; exit 1; }',
       'printf \'%s\\n\' "$plan"',
       '[ -n "$notes" ] && { echo; echo "## Review notes to work in"; printf \'%s\\n\' "$notes" | sed \'/^VERDICT:/d; /^RISK_SCORE:/d; /^SKILL_REQUEST:/d; /^MECHANICAL:/d\'; }',
       'echo; echo "RISK: $risk"; echo "GATE: $gate"; printf \'%s\\n\' "$skill_line"',
@@ -3321,7 +3436,14 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'git rev-parse HEAD > "{{run.dir}}/develop-before"',
       'title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)',
       'if git merge --no-ff --no-edit -m "Merge #$FACTORY_VAR_ISSUE: $title ($f)" "$f" >/dev/null 2>&1; then',
-      '  node "$FACTORY_TOOLS/develop-batch.mjs" plan "{{run.dir}}" || echo "batch: could not be made — this story is tested on its own"',
+      // #1910: a failed plan must leave develop on the own merge and no batch record; otherwise the step stops (exit 2).
+      '  own_merge=$(git rev-parse HEAD)',
+      '  node "$FACTORY_TOOLS/develop-batch.mjs" plan "{{run.dir}}"; bc=$?',
+      '  if [ "$bc" -ne 0 ]; then',
+      '    rm -rf "{{run.dir}}/batch.json"',
+      '    if [ "$bc" -ne 3 ] && [ "$(git rev-parse HEAD 2>/dev/null)" = "$own_merge" ] && [ ! -e "{{run.dir}}/batch.json" ]; then echo "batch: could not be made — this story is tested on its own"',
+      '    else echo "batch: could not be made, and $dev is not back on this story\'s own merge (or the batch record is still there) — nothing is tested or pushed; resume the run to merge again"; exit 2; fi',
+      '  fi',
       '  echo "MERGED: $f into $dev"; exit 0',
       'fi',
       'if [ -z "$(git diff --name-only --diff-filter=U)" ]; then echo "the merge failed without conflicts:"; git status --short | head -20; exit 2; fi',
@@ -4044,8 +4166,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   };
   // One pass of the checks and reviews, one fix, one confirm pass (#1755), for issue-gitflow only (the shared list `s` keeps its loops).
   // Collect: run_tests → test_budget_1 → review_1 → security review → risky check → reliability review → risky_collect → findings_list.
-  // Fix: fix_findings, once, with the whole list. Confirm: the same checks again → findings_confirm, which fails the run when a
-  // blocking finding is left. The shell steps tell the passes apart by FACTORY_RAN_FIX_FINDINGS (see tools/findings-list.mjs).
+  // Fix: fix_findings with the whole list. Confirm: the same checks again → findings_confirm. A blocking finding that is left gets
+  // one more fix round; after the second one it fails the run. The shell steps tell the passes apart by FACTORY_RAN_FIX_FINDINGS (see tools/findings-list.mjs).
   // review_twice_above_risk stays a declared variable, but has no effect here: the confirm review runs after every fix pass.
   const ONE_PASS_DROP = new Set(["fix_tests", "address_review_1", "fix_tests_1", "address_review_2", "run_tests_2", "fix_tests_2", "address_security", "run_tests_security", "fix_tests_security"]);
   const FIX_STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
@@ -4063,7 +4185,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     const review1 = find("review_1");
     delete review1.routes;
     review1.on_success = "security_gate";
-    review1.prompt = swap(review1.prompt, "Code review, round 1 of 2.", "Code review, first pass (the findings of all checks go into one list; one fix step follows).");
+    review1.prompt = swap(review1.prompt, "Code review, round 1 of 2.", "Code review, first pass (the findings of all checks go into one list; a fix step follows).");
     // The security gate decides afresh in the first pass; after the fix pass it keeps the findings of the first review.
     const gate = find("security_gate");
     gate.run = [
@@ -4172,12 +4294,12 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       type: "claude",
       resume: "implement",
       jump_only: true,
-      max_visits: 1,
+      max_visits: 2,
       timeout_sec: 3600,
       prompt: [
         "The checks and reviews of your change are done. Everything they found is in ONE list, the file {{run.dir}}/findings.json",
-        "(read it; the key `collect.findings` has every finding, with id, sources, severity, file, line, text and `blocking`). This is the",
-        "only fix round. After it, every check and review runs again, and a blocking finding that is left stops the story.",
+        "(read it: `collect.findings` has every finding, with its `blocking` flag). This is the",
+        "first of two fix rounds at most; a blocker left after the last stops the story.",
         "- Fix every point marked BLOCKS (failing tests or static checks, a chain test without proof, a [high] [changed] reliability point).",
         "- Fix every code-review point you agree with; for each one you do not fix, say why in one line.",
         "- Fix every [high] and [medium] security point; a [low] one may stay.",
@@ -4195,9 +4317,12 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         "The list, blocking points first (the file has all of it):",
         "{{steps.findings_list.output}}",
         "",
+        "Second round only (else empty), fix what is still left:",
+        "{{steps.findings_confirm.output}}",
+        "",
         "A fixed rule (formatter, version bump) may already have fixed some points: they are under `collect.fixedByRule`",
         "in the file and named below; do not fix them again. A point marked `appliedByRule` is a version bump that a rule already applied to the",
-        "file: do not apply it again, and leave it be.",
+        "file: leave it be.",
         "{{steps.rule_fix.output}}",
         "",
         "The tests of the first pass:",
@@ -4212,16 +4337,20 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       id: "findings_confirm",
       type: "shell",
       ...FINDINGS_STEP,
-      description: "After the fix pass: what is left of the findings. A blocking one stops the run with the list; there is no second fix pass",
+      max_visits: 2,
+      description: "After a fix pass: what is left of the findings. A blocking one gets one more fix pass; after that it stops the run with the list",
       run: [
-        'out=$(node "$FACTORY_TOOLS/findings-list.mjs" confirm "{{run.dir}}"); code=$?',
+        'out=$(node "$FACTORY_TOOLS/findings-list.mjs" confirm "{{run.dir}}" --second-round); code=$?',
         'printf \'%s\\n\' "$out"',
         '[ "$code" -eq 0 ] || exit 1',
+        // another fix pass follows: nothing is approved yet
+        "if printf '%s\\n' \"$out\" | grep -q '^NEXT: fix$'; then exit 0; fi",
         ...approveHere('[ "${FACTORY_RAN_RISKY_COLLECT:-0}" -gt "${FACTORY_RAN_FIX_FINDINGS:-0}" ]'),
       ].join("\n"),
+      routes: [{ if: "^NEXT: fix$", goto: "fix_findings" }],
       on_success: "docs",
     };
-    // The confirm pass: the same checks again, after the fix. Nothing in it goes back to a fix step.
+    // The confirm pass: the same checks again, after the fix. Only findings_confirm, at its end, goes back to the fix step.
     const confirm = ["run_tests_1", "test_budget_2", "review_2"].map(find);
     find("run_tests_1").on_failure = "test_budget_2";
     find("run_tests_1").on_success = "test_budget_2";
@@ -4229,7 +4358,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     const review2 = find("review_2");
     delete review2.routes;
     review2.on_success = "security_gate";
-    review2.prompt = swap(review2.prompt, "Code review, round 2 of 2.", "Code review, confirm pass after the one fix step. The list of findings that was fixed is the file {{run.dir}}/findings.json (read it): check that its points are fixed and that the fixes broke nothing. A point marked `appliedByRule` was applied by a rule, not by an agent (a version bump): check the file for it like any other point. Report every point that is still open and every new problem.");
+    review2.prompt = swap(review2.prompt, "Code review, round 2 of 2.", "Code review, confirm pass after a fix step. The list of findings that was fixed is the file {{run.dir}}/findings.json (read it): check that its points are fixed and that the fixes broke nothing. A point marked `appliedByRule` was applied by a rule, not by an agent (a version bump): check the file for it like any other point. Report every point that is still open and every new problem.");
     const out = [];
     for (const x of keep.filter((y) => !confirm.includes(y))) {
       out.push(x);
@@ -4386,7 +4515,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         '[ "$code" -eq 0 ] || exit "$code"',
         `if [ -n "$(printf '%s' "$FACTORY_VAR_SCAN_CMDS" | tr -d ' \\t\\r\\n')" ]; then`,
         `  scan_left=$(( ${x.timeout_sec} - 300 - ($(date +%s) - scan_t0) ))`,
-        `  node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" ${x.id} ${fix.id} ${fix.max_visits} "$scan_left"; scode=$?`,
+        // The scanners are advisory: one round with fix_findings, also now that a blocker can give it a second one.
+        `  node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" ${x.id} ${fix.id} ${fix.id === "fix_findings" ? 1 : fix.max_visits} "$scan_left"; scode=$?`,
         '  case "$scode" in 0) ;; 1) exit 1 ;; *) echo "scanners: the check stopped with an error (exit $scode) — skipped" ;; esac',
         "fi",
         "exit 0",
@@ -4436,8 +4566,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       "  → one pass of every check and review: tests → review → security review (when a risk is named)",
       "      → chain tests (risky areas) → reliability review; all findings go into one list (findings.json)",
       "  → fixed rules first, no model (the repository's formatter, a simple version bump); an empty list goes on",
-      "  → else ONE fix step gets what is left, then every check and review runs again (confirm):",
-      "      a blocking finding that is left stops the story with the list (no second fix pass)",
+      "  → else one fix step gets what is left, then every check and review runs again (confirm):",
+      "      a blocking finding that is left gets one more fix round; after that it stops the story with the list",
       "  → docs → commit → push the feature branch",
       "  → merge into develop (one at a time; changelog merges keep both sides; conflicts → agent resolves)",
       "  → tests on the merged develop ⟲ (red: develop is freed, fixed on the feature branch, merged again) → push develop ⟲ (moved 3 times: wait for a quiet moment, try once more, then stop and ask) → report on the issue",
@@ -4728,9 +4858,6 @@ const OPEN_RELEASE_PR = [
 // timeout) is tried again after each wait of $FACTORY_VAR_RELEASE_PR_WAITS (seconds, default 2 min then 3 min: three tries in
 // about 5 min). Before every new try it looks for the pull request, because the failed call may have made it. Any other
 // failure stops at once. A failure that lasts says GitHub is the cause. Sets $pr and $created; leaves the step with exit 1 otherwise.
-// What gh prints when GitHub refuses (never tried again) and when it fails for a moment (tried again); the skill pull request uses them too.
-const GH_REFUSED = "HTTP (40[134]|422)|rate limit";
-const GH_SHORT_FAILURE = "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF";
 
 // The checked lookup of the open pull request develop → main (#1690). A failed lookup never counts as "none": it sets $pr to the
 // number (or empty when GitHub answered with an empty list). A short GitHub failure is tried again after each wait of
@@ -6264,6 +6391,15 @@ write("release-daily", {
         'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi',
         'held=no; if printf \'%s\\n\' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi',
         'created=""; draft=""; if [ "$ok" = no ] || [ "$held" = yes ]; then draft=--draft; fi',
+        // #1701: the parts of the checks comment after its heading go to a temporary file first, checked like the text above.
+        // checks.md is a must; the optional reports are skipped when missing or empty, but an unreadable one stops the step.
+        '( set -e; [ -s "{{run.dir}}/checks.md" ]; cat "{{run.dir}}/checks.md"; echo',
+        SONAR_INSERT,
+        '  if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->" ) > "{{run.dir}}/checks-comment.md.tmp"; comment_rc=$?',
+        '[ "$comment_rc" -eq 0 ] \\',
+        '  && [ "$(tail -n 1 "{{run.dir}}/checks-comment.md.tmp")" = "<!-- claude-factory run=$FACTORY_RUN_ID daily -->" ] \\',
+        '  && mv -f "{{run.dir}}/checks-comment.md.tmp" "{{run.dir}}/checks-comment.md" \\',
+        '  || { rm -f "{{run.dir}}/checks-comment.md.tmp" 2>/dev/null; echo "the checks comment of the release pull request could not be written completely: checks.md or another report of this run is missing, empty or cannot be read, or the disk is full. Nothing was changed on GitHub. Resume the run from verify to make the checks again, or free some space, then resume from release_pr."; exit 1; }',
         RELEASE_PR_AUTHOR,
         'release_pr_find',
         RELEASE_PR_TAKE_OVER,
@@ -6276,10 +6412,9 @@ write("release-daily", {
         'case "$pr" in \'\'|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac',
         'node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true',
         '{ echo "$first"; echo',
-        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo',
-        SONAR_INSERT,
-        '  if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
-        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null \\',
+        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks-comment.md"; } \\',
+        // #1701: one comment per run: a resume updates the comment GitHub already took
+        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" --marker "<!-- claude-factory run=$FACTORY_RUN_ID daily -->" >/dev/null \\',
         '  || { echo "the checks comment on the release pull request #$pr could not be posted, so the step stops before it hands the pull request on. Resume the run from release_pr."; exit 1; }',
         // ready or draft is decided by the handoff step, after the delivery contract is checked
         'echo "PR: $pr"; echo "TITLE: $title"',
@@ -7395,9 +7530,19 @@ const PR_CLONE = {
   description: "Clone the repository into repo/, fetch the pull request, check out its head (detached), and find the lines it adds; the clone cannot push",
   run: swap(
     swap(
-      swap(REFINE_CLONE.run, PR_BRANCH_OLD, PR_FETCH),
-      'git -C repo checkout -q "$branch" || { echo "could not check out $branch"; exit 1; }',
-      'git -C repo checkout -q --detach refs/pr-review/head || { echo "could not check out the pull request"; exit 1; }',
+      swap(
+        swap(REFINE_CLONE.run, PR_BRANCH_OLD, PR_FETCH),
+        'git -C repo checkout -q "$branch" || { echo "could not check out $branch"; exit 1; }',
+        'git -C repo checkout -q --detach refs/pr-review/head || { echo "could not check out the pull request"; exit 1; }',
+      ),
+      '[ "$ok" = yes ] || { echo "set the variable github_repo to owner/name"; exit 1; }',
+      [
+        '[ "$ok" = yes ] || { echo "set the variable github_repo to owner/name"; exit 1; }',
+        // A try of this step that stopped half way left repo/ behind: the copy is thrown away and cloned again (#1894).
+        // No trailing slash: a link named repo is removed as a link and never followed.
+        "rm -rf repo",
+        'if [ -e repo ] || [ -L repo ]; then echo "could not remove repo/ left by an earlier try of this step"; exit 1; fi',
+      ].join("\n"),
     ),
     'echo "branch: $branch"',
     [
@@ -7454,8 +7599,18 @@ write("pr-review", {
       id: "read_pr", on_failure: "status_error",
       type: "shell",
       repo_access: true,
-      description: "Read the pull request (it must be open) and stop when its head commit has a review of the Foundry already",
-      run: 'node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"',
+      description: "Read the pull request (it must be open) and stop when its head commit has a review of the Foundry already; with review_status on, sets the commit status under the lock @pr-review",
+      // The status is set under the lock the post uses, after a second look for a review of the head: a run that posted while this one
+      // waited keeps its final status (never overwritten by pending). FACTORY_PR_REVIEW_STATUS_START tells `info` not to write it.
+      run: [
+        'FACTORY_PR_REVIEW_STATUS_START=1 node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}" || exit 1',
+        'case "${FACTORY_VAR_REVIEW_STATUS:-off}" in off) exit 0 ;; esac',
+        '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" "@pr-review" --wait-sec "${FACTORY_PR_REVIEW_LOCK_SEC:-600}" >/dev/null || { echo "could not get the lock @pr-review: no commit status was set"; exit 1; }',
+        'node "$FACTORY_TOOLS/pr-review" status start "{{run.dir}}"; code=$?',
+        '"$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" "@pr-review" >/dev/null 2>&1; rel=$?',
+        '[ "$code" -eq 0 ] || exit "$code"',
+        '[ "$rel" -eq 0 ] || { echo "could not release the lock @pr-review"; exit 1; }',
+      ].join("\n"),
       routes: [{ if: "^ALREADY_REVIEWED: yes$", goto: "end" }],
     },
     { ...PR_CLONE, on_failure: "status_error" },

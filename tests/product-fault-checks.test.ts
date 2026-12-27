@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -104,6 +104,15 @@ describe("the chain from a release record to the closed story, with a restart an
     expect(ours("back")).toBe(1);
     expect(issue.state).toBe("open");
   });
+
+  it("logs a release whose full list was damaged, read from the real files", async () => {
+    writeTagRelease(REPO, SHA, { state: "made", name: "release-2026-01-10", at: STORY_AT, madeAt: MADE.toISOString(), closes: [3, ...Array.from({ length: 149 }, (_, i) => i + 10)] });
+    const root = releaseTagsDir();
+    const hash = readdirSync(root).find((d) => d !== "state.json") ?? "";
+    writeFileSync(join(root, hash, "refs", SHA.slice(0, 2), SHA), "x");
+    await checkFaultFixes(at(1), realDeps(fakeStore()));
+    expect(logs.filter((l) => l.includes("is damaged"))).toHaveLength(1);
+  });
 });
 
 describe("a check after the release", () => {
@@ -112,6 +121,30 @@ describe("a check after the release", () => {
     expect(check()).toMatchObject({ state: "verifying", issue: 3, tag: "release-2026-01-10", until: at(24).toISOString(), hours: 24 });
     expect(listProductFaults(REPO, file).faults[0]).toMatchObject({ state: "verifying", check: { tag: "release-2026-01-10", state: "verifying" } });
     expect(calls).toEqual([]);
+  });
+
+  it("logs a release with an unusable full issue list once, however many faults the repository has, and a good one never", async () => {
+    const other = mergeAlert([], { repo: REPO, title: "RangeError", frame: "at g (app.js:3:4)", text: "bang" }, new Date("2026-01-01T00:00:00.000Z"), (t) => t).fault;
+    writeFileSync(file, JSON.stringify({ version: 1, faults: [{ ...FAULT, count: 1, lastSeen: "2026-01-05T00:00:00.000Z" }, { ...other, count: 1, lastSeen: "2026-01-05T00:00:00.000Z" }] }));
+    saveFaultStory(other.id, () => ({ at: STORY_AT, issue: 4 }), MADE, file);
+    releases = [{ ...release(MADE.toISOString(), [3, 4]), incomplete: "damaged" }];
+    await run(at(1));
+    const lines = logs.filter((l) => l.includes("release-2026-01-10"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(`${REPO}: the release release-2026-01-10 names more than 100 issues, but its full list is damaged; only the first 100 per list are checked`);
+    logs = [];
+    releases = [release(MADE.toISOString(), [3, 4])];
+    await run(at(2));
+    expect(logs.filter((l) => l.includes("names more than 100"))).toEqual([]);
+  });
+
+  it("keeps the whole repository, tag and reason in the line for the longest valid names", async () => {
+    const tag = `release-${"x".repeat(91)}`;
+    releases = [{ ...release(), rec: { ...release().rec, name: tag }, incomplete: "missing" }];
+    await run(at(1), { config: () => cfg() });
+    const line = logs.find((l) => l.includes("names more than 100"));
+    expect(line).toContain(tag);
+    expect(line).toContain("its full list is missing; only the first 100 per list are checked");
   });
 
   it("takes the window of the repository's verify_hours", async () => {
@@ -270,6 +303,62 @@ describe("a check after the release", () => {
     await a;
     expect(ours("gone")).toBe(1);
     expect(check()?.done).toBe(true);
+  });
+
+  it("takes the claim from the time under the lock, not the start of the check", async () => {
+    await run(at(1));
+    const late = at(25).getTime() + 10 * 60_000;
+    let reached!: () => void;
+    const inCall = new Promise<void>((r) => { reached = r; });
+    let letGo!: () => void;
+    const gate = new Promise<void>((r) => { letGo = r; });
+    let until = 0;
+    left = 12;
+    const a = checkFaultFixes(at(25), deps({ clock: () => new Date(late), claimId: () => "one", store: fakeStore({ comments: async () => { until = Date.parse(check()?.claim?.until ?? ""); reached(); await gate; return []; } }) }));
+    await inCall;
+    expect(until).toBe(late + CLAIM_MS);
+    left = 12;
+    await checkFaultFixes(at(25), deps({ clock: () => new Date(late + 60_000), claimId: () => "two" }));
+    expect(ours("gone")).toBe(0);
+    expect(check()?.claim?.id).toBe("one");
+    letGo();
+    await a;
+    expect(ours("gone")).toBe(1);
+    expect(check()?.done).toBe(true);
+  });
+
+  it("renews the claim before each write, so a slow call does not let another process in", async () => {
+    await run(at(1));
+    let t = at(25).getTime();
+    let until = 0;
+    left = 12;
+    await checkFaultFixes(at(25), deps({
+      clock: () => new Date(t),
+      claimId: () => "one",
+      store: fakeStore({
+        get: async () => { t += CLAIM_MS + 60_000; return undefined; },
+        comment: async () => {
+          until = Date.parse(check()?.claim?.until ?? "");
+          left = 12;
+          await checkFaultFixes(at(25), deps({ clock: () => new Date(t), claimId: () => "two", store: fakeStore() }));
+        },
+      }),
+    }));
+    expect(until).toBe(t + CLAIM_MS);
+    expect(ours("gone")).toBe(1);
+    expect(check()?.done).toBe(true);
+  });
+
+  it("cancels before a write when its claim was taken over meanwhile", async () => {
+    await run(at(1));
+    const far = new Date(at(25).getTime() + 3_600_000).toISOString();
+    await run(at(25), {
+      store: fakeStore({ comments: async () => { saveFaultCheck(FAULT.id, (c) => (c ? { ...c, claim: { id: "other", until: far } } : undefined), at(25), file); return []; } }),
+    });
+    expect(calls).not.toContain("comment");
+    expect(calls).not.toContain("close");
+    expect(ours("gone")).toBe(0);
+    expect(check()?.claim?.id).toBe("other");
   });
 
   it("dates a snapshot when its counts are read, not when the monitor's check began: an alert of the release is not hidden", async () => {

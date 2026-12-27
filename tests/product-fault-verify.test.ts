@@ -114,9 +114,9 @@ describe("closedIssues", () => {
     expect(closedIssues("Closes #9\n  closes   #3  \nCLOSES #9\r\nsee Closes #4 above\nCloses #5, #6\nCloses #x")).toEqual([3, 9]);
   });
 
-  it("keeps at most 100 issues, and reads a large body in linear time", () => {
+  it("keeps every issue of a body (up to 10,000), and reads a large body in linear time", () => {
     const many = Array.from({ length: 150 }, (_, n) => `Closes #${n + 1}`).join("\n");
-    expect(closedIssues(many)).toHaveLength(100);
+    expect(closedIssues(many)).toHaveLength(150);
     const big = `${" ".repeat(1_000_000)}\nCloses #1`;
     const t = Date.now();
     expect(closedIssues(big)).toEqual([1]);

@@ -62,6 +62,14 @@ describe("api.identityProvider", () => {
     }
     expect(hasIdentityProvider()).toBe(false);
   });
+  it("stops the start for a redirect that is not a function, and still loads a provider without one (#1706)", async () => {
+    const err = await failure(load([(api) => attempt(() => api.identityProvider({ resolve: () => null, redirect: 5 } as never))]));
+    expect(err.message).toMatch(/^plugin "\/abs\/p0\.mjs" .*redirect must be a function/);
+    expect(hasIdentityProvider()).toBe(false);
+    const reg = await load([(api) => api.identityProvider({ resolve: () => null })]);
+    expect(hasIdentityProvider()).toBe(true);
+    reg.dispose!();
+  });
   it("stops the start for a call through a stored api, naming the plugin that owns it", async () => {
     let stored: any;
     const err = await failure(

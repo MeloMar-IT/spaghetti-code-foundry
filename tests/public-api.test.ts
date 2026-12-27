@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { withApiVersion } from "../scripts/release-notes.mjs";
+import { PLUGIN_API_VERSION } from "../src/plugins/load.js";
+import { OUTSIDE_GATE_TIMEOUT_MS, MAX_WAITING_GATE_CALLS } from "../src/plugins/outside-gates.js";
+import { DEFAULT_EVERY_SEC, DEFAULT_WAIT_SEC } from "../src/engine/outside-gate.js";
+import { outsideGateContract } from "../src/plugins/outside-gates-suite.js";
 
 const root = (p: string) => fileURLToPath(new URL(`../${p}`, import.meta.url));
 const read = (p: string) => readFileSync(root(p), "utf8");
@@ -157,5 +161,47 @@ describe("withApiVersion", () => {
   });
   it("rejects a bad version", () => {
     for (const v of ["1", "1.2.3", "x; rm"]) expect(() => withApiVersion("", v)).toThrow();
+  });
+});
+
+describe("PLUGIN_API.md", () => {
+  const doc = read("docs/PLUGIN_API.md");
+  const start = doc.indexOf("## Outside gates");
+  const rest = doc.slice(start + 3);
+  const next = rest.search(/^## /m);
+  const section = (next < 0 ? rest : rest.slice(0, next)).replace(/\s+/g, " ");
+
+  it("names the current plugin API version", () => {
+    expect(doc).toContain(`The public names are (plugin API \`${PLUGIN_API_VERSION}\`)`);
+    expect(doc).toContain(`Version \`${PLUGIN_API_VERSION}\``);
+  });
+  it("lists every public outside gate name", () => {
+    const names = Object.keys(snapshot.exports).filter((n) => /^outside/i.test(n));
+    expect(names.length).toBeGreaterThan(0);
+    for (const name of names) {
+      expect(doc.includes(`\`${name}\``) || doc.includes(`\`${name}(`)).toBe(true);
+    }
+  });
+  it("states the limits the code uses", () => {
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(section).toContain(`Each call has ${OUTSIDE_GATE_TIMEOUT_MS / 1000} seconds`);
+    expect(section).toContain(`At most ${MAX_WAITING_GATE_CALLS} calls per gate`);
+    expect(section).toContain(`default ${DEFAULT_EVERY_SEC} s`);
+    expect(section).toContain(`default ${DEFAULT_WAIT_SEC} s`);
+    expect(section).toContain("keeps counting as waiting until its promise settles");
+  });
+  it("documents repeated calls and cancellation", () => {
+    expect(section).toContain("**Asking again.**");
+    expect(section).toContain("Make `ask()` safe to repeat: read only, with no effects outside");
+    expect(section).toContain("answer the same when asked again (contract case 5)");
+    expect(section).toContain("starts a new wait with `attempt` 1");
+    expect(section).toContain("**Cancellation.**");
+    expect(section).toContain("aborted at the call's deadline and when the run is cancelled");
+    expect(section).toContain("Pass it on to your own requests");
+  });
+  it("lists every contract case", () => {
+    const names = outsideGateContract(() => { throw new Error("not called"); }).map((c) => c.name);
+    expect(names).toHaveLength(5);
+    for (const n of names) expect(section).toContain(n);
   });
 });

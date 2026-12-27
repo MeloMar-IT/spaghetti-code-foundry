@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   cleanFinding, fingerprint, fixRuns, fixVisitsLeft, hideTokens, inChangedFiles, orderScanFindings, reconcileRounds, readRounds, repoPath,
-  runScanner, SCAN_BLOCK_MAX, SCAN_SENT_MAX, scanCommands, scanDataBlock, scannerDeadlineMs, scanStderrLines, scanTimeoutMs, scanTotalMs, scanVerdict, withRound, type ScanRound,
+  omittedCommandsLine, scanGitTimeoutMs, scanSkippedLine, runScanner, SCAN_BLOCK_MAX, SCAN_SENT_MAX, scanCommands, scanDataBlock, scannerDeadlineMs, scanStderrLines, scanTimeoutMs, scanTotalMs, scanVerdict, withRound, type ScanRound,
 } from "../src/fast-scan.js";
 import { SETTING_TIERS } from "../src/repos/setting-tiers.js";
 import { SARIF_LIMITS, type SarifFinding } from "../src/sarif.js";
@@ -19,10 +19,26 @@ const hash = (i: number): string => i.toString(16).padStart(64, "0");
 
 describe("the settings", () => {
   it("scanCommands drops blank and comment lines, handles CRLF and off, and keeps ten", () => {
-    expect(scanCommands("a --x\r\n\r\n# no\n  b  \n")).toEqual(["a --x", "b"]);
-    expect(scanCommands("off")).toEqual([]);
-    expect(scanCommands(undefined)).toEqual([]);
-    expect(scanCommands(Array.from({ length: 15 }, (_, i) => `c${i}`).join("\n"))).toHaveLength(10);
+    expect(scanCommands("a --x\r\n\r\n# no\n  b  \n")).toEqual({ commands: ["a --x", "b"], omitted: 0 });
+    expect(scanCommands("off")).toEqual({ commands: [], omitted: 0 });
+    expect(scanCommands(undefined)).toEqual({ commands: [], omitted: 0 });
+    const fifteen = scanCommands(Array.from({ length: 15 }, (_, i) => `c${i}`).join("\n"));
+    expect(fifteen.commands).toHaveLength(10);
+    expect(fifteen.omitted).toBe(5);
+    expect(scanCommands(Array.from({ length: 10 }, (_, i) => `c${i}`).join("\n")).omitted).toBe(0);
+  });
+
+  it("scanGitTimeoutMs, scanSkippedLine and omittedCommandsLine", () => {
+    expect(scanGitTimeoutMs(5_000)).toBe(5000);
+    expect(scanGitTimeoutMs(999_999)).toBe(120_000);
+    expect(scanGitTimeoutMs(0)).toBe(0);
+    expect(scanGitTimeoutMs(-3)).toBe(0);
+    expect(scanGitTimeoutMs(Number.NaN)).toBe(0);
+    expect(omittedCommandsLine(1)).toMatch(/1 command after the first 10 was skipped.*incomplete/);
+    expect(omittedCommandsLine(2)).toContain("2 commands after the first 10 were skipped");
+    expect(scanSkippedLine("x")).toContain("skipped — x");
+    expect(scanSkippedLine("x")).toContain("incomplete");
+    expect(scanSkippedLine("x")).not.toContain("no findings");
   });
   it("scanTimeoutMs takes a positive whole number up to the default", () => {
     expect(scanTimeoutMs("300")).toBe(300);

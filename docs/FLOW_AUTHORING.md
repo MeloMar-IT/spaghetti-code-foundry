@@ -249,8 +249,9 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
   every try, so only the last try's requests count.
 - **Shell steps on a plugin code platform.** A shell step with `repo_access: true` on a repository whose code
   platform a plugin supplies gets `$FACTORY_CODE_PLATFORM` (the platform's name) and `$FACTORY_PLATFORM_REQUESTS`,
-  a folder that only this step can use. Only `story pr-open` and `story pr-merge` work there; every other
-  `pr-` and `ci-` command exits with an error. They fail in a step that runs in a Docker image or a run
+  a folder that only this step can use. Only `story pr-open`, `pr-merge`, `pr-checks`, `pr-reviews`,
+  `pr-comment` (without `--marker`) and `ci-last` work there; `ci-failed-run`, `ci-run` and `ci-failed-log`
+  exit with an error, and every other `pr-` and `ci-` command does too. They fail in a step that runs in a Docker image or a run
   container, because the folder is not shared with it.
 - **When requests run.** After the final try, only when the step has succeeded (its checks included).
   The engine reads the file once, at most 64 KiB and 20 requests, and only a plain file. It carries
@@ -642,7 +643,9 @@ Every `FACTORY_…` variable is also set as `SCF_…` (e.g. `$SCF_TASK`); the bu
 | `node "$FACTORY_TOOLS/story" pr-comment <pr> < comment.md` | Posts stdin as a comment on a pull request and prints the link |
 | `node "$FACTORY_TOOLS/story" pr-ready <pr> [--undo]` | Marks a pull request ready for review, or back to a draft with `--undo` |
 | `node "$FACTORY_TOOLS/story" pr-text <pr>` / `pr-review-comments <pr>` / `pr-reviews <pr>` | Prints what the pull request holds: its text, its review comments, its reviews and comments |
-| `node "$FACTORY_TOOLS/story" pr-merge <branch>` / `pr-checks <branch>` / `pr-checkout <pr>` | Squash-merges the branch, waits for its checks, or checks the pull request out. Live gh: the exit status is gh's |
+| `node "$FACTORY_TOOLS/story" pr-merge <branch> [--match-head <sha>]` | Squash-merges the branch. With `--match-head`, GitHub refuses the merge unless the head is that commit (the sha must be a full commit id). A plugin code platform refuses this option. Live gh: the exit status is gh's |
+| `node "$FACTORY_TOOLS/story" pr-merge-state <branch>` | Prints one line `<head> <base> <decision> <yes\|no> <OPEN\|MERGED>`: the head and base of the pull request, its review decision, whether a trusted reviewer (owner, member or collaborator) approved that head, and its state. The merge block uses it. GitHub only; exits 1 for a closed pull request or a value that is not safe |
+| `node "$FACTORY_TOOLS/story" pr-checks <branch>` / `pr-checkout <pr>` | Waits for the checks of the branch, or checks the pull request out. Live gh: the exit status is gh's |
 | `node "$FACTORY_TOOLS/story" ci-failed-run --branch <branch>` | Prints the id of the newest failed CI run of the branch, or nothing when there is none. GitHub only |
 | `node "$FACTORY_TOOLS/story" ci-run <run>` | Prints the workflow, commit, branch and address of one CI run. GitHub only |
 | `node "$FACTORY_TOOLS/story" ci-failed-log <run>` | Prints the log of the failed jobs of one CI run. GitHub only |

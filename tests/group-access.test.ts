@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { auditPath } from "../src/auth/audit.js";
 import { REASON_GROUPS, disposeIdentity, supplyIdentity, type IdentityAnswer } from "../src/auth/identity.js";
 import { type GroupRole } from "../src/auth/group-roles.js";
 import { createRole } from "../src/auth/roles.js";
@@ -156,6 +157,21 @@ describe("recheck through identity provider groups", () => {
     const check = await recheckProviderSession(req, COOKIE, cur, groupRoles);
     expect(check.kind === "ok" && check.user.grants).toEqual([{ role: "user", workspace: "team-b" }]);
     expect([...userWorkspaces(PIA)]).toEqual(["team-b"]);
+  });
+
+  it("reports auditFailed, and still narrows the grants, when the audit log cannot be written (#1847)", async () => {
+    answer = ans(["readers-a", "devs-b"]);
+    const r = await signIn();
+    if (r.kind !== "ok") throw new Error(r.kind);
+    chmodSync(auditPath(), 0o400);
+    try {
+      answer = ans(["devs-b"]);
+      const check = await recheckProviderSession(req, COOKIE, { token: r.token, user: r.user }, groupRoles);
+      expect(check).toMatchObject({ kind: "ok", auditFailed: true });
+      expect(getUser(PIA)?.grants).toEqual([{ role: "user", workspace: "team-b" }]);
+    } finally {
+      chmodSync(auditPath(), 0o600);
+    }
   });
 
   it("revokes the session when no group matches any more", async () => {

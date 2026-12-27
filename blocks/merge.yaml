@@ -1,14 +1,108 @@
 name: Merge PR (when approved)
 category: GitHub
-description: Squash-merges the branch's PR if a reviewer approved it; otherwise fails so the run waits for a human.
+description: Squash-merges the branch's PR when a reviewer approved its head commit and, with merge_gate_cmds set, the security gate passed on that commit; otherwise fails so the run waits for a human.
 vars:
   github_repo: owner/repo
+  merge_gate_cmds: ""
+  merge_gate_level: error
 steps:
+  - id: merge_check
+    type: shell
+    repo_access: true
+    timeout_sec: 300
+    max_visits: 5
+    description: Reads the PR from GitHub in one call and checks that a reviewer approved its head commit and that the checkout is at that head.
+    run: |
+      rd="{{run.dir}}"
+      branch=$(git branch --show-current)
+      recorded=$(cat "$rd/merge-pr-head" 2>/dev/null || true)
+      st=$(node "$FACTORY_TOOLS/story" pr-merge-state "$branch") || { echo "the state of the pull request could not be read"; exit 1; }
+      set -- $st
+      if [ "$#" -ne 5 ]; then echo "the state of the pull request is not valid"; exit 1; fi
+      head=$1; base=$2; decision=$3; onhead=$4; state=$5
+      mkdir -p "$rd/merge-gate"
+      if [ "$state" = MERGED ]; then
+        # a retry after a merge that went through (a lost answer, a failed cleanup): only the head this run checked counts
+        if [ "$recorded" = "$head" ]; then
+          # no marker that skips the gate: the gate runs as usual (a step could forge a marker); it finds nothing new on a merged head
+          git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q --no-tags origin "+refs/heads/$base:refs/remotes/origin/$base" || { echo "could not fetch $base"; exit 1; }
+          printf '%s\n' "$base" > "$rd/merge-pr-base.tmp" && mv "$rd/merge-pr-base.tmp" "$rd/merge-pr-base"
+          echo "PR already merged on $head"
+          exit 0
+        fi
+        echo "the pull request is merged, but not on a head commit this run checked"
+        exit 1
+      fi
+      rm -f "$rd/merge-pr-head" "$rd/merge-pr-base" "$rd/merge-gate/approved"
+      if [ "$decision" != "APPROVED" ]; then echo "PR not approved yet (reviewDecision: $decision)"; exit 1; fi
+      if [ "$onhead" != "yes" ]; then echo "PR not approved on its head commit $head (the approval is on an earlier commit)"; exit 1; fi
+      if [ "$(git rev-parse HEAD)" != "$head" ]; then echo "the checkout is not at the head commit of the pull request ($head)"; exit 1; fi
+      # the security gate needs the base branch
+      git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q --no-tags origin "+refs/heads/$base:refs/remotes/origin/$base" || { echo "could not fetch $base"; exit 1; }
+      printf '%s\n' "$base" > "$rd/merge-pr-base.tmp" && mv "$rd/merge-pr-base.tmp" "$rd/merge-pr-base"
+      printf '%s\n' "$head" > "$rd/merge-pr-head.tmp" && mv "$rd/merge-pr-head.tmp" "$rd/merge-pr-head"
+      echo "PR approved on its head commit $head (base $base)"
+  - id: merge_gate
+    type: shell
+    on_failure: fail
+    timeout_sec: 2400
+    description: The security gate of merge_gate_cmds on the head and the base of the PR. No repository sign-in; with no scanners it only prints a line.
+    run: |
+      rd="{{run.dir}}"
+      if [ -n "$FACTORY_VAR_REPO_CONFIG_ERROR" ]; then
+        echo "security gate: the repository config could not be read ($FACTORY_VAR_REPO_CONFIG_ERROR) — the merge is blocked"
+        echo "MERGE_GATE: blocked"
+        exit 1
+      fi
+      gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
+      case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
+      if [ "$gate_on" = no ]; then echo "security gate: off — no scanners are set (merge_gate_cmds)"; exit 0; fi
+      base=$(cat "$rd/merge-pr-base" 2>/dev/null || true)
+      if ! printf '%s' "$base" | grep -Eq '^[A-Za-z0-9_./-]{1,100}$' || [ "${base#-}" != "$base" ]; then
+        echo "security gate: the base branch of the pull request is not known — the merge is blocked"
+        echo "MERGE_GATE: blocked"
+        exit 1
+      fi
+      node "$FACTORY_TOOLS/merge-scan-gate.mjs" "$rd" "$base" 2100; code=$?
+      case "$code" in 0) ;; 1) exit 1 ;; *) echo "security gate: the check stopped with an error (exit $code) — the merge is blocked"; exit 1 ;; esac
+      exit 0
   - id: merge
     type: shell
     repo_access: true
+    timeout_sec: 300
+    routes:
+      - if: "^MERGE_RECHECK:"
+        goto: merge_check
+    description: Merges the commit that was checked, and only that commit. When the PR changed meanwhile, the check and the gate run again.
     run: |
+      rd="{{run.dir}}"
       branch=$(git branch --show-current)
-      decision=$(node "$FACTORY_TOOLS/story" pr-review-decision "$branch")
-      if [ "$decision" != "APPROVED" ]; then echo "PR not approved yet (reviewDecision: ${decision:-none})"; exit 1; fi
-      node "$FACTORY_TOOLS/story" pr-merge "$branch" && echo "merged"
+      head=$(cat "$rd/merge-pr-head" 2>/dev/null || true)
+      base=$(cat "$rd/merge-pr-base" 2>/dev/null || true)
+      st=$(node "$FACTORY_TOOLS/story" pr-merge-state "$branch") || { echo "the state of the pull request could not be read"; exit 1; }
+      set -- $st
+      if [ "$#" -ne 5 ]; then echo "the state of the pull request is not valid"; exit 1; fi
+      now_head=$1; now_base=$2; decision=$3; onhead=$4; state=$5
+      if [ "$state" = MERGED ]; then
+        if [ -n "$head" ] && [ "$now_head" = "$head" ]; then echo "PR already merged on $head"; exit 0; fi
+        echo "the pull request is merged, but not on the head commit that was checked"
+        exit 1
+      fi
+      if [ -z "$head" ]; then echo "no head commit was checked for this merge"; exit 1; fi
+      if [ "$now_head" != "$head" ] || [ "$now_base" != "$base" ]; then
+        echo "MERGE_RECHECK: the pull request changed since it was checked (head $head -> $now_head, base $base -> $now_base)"
+        exit 0
+      fi
+      if [ "$decision" != "APPROVED" ]; then echo "PR not approved yet (reviewDecision: $decision)"; exit 1; fi
+      if [ "$onhead" != "yes" ]; then echo "PR not approved on its head commit $head (the approval is on an earlier commit)"; exit 1; fi
+      gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
+      case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
+      if [ "$gate_on" = yes ]; then
+        # in a run container only the server's read-only copy counts: the run folder can be written by every step
+        if [ -n "${FACTORY_MERGE_APPROVED_FILE+x}" ]; then approved_file="$FACTORY_MERGE_APPROVED_FILE"; else approved_file="$rd/merge-gate/approved"; fi
+        if [ "$(cat "$approved_file" 2>/dev/null || true)" != "$head" ]; then
+          echo "the security gate did not approve $head (merge_gate_cmds is set)"
+          exit 1
+        fi
+      fi
+      node "$FACTORY_TOOLS/story" pr-merge "$branch" --match-head "$head" && echo "merged"

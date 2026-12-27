@@ -4,10 +4,10 @@ import { githubNameOf, validGithubName } from "../auth/repo-url.js";
 import { idsOfRecord } from "../containers/run-docker.js";
 import { isImportPaused } from "../data/import-pause.js";
 import { projectOfVars } from "../engine/state.js";
-import { checkEnvironmentsInput, environmentsOf, EnvironmentsAuditPending, setRepoEnvironments } from "../environments/config.js";
+import { checkEnvironmentsInput, environmentsOf, EnvironmentsAuditPending, EnvironmentsBusy, setRepoEnvironments } from "../environments/config.js";
 import { developCommitOf, mirrorGitDir, NO_COMMIT, whereDeployed, type RunEnvironmentsAnswer } from "../environments/deployed.js";
 import { PreviewEnvService, type PreviewCandidate } from "../environments/preview.js";
-import { checkPreviewEnvironment, previewEnvironmentOf, previewOf, setPreviewEnvironment, type PreviewView } from "../environments/preview-store.js";
+import { checkPreviewEnvironment, previewEnvironmentOf, previewOf, recordPreviewIntent, settlePreviewIntent, type PreviewView } from "../environments/preview-store.js";
 import { clearEnvironmentReads, repoEnvironments } from "../environments/read.js";
 import { factoryHome } from "../home.js";
 import { COMMENT_KINDS } from "../next-step.js";
@@ -21,7 +21,44 @@ import type { ApiContext, Route } from "./server.js";
 import { callerWorkspaces } from "./workspace-scope.js";
 
 const AUDIT_PENDING = "the environments are saved, but their audit line is not written yet; it is written at the next change to them";
+const ENVIRONMENTS_BUSY = "the environments are not saved: an earlier change is still being checked; try again in a moment";
+const PREVIEW_PENDING = "the environments are saved, but the preview environment is not set yet; it is set when the server starts again";
 const MAX_WAITING_LOOKED_AT = 200;
+
+/** The end of the newest save of each record id; it never rejects. */
+const saving = new Map<string, Promise<void>>();
+
+/** Runs `fn` after the saves of the same record id before it have finished. */
+async function inOrder<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  const run = (saving.get(id) ?? Promise.resolve()).then(fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  saving.set(id, tail);
+  try {
+    return await run;
+  } finally {
+    if (saving.get(id) === tail) saving.delete(id);
+  }
+}
+
+/** The answer to a list save that failed (the file may have changed). */
+function throwSaveFailure(ctx: ApiContext, e: unknown): never {
+  clearEnvironmentReads();
+  if (e instanceof EnvironmentsAuditPending) {
+    ctx.diagLog?.("environments: an audit line is pending");
+    throw new HttpError(500, AUDIT_PENDING);
+  }
+  if (e instanceof EnvironmentsBusy) {
+    ctx.diagLog?.("environments: a pending audit line could not be checked");
+    throw new HttpError(503, ENVIRONMENTS_BUSY);
+  }
+  guardedRepos(ctx, () => {
+    throw e;
+  });
+  throw e;
+}
 /** Where the next scan starts, per server: each call looks at the next window, so every waiting run is looked at in turn. */
 const scanStart = new WeakMap<ApiContext, number>();
 
@@ -159,17 +196,30 @@ export const environmentRoutes: Route = async (ctx, req, res, seg, method, user)
   // both values are checked before anything is written, so a bad one never half-applies (#1791)
   const hasPreview = typeof body === "object" && body !== null && Object.hasOwn(body, "preview_environment");
   const previewName = hasPreview ? guardedRepos(ctx, () => checkPreviewEnvironment((body as { preview_environment?: unknown }).preview_environment, list)) : undefined;
-  const r = guardedRepos(ctx, () => {
-    try {
-      return setRepoEnvironments({ id: rec.id, all: idsOfRecord(rec) }, list, user.id);
-    } catch (e) {
-      clearEnvironmentReads(); // the file has changed
-      if (!(e instanceof EnvironmentsAuditPending)) throw e;
-      ctx.diagLog?.("environments: an audit line is pending");
-      throw new HttpError(500, AUDIT_PENDING);
+  const ids = { id: rec.id, all: idsOfRecord(rec) };
+  // one save at a time per repository: the intent, the list and the settling of one request finish before the next starts
+  const r = await inOrder(rec.id, async () => {
+    // the intent is saved first, so a save that is cut off is finished or dropped when the server starts (#1914)
+    const intent = hasPreview ? guardedRepos(ctx, () => recordPreviewIntent(ids, list, previewName ?? null, user.id)) : undefined;
+    const saved = await setRepoEnvironments(ids, list, user.id).then(
+      (v) => ({ ok: true as const, v }),
+      (e: unknown) => ({ ok: false as const, e }),
+    );
+    if (intent) {
+      try {
+        // nothing was saved when the save was busy; every other failure is decided by what the list file holds
+        settlePreviewIntent(ids.id, intent.op, saved.ok || !(saved.e instanceof EnvironmentsBusy));
+      } catch {
+        ctx.diagLog?.("environments: the preview environment is not set yet");
+        if (saved.ok) {
+          clearEnvironmentReads();
+          throw new HttpError(500, PREVIEW_PENDING);
+        }
+      }
     }
+    if (!saved.ok) throwSaveFailure(ctx, saved.e);
+    return saved.v;
   });
-  if (hasPreview) guardedRepos(ctx, () => setPreviewEnvironment({ id: rec.id, all: idsOfRecord(rec) }, previewName ?? null, user.id));
   clearEnvironmentReads();
   send(res, 200, { environments: r.environments, preview_environment: guardedRepos(ctx, () => previewEnvironmentOf(rec)) ?? null });
   return true;

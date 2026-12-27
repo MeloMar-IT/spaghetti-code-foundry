@@ -2,7 +2,7 @@ import { auditAction, auditRequired } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
 import {
   markStopCleaned, markTakeBackCleaned, newlyFiled, planFingerprint, reconcileEnded, removeTriggerLabels, RunInfoUnavailable, settleUnknown, storyRunsOf, takeBackPlan, takeBackStories,
-  type ControlDeps, type LabelResult, type StoryOutcome, type TakeBackPlan,
+  type ControlDeps, type LabelResult, type QueuedFacts, type RunFacts, type StoryOutcome, type StoryRuns, type TakeBackPlan,
 } from "../campaigns/control.js";
 import {
   AWAITING_APPROVAL, CAP_REACHED, DRAFT, DRY_RUN, FINISHED, PAUSED, parseNoFields, parseTakeBackBody, RUNNING, STOPPED, TAKEN_BACK,
@@ -48,7 +48,7 @@ const lines = (n: number, one: string, many: string): string => `${n} ${n === 1 
  * change. A line that says `no change` is written for a repeat. A 409 is answered before any line, so a refused call leaves none.
  */
 function gated(user: Who, id: string, o: { from: readonly string[]; to: string; already: readonly string[] }, action: "campaign-pause" | "campaign-resume", text: string, log: Log): Campaign {
-  const first = visibleCampaign(user, id, "write");
+  const first = visibleCampaign(user, id, "write", log);
   if (!o.already.includes(first.state) && !o.from.includes(first.state)) throw wrongState(text);
   accept(user, action, id, o.already.includes(first.state) ? "no change" : "accepted");
   return move(user, id, o, text, log).campaign;
@@ -61,13 +61,13 @@ function move(user: Who, id: string, o: { from: readonly string[]; to: string; a
 }
 
 export function pauseFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
-  visibleCampaign(user, id, "write");
+  visibleCampaign(user, id, "write", log);
   parseNoFields(body);
   return viewWith(gated(user, id, { from: [RUNNING, CAP_REACHED], to: PAUSED, already: [PAUSED] }, "campaign-pause", "only a running campaign, or one that reached its cap, can be paused", log));
 }
 
 export function resumeFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
-  visibleCampaign(user, id, "write");
+  visibleCampaign(user, id, "write", log);
   parseNoFields(body);
   return viewWith(gated(user, id, { from: [PAUSED], to: RUNNING, already: [RUNNING, CAP_REACHED] }, "campaign-resume", "only a paused campaign can be resumed", log));
 }
@@ -106,7 +106,7 @@ async function exclusive<T>(id: string, fn: () => Promise<T>): Promise<T> {
 }
 
 export async function stopFor(user: Who, id: string, body: Record<string, unknown>, deps: ControlDeps, log?: Log): Promise<{ campaign: CampaignView; stories: LabelResult[]; unknown: string[] }> {
-  const first = visibleCampaign(user, id, "write");
+  const first = visibleCampaign(user, id, "write", log);
   parseNoFields(body);
   const stopText = "only a started campaign that is not finished or taken back can be stopped";
   if (first.state !== STOPPED && !(STARTED as readonly string[]).includes(first.state)) throw wrongState(stopText);
@@ -139,7 +139,7 @@ export interface TakeBackDone { campaign: CampaignView; stories: StoryOutcome[];
 export const NOT_REVERTED = "Merged pull requests are listed, not reverted.";
 
 export async function takeBackFor(user: Who, id: string, body: Record<string, unknown>, deps: ControlDeps, grants: PublishGrants, log?: Log): Promise<TakeBackPreview | TakeBackDone> {
-  const first = visibleCampaign(user, id, "write");
+  const first = visibleCampaign(user, id, "write", log);
   const input = parseTakeBackBody(body);
   if (first.state === DRAFT) throw wrongState(NOT_STARTED);
   const bind: PublishBinding = { owner: user.id, repoId: id, kind: "take-back", request: id };
@@ -190,22 +190,33 @@ async function takeBackAll(c: Campaign, deps: ControlDeps): Promise<{ stories: S
   return { stories, merged, last: cur };
 }
 
-/** What stop and take-back read from the scheduler: one snapshot of the runs and the queue, and the live status at the time of each cancel. */
+/**
+ * What stop and take-back read from the scheduler: one snapshot of the runs and the queue for the plan, a fresh read just before each
+ * story's cancel (#1887), and the live status at the time of each cancel (queue membership first).
+ */
 export function controlDeps(ctx: ApiContext, user: Who): ControlDeps {
   const sch = ctx.scheduler;
   const text = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
-  const briefs = sch.briefs().map((b) => ({ runId: b.runId, status: String(b.status), githubRepo: b.githubRepo, issue: b.issue }));
-  const pending = sch.queue().pending.map((p) => ({ runId: p.runId, githubRepo: text(p.githubRepo), issue: text(p.issue) }));
+  const snapshot = (): { briefs: RunFacts[]; pending: QueuedFacts[] } => ({
+    briefs: sch.briefs().map((b) => ({ runId: b.runId, status: String(b.status), githubRepo: b.githubRepo, issue: b.issue })),
+    pending: sch.queue().pending.map((p) => ({ runId: p.runId, githubRepo: text(p.githubRepo), issue: text(p.issue) })),
+  });
+  const lookup = (s: { briefs: RunFacts[]; pending: QueuedFacts[] }, name: string, issue: number): StoryRuns | { unavailable: string } =>
+    sch.runIndexComplete()
+      ? storyRunsOf(name, issue, { ...s, active: (id) => sch.isActive(id), prLink: (id) => sch.slimOf(id)?.outputs?.pull_request })
+      : { unavailable: "run information is not available yet; try again in a moment" };
+  const first = snapshot();
   return {
     filing: startDeps(ctx),
-    runs: (name, issue) =>
-      sch.runIndexComplete()
-        ? storyRunsOf(name, issue, { briefs, pending, active: (id) => sch.isActive(id), prLink: (id) => sch.slimOf(id)?.outputs?.pull_request })
-        : { unavailable: "run information is not available yet; try again in a moment" },
+    runs: (name, issue) => lookup(first, name, issue),
+    liveRuns: (name, issue) => lookup(snapshot(), name, issue),
     cancel: (runId) => sch.cancel(runId, actorOf(undefined, user.id)),
     runStatus: (runId) => {
-      const status = sch.statusOf(runId) ?? (sch.isQueued(runId) ? "queued" : undefined);
-      return status === undefined ? undefined : { status, active: sch.isActive(runId) };
+      const active = sch.isActive(runId);
+      // a job in the queue of a run that is not active counts as queued, whatever the saved status (a resume of a failed run)
+      if (!active && sch.isQueued(runId)) return { status: "queued", active: false };
+      const status = sch.statusOf(runId);
+      return status === undefined ? undefined : { status, active };
     },
   };
 }
@@ -258,7 +269,7 @@ export const campaignControlRoutes: Route = async (ctx, req, res, seg, method, u
   if (seg[2] === "pause") return send(res, 200, guardedCampaigns(log, () => pauseFor(user, id, body, log))), true;
   if (seg[2] === "resume") return send(res, 200, guardedCampaigns(log, () => resumeFor(user, id, body, log))), true;
   const answer = await guardedCampaignsAsync(log, async () => {
-    visibleCampaign(user, id); // 404 first, also for a campaign of another account
+    visibleCampaign(user, id, "read", log); // 404 first, also for a campaign of another account
     await runInfoReady(ctx);
     const deps = controlDeps(ctx, user);
     return seg[2] === "stop" ? stopFor(user, id, body, deps, log) : takeBackFor(user, id, body, deps, publishGrantsOf(ctx), log);

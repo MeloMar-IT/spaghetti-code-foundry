@@ -19,7 +19,7 @@ export interface FakeCiJob { id: number; name: string; conclusion: string | null
 export interface FakeCiRun { id: number; branch: string; workflow: string; status: string; conclusion: string | null; createdAt: string; jobs: FakeCiJob[]; log?: string }
 export interface FakeRelease {
   id: number; tag_name: string; draft: boolean; prerelease: boolean; created_at: string; body: string; html_url: string; upload_url: string;
-  target_commitish?: string; assets: { id: number; name: string; size: number }[];
+  target_commitish?: string; assets: { id: number; name: string; size: number; label?: string }[];
 }
 
 /** The error of a 404, in the words of gh (callers match on `stderr` or `message`). */
@@ -262,7 +262,7 @@ export class FakePlatform {
     if (!r) throw notFound(`release ${id}`);
     return r;
   }
-  private assetsOf(r: FakeRelease): { id: number; name: string; size: number }[] { return r.assets.map((a) => ({ id: a.id, name: a.name, size: a.size })); }
+  private assetsOf(r: FakeRelease): { id: number; name: string; size: number; label?: string }[] { return r.assets.map((a) => ({ id: a.id, name: a.name, size: a.size, ...(a.label === undefined ? {} : { label: a.label }) })); }
   private releaseJson(r: FakeRelease): string { return JSON.stringify({ id: r.id, tag_name: r.tag_name, draft: r.draft, prerelease: r.prerelease, created_at: r.created_at, html_url: r.html_url, upload_url: r.upload_url, body: r.body, assets: this.assetsOf(r) }); }
   releases(_run: PlatformRunner): ReleaseCalls {
     return {
@@ -297,11 +297,20 @@ export class FakePlatform {
         this.release(id).body = body;
         return this.releaseJson(this.release(id));
       },
-      upload: async (uploadUrl, name, file) => {
+      renameAsset: async (id, name) => {
+        const r = this.releaseList.find((x) => x.assets.some((a) => a.id === id));
+        const asset = r?.assets.find((a) => a.id === id);
+        if (!r || !asset) throw notFound(`asset ${id}`);
+        if (r.assets.some((a) => a !== asset && a.name === name)) throw Object.assign(new Error("Validation Failed (HTTP 422)"), { stderr: "gh: Validation Failed (HTTP 422)" });
+        asset.name = name;
+        delete asset.label;
+        return JSON.stringify(asset);
+      },
+      upload: async (uploadUrl, name, file, label) => {
         const m = /\/releases\/(\d+)\/assets/.exec(uploadUrl);
         const r = this.release(Number(m?.[1]));
         if (r.assets.some((a) => a.name === name)) throw Object.assign(new Error("Validation Failed (HTTP 422)"), { stderr: "gh: Validation Failed (HTTP 422)" });
-        const asset = { id: ++this.assetSeq, name, size: statSync(file).size };
+        const asset = { id: ++this.assetSeq, name, size: statSync(file).size, ...(label === undefined ? {} : { label }) };
         r.assets.push(asset);
         return JSON.stringify(asset);
       },

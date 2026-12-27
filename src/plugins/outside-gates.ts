@@ -46,6 +46,10 @@ export interface OutsideGateAnswer {
 /** What a plugin gives `api.outsideGate`. */
 export interface OutsideGate {
   readonly name: string;
+  /**
+   * Called many times in one wait (`attempt` 1, 2, ...), so it must be safe to repeat: read only, no effects outside. A settled
+   * answer (passed or refused) stays the same when asked again. Stop when `signal` aborts: at the deadline or when the run is cancelled.
+   */
   ask(request: Readonly<OutsideGateRequest>, signal: AbortSignal): Answer<OutsideGateAnswer>;
 }
 /** What the Foundry calls: a checked request, a deadline, a checked answer. Rejects with OutsideGateError. */

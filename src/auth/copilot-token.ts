@@ -1,12 +1,25 @@
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
-import { addItem, deleteItem, findItemAsync, hasItem, KeyError } from "../credentials/keychain.js";
+import { pidAlive } from "../home-migrate.js";
+import { addItem, addItemAsync, deleteItem, deleteItemAsync, findItemAsync, hasItem, hasItemAsync, KeyError } from "../credentials/keychain.js";
 import { hideValueSource } from "../credentials/redact.js";
 import "../credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { checkAiToken } from "./ai-token.js";
 import { appendAuditLocked, prepareAuditBatchLocked, prepareAuditLocked, scanAuditLocked } from "./audit.js";
-import { carriesPendingRef, clearPendingCopilotLocked, type CopilotTokenAction, pendingRef, readPendingCopilotLocked, savePendingCopilotLocked } from "./copilot-token-pending.js";
-import { StoreError, withAuthLock } from "./store.js";
+import {
+  carriesPendingRef,
+  clearBusyIfLocked,
+  clearBusyIfUnlocked,
+  clearPendingCopilotIfLocked,
+  clearPendingCopilotLocked,
+  type CopilotTokenAction,
+  pendingRef,
+  readBusyLocked,
+  readPendingCopilotLocked,
+  saveBusyLocked,
+  savePendingCopilotLocked,
+} from "./copilot-token-pending.js";
+import { StoreError, withAuthLock, withAuthLockAsync } from "./store.js";
 
 /**
  * The Foundry's GitHub Copilot token in the secret store (`scf auth set-copilot-token`). Only the Copilot process gets
@@ -73,6 +86,54 @@ export function hasCopilotToken(): boolean {
   }
 }
 
+/** Like `hasCopilotToken`, but the call to the secret store does not block the event loop. */
+export async function hasCopilotTokenAsync(): Promise<boolean> {
+  try {
+    return await hasItemAsync(COPILOT_TOKEN_SERVICE, COPILOT_TOKEN_ACCOUNT);
+  } catch (e) {
+    if (e instanceof KeyError && e.code === "unsupported") return false;
+    throw e;
+  }
+}
+
+/** How long the server waits for `auth.lock` in each step of a change. The wait does not block the event loop. */
+export const COPILOT_LOCK_WAIT_MS = 10_000;
+let lockWaitMs = COPILOT_LOCK_WAIT_MS;
+
+/** Tests only: a shorter wait for the lock (`undefined`: the normal one). */
+export function setCopilotLockWaitForTests(ms: number | undefined): void {
+  lockWaitMs = ms ?? COPILOT_LOCK_WAIT_MS;
+}
+
+/** Another change of the Copilot token is running (here or in another process); nothing was touched. */
+export class CopilotChangeBusy extends Error {
+  constructor() {
+    super("another change of the Copilot token is in progress; try again in a moment");
+    this.name = "CopilotChangeBusy";
+  }
+}
+
+/** The ids of the changes this process is running now (the async ones). */
+const busy = new Set<string>();
+
+/**
+ * Whether the change with this id is running now: its marker names it and the process of the marker is this one (and
+ * the change is in `busy`) or another one that is alive. There is no age limit: a live owner is never taken for gone,
+ * or two writers could delete each other's token. Only inside withAuthLock.
+ */
+function inFlight(id: string): boolean {
+  let marker;
+  try {
+    marker = readBusyLocked();
+  } catch (e) {
+    // fail closed: a marker that cannot be read may belong to a live change, so the record is kept (the 409 log line names the file)
+    if (e instanceof StoreError) return true;
+    throw e;
+  }
+  if (marker?.id !== id) return false;
+  return marker.pid === process.pid ? busy.has(id) : pidAlive(marker.pid);
+}
+
 /** The audit detail of a change that stopped before its line was written. */
 export const UNKNOWN_COPILOT_OUTCOME: Record<CopilotTokenAction, string> = {
   "copilot-token-set": "outcome not known: the process stopped before it finished; the Copilot token may have changed",
@@ -87,6 +148,7 @@ export const UNKNOWN_COPILOT_OUTCOME: Record<CopilotTokenAction, string> = {
 export function resolvePendingCopilotLocked(): boolean {
   const p = readPendingCopilotLocked();
   if (!p) return false;
+  if (inFlight(p.id)) throw new CopilotChangeBusy();
   const ref = pendingRef(p.id);
   let written = false;
   scanAuditLocked(
@@ -106,6 +168,7 @@ export function resolvePendingCopilotLocked(): boolean {
     }
   }
   clearPendingCopilotLocked();
+  clearBusyIfLocked(p.id); // the marker of a change that is gone
   return !written;
 }
 
@@ -120,8 +183,8 @@ export function resolveCopilotTokenPending(log?: Log): CopilotPendingOutcome {
   return outcome;
 }
 
-/** `done`: no record, or its line was already there. `written`: the line was written. `locked`/`failed`: the record stays. */
-export type CopilotPendingOutcome = "done" | "written" | "locked" | "failed";
+/** `done`: no record, or its line was already there. `written`: the line was written. `busy`: the change is still running. `locked`/`failed`: the record stays. */
+export type CopilotPendingOutcome = "done" | "written" | "busy" | "locked" | "failed";
 
 /** One attempt to settle the record. Never throws; the message uses fixed words only. */
 export function tryResolveCopilotTokenPending(waitMs = 500): { outcome: CopilotPendingOutcome; message?: string } {
@@ -131,6 +194,7 @@ export function tryResolveCopilotTokenPending(waitMs = 500): { outcome: CopilotP
     }
     return { outcome: "done" };
   } catch (e) {
+    if (e instanceof CopilotChangeBusy) return { outcome: "busy" };
     const why = e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error";
     const outcome = e instanceof StoreError && e.kind === "locked" ? "locked" : "failed";
     return { outcome, message: `audit: an unfinished Copilot token change could not be resolved (${why})` };
@@ -171,6 +235,95 @@ function auditedChange<T>(by: string, action: CopilotTokenAction, change: () => 
   } finally {
     audit.close();
   }
+}
+
+/**
+ * Like `auditedChange`, but the secret store is changed outside the auth lock and without blocking the event loop (the
+ * Keychain tool can be slow, #1623). Four steps: (1) under the lock: settle a leftover record, check the log opens, save
+ * the record and the marker of this change; (2) the change; (3) under the lock: the audit line, then the record and the
+ * marker are removed; (4) forget the change. Another change finds the record and the marker and is refused (busy). The
+ * line is written in step 3 and not before, because the log may be rewritten while the change runs.
+ */
+async function auditedChangeAsync<T>(by: string, action: CopilotTokenAction, change: () => Promise<T>, done: (result: T) => string): Promise<T> {
+  const id = randomUUID();
+  const entry = (result: "ok" | "failed") => ({ action, result, target: COPILOT_TOKEN_ACCOUNT, detail: pendingRef(id) });
+  // a lock that cannot be released after the work is done must not hide the outcome: the work stays done
+  const locked = <R>(fn: () => R): Promise<R> => withAuthLockAsync(fn, lockWaitMs, () => {});
+  await locked(() => {
+    resolvePendingCopilotLocked();
+    prepareAuditLocked(by, entry("ok")).close(); // a log that cannot be opened stops the change first
+    const time = new Date().toISOString();
+    // version 2: an older process, which does not know the marker, refuses this record instead of settling it
+    savePendingCopilotLocked({ version: 2, id, action, by, time });
+    try {
+      saveBusyLocked({ version: 1, id, pid: process.pid, time });
+    } catch (e) {
+      clearPendingCopilotIfLocked(id);
+      throw e;
+    }
+    busy.add(id);
+  });
+  try {
+    let result: T;
+    try {
+      result = await change();
+    } catch (e) {
+      try {
+        await locked(() => {
+          try {
+            appendAuditLocked(by, entry("failed"));
+            clearPendingCopilotIfLocked(id);
+          } finally {
+            clearBusyIfLocked(id);
+          }
+        });
+      } catch {
+        // the error of the secret store is the one to report
+      }
+      throw e;
+    }
+    try {
+      await locked(() => {
+        try {
+          appendAuditLocked(by, entry("ok"));
+          clearPendingCopilotIfLocked(id);
+        } finally {
+          clearBusyIfLocked(id);
+        }
+      });
+    } catch {
+      // the record stays: the next change or the recovery settles it
+      throw new Error(`${done(result)}, but the change is not in the audit log`);
+    }
+    return result;
+  } finally {
+    // a last step that could not get the lock leaves the marker of a change that is over: without this, other processes
+    // would see a live owner for as long as this server lives
+    clearBusyIfUnlocked(id);
+    busy.delete(id);
+  }
+}
+
+/** Like `setCopilotToken`, but the change does not block the event loop. Another change in progress: `CopilotChangeBusy`. */
+export async function setCopilotTokenAsync(value: string, by = "cli"): Promise<void> {
+  checkAiToken(value);
+  hide(value);
+  await auditedChangeAsync(
+    by,
+    "copilot-token-set",
+    () => addItemAsync(COPILOT_TOKEN_SERVICE, COPILOT_TOKEN_ACCOUNT, value),
+    () => "the Copilot token was stored",
+  );
+}
+
+/** Like `clearCopilotToken`, but the change does not block the event loop. */
+export async function clearCopilotTokenAsync(by = "cli"): Promise<boolean> {
+  return auditedChangeAsync(
+    by,
+    "copilot-token-clear",
+    () => deleteItemAsync(COPILOT_TOKEN_SERVICE, COPILOT_TOKEN_ACCOUNT),
+    (removed) => (removed ? "the Copilot token was removed" : "there was no Copilot token"),
+  );
 }
 
 /** Stores the token and writes the audit line. */

@@ -132,6 +132,7 @@ const ALLOWED: { file: string; text: string; why: string }[] = [
   { file: "ui/turn.js", text: "turn-done-issue-{}", why: ID },
   { file: "ui/user/start-entry.js", text: "issue", why: "the start-point id" },
   { file: "ui/user/start.js", text: "issue", why: "the start-point id" },
+  { file: "ui/watchers.js", text: "jira-story", why: "the id of the shipped flow a Jira watcher runs" },
   { file: "ui/work-model.js", text: "issue", why: "the saved order key" },
   { file: "ui/work-panel.js", text: "work-panel-issue", why: CLS },
   {

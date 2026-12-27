@@ -105,7 +105,7 @@ describe("the list", () => {
     submit(b);
     submit(b); // while busy: no second request
     expect(createCampaign).toHaveBeenCalledTimes(1);
-    expect(createCampaign).toHaveBeenCalledWith({ title: "T", text: "Do it", repos: ["acme/app", "acme/site"] });
+    expect(createCampaign).toHaveBeenCalledWith({ title: "T", text: "Do it", repos: ["acme/app", "acme/site"] }, expect.stringMatching(/^[0-9a-f]{32}$/));
     call.resolve({ id: "new-1" });
     await call.promise;
     await vi.waitFor(() => expect(nav).toHaveBeenCalledWith("#/campaigns/new-1"));
@@ -136,6 +136,29 @@ describe("the list", () => {
     await vi.waitFor(() => expect(a.campaigns).toHaveBeenCalledTimes(2));
     expect(createCampaign).toHaveBeenCalledTimes(1);
     expect(b.textContent).toContain("may have been created");
+  });
+  it("keeps the form and the key after a lost answer; the same request sends the same key, a changed one a new key", async () => {
+    const b = box();
+    const createCampaign = vi.fn(async () => { throw lost(); });
+    await cp.renderCampaigns(b, { a: api({ createCampaign }), nav: vi.fn() });
+    fillCreate(b);
+    submit(b);
+    await vi.waitFor(() => expect(b.textContent).toContain("may have been created"));
+    submit(b);
+    await vi.waitFor(() => expect(createCampaign).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(b.textContent).toContain("may have been created"));
+    const keys = (createCampaign.mock.calls as unknown as unknown[][]).map((c) => c[1]);
+    expect(keys[0]).toMatch(/^[0-9a-f]{32}$/);
+    expect(keys[1]).toBe(keys[0]);
+    type(b, "Title", "Another");
+    submit(b);
+    await vi.waitFor(() => expect(createCampaign).toHaveBeenCalledTimes(3));
+    expect((createCampaign.mock.calls as unknown as unknown[][])[2]![1]).not.toBe(keys[0]);
+  });
+  it("tells an admin that campaign files are damaged", async () => {
+    const b = box();
+    await cp.renderCampaigns(b, { a: api({ campaigns: fn(async () => ({ campaigns: [], damaged: 2 })) }) });
+    expect(b.textContent).toContain("2 campaign files are damaged");
   });
 });
 
@@ -252,6 +275,15 @@ describe("time limits of the campaign calls (real ui/api.js, fake fetch)", () =>
     await real.approveCampaign("c1", { capUsd: 5 });
     expect(timeout.mock.calls.map((c) => c[0])).toEqual([CAMPAIGN_READ_MS, CAMPAIGN_WRITE_MS, CAMPAIGN_START_MS, CAMPAIGN_WRITE_MS]);
     expect(CAMPAIGN_START_MS).toBeGreaterThan(CAMPAIGN_WRITE_MS);
+  });
+
+  it("sends the Idempotency-Key header of a create", async () => {
+    const { api: real } = await load();
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(() => new AbortController().signal);
+    const fetchMock = vi.fn(async (_url: string, _init: { headers: Record<string, string> }) => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    await real.createCampaign({ title: "T" }, "0123456789abcdef0123456789abcdef");
+    expect(fetchMock.mock.calls[0]![1].headers["idempotency-key"]).toBe("0123456789abcdef0123456789abcdef");
   });
 
   it("a create that hits its limit reloads the list and is not sent again", async () => {
