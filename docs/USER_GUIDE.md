@@ -1515,6 +1515,7 @@ A product can tell the Foundry about a fault in the running product, so the faul
   - **Build as a normal bug** adds only the build label.
   - Admins may decide on any fault; the owner of a repository may decide on its faults. With four-eyes on (`approvals.four_eyes`), the person who marked the fault urgent cannot approve it.
   - The item shows only while the hotfix path is on for the repository's flow. Otherwise the story is built as a normal bug, and the fault page says why.
+  - An approval is checked against the flow's hotfix labels (`hotfix_labels`, any letter case) before the story is made and again before its labels are added. If the label is no longer a hotfix label, or hotfixes to main are off, the approval waits: no label is added, and the fault page says the hotfix approval waits because the hotfix labels changed. It goes on by itself once the label is a hotfix label again. A build as a normal bug is never held.
   - The labels are added at the next monitor check. A failed call is tried again at the next check, and adding a label twice does no harm.
   - Each step is in the audit log: `fault-urgent`, `hotfix-approve` and `hotfix-decline`, with the fault id as the target. The decision is saved only after its audit line is written, and a refused decision writes no line.
   - The mark and the decision are kept in `product-faults.stories.json`, beside the fault record.

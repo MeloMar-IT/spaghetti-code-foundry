@@ -71,7 +71,7 @@ const stories = () => readFaultStories(file).map;
 const problemOf = (f: ProductFault) => listProductFaults(REPO, file).faults.find((x) => x.id === f.id)?.problem;
 
 const deps = (over: Partial<FaultStoryDeps> = {}): FaultStoryDeps => ({
-  config: () => cfg(), names: () => NAMES, guard: () => GO, policy: () => ({ buildLabel: "build", allowed: true }),
+  config: () => cfg(), names: () => NAMES, guard: () => GO, policy: () => ({ buildLabel: "build", allowed: true, hotfix: ["bug"] }),
   signIn: (_r, fn) => fn(), act: (m) => acts.push(m), log: (m) => logs.push(m), record: (e) => records.push(e),
   budget: { left: () => left, spend: (n) => { left -= n; } },
   file, lock: (fn) => fn(), clean: CLEAN, madeToday: () => 0, madeSince: () => 0, ...over,
@@ -658,7 +658,7 @@ describe("the labels of a new story of an urgent fault (#1805)", () => {
     left = 30;
     process.env.FAKE_GH_JQ = "1"; // the fake answers "issue view <n> --json state,labels" from the stored issues
     try {
-      await run({ policy: () => ({ buildLabel: "build", allowed: true, status: ["Factory_working", "Factory_waiting"] }) });
+      await run({ policy: () => ({ buildLabel: "build", allowed: true, hotfix: ["bug"], status: ["Factory_working", "Factory_waiting"] }) });
     } finally {
       delete process.env.FAKE_GH_JQ;
     }
