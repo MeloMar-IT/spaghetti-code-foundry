@@ -7,9 +7,9 @@ import { auditPath } from "../src/auth/audit.js";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { AlertInputError, mergeAlert, type FaultInvestigation, type ProductFault } from "../src/product-faults/model.js";
 import {
-  alertSeverity, faultHotfixAction, faultHotfixPolicy, faultHotfixTurns, HOTFIX_REASONS, isUrgent, storyLabels, type FaultHotfixInput, type FaultHotfixPolicy,
+  alertSeverity, decisionFits, faultHotfixAction, faultHotfixPolicy, faultHotfixTurns, HOTFIX_REASONS, isUrgent, storyLabels, type FaultHotfixInput, type FaultHotfixPolicy,
 } from "../src/product-faults/hotfix.js";
-import { faultsWantingLabels, fileFaultStories, type FaultStoryDeps } from "../src/product-faults/stories.js";
+import { FAULT_HOTFIX_STALE, faultsWantingLabels, fileFaultStories, type FaultStoryDeps } from "../src/product-faults/stories.js";
 import { hotfixFile, hotfixStage, readFaultStories, readProductFault, saveFaultStory, storiesFile, type FaultStory } from "../src/product-faults/story-files.js";
 import type { Names } from "../src/monitor/clean.js";
 import type { LogEntry } from "../src/monitor/guard.js";
@@ -89,6 +89,20 @@ describe("hotfixStage and storyLabels", () => {
     expect(hotfixStage({ at, urgent: { at, by: "alert", normal: "off" } })).toBe("normal");
     expect(hotfixStage({ at, urgent: { at, by: "alert" }, hotfix: { decision: "approve", at, by: PERSON, label: "bug" } })).toBe("approved");
     expect(hotfixStage({ at, urgent: { at, by: "alert" }, hotfix: { decision: "decline", at, by: PERSON } })).toBe("declined");
+  });
+
+  it("decisionFits: a decline always fits, an approval only while its label is a hotfix label (trimmed, any letter case)", () => {
+    const decline = { decision: "decline" as const, at, by: PERSON };
+    const approve = { decision: "approve" as const, at, by: PERSON, label: "bug" };
+    expect(decisionFits(decline, [])).toBe(true);
+    expect(decisionFits(decline, undefined)).toBe(true);
+    expect(decisionFits(undefined, [])).toBe(true);
+    expect(decisionFits(approve, ["Bug"])).toBe(true);
+    expect(decisionFits(approve, [" bug "])).toBe(true);
+    expect(decisionFits(approve, ["urgent"])).toBe(false);
+    expect(decisionFits(approve, [])).toBe(false);
+    expect(decisionFits(approve, undefined)).toBe(false);
+    expect(decisionFits({ decision: "approve", at, by: PERSON }, ["bug"])).toBe(false);
   });
 
   it("gives the labels of a new story in all four cases", () => {
@@ -365,7 +379,7 @@ describe("the labels of a decision (the monitor's second phase)", () => {
 
   const deps = (over: Partial<FaultStoryDeps> = {}): FaultStoryDeps => ({
     config: () => ConfigSchema.parse({ product_signals: { repositories: { [REPO]: {} } } }),
-    names: () => NAMES, guard: () => ({ go: true }), policy: () => ({ buildLabel: "build", allowed: true }),
+    names: () => NAMES, guard: () => ({ go: true }), policy: () => ({ buildLabel: "build", allowed: true, hotfix: ["bug"] }),
     signIn: (_r, fn) => fn(), act: () => undefined, log: (m) => logs.push(m), record: (e) => records.push(e),
     budget: { left: () => left, spend: (n) => { left -= n; } },
     file, lock: (fn) => fn(), timeoutMs: 1234,
@@ -415,7 +429,7 @@ describe("the labels of a decision (the monitor's second phase)", () => {
     expect(entry(f.id)?.labelled).toBeUndefined();
   });
 
-  const taken = { buildLabel: "build", allowed: true, status: ["Factory_working", "Factory_waiting"] };
+  const taken = { buildLabel: "build", allowed: true, hotfix: ["bug"], status: ["Factory_working", "Factory_waiting"] };
 
   it("adds no label to a story a run took (a status label on it), and marks the decision labelled", async () => {
     const f = fault();
@@ -545,6 +559,93 @@ describe("the labels of a decision (the monitor's second phase)", () => {
       }),
     }));
     expect(entry(f.id)?.labelled).toBeUndefined();
+  });
+
+  it("holds an approval whose label is no longer a hotfix label, says so on the fault, and labels it once it fits again", async () => {
+    const f = fault();
+    plant(f);
+    decided(f.id, "approve");
+    const acts: string[] = [];
+    const stale = { policy: () => ({ buildLabel: "build", allowed: true, hotfix: ["urgent"] }), act: (m: string) => acts.push(m) };
+    await fileFaultStories(NOW, deps(stale));
+    await fileFaultStories(NOW, deps(stale));
+    expect(calls).toEqual([]);
+    expect(entry(f.id)?.labelled).toBeUndefined();
+    expect(readProductFault(f.id, file)!.item.hotfixNote).toBe(FAULT_HOTFIX_STALE);
+    expect(acts).toHaveLength(1); // said once
+    await fileFaultStories(NOW, deps());
+    expect(calls).toEqual(["9:bug:1234", "9:build:1234"]);
+    expect(entry(f.id)?.labelled).toBeDefined();
+    expect(entry(f.id)?.problem).toBeUndefined();
+    expect(readProductFault(f.id, file)!.item.hotfixNote).toBeUndefined();
+  });
+
+  it("labels a decline also while the hotfix path is off", async () => {
+    const f = fault();
+    plant(f);
+    decided(f.id, "decline");
+    await fileFaultStories(NOW, deps({ policy: () => ({ buildLabel: "build", allowed: true, hotfix: [] }) }));
+    expect(calls).toEqual(["9:build:1234"]);
+  });
+
+  it("marks a stale approval labelled without labels when a run already took the story", async () => {
+    const f = fault();
+    plant(f);
+    decided(f.id, "approve");
+    await fileFaultStories(NOW, deps({ tookRun: () => true, policy: () => ({ buildLabel: "build", allowed: true, hotfix: ["urgent"] }) }));
+    expect(calls).toEqual([]);
+    expect(entry(f.id)?.labelled).toBeDefined();
+    expect(entry(f.id)?.problem).toBeUndefined();
+  });
+
+  it("stops when the hotfix labels change during the read of the story: no label, no labelled mark, the note is saved", async () => {
+    const f = fault();
+    plant(f);
+    decided(f.id, "approve");
+    let labels = ["bug"];
+    await fileFaultStories(NOW, deps({
+      policy: () => ({ buildLabel: "build", allowed: true, hotfix: labels }),
+      store: () => ({
+        listAll: () => Promise.reject(new Error("no listing expected")),
+        create: () => Promise.reject(new Error("no create expected")),
+        stateAndLabels: () => { labels = ["urgent"]; return Promise.resolve({ state: "OPEN", labels: [] }); },
+        setLabels: (issue, add) => { calls.push(`${issue}:${add}`); return Promise.resolve(); },
+      }),
+    }));
+    expect(calls).toEqual([]);
+    expect(entry(f.id)?.labelled).toBeUndefined();
+    expect(entry(f.id)?.problem).toBe(FAULT_HOTFIX_STALE);
+  });
+
+  it("does not add the build label when the hotfix labels change during the call that adds the hotfix label", async () => {
+    const f = fault();
+    plant(f);
+    decided(f.id, "approve");
+    let labels = ["bug"];
+    await fileFaultStories(NOW, deps({
+      policy: () => ({ buildLabel: "build", allowed: true, hotfix: labels }),
+      store: () => ({
+        listAll: () => Promise.reject(new Error("no listing expected")),
+        create: () => Promise.reject(new Error("no create expected")),
+        stateAndLabels: () => Promise.resolve({ state: "OPEN", labels: [] }),
+        setLabels: (issue, add) => { calls.push(`${issue}:${add}`); labels = []; return Promise.resolve(); },
+      }),
+    }));
+    expect(calls).toEqual(["9:bug"]); // only the hotfix label: the story does not start without the build label
+    expect(entry(f.id)?.labelled).toBeUndefined();
+    expect(entry(f.id)?.problem).toBe(FAULT_HOTFIX_STALE);
+  });
+
+  it("does not let three held approvals use up the slots of a later decision", async () => {
+    const stale = [fault(1), fault(2), fault(3)];
+    const ok = fault(4);
+    plant(...stale, ok);
+    stale.forEach((x, n) => decided(x.id, "approve", { issue: 20 + n, hotfix: { decision: "approve", at: `2026-01-09T00:00:0${n}.000Z`, by: PERSON, label: "old" } }));
+    decided(ok.id, "decline", { issue: 30 });
+    await fileFaultStories(NOW, deps());
+    expect(calls).toEqual(["30:build:1234"]);
+    expect(entry(ok.id)?.labelled).toBeDefined();
+    for (const x of stale) expect(entry(x.id)?.labelled).toBeUndefined();
   });
 
   it("lists, oldest decision first, only the stories with a decision that are not labelled", () => {
