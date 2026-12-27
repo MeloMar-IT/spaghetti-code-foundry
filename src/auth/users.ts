@@ -15,7 +15,6 @@ import { removeReposLocked, watchersRemovedDetail } from "./repos.js";
 import { addSessionLocked, removeSessionsLocked, sessionId } from "./sessions.js";
 import { WORKSPACE_ID_RE } from "../workspaces/list.js";
 import { settleRoleAuditsLocked } from "./role-pending.js";
-import { settleScimLocked } from "./scim-store.js";
 import { ViewSchema, viewsFor, type View } from "./views.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile, type StoreError } from "./store.js";
 import { RESET_MAIL_BOOT, ResetMailNotKept, addResetMailLocked, dropResetMail, holdResetMail, otherResetMailsLocked, readResetMails, releaseResetMail, storeResetMailToken } from "./reset-mails.js";
@@ -238,7 +237,7 @@ const FileSchema = z
 
 export type User = z.infer<typeof UserSchema>;
 /** The account fields that only newer versions know (grants, group access, hand grants); see users-downgrade.ts. */
-export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true, owedAudit: true });
+export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true, owedAudit: true, scim: true });
 /** Every key of an account record. */
 export const ACCOUNT_FIELDS: readonly string[] = Object.keys(UserSchema.shape);
 /** Why `file` is not a valid users.json, or undefined. */
@@ -254,8 +253,8 @@ export const readUsersFile = read;
 /** The sidecar of `scf user downgrade` (users-downgrade.ts): present while users.json is prepared for an older version. */
 export const usersDowngradePath = (): string => join(dataHome(), "users-downgrade.json");
 
-/** True for an account that holds a field the older version does not know (grants, group access, hand grants). */
-export const holdsNewerFields = (u: User): boolean => u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.owedAudit !== undefined;
+/** True for an account that holds a field the older version does not know (grants, group access, hand grants, owed audit lines, SCIM state). */
+export const holdsNewerFields = (u: User): boolean => u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.owedAudit !== undefined || u.scim !== undefined;
 
 /**
  * Writes users.json. Only inside withAuthLock. While a downgrade is prepared, no account may hold a newer field: the older
@@ -915,6 +914,15 @@ export interface DeletedUser {
 
 export const AI_ASSIGNMENT_NOT_AUDITED = "the removal of its AI account assignment is not in the audit log";
 
+const beforeDelete: Array<() => void> = [];
+/**
+ * `settle` runs under the lock before an account is deleted, and may throw to stop the delete. SCIM (scim-store.ts) writes the audit
+ * lines it owes this way (#1709); it registers itself, so that users.ts does not import it (a cycle).
+ */
+export function onBeforeDeleteLocked(settle: () => void): void {
+  if (!beforeDelete.includes(settle)) beforeDelete.push(settle);
+}
+
 /**
  * Deletes an account. Order: limits override, repositories (with their watchers, one audit line each), refinement sessions and Ask Foundry conversations, sessions, then credentials (with a new key), then users.json, then the AI account assignment, so every partial state is
  * safe and a second run finishes the job. The last admin that is not blocked cannot be deleted.
@@ -930,7 +938,7 @@ export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
       throw new UserError("changed", "a role or grant change still waits for its audit line; try again when the audit log can be written");
     }
     // The account also shows that a change of the directory was made (#1709): its lines are written first too. A failure stops the delete.
-    settleScimLocked();
+    for (const settle of beforeDelete) settle();
     return audited(opts.by, { action: "delete", userId: id }, () => {
       // A refinements.json that cannot be read stops the delete before anything changes; then the repository list
       // (a repos.json that cannot be read stops it too), then the refinement sessions.

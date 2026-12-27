@@ -6,7 +6,7 @@ import { GroupNameSchema } from "./group-roles.js";
 import { providerEmail } from "./provider-users.js";
 import { removeSessionsLocked, sessionId } from "./sessions.js";
 import { StoreError, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
-import { readUsersFile, writeUsersFileLocked, type User, type UsersFile } from "./users.js";
+import { onBeforeDeleteLocked, readUsersFile, writeUsersFileLocked, type User, type UsersFile } from "./users.js";
 import { DEFAULT_WORKSPACE } from "../workspaces/list.js";
 
 /**
@@ -181,6 +181,7 @@ function openLocked(): ScimFile {
 export function settleScimLocked(): void {
   openLocked();
 }
+onBeforeDeleteLocked(settleScimLocked);
 
 // ---- the token ---------------------------------------------------------------------------------------
 
