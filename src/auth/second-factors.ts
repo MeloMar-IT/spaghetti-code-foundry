@@ -95,7 +95,9 @@ export function otpauthUri(secret: string, account: string): string {
 
 /**
  * The second factors of local accounts (#1704), in `second-factors.json` and not in `users.json`, like `reset-links.json`:
- * an older build ignores the file, so it keeps working with the second factor silently off.
+ * an older build ignores the file, so it keeps working with the second factor silently off. This holds after a rollback
+ * and for an older instance that runs on the same data folder beside this one: it signs in with the password alone,
+ * so the second factor is not enforced there, even while a newer instance enforces it.
  */
 export const secondFactorsPath = () => join(dataHome(), "second-factors.json");
 
