@@ -904,8 +904,15 @@ export function register(api) {
   `"refused"`. `reason` is one line, cut to 200 characters; a missing reason shows as `no reason given`.
   `checks` is a list of up to 50 results, each with `name` (1 to 100 characters), `state` (`"passed"`,
   `"failed"` or `"pending"`) and an optional `summary`.
-- **Limits.** Each call has 10 seconds. The `signal` is aborted at the deadline; stop your work when it fires.
-  At most 8 calls may be waiting at once; a call beyond that is refused without asking.
+- **Limits.** Each call has 10 seconds, or less when the wait has less time left. At most 8 calls per gate may
+  be waiting at once; a call beyond that is refused without asking. A call that ignores the `signal` keeps
+  counting as waiting until its promise settles, so a gate that hangs soon has its calls refused.
+- **Cancellation.** The `signal` is aborted at the call's deadline and when the run is cancelled. Pass it on to
+  your own requests (`fetch(url, { signal })`) and stop your work when it fires.
+- **Asking again.** One wait asks many times with the same request; only `attempt` counts up. A resume starts a
+  new wait with `attempt` 1. Make `ask()` safe to repeat: read only, with no effects outside (do not open a ticket
+  or start a scan per call). Once you answered `passed` or `refused` for a request, answer the same when asked
+  again (contract case 5). Use `runId`, `step` and `visit` as a key when your system needs one.
 - **What the step does.** The Foundry asks at once, then every `every_sec` of the step (default 30 s, 5 to 3600),
   until `wait_sec` (default 3600 s, 10 to 86400) is over. `passed` lets the step succeed; the `approval.consume`
   policy check still applies to it and can refuse it. `refused` goes to `on_failure` when the step has one.
