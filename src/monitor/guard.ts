@@ -223,6 +223,8 @@ export interface LogEntry {
   issue?: number;
   /** fix-failed: names the event, so a delivery after a stop finds its line (#1641). */
   id?: string;
+  /** story-made: the place this story held in monitor-stories.json until it was counted (#2001). */
+  reservation?: string;
 }
 
 const cut = (s: unknown, n: number): string => String(s).slice(0, n);
@@ -311,6 +313,7 @@ export function logLine(e: LogEntry, at: Date): string {
   if (e.count !== undefined && Number.isInteger(e.count)) o.count = e.count;
   if (e.minutes !== undefined && Number.isInteger(e.minutes)) o.minutes = e.minutes;
   if (e.id !== undefined) o.id = cut(e.id, 40);
+  if (e.reservation !== undefined && /^rs-[0-9a-f]{24}$/.test(e.reservation)) o.reservation = e.reservation;
   let line = JSON.stringify(o);
   if (Buffer.byteLength(line) >= MAX_LINE_BYTES) {
     delete o.fingerprint;
