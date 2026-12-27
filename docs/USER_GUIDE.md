@@ -4320,6 +4320,9 @@ The **Coding agents** panel shows whether each is installed and logged in. The *
 that a token is stored. Under the panel, the **GitHub Copilot token** card says "Token: stored" or "Token: not stored".
 An admin can store or replace the token there: type it in **New token** and choose **Save**; the field is cleared and the
 token is never shown again. **Remove** asks first, and Copilot steps then wait as signed out until a new token is stored.
+The card stays usable while a change is slow (the Keychain can take a while). If a second save or removal is sent while a
+change is still running, it is refused with "another change of the Copilot token is in progress; try again in a moment";
+wait a moment and try again. Nothing is changed by a refused request.
 Without Copilot, the card only says "Token: not stored", with no error.
 
 **What the Copilot messages mean.**
