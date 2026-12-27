@@ -799,6 +799,46 @@ describe("with the fake gh", () => {
       process.env.FAKE_GH_FAIL_API = "status";
       expect((await step("read_pr", { vars: ON })).exitCode).toBe(1);
     });
+    it("a saved run of the older flow releases @pr-review when the final status of an already reviewed head cannot be set", async () => {
+      view();
+      gh.setPrReviews([counted(0, 1)]);
+      process.env.FAKE_GH_FAIL_API = "status";
+      const lockDir = mkdtempSync(join(tmpdir(), "pr-review-locks-"));
+      try {
+        // A running run: area-lock drops the locks of runs that are finished, so the test could not fail without this.
+        put("run.json", { status: "running" });
+        const old = structuredClone(flow());
+        (old.steps.find((x) => x.id === "read_pr")! as { run: string }).run = 'node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"';
+        const r = await step("read_pr", { vars: ON, flowDef: old, lockDir });
+        expect(r.exitCode).toBe(1);
+        expect(r.stderr).toContain("could not set the commit status of the earlier review");
+        const listed = execFileSync(resolve("tools/area-lock"), ["list"], { env: { ...process.env, FACTORY_LOCK_DIR: lockDir, FACTORY_VAR_GITHUB_REPO: "acme/app" }, encoding: "utf8" });
+        expect(listed).not.toContain("r-1");
+      } finally {
+        rmSync(lockDir, { recursive: true, force: true });
+      }
+    });
+    it("read_pr fails when the lock @pr-review cannot be released, also for an already reviewed head", async () => {
+      const tools = mkdtempSync(join(tmpdir(), "pr-review-tools-"));
+      try {
+        symlinkSync(resolve("tools/pr-review"), join(tools, "pr-review"));
+        const fake = join(tools, "area-lock");
+        writeFileSync(fake, '#!/bin/sh\ncase "$1" in acquire) echo "LOCKED: @pr-review"; exit 0 ;; *) echo "area-lock: cannot write" >&2; exit 2 ;; esac\n');
+        chmodSync(fake, 0o755);
+        view();
+        gh.setPrReviews([]);
+        const first = await step("read_pr", { vars: ON, env: { FACTORY_TOOLS: tools } });
+        expect(first.exitCode).toBe(1);
+        expect(first.output).toContain("could not release the lock @pr-review");
+        expect(statuses().map((s) => s.state)).toEqual(["pending"]);
+        gh.setPrReviews([counted(1, 0)]);
+        const second = await step("read_pr", { vars: ON, env: { FACTORY_TOOLS: tools } });
+        expect(second.exitCode).toBe(1);
+        expect(second.output).toContain("could not release the lock @pr-review");
+      } finally {
+        rmSync(tools, { recursive: true, force: true });
+      }
+    });
 
     it("post_review posts, then sets failure with the link of the review", async () => {
       plant();
