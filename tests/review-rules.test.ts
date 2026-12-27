@@ -4,12 +4,15 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parse } from "yaml";
+import { z } from "zod";
 import { addRepo } from "../src/auth/repos.js";
 import { RepoError } from "../src/auth/repo-url.js";
 import {
   checkReviewRulesBody, readReviewRules, repoReviewRulesFor, reviewRulesEnv, reviewRulesPath, setRepoReviewRules, teamReviewRules, validRulesText,
 } from "../src/auth/review-rules.js";
-import { WorkspaceSchema, type Workspace } from "../src/workspaces/list.js";
+import { loadConfig } from "../src/config.js";
+import { disposeWorkspaces, supplyWorkspaces, WorkspaceSchema, type Workspace } from "../src/workspaces/list.js";
 
 let home: string;
 let saved: string | undefined;
@@ -181,5 +184,54 @@ describe("a workspace's review_rules", () => {
     expect(parse("x".repeat(8001))).toBe(false);
     expect(parse("a\u0007b")).toBe(false);
     expect(parse("a\tb\nc")).toBe(true);
+  });
+});
+
+// Going back to a version before #1733 and forward again (#1894): that version refuses the whole list when one workspace has review_rules.
+describe("a rollback to a version that does not know review_rules", () => {
+  // The fields of a workspace just before #1733 was merged (1d53b7d3^1), written out: it must not follow today's schema.
+  const olderList = z.array(
+    z.object({
+      id: z.string(), name: z.string(), members: z.array(z.string()).default([]), limits: z.object({}).prefault({}),
+      hosts: z.array(z.string()).default([]), connectors: z.array(z.string()).default([]),
+    }).strict(),
+  );
+  const olderReads = (list: unknown) => olderList.safeParse(list).success;
+  const RULES = "NO RAW SQL\nNO SECRETS IN LOGS\n";
+
+  it("config.yaml: with the field taken out both versions read it, and putting it back restores the team's rules", () => {
+    const path = join(home, "config.yaml");
+    const without = "# our teams\nworkspaces:\n  - id: team-x\n    name: X\n    hosts: [example.invalid]\n";
+    const withRules = `${without}    review_rules: |\n      NO RAW SQL\n      NO SECRETS IN LOGS\n`;
+    const inFile = () => (parse(readFileSync(path, "utf8")) as { workspaces: unknown }).workspaces;
+
+    writeFileSync(path, withRules);
+    expect(teamReviewRules("team-x")).toEqual({ text: RULES });
+    expect(olderReads(inFile())).toBe(false);
+
+    writeFileSync(path, without);
+    expect(olderReads(inFile())).toBe(true);
+    expect(teamReviewRules("team-x")).toEqual({});
+    expect(loadConfig().workspaces.map((w) => [w.id, w.hosts])).toEqual([["team-x", ["example.invalid"]]]);
+
+    writeFileSync(path, withRules);
+    expect(teamReviewRules("team-x")).toEqual({ text: RULES });
+  });
+
+  it("a plugin's list: the older version reads it only without the field, this version reads both", () => {
+    const plain = { id: "team-x", name: "X" };
+    let list: unknown[] = [{ ...plain, review_rules: RULES }];
+    const problems: string[] = [];
+    expect(supplyWorkspaces({ owner: "t", plugin: "t", store: { list: () => list }, report: (r) => void problems.push(r) })).toBe("ok");
+    try {
+      expect(teamReviewRules("team-x")).toEqual({ text: RULES });
+      expect(olderReads(list)).toBe(false);
+      list = [plain];
+      expect(teamReviewRules("team-x")).toEqual({});
+      expect(olderReads(list)).toBe(true);
+      expect(problems).toEqual([]);
+    } finally {
+      disposeWorkspaces("t");
+    }
   });
 });

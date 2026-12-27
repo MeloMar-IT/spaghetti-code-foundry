@@ -22,6 +22,8 @@ export const EXCHANGED_FILES: readonly string[] = [
   "issue.json", "issue-comments.jsonl", "issue-foundry-comments.json", "issue-body.md",
   "outputs.json", "decided.json", "risky-check.json", "risky-check.attempt.json", "risky-approval.json", "risky-stale", "merge-conflicts", "hotfix",
   "tests.log", "tests.first.log", "gate.md", "test-activity.json", "test-activity.jsonl", "test-sizes.json", "test-times.json", "test-report.json", "affected-tests.json", "baseline-stop.json", "develop-tested",
+  // the facts of an outside approval (#1722) are an input the step writes; the approval itself (merge-approval-commit) is never listed
+  "merge-approval-change.json",
   "push-scan-fix.json", "docker-api.json", "home-changes.json", "area-wait.json",
   "sonar.md", "sonar-scan.log", "sonar-findings.json", "sonar-records-in.json", "sonar-record.json", "sonar-hold.md", "sonar-rules.json", "sonar-fix.json", "approval.json", "learn.json",
 ];

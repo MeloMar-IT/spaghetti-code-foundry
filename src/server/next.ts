@@ -18,7 +18,7 @@ import { DELETED_OWNER, ownerNames } from "../auth/run-owner.js";
 import { statusName, watcherState, type WatcherState } from "../words.js";
 import { send } from "./http.js";
 import { answerBlock, userRecord, userTask } from "./user-view.js";
-import { inWorkspaces, jobInScope, userWorkspaces } from "./workspace-scope.js";
+import { inWorkspaces, jobInScope, seesRunId, seesWork, userWorkspaces } from "./workspace-scope.js";
 import type { ApiContext, Route } from "./server.js";
 
 /** Why the server waits to restart, and since when. */
@@ -383,7 +383,7 @@ export function ownQueue(ctx: ApiContext, userId: string): { pending: OwnJob[]; 
   const q = queueWithNext(ctx, true);
   const ws = userWorkspaces(userId);
   // Their own jobs in their own workspaces only (#817).
-  const mine = (id: string) => ctx.scheduler.ownerOf(id) === userId && inWorkspaces(ws, ctx.scheduler.workspaceOf(id));
+  const mine = (id: string) => ctx.scheduler.ownerOf(id) === userId && inWorkspaces(ws, ctx.scheduler.workspaceOf(id)) && seesRunId(ctx, { id: userId, role: "user" }, id);
   const pending: OwnJob[] = [];
   let ahead = 0;
   // platform access (#1711): a job of a repository the GitHub login may not read is not shown (a queued job may have no run file yet)
@@ -581,8 +581,11 @@ export async function indexReady(ctx: ApiContext, res: ServerResponse): Promise<
   return false;
 }
 
-export const nextRoutes: Route = async (ctx, _req, res, seg, method) => {
+export const nextRoutes: Route = async (ctx, _req, res, seg, method, user) => {
   if (seg[0] !== "next" || seg[1] || method !== "GET") return false;
   if (!(await indexReady(ctx, res))) return true;
-  return send(res, 200, allNext(ctx)), true;
+  const all = allNext(ctx);
+  // the access decider (#1710) must allow each record; the server's own records are about no repository
+  const seen = (list: NextStep[]): NextStep[] => list.filter((n) => seesWork(ctx, user, n));
+  return send(res, 200, { server: all.server, watchers: seen(all.watchers), issues: seen(all.issues), runs: seen(all.runs) }), true;
 };

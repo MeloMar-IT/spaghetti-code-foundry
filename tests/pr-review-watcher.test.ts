@@ -9,7 +9,8 @@ import { loadRun, saveRun } from "../src/engine/state.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { WatcherManager } from "../src/queue/watchers.js";
-import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
+import { reviewMarker } from "../src/review/pull-request.js";
+import { claudeBin, fakeGithub, fakeThread } from "./helpers/fake-github.js";
 
 // The pr-review watcher end to end: the real watcher, scheduler and pr-review flow with the fake gh and the fake claude.
 // The decisions themselves are unit-tested in pr-review-watch.test.ts.
@@ -21,6 +22,8 @@ let gh: ReturnType<typeof fakeGithub>;
 let scheduler: Scheduler;
 let head = "";
 const lines: string[] = [];
+let work = "";
+const git = (...a: string[]) => execFileSync("git", a, { cwd: work, stdio: "pipe", encoding: "utf8" });
 
 /**
  * The open pull requests in REST form, oldest first: 100 drafts fill the first page, so PR 7 (a fork, the eligible one)
@@ -55,8 +58,7 @@ beforeAll(() => {
   gh = fakeGithub();
   scheduler = new Scheduler({ runsDir: join(gh.tmp, "runs"), config: () => ConfigSchema.parse({ protected_branches: [], concurrency: 2 }), claudeBin });
   // refs/pull/7/head on the fake remote: main plus one new file
-  const work = mkdtempSync(join(gh.tmp, "w-"));
-  const git = (...a: string[]) => execFileSync("git", a, { cwd: work, stdio: "pipe", encoding: "utf8" });
+  work = mkdtempSync(join(gh.tmp, "w-"));
   git("clone", "-q", gh.remote, ".");
   mkdirSync(join(work, "src"));
   writeFileSync(join(work, "src", "app.js"), "const a = 1;\nconst b = a / 0;\nexport { b };\n");
@@ -178,6 +180,92 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
       expect(mine().map((r) => r.runId)).toEqual([runId]);
     } finally {
       watcherUsd = undefined;
+    }
+  });
+
+  it("resumes a run whose posting step failed while resolving, resolves the comment and posts nothing again", async () => {
+    git("commit", "-q", "--allow-empty", "-m", "a newer head");
+    git("push", "-q", "-f", "origin", "HEAD:refs/pull/7/head");
+    const head2 = git("rev-parse", "HEAD").trim();
+    gh.setPrView({ number: 7, state: "OPEN", title: "A change", body: "Please review", baseRefName: "main", headRefOid: head2 });
+    listing(head2);
+    gh.setPrReviews([{ body: reviewMarker("r-0", head), commitId: head, login: "foundry-owner", id: 1 }]);
+    gh.setPrThreads([fakeThread("T1", { reviewId: 1 })]);
+    const fixed = [{ comment: "C1", reason: "changed" }];
+    const oldReview = process.env.FAKE_PR_REVIEW;
+    const oldVerify = process.env.FAKE_PR_VERIFY;
+    process.env.FAKE_PR_REVIEW = JSON.stringify({ findings: [], fixed });
+    process.env.FAKE_PR_VERIFY = JSON.stringify({ confirmed: [], dropped: [], fixed });
+    process.env.FAKE_GH_FAIL_API = "resolve";
+    try {
+      const w = watcher();
+      const posted = gh.postedReviews().length;
+      const resolved = gh.resolvedThreads().length;
+      await w.tick();
+      await scheduler.idle();
+      const first = reviewRuns().filter((s) => s.vars?.pr_head === head2);
+      expect(first).toHaveLength(1);
+      expect(first[0]!.status).toBe("failed");
+      expect(gh.postedReviews().length - posted).toBe(1);
+      expect(gh.resolvedThreads().length).toBe(resolved);
+
+      delete process.env.FAKE_GH_FAIL_API;
+      await w.tick();
+      await scheduler.idle();
+      const second = reviewRuns().filter((s) => s.vars?.pr_head === head2);
+      expect(second).toHaveLength(1);
+      expect(second[0]!.runId).toBe(first[0]!.runId);
+      expect(second[0]!.status).toBe("succeeded");
+      expect(gh.resolvedThreads().slice(resolved)).toEqual(["T1"]);
+      expect(gh.postedReviews().length - posted).toBe(1);
+      const ids = (second[0]!.history ?? []).map((h) => h.id);
+      expect(ids.filter((id) => id === "post_review")).toHaveLength(2);
+      expect(ids.filter((id) => id === "review")).toHaveLength(1);
+      expect(w.status.lastActions.some((a) => a.includes("goes on at post_review"))).toBe(true);
+
+      await w.tick();
+      await scheduler.idle();
+      expect(reviewRuns().filter((s) => s.vars?.pr_head === head2)).toHaveLength(1);
+    } finally {
+      delete process.env.FAKE_GH_FAIL_API;
+      process.env.FAKE_PR_REVIEW = oldReview;
+      process.env.FAKE_PR_VERIFY = oldVerify;
+    }
+  });
+
+  it("holds a head whose posting step failed twice: no fresh run, and nothing posted again", async () => {
+    git("commit", "-q", "--allow-empty", "-m", "a third head");
+    git("push", "-q", "-f", "origin", "HEAD:refs/pull/7/head");
+    const head3 = git("rev-parse", "HEAD").trim();
+    gh.setPrView({ number: 7, state: "OPEN", title: "A change", body: "Please review", baseRefName: "main", headRefOid: head3 });
+    listing(head3);
+    gh.setPrReviews([{ body: reviewMarker("r-0", head), commitId: head, login: "foundry-owner", id: 1 }]);
+    gh.setPrThreads([fakeThread("T1", { reviewId: 1 })]);
+    const oldReview = process.env.FAKE_PR_REVIEW;
+    const oldVerify = process.env.FAKE_PR_VERIFY;
+    process.env.FAKE_PR_REVIEW = JSON.stringify({ findings: [], fixed: [{ comment: "C1", reason: "changed" }] });
+    process.env.FAKE_PR_VERIFY = JSON.stringify({ confirmed: [], dropped: [], fixed: [{ comment: "C1", reason: "changed" }] });
+    process.env.FAKE_GH_FAIL_API = "resolve";
+    try {
+      const w = watcher();
+      const posted = gh.postedReviews().length;
+      const resolved = gh.resolvedThreads().length;
+      const headRuns = () => reviewRuns().filter((s) => s.vars?.pr_head === head3);
+      await w.tick();
+      await scheduler.idle();
+      await w.tick(); // the resume fails again: two posting records
+      await scheduler.idle();
+      expect(headRuns()).toHaveLength(1);
+      expect(headRuns()[0]!.status).toBe("failed");
+      await w.tick(); // held: no fresh run that would stop at ALREADY_REVIEWED
+      await scheduler.idle();
+      expect(headRuns()).toHaveLength(1);
+      expect(gh.postedReviews().length - posted).toBe(1);
+      expect(gh.resolvedThreads().length).toBe(resolved);
+    } finally {
+      delete process.env.FAKE_GH_FAIL_API;
+      process.env.FAKE_PR_REVIEW = oldReview;
+      process.env.FAKE_PR_VERIFY = oldVerify;
     }
   });
 

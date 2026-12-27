@@ -401,6 +401,13 @@ The gate is asked at once, then every `every_sec`. Passed → `on_success`. Refu
 stops with `stopped by plugin <name>: <reason>` and a resume asks again. No gate, three failed calls in a row
 or no decision within `wait_sec` also stop the run.
 
+`outside.gate` may also be exactly `{{vars.<name>}}`, so the repository's setting names the gate (the built-in
+flows use `{{vars.merge_approval_gate}}`; an empty setting means the step is skipped by its own shell step, so
+the gate is never asked). With `exact_commit: true` (#1722) the request carries the facts of the change, and
+a yes counts only for the commit the request names (see [Outside gates](PLUGIN_API.md#outside-gates)). The
+built-in merge approvals are `approval` steps with `wait_for: approval`, `exact_commit: true` and
+`wait_sec: 86400`.
+
 ### `parallel` — run steps at the same time
 
 ```yaml

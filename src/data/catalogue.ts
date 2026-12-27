@@ -122,6 +122,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("state", "deploy-token-pending.json", "a deploy token change whose audit line may not be written yet (action and actor only, never the token)", { ...PERSONAL, ...VERSIONED }),
   item("state", "deploy-token-rev.json", "a random id that changes with every deploy token change, so a running server notices a change made by the command line (never the token)", { ...PERSONAL, ...VERSIONED }),
   item("state", "copilot-token-pending.json", "a Copilot token change whose audit line may not be written yet (action and actor only, never the token)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "copilot-token-busy.json", "the Copilot token change that is running now (its id, process and time, never the token); older versions do not read it", { ...PERSONAL, ...VERSIONED }),
   item("essential", "app-repos.json","repositories of the GitHub App", { ...PERSONAL, ...VERSIONED }),
   item("essential", "limits.json", "limits per account", { ...PERSONAL, ...VERSIONED }),
   item("essential", "services-accounts.json", "the accounts of managed services", { ...PERSONAL, ...VERSIONED }),
@@ -192,6 +193,9 @@ const SERVER: CatalogueItem[] = [
   item("state", "security-rules.json", "scanner rules counted per repository and story, and their proposals", { scope: "workspace", ...VERSIONED }),
   tree("lock", "security-rules.json.lock", "held while the counted scanner rules are changed", { scope: "workspace" }),
   tree("lock", "security-rules.json.lock.recovered", "one folder for each dead lock of the counted scanner rules that was taken over, so a lock is taken over once", { scope: "workspace" }),
+  // the engine changes the store of a sandboxed run's workspace in its own process (#1987), so these short-lived folders are seen there too
+  tree("lock", "security-rules.json.lock.new-*", "a writer waiting for the lock of the counted scanner rules", { scope: "workspace" }),
+  tree("lock", "security-rules.json.lock.done-*", "a lock of the counted scanner rules being given back", { scope: "workspace" }),
   item("state", "split-links.json", "links between split stories"),
   item("state", "issue-limits.json", "limits per issue", PERSONAL),
   item("essential", "refinements.json", "refinements", { ...PERSONAL, ...VERSIONED }),

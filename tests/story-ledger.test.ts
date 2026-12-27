@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { writeLog } from "../src/monitor/guard.js";
 import { loadFindings, saveFindings } from "../src/monitor/findings.js";
-import { addEntries, addToLedger, countMade, ledgerKey, RESERVATION_RE, readLedger, readMade, recordStoryMade, releaseReservation, reserveStory, storyMadeId, type LedgerEntry } from "../src/monitor/story-ledger.js";
+import { addEntries, addToLedger, countMade, ledgerKey, placesTaken, RESERVATION_RE, readLedger, readMade, recordStoryMade, releaseReservation, reserveStory, storyMadeId, type LedgerEntry } from "../src/monitor/story-ledger.js";
 
 // The count file of the bug stories (#1852): unit tests with temporary files, no server and no process.
 
@@ -320,5 +320,37 @@ describe("one key for duplicates", () => {
     const b = { ...entry(storyMadeId("acme/shop", 101)), repo: "acme/shop", issue: 101 };
     writeFileSync(file, JSON.stringify({ version: 1, entries: [a, b] }));
     expect(readMade(DAY, made())).toHaveLength(1);
+  });
+});
+
+describe("placesTaken (#1990)", () => {
+  const T = NOW.toISOString();
+  const ref = (repo: string, issue: number, at = T) => ({ repo, issue, at });
+  const entry = (over: Partial<LedgerEntry> = {}): LedgerEntry => ({ at: T, detector: "d", ...over });
+
+  it("counts a reference once when the ledger has its id", () => {
+    expect(placesTaken(DAY, [entry({ id: storyMadeId("acme/app", 7) })], [ref("acme/app", 7)], 0)).toBe(1);
+  });
+  it("a ledger entry with repository and issue but no id still covers the reference", () => {
+    expect(placesTaken(DAY, [entry({ repo: "acme/app", issue: 7 })], [ref("acme/app", 7)], 0)).toBe(1);
+  });
+  it("does not count a reference from before the start", () => {
+    expect(placesTaken(DAY, [], [ref("acme/app", 7, "2026-01-09T12:00:00.000Z")], 0)).toBe(0);
+  });
+  it("counts the same story once, ignoring the case of the repository", () => {
+    expect(placesTaken(DAY, [], [ref("Acme/App", 7), ref("acme/app", 7)], 0)).toBe(1);
+  });
+  it("counts the same issue number of another repository", () => {
+    expect(placesTaken(DAY, [entry({ id: storyMadeId("acme/app", 7) })], [ref("acme/other", 7)], 0)).toBe(2);
+  });
+  it("adds the pending creates", () => {
+    expect(placesTaken(DAY, [entry()], [ref("acme/app", 7)], 2)).toBe(4);
+  });
+  it("counts a reference whose time cannot be read", () => {
+    expect(placesTaken(DAY, [], [ref("acme/app", 7, "nonsense")], 0)).toBe(1);
+  });
+  it("is undefined when the entries or the pending count cannot be read", () => {
+    expect(placesTaken(DAY, undefined, [], 0)).toBeUndefined();
+    expect(placesTaken(DAY, [], [], undefined)).toBeUndefined();
   });
 });

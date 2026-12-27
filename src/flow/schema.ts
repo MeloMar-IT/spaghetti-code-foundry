@@ -5,7 +5,7 @@ import { placeholders, varEnvName } from "../engine/template.js";
 import { REPO_OPERATIONS, type RepoOperation } from "../engine/repo-request.js";
 import { ConnectorIdListSchema } from "../workspaces/list.js";
 import { FLOW_PLUGIN_NAME } from "../plugins/rules.js";
-import { OUTSIDE_GATE_NAME_RE, OUTSIDE_WAITS } from "../plugins/outside-gates.js";
+import { GATE_VAR_RE, OUTSIDE_GATE_NAME_RE, OUTSIDE_WAITS } from "../plugins/outside-gates.js";
 
 /** Reserved transition targets. Anything else must be a step id. */
 /** next: following step · end: succeed · fail: fail · stop: halt as "stopped" (needs a human). */
@@ -247,8 +247,10 @@ export const ShellStepSchema = z
 /** An outside gate (#1772): a gate that a plugin supplies answers instead of a person. Asked at once, then every `every_sec`, for up to `wait_sec`. */
 export const OutsideSchema = z
   .object({
-    gate: z.string().regex(OUTSIDE_GATE_NAME_RE, "must be 1 to 40 lower-case letters, digits or dashes, starting with a letter"),
+    gate: z.string().refine((g) => OUTSIDE_GATE_NAME_RE.test(g) || GATE_VAR_RE.test(g), "must be 1 to 40 lower-case letters, digits or dashes, starting with a letter, or exactly {{vars.<name>}}"),
     wait_for: z.enum(OUTSIDE_WAITS),
+    /** A yes counts only when it names the commit of `request.change` (#1722). */
+    exact_commit: z.boolean().optional(),
     every_sec: z.number().int().min(5).max(3600).optional(),
     wait_sec: z.number().int().min(10).max(86400).optional(),
   })
