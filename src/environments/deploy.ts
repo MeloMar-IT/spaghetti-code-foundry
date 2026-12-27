@@ -7,14 +7,16 @@ import { githubNameOf } from "../auth/repo-url.js";
 import { join } from "node:path";
 import { dataHome, StoreError, withAuthLock } from "../auth/store.js";
 import { releaseLock } from "../home-migrate.js";
+import { DeployRefused, view, type DeployState, type DeployView } from "./deploy-view.js";
 import type { RepoEnvironments } from "./config.js";
-import { ghDeployGitHub, GitHubFailed, runState, type DeployGitHub, type DeployGitHubFactory } from "./deploy-github.js";
+import { ghDeployGitHub, GitHubFailed, pickRun, runState, FIND_SKEW_MS, type DeployGitHub, type DeployGitHubFactory } from "./deploy-github.js";
 import {
   ASK_FAILED, BAD_REF, DISPATCH_FAILED, DISPATCH_UNKNOWN, INTERRUPTED, NO_ENTRY, NO_RUN, NO_RUN_AT_DEADLINE, NO_TOKEN, NOT_GITHUB, NOT_ON_BRANCH,
-  STARTED_NO_RUN_FOUND, STORE_FAILED, TOKEN_GONE, TOKEN_UNREADABLE, TOO_LONG,
+  RUN_AMBIGUOUS, STARTED_NO_RUN_FOUND, STORE_FAILED, TOKEN_GONE, TOKEN_UNREADABLE, TOO_LONG,
 } from "./deploy-text.js";
 import {
-  auditDetail, journalOf, readRepos, recordOf, replayPendingLocked, saveRecord, writeDeployLocked, type AuditResult, type DeployRecord, type Owed, type Repos,
+  auditDetail, journalOf, readRepos, recordOf, replayPendingLocked, saveRecord, siblingOverlaps, takenRuns, writeDeployLocked,
+  type AuditResult, type DeployRecord, type Owed, type Repos,
 } from "./deploy-store.js";
 
 export { deploysPath, deploysPendingPath, type DeployRecord } from "./deploy-store.js";
@@ -26,44 +28,14 @@ export { BAD_REF, DISPATCH_FAILED, DISPATCH_UNKNOWN, NO_TOKEN, NOT_ON_BRANCH } f
  * environment name. Every reason or answer is a fixed sentence (deploy-text.ts): text from `gh` or GitHub is never passed on.
  * Order of a start: the checks; a `starting` record (it reserves the environment); the dispatch; the record as `queued`, `failed` or
  * `unknown` with its one audit line (the journal in deploy-store.ts). A start that was cut off is finished as `unknown` at the next start.
+ * A dispatch that gave no run id: the follower looks for the run by workflow, branch and time; unclear is `unknown` (deploy-github.ts `pickRun`).
  */
 
 export const EVERY_MS = 15_000, FIND_MS = 300_000, MAX_MS = 7_200_000;
 
-export type DeployState = "starting" | "queued" | "running" | "succeeded" | "failed" | "unknown";
+export { DeployRefused, type DeployState, type DeployView };
 const OPEN: readonly DeployState[] = ["starting", "queued", "running"];
 const FOLLOWED: readonly DeployState[] = ["queued", "running"];
-
-export class DeployRefused extends Error {
-  constructor(
-    readonly status: 400 | 409 | 502 | 503,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
-export interface DeployView {
-  environment: string;
-  state: DeployState;
-  ref: string;
-  commit: string;
-  startedAt: string;
-  url?: string;
-  reason?: string;
-  checkedAt?: string;
-}
-
-const view = (r: DeployRecord): DeployView => ({
-  environment: r.environment,
-  state: r.state,
-  ref: r.ref,
-  commit: r.commit,
-  startedAt: r.startedAt,
-  ...(r.url ? { url: r.url } : {}),
-  ...(r.reason ? { reason: r.reason } : {}),
-  ...(r.checkedAt ? { checkedAt: r.checkedAt } : {}),
-});
 
 const BodySchema = z.strictObject({ ref: z.string().regex(/^[\x21-\x7e]{1,255}$/), dryRun: z.boolean().optional() });
 
@@ -122,6 +94,8 @@ export class DeployService {
   private readonly busy = new Set<string>();
   /** The writes that did not happen yet, by key: kept until one succeeds, and retried by the follower. */
   private readonly owed = new Map<string, Owed>();
+  /** The run ids an environment held before a new deploy overwrote its record (this process only); they are never taken again. */
+  private readonly priorRuns = new Map<string, Set<number>>();
   private stopped = false;
   private lockLeft = false; // a lock folder of this process that could not be removed yet (see freeLock)
 
@@ -175,6 +149,16 @@ export class DeployService {
       if (e instanceof DeployRefused) throw e;
       throw new DeployRefused(502, ASK_FAILED);
     }
+  }
+
+  /** The run ids that no deploy of this environment may take: the other environments' runs and this environment's earlier ones. */
+  private takenFor(repos: Repos, githubRepo: string, env: string): Set<number> {
+    return takenRuns(repos, githubRepo, env, this.priorRuns.get(keyOf(githubRepo, env)));
+  }
+
+  /** Another deploy of the same workflow and branch whose look overlaps this one's. */
+  private overlapped(repos: Repos, githubRepo: string, rec: DeployRecord): boolean {
+    return siblingOverlaps(repos, githubRepo, rec.environment, rec.workflow, rec.workflowRef, Date.parse(rec.startedAt), { skew: FIND_SKEW_MS, findMs: this.findMs });
   }
 
   /** 409 while a deploy of this environment is open or being started. */
@@ -270,6 +254,7 @@ export class DeployService {
         const repos = readRepos();
         const cur = recordOf(repos, githubRepo, rec.environment);
         if (this.busy.has(key) || (cur && OPEN.includes(cur.state))) throw new DeployRefused(409, `a deploy of ${rec.environment} is still running`);
+        if (cur?.runId !== undefined) this.priorRuns.set(key, new Set([...(this.priorRuns.get(key) ?? []), cur.runId]));
         saveRecord(repos, githubRepo, rec);
         this.busy.add(key);
       });
@@ -333,6 +318,17 @@ export class DeployService {
       const repos = readRepos();
       const cur = recordOf(repos, githubRepo, rec.environment);
       if (!cur || cur.id !== rec.id || !FOLLOWED.includes(cur.state)) return;
+      // a run id is set once, and never one that another environment or an earlier deploy holds
+      if (rec.runId !== cur.runId && (cur.runId !== undefined || (rec.runId !== undefined && this.takenFor(repos, githubRepo, rec.environment).has(rec.runId)))) return;
+      // a run is claimed only while no other deploy of this workflow and branch overlaps it: one may have started during the listing
+      if (rec.runId !== undefined && cur.runId === undefined && this.overlapped(repos, githubRepo, rec)) {
+        const next: DeployRecord = { ...rec, state: "unknown", reason: RUN_AMBIGUOUS };
+        delete next.runId;
+        delete next.url;
+        delete next.checkedAt;
+        saveRecord(repos, githubRepo, next);
+        return;
+      }
       saveRecord(repos, githubRepo, rec);
     });
   }
@@ -349,14 +345,14 @@ export class DeployService {
     }
   }
 
-  /** The newest deploy of each environment of a GitHub repository, as stored. Makes no GitHub call. */
+  /** The newest deploy of each environment of a GitHub repository, as stored. Makes no GitHub call. Throws DeployRefused(503) when the file cannot be read. */
   list(githubRepo: string): DeployView[] {
     let repos: Repos;
     try {
       repos = readRepos();
     } catch (e) {
       this.logStore(e);
-      return [];
+      throw new DeployRefused(503, STORE_FAILED);
     }
     const out: DeployView[] = [];
     for (const env of Object.keys(repos[githubRepo] ?? {})) {
@@ -376,30 +372,35 @@ export class DeployService {
   }
 
   private async refreshOnce(githubRepo: string, env: string): Promise<void> {
-    const rec = recordOf(readRepos(), githubRepo, env);
+    const repos = readRepos();
+    const rec = recordOf(repos, githubRepo, env);
     if (!rec || !FOLLOWED.includes(rec.state)) return;
     const age = this.now() - Date.parse(rec.startedAt);
     const give = (reason: string) => this.commit(githubRepo, { ...rec, state: "unknown", reason });
     if (age >= this.maxMs) return give(TOO_LONG);
-    if (rec.runId === undefined || rec.checkedAt === undefined) {
-      if (age >= this.findMs) return give(rec.runId === undefined ? NO_RUN_AT_DEADLINE : STARTED_NO_RUN_FOUND);
-      if (rec.runId === undefined) return;
-    }
-    const runId = rec.runId;
-    if (runId === undefined) return;
+    if ((rec.runId === undefined || rec.checkedAt === undefined) && age >= this.findMs) return give(rec.runId === undefined ? NO_RUN_AT_DEADLINE : STARTED_NO_RUN_FOUND);
     const read = await this.token((m) => this.log(m));
     if (read.state === "unreadable") return;
     if (read.state !== "stored") return give(TOKEN_GONE);
+    const runId = rec.runId;
+    const from = Date.parse(rec.startedAt) - FIND_SKEW_MS, to = Date.parse(rec.startedAt) + this.findMs;
+    // no run id: the run is looked for by workflow, branch and time; an overlapping deploy of the same workflow and branch makes it unclear
+    if (runId === undefined && this.overlapped(repos, githubRepo, rec)) return give(RUN_AMBIGUOUS);
+    const github = this.github(read.value);
     let json: unknown;
     try {
-      json = await this.github(read.value).run(githubRepo, runId);
+      json = runId === undefined ? await github.listRuns(githubRepo, rec.workflow, rec.workflowRef) : await github.run(githubRepo, runId);
     } catch {
       this.log("deploy: the run could not be read from GitHub; it is tried again");
       return;
     }
-    const s = runState(json, { repo: githubRepo, runId });
+    const s =
+      runId === undefined
+        ? pickRun(json, { repo: githubRepo, branch: rec.workflowRef, from, to, taken: this.takenFor(repos, githubRepo, env), head: rec.ref === rec.workflowRef ? rec.commit : undefined })
+        : runState(json, { repo: githubRepo, runId });
+    if (s === "many") return give(RUN_AMBIGUOUS);
     if (!s) return;
-    const next: DeployRecord = { ...rec, state: s.state, url: s.url, checkedAt: new Date(this.now()).toISOString() };
+    const next: DeployRecord = { ...rec, state: s.state, runId: s.runId, url: s.url, checkedAt: new Date(this.now()).toISOString() };
     delete next.reason;
     this.commit(githubRepo, next);
   }

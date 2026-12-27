@@ -309,6 +309,14 @@ export function acceptanceEntryRecord(a: GateAcceptance): { name: string; text: 
 }
 
 /**
+ * True when a server record (`logs/acceptance-*.json`) is the record of an acceptance that is in the list (#1897). The list only grows
+ * and only the API writes it, so a record whose entry is not there is one left by an accept that stopped between its two writes.
+ */
+export function isCommittedEntryRecord(recordText: string, accepted: readonly GateAcceptance[]): boolean {
+  return accepted.some((a) => acceptanceEntryRecord(a).text === recordText);
+}
+
+/**
  * The file of one gate pass that applied acceptances: what was accepted, by whom, when, why, and which finding it was. The name comes
  * from the content, so the same pass writes the same file and a file is never changed after it is written.
  */

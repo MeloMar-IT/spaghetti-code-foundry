@@ -1,6 +1,6 @@
 import { cleanLine } from "../errors.js";
 import { parseInterval } from "../queue/watcher.js";
-import { iso, plural, runDetectors, type DetectorInput, type DetectorLike } from "./detectors.js";
+import { iso, plural, reportable, runDetectors, type DetectorInput, type DetectorLike } from "./detectors.js";
 import type { FindingInput } from "./findings.js";
 import { recordRepair, rerunDetectorsRepair, subjectHash } from "./repair-log.js";
 import { readRepairSubjects, repairFailed } from "./repair-state.js";
@@ -114,6 +114,7 @@ export function blindFindings(blind: StoppedMeasure[]): FindingInput[] {
     summary: `The monitor may be blind: ${TEXT[b.measure]} for ${b.minutes} minutes (limit ${b.limitMinutes}), and no detector reports it.`,
     evidence: { counts: { stopped_minutes: b.minutes, limit_minutes: b.limitMinutes }, times: [b.since], ...(b.watchers?.length ? { watchers: b.watchers } : {}) },
     about: "foundry" as const,
+    ...reportable([Date.parse(b.since) + b.limitMinutes * MIN]),
   }));
 }
 

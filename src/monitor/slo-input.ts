@@ -11,6 +11,7 @@ import { readOnlyStep } from "../flow/schema.js";
 import { deliberateRefusal, lookupCommand, refusedCommandName } from "../agents/command-allow.js";
 import { DENIED_HINT_CHARS } from "../steps/claude.js";
 import { ownerRepo } from "./detectors.js";
+import { isTimedOut } from "../errors.js";
 
 // The input of the SLO detectors: plain data from the run.json and the evidence files of the runs, nothing else.
 // It reads no telemetry. Files are read asynchronously, in pieces, up to a size limit, and never through a link.
@@ -41,7 +42,7 @@ export function stoppedTestRun(rec: { output?: unknown; exitCode?: unknown; erro
 
 /** `durationMs` is the working time of the visit per full test run (`perRunWorkMs`; a failed visit whose test run was stopped, such as a hung rerun cut short by its limit, keeps its whole working time: without the wait for a test slot and overload pauses); `at` is the real end. `failed` is set when the visit failed. */
 /** `agent` (model target) and `effort` are the values of the visit's try; absent on older runs and when no effort was set. */
-export interface StepVisit { failed?: true; flow: string; step: string; type: StepRecord["type"]; repo?: string; at: number; durationMs?: number; tokensOut?: number; /** Model turns of the visit's final try (`agentTime.turns`); only with `tokensOut`; absent on older, failed, retried and non-Claude records. */ turns?: number; agent?: string; effort?: string }
+export interface StepVisit { failed?: true; /** The visit failed on its step's own time limit. */ timedOut?: true; /** The step's time limit (ms) from the run's saved flow. */ limitMs?: number; flow: string; step: string; type: StepRecord["type"]; repo?: string; at: number; durationMs?: number; tokensOut?: number; /** Model turns of the visit's final try (`agentTime.turns`); only with `tokensOut`; absent on older, failed, retried and non-Claude records. */ turns?: number; agent?: string; effort?: string }
 /** The refusals of one tool in one visit of a step (the larger of the run record and the evidence, never their sum). */
 export interface ToolDenial {
   tool: string;
@@ -129,6 +130,22 @@ export function shellFreeStep(flowDef: unknown, rec: { id: string; parent?: stri
   return !tools.some((t) => /^Bash\b/.test(t));
 }
 
+/** The time limit (ms) of a top-level step of the run's saved flow: its timeout_sec, else the flow's defaults.timeout_sec. Undefined for steps of sub-flows, unknown steps, or data of an unexpected shape. */
+export function stepLimitMs(flowDef: unknown, rec: { id: string; parent?: string }): number | undefined {
+  if (rec.parent || rec.id.includes("/")) return undefined;
+  if (!isObject(flowDef) || !("steps" in flowDef) || !Array.isArray(flowDef.steps)) return undefined;
+  const steps: unknown[] = flowDef.steps;
+  const found = steps.find((s) => isObject(s) && "id" in s && s.id === rec.id);
+  if (!isObject(found)) return undefined;
+  let value: unknown = "timeout_sec" in found ? found.timeout_sec : undefined;
+  if (value === undefined || value === null) {
+    const defaults: unknown = "defaults" in flowDef ? flowDef.defaults : undefined;
+    value = isObject(defaults) && "timeout_sec" in defaults ? defaults.timeout_sec : undefined;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
+  return Math.round(value * 1000);
+}
+
 type Tools = Map<string, { count: number; at: number }>;
 /** What one visit of a step shows in the evidence: its refusals per tool. */
 interface Segment { tools: Tools }
@@ -175,11 +192,13 @@ export type EvidenceReadStatus = "read" | "missing" | "refused";
  * Never throws, never follows a link, never reads past the size checked on the open file.
  * "missing": no file. "refused": a link, a file that is not plain, a file over the limit, or an I/O error.
  * `stats.skipped` counts the lines left out because they could not be read or were too long.
+ * `signal`: when it is aborted, the read stops at its next checkpoint, closes the file and gives "refused".
  */
-export async function readEvidenceEvents(runDir: string, runId: string, take: (e: EvidenceEvent) => void, maxBytes = MAX_EVIDENCE_BYTES, stats?: { skipped: number }): Promise<EvidenceReadStatus> {
+export async function readEvidenceEvents(runDir: string, runId: string, take: (e: EvidenceEvent) => void, maxBytes = MAX_EVIDENCE_BYTES, stats?: { skipped: number }, signal?: AbortSignal): Promise<EvidenceReadStatus> {
   let fh;
   try {
     fh = await open(join(runDir, EVIDENCE_EVENTS_FILE), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    if (signal?.aborted) return "refused";
     const st = await fh.stat();
     if (!st.isFile() || st.size > maxBytes) return "refused";
     const buf = Buffer.alloc(Math.min(CHUNK, Math.max(1, st.size)));
@@ -197,6 +216,7 @@ export async function readEvidenceEvents(runDir: string, runId: string, take: (e
       }
     };
     while (pos < st.size) {
+      if (signal?.aborted) return "refused";
       // never read past the size that was checked: a file that grows later is cut there
       const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, st.size - pos), pos);
       if (bytesRead === 0) break;
@@ -207,7 +227,10 @@ export async function readEvidenceEvents(runDir: string, runId: string, take: (e
         if (skipping) skipping = false;
         else if (p.length <= MAX_LINE_BYTES) line(p);
         else if (stats) stats.skipped++;
-        if (++lines % YIELD_LINES === 0) await nap();
+        if (++lines % YIELD_LINES === 0) {
+          await nap();
+          if (signal?.aborted) return "refused";
+        }
       }
       if (rest.length > MAX_LINE_BYTES) {
         rest = "";
@@ -215,6 +238,7 @@ export async function readEvidenceEvents(runDir: string, runId: string, take: (e
         if (stats) stats.skipped++;
       }
       await nap();
+      if (signal?.aborted) return "refused";
     }
     if (rest && !skipping && rest.length <= MAX_LINE_BYTES) line(rest);
     return "read";
@@ -263,10 +287,12 @@ function measure(run: RunSummary, facts: EventFacts | undefined): MeasuredRun {
     const turns = typeof rawTurns === "number" && Number.isSafeInteger(rawTurns) && rawTurns >= 1 ? rawTurns : undefined;
     const agent = label(rec.agent, 200);
     const effort = label(rec.effort, 40);
-    if (Number.isFinite(end)) out.visits.push({ flow: out.flow, step: rec.id, type: rec.type as StepRecord["type"], ...(repo ? { repo } : {}), at: end, ...(work !== undefined ? { durationMs: work } : {}), ...(rec.ok === false ? { failed: true as const } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}), ...(tokensOut !== undefined && turns !== undefined ? { turns } : {}), ...(agent ? { agent } : {}), ...(effort ? { effort } : {}) });
-    // the same visit can be run again (a resume): the n-th record is the n-th start in the evidence
     // A record's id of a nested step already starts with its parent ("build/test"); evidence names it id "test", parent "build".
     const parent = typeof rec.parent === "string" && rec.parent ? rec.parent : undefined;
+    const timedOut = rec.ok === false && isTimedOut(typeof rec.error === "string" ? rec.error : undefined);
+    const limitMs = stepLimitMs(run.flowDef, { id: rec.id, parent });
+    if (Number.isFinite(end)) out.visits.push({ flow: out.flow, step: rec.id, type: rec.type as StepRecord["type"], ...(repo ? { repo } : {}), at: end, ...(work !== undefined ? { durationMs: work } : {}), ...(rec.ok === false ? { failed: true as const } : {}), ...(timedOut ? { timedOut: true as const } : {}), ...(limitMs !== undefined ? { limitMs } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}), ...(tokensOut !== undefined && turns !== undefined ? { turns } : {}), ...(agent ? { agent } : {}), ...(effort ? { effort } : {}) });
+    // the same visit can be run again (a resume): the n-th record is the n-th start in the evidence
     const key = keyOf({ id: parent && rec.id.startsWith(`${parent}/`) ? rec.id.slice(parent.length + 1) : rec.id, visit, parent });
     const n = used.get(key) ?? 0;
     used.set(key, n + 1);

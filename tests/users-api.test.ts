@@ -490,7 +490,7 @@ describe("users API", () => {
     /** 20 wrong tries from one address; the clock moves between them, and the last wait is still running. */
     const lockOut = async (s: Srv, email: string) => {
       for (let i = 0; i < 20; i++) {
-        expect((await signIn(s, email, "wrong-password-123", 1)).status).toBe(401);
+        expect((await signIn(s, email, "fake-test-value23", 1)).status).toBe(401);
         if (i < 19) now += 61_000;
       }
     };

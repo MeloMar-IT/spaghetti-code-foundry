@@ -74,6 +74,7 @@ async function exported(o: { plain?: boolean } = {}) {
   put("users.json", '{"version":1,"users":[]}');
   put("repos.json", JSON.stringify({ version: 2, repos: [record(R1, join(oldUser, "code/app")), record(R2, join(oldUser, "code/lost"))] }));
   put("repo-watchers.json", JSON.stringify({ version: 1, watchers: [{ repoId: R1, id: "a" }, { repoId: R2, id: "b" }] }));
+  put("repo-watchers-downgrade.json", JSON.stringify({ version: 1, prepared: "2026-12-26T00:00:00.000Z", watchers: [{ repoId: R1, id: "p1" }, { repoId: R2, id: "p2" }], options: [{ repoId: R1, id: "a", base: {}, values: {} }, { repoId: R2, id: "b", base: {}, values: {} }] }));
   const run = (id: string, repo: string) => JSON.stringify({ runId: id, status: "stopped", startedAt: new Date(NOW).toISOString(), repo, runDir: join(oldData, "runs", id), workdir: join(oldData, "runs", id, "workspace") });
   put("runs/r1/run.json", run("r1", join(oldUser, "code/app")));
   put("runs/r2/run.json", run("r2", join(oldUser, "code/lost")));
@@ -315,6 +316,9 @@ describe("new paths", () => {
     expect(read("config.yaml")).not.toContain(join(oldUser, "gone"));
     expect(json("repos.json").repos.map((r: any) => r.url)).toEqual([join(newUser, "code/app")]);
     expect(json("repo-watchers.json").watchers.map((w: any) => w.id)).toEqual(["a"]);
+    // the entries of the dropped repository leave the side file of `scf watchers downgrade` too
+    expect(json("repo-watchers-downgrade.json").watchers.map((w: any) => w.id)).toEqual(["p1"]);
+    expect(json("repo-watchers-downgrade.json").options.map((w: any) => w.id)).toEqual(["a"]);
     expect(json("queue.json").map((q: any) => q.runId)).toEqual(["r1"]);
     expect(json("runs/r1/run.json")).toMatchObject({ repo: join(newUser, "code/app"), runDir: join(target, "runs/r1"), workdir: join(target, "runs/r1/workspace") });
     expect(json("runs/r2/run.json").repo).toBe("");

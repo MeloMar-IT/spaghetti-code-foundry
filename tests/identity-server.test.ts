@@ -422,7 +422,7 @@ describe("break-glass", () => {
     expect(((await r.json()) as { error: string }).error).toBe("wrong e-mail or password");
     expect(r.headers.getSetCookie()).toEqual([]);
     expect(auditLines().filter((l) => l.action === "sign-in")).toEqual([expect.objectContaining({ by: "anonymous", result: "failed", userId: b.id })]);
-    expect((await login(EMAIL_B, "test-wrong-password-1")).status).toBe(401);
+    expect((await login(EMAIL_B, "test-fake-test-value")).status).toBe(401);
   });
 
   it("a break-glass session works while the provider fails", async () => {

@@ -12,7 +12,7 @@ import { deadChains } from "./chains.js";
 import { alikeParts, batchRed, firstOwnFix, redVisitKeys, staticChecksFailed, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
 import { developTurnHeld, developTurnTimeout } from "./develop-turn.js";
-import { DETECTORS, failure, HOUR, rootFailure, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
+import { DETECTORS, failure, HOUR, rootFailure, iso, latest, nthOldest, ownerRepo, plural, reportable, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
 import type { Finding, FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import { repairFailed } from "./repair-state.js";
@@ -71,7 +71,7 @@ const stuckRun: Detector = {
     if (asleep) return [];
     const t = now.getTime();
     const { extra_minutes, no_timeout_minutes } = config.stuck_run;
-    const groups = new Map<string, { flow: string; step: string; repo: string; runs: number; quiet: number; since: number[] }>();
+    const groups = new Map<string, { flow: string; step: string; repo: string; runs: number; quiet: number; since: number[]; due: number[] }>();
     for (const { run, lastWrite } of active ?? []) {
       // a step that waits for a local model is meant to be quiet (#1584)
       if (run.status !== "running" || run.modelWait) continue;
@@ -84,10 +84,11 @@ const stuckRun: Detector = {
       const since = Math.max(num(lastWrite), num(run.startedAt), num(run.stepStartedAt), num(wokeAt), ...resumes);
       if (!since || t - since <= limit) continue;
       const key = `${repoOf(run)}|${run.flow}|${step.id}`;
-      const g = groups.get(key) ?? { flow: run.flow, step: step.id, repo: repoOf(run), runs: 0, quiet: 0, since: [] };
+      const g = groups.get(key) ?? { flow: run.flow, step: step.id, repo: repoOf(run), runs: 0, quiet: 0, since: [], due: [] };
       g.runs++;
       g.quiet = Math.max(g.quiet, Math.round((t - since) / MIN));
       g.since.push(since);
+      g.due.push(since + limit);
       groups.set(key, g);
     }
     return [...groups].map(([key, g]) => ({
@@ -97,6 +98,7 @@ const stuckRun: Detector = {
       summary: `${plural(g.runs, "run")} of flow ${g.flow} wrote nothing to the log for ${g.quiet} minutes at step ${g.step}.`,
       evidence: { counts: { runs: g.runs, quiet_minutes: g.quiet }, times: latest(g.since), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
       about: "foundry" as const,
+      ...reportable(g.due),
       ...(g.repo ? { repo: g.repo } : {}),
     }));
   },
@@ -110,7 +112,7 @@ const sameStepFailing: Detector = {
   run({ now, config, runs }) {
     const { issues, within_hours } = config.same_step_failing;
     const from = now.getTime() - within_hours * HOUR;
-    const groups = new Map<string, { flow: string; step: string; repo: string; issues: Set<string>; runs: number; times: number[]; line: string; more: string[]; newest: number }>();
+    const groups = new Map<string, { flow: string; step: string; repo: string; issues: Set<string>; runs: number; times: number[]; firstOf: Map<string, number>; line: string; more: string[]; newest: number }>();
     for (const run of runs) {
       if (run.status !== "failed" || when(run) < from || when(run) > now.getTime()) continue;
       const reason = run.reason ?? "";
@@ -129,10 +131,11 @@ const sameStepFailing: Detector = {
       if (type === "shell" && step === "findings_confirm" && isStoryFindingsStop(output)) continue;
       const repo = repoOf(run);
       const key = `${repo}|${run.flow}|${step}`;
-      const g = groups.get(key) ?? { flow: run.flow, step, repo, issues: new Set(), runs: 0, times: [], line: "", more: [], newest: 0 };
+      const g = groups.get(key) ?? { flow: run.flow, step, repo, issues: new Set(), runs: 0, times: [], firstOf: new Map<string, number>(), line: "", more: [], newest: 0 };
       g.issues.add(issue);
       g.runs++;
       g.times.push(when(run));
+      g.firstOf.set(issue, Math.min(g.firstOf.get(issue) ?? Number.POSITIVE_INFINITY, when(run)));
       if (when(run) >= g.newest) {
         g.newest = when(run);
         g.line = cleanLine(verdict ? baselineReason(verdict) : (error.split("\n").find((l) => l.trim()) ?? "")).slice(0, 160);
@@ -148,6 +151,8 @@ const sameStepFailing: Detector = {
       summary: `Step ${g.step} of flow ${g.flow} failed the run for ${g.issues.size} different issues in ${within_hours} hours.`,
       evidence: { counts: { issues: g.issues.size, runs: g.runs, within_hours }, times: latest(g.times), steps: [g.step], flows: [g.flow], ...(g.line ? { lines: [...new Set([g.line, ...g.more])].slice(0, 5) } : {}), ...(g.repo ? { repos: [g.repo] } : {}) },
       about: "project" as const,
+      // The fault exists once the `issues`-th different issue failed at the step (#1989), from the full list.
+      ...reportable([nthOldest([...g.firstOf.values()], issues)]),
       ...(g.repo ? { repo: g.repo } : {}),
     }));
   },
@@ -223,6 +228,7 @@ const waitingUnlisted: Detector = {
           ...(repo ? { repos: [repo] } : {}),
         },
         about: "foundry",
+        ...reportable(kept.map((i) => Math.max(num(i.since), num(wokeAt)) + grace)),
         ...(repo ? { repo } : {}),
       });
     }
@@ -252,13 +258,14 @@ const heldUnknown: Detector = {
         continue;
       }
       const repo = cfg.github_repo;
-      const kept: { issue: number; since: number }[] = [];
+      const kept: { issue: number; since: number; from: number }[] = [];
       for (const h of status.holds ?? []) {
         if (h.issue === undefined) continue;
         if (h.next.kind !== "held_unknown" && h.next.kind !== "bug_first") continue;
         if (bugStoryLive(queue, h.next.repo || repo)) continue;
         const since = h.next.kind === "held_unknown" ? num(h.seen) : num(status.lastOk);
-        if (t - Math.max(since, num(wokeAt)) > grace) kept.push({ issue: h.issue, since });
+        const from = Math.max(since, num(wokeAt));
+        if (t - from > grace) kept.push({ issue: h.issue, since, from });
       }
       if (!kept.length) continue;
       kept.sort((a, b) => a.issue - b.issue);
@@ -277,6 +284,7 @@ const heldUnknown: Detector = {
           ...(repo ? { repos: [repo] } : {}),
         },
         about: "foundry",
+        ...reportable(kept.map((i) => i.from + grace)),
         ...(repo ? { repo } : {}),
       });
     }
@@ -313,6 +321,7 @@ const orphanLock: Detector = {
         summary: `A code-area lock of ${repo} is held by a run that is not running, for more than ${config.orphan_lock.minutes} minutes.`,
         evidence: { counts: { locks: g.since.length, minutes: Math.round((t - Math.min(...g.since)) / MIN) }, times: latest(g.since), lines: uniq(g.areas.map((a) => cleanLine(a).slice(0, 120))).slice(0, 5) },
         about: "foundry",
+        ...reportable(g.since.map((s) => s + limit)),
       });
     }
     // Run locks: a job that still holds its lock key although its run has ended.
@@ -335,6 +344,7 @@ const orphanLock: Detector = {
         summary: `${plural(list.length, "run")} of flow ${flow} still hold${list.length === 1 ? "s" : ""} a lock after ending, for more than ${config.orphan_lock.minutes} minutes.`,
         evidence: { counts: { runs: list.length }, times: latest(list.map((x) => x.since)), flows: [flow] },
         about: "foundry",
+        ...reportable(list.map((x) => x.since + limit)),
       });
     }
     return out;
@@ -388,6 +398,7 @@ const queueStalled: Detector = {
       summary: `${plural(ready.length, "job")} could start, but nothing started for ${Math.round(stalled / MIN)} minutes although ${plural(free, "slot")} ${free === 1 ? "is" : "are"} free.`,
       evidence: { counts: { queued: ready.length, free_slots: free, stalled_minutes: Math.round(stalled / MIN) }, times: [iso(since)] },
       about: "foundry",
+      ...reportable([since + config.queue_stalled.minutes * MIN]),
     }];
   },
 };
@@ -464,6 +475,12 @@ const restartOverdue: Detector = {
         ...(w.lines.length ? { lines: w.lines } : {}),
       },
       about: "foundry",
+      ...reportable([
+        // A new version is overdue from its wait alone. Any other kind also needs held ready work, and no stored record says when that
+        // work became ready (a job can have waited for a lock for hours): so it is due at this check, the first that sees it (#1989).
+        ...(overdue ? [restart.why === "new_version" ? since + config.restart_overdue.hours * HOUR : now.getTime()] : []),
+        ...(stalled && still !== undefined ? [still + config.monitor_blind.minutes * MIN] : []),
+      ]),
     }];
   },
 };
@@ -475,7 +492,7 @@ const restartOverdue: Detector = {
  * tests that cannot be named. A failure counts once the story's own first fix has been tried, or its time has run out.
  * Runs the test environment stopped and reds of a batch are not test results of the story: they are left out. Failed static
  * checks are a group of their own, never compared with test names: they count with other failed static checks or with
- * tests that could not be named.
+ * tests that could not be named. The finding counts them apart (`stories_with_failed_static_checks`).
  */
 const developRed: Detector = {
   name: "develop-red",
@@ -517,13 +534,13 @@ const developRed: Detector = {
       }
       const stories = tests.size;
       const parts = alikeParts(tests);
-      if (stories < failures || parts.unknown + parts.shared < failures) continue;
+      if (stories < failures || parts.unknown + Math.max(parts.shared, parts.statics) < failures) continue;
       out.push({
         detector: "develop-red",
         fingerprint: `develop-red|${repo}`,
         severity: "critical",
         summary: `The tests after a merge into develop failed for ${stories === 1 ? "1 story" : `${stories} different stories in a row`}${repo ? ` in ${repo}` : ""}.`,
-        evidence: { counts: { failures_in_a_row: red.length, stories, stories_with_unnamed_tests: parts.unknown, stories_with_one_same_test: parts.shared }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(compareCodeUnits), ...(repo ? { repos: [repo] } : {}) },
+        evidence: { counts: { failures_in_a_row: red.length, stories, stories_with_unnamed_tests: parts.unknown, stories_with_one_same_test: parts.shared, ...(parts.statics ? { stories_with_failed_static_checks: parts.statics } : {}) }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(compareCodeUnits), ...(repo ? { repos: [repo] } : {}) },
         about: "project",
         ...(repo ? { repo } : {}),
       });
@@ -697,6 +714,8 @@ const testLeftovers: Detector = {
         severity: "minor",
         summary: `The tests left processes running in ${streak.length} runs in a row in ${repo}; the Foundry stopped ${processes} of them.`,
         evidence: { counts: { runs_in_a_row: streak.length, processes }, times: latest(streak.map((x) => x.at)), steps: uniq(streak.flatMap((x) => x.steps)), ...(flows.length ? { flows } : {}), repos: [repo] },
+        // The fault exists once the run that made the streak `LEFTOVER_RUNS` long ended (#1989).
+        ...reportable([nthOldest(streak.map((x) => x.at), LEFTOVER_RUNS)]),
         about: "project",
         repo,
       });
@@ -715,13 +734,14 @@ const longWait: Detector = {
     if (asleep) return [];
     const t = now.getTime();
     const limit = config.wait_hours * HOUR;
-    type Wait = { repo: string; issue: number; since: number; status: string; kind: NextKind; watcher?: string };
+    type Wait = { repo: string; issue: number; since: number; status: string; kind: NextKind; watcher?: string; from: number };
     const found = new Map<string, Wait>();
-    const add = (w: Wait) => {
+    const add = (w: Omit<Wait, "from">) => {
       const id = `${w.repo.toLowerCase()}#${w.issue}`;
       // a slot wait: while story jobs start, the queue moves — a backlog, not a stop (a refinement run or a chore does not count, nor does a restart)
       const moved = w.kind === "queued" || w.kind === "starting" ? num(storyStart) : 0;
-      if (w.since > 0 && t - Math.max(w.since, num(wokeAt), moved) > limit && !found.has(id)) found.set(id, w);
+      const from = Math.max(w.since, num(wokeAt), moved);
+      if (w.since > 0 && t - from > limit && !found.has(id)) found.set(id, { ...w, from });
     };
     for (const { cfg, status } of watchers) {
       if (!cfg.enabled || status.lastError) continue;
@@ -764,6 +784,7 @@ const longWait: Detector = {
           ...(ids.length ? { watchers: ids } : {}),
         },
         about: "foundry",
+        ...reportable(list.map((w) => w.from + limit)),
         repo,
       };
     });

@@ -43,7 +43,7 @@ describe("plugins at server start", () => {
       expect(r.status).toBe(200);
       const text = await r.text();
       expect(text).not.toContain("SECRET-OPT");
-      expect(JSON.parse(text)).toMatchObject({ apiVersion: "0.12", plugins: [{ label: "order-a.mjs", version: "1.0.0" }, { label: "order-b.mjs", version: "2.0.0" }], problems: [] });
+      expect(JSON.parse(text)).toMatchObject({ apiVersion: "0.13", plugins: [{ label: "order-a.mjs", version: "1.0.0" }, { label: "order-b.mjs", version: "2.0.0" }], problems: [] });
       const user = await signInAs(s.base, { email: "user@example.com", role: "user", name: "User" });
       expect((await call(s.base, user, "GET", "/api/plugins")).status).toBe(403);
       expect((await fetch(`${s.base}/api/plugins`)).status).toBe(401);
@@ -64,8 +64,8 @@ describe("plugins at server start", () => {
     const dir = mkdtempSync(join(tmpdir(), "factory-plugins-new-"));
     try {
       const file = join(dir, "needs-new.mjs");
-      writeFileSync(file, 'export const apiVersion = "0.13";\nexport function register() { throw new Error("must not run"); }\n');
-      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.13, but this Foundry has plugin API 0\.12/);
+      writeFileSync(file, 'export const apiVersion = "0.14";\nexport function register() { throw new Error("must not run"); }\n');
+      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.14, but this Foundry has plugin API 0\.13/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Reads the "## Security" section of a plan and prints one summary line for the plan comment (#1715).
 // Input (stdin): the plan text, with its canonical SKILL_REQUEST line (the line is only read, never printed).
-// Output: one line, "**Security:** …". Exit 0 always: a plan that cannot be read gives no line, never a failure.
+// Output: one line, "**Security:** …". Exit 0 with one line; exit 1 with a short message on stderr when the plan cannot be read.
 // Plan text is untrusted: only fixed category labels and fixed text are printed, never words of the plan.
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -111,8 +111,10 @@ function main() {
   try {
     const line = securityLine(readFileSync(0, "utf8"));
     process.stdout.write(`${line}\n`);
-  } catch {
-    // no line: the plan is posted without it
+  } catch (e) {
+    // no line: the step shows "Security summary unavailable" and logs this message
+    process.stderr.write(`plan-security: ${String(e instanceof Error ? e.message : e).replace(/\s+/g, " ").slice(0, 200)}\n`);
+    process.exitCode = 1;
   }
 }
 

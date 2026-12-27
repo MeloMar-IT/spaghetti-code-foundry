@@ -1,5 +1,6 @@
 // The pr-review watcher's decisions as plain functions: which pull request gets a review run, and when the
 // watcher must stop starting them. No server, git or child process, so they are cheap to test.
+import { isDailyBudgetStop, isProjectBudgetStop, isUserBudgetStop } from "../engine/state.js";
 import { isReleasePrBody } from "./release-tags.js";
 
 /** What the watcher reads of an open pull request (checked: gh's answer is unknown data). */
@@ -106,12 +107,99 @@ export function shouldReview(pr: ReviewCandidate, f: { excludeLabels: readonly s
   return { review: true };
 }
 
-/** How many reviews this watcher started on `now`'s calendar day (this machine's), counting each run once. */
+/**
+ * How many reviews count against this watcher's daily cap, each run once: every review still queued (whatever day it was
+ * queued: it will start, so a backlog that runs past midnight must not open a new day's room), and every stored run that
+ * started on `now`'s calendar day (this machine's). A queued resume of a run that started earlier is its stored run: not counted.
+ */
 export function reviewsToday(history: readonly ReviewHistoryEntry[], watcherId: string, now = new Date()): number {
   const prefix = `watcher ${watcherId} pr #`;
   const day = now.toDateString();
-  return dedupe(history).filter((h) => h.source?.startsWith(prefix) && new Date(h.startedAt).toDateString() === day).length;
+  return dedupe(history).filter((h) => h.source?.startsWith(prefix) && (h.status === "queued" || new Date(h.startedAt).toDateString() === day)).length;
 }
+
+/** The pull request number and head commit a review source names, or undefined when it is not this watcher's review source. */
+export function parseReviewSource(source: string | undefined, watcherId: string): { pr: number; head: string } | undefined {
+  const prefix = `watcher ${watcherId} pr #`;
+  if (!source?.startsWith(prefix)) return undefined;
+  const m = /^(\d{1,9}) ([0-9a-f]{40})$/.exec(source.slice(prefix.length));
+  if (!m) return undefined;
+  const pr = Number.parseInt(m[1]!, 10);
+  return Number.isSafeInteger(pr) && pr >= 1 ? { pr, head: m[2]! } : undefined;
+}
+
+/** What a stopped run's file says that decides a resume. */
+export interface StoppedRunFacts {
+  status: string;
+  reason?: string;
+  source?: string;
+  vars?: Record<string, string>;
+  archivedAt?: string;
+}
+
+/**
+ * The pull request and head of a review run that a global or owner daily budget stopped, or undefined for any other run.
+ * A project-cap stop is left to the project sweep (resumeProjectStopped).
+ */
+export function budgetStoppedReview(run: StoppedRunFacts, watcherId: string, repo: string): { pr: number; head: string } | undefined {
+  if (run.status !== "stopped" || run.archivedAt) return undefined;
+  if (!isDailyBudgetStop(run.reason) && !(isUserBudgetStop(run.reason) && !isProjectBudgetStop(run.reason))) return undefined;
+  if (run.vars?.github_repo !== repo) return undefined;
+  const parsed = parseReviewSource(run.source, watcherId);
+  if (!parsed || run.vars.pr !== String(parsed.pr) || run.vars.pr_head !== parsed.head) return undefined;
+  return parsed;
+}
+
+/** One stop of a run is resumed once: the key is the run and the time it stopped. */
+export const resumeKey = (runId: string, finishedAt?: string): string => `${runId}|${finishedAt ?? ""}`;
+
+/** A review run that a daily budget stopped (see budgetStoppedReview). */
+export interface StoppedReview {
+  runId: string;
+  finishedAt?: string;
+  owner?: string;
+  source: string;
+  pr: number;
+  head: string;
+}
+
+/**
+ * Which stopped reviews to resume now, in the order given (oldest first): the pull request is listed with the same head, this
+ * stop was not queued before, nothing holds its lock, and the budgets have room. One per pull request; at most `room`.
+ */
+export function reviewsToResume(o: {
+  stopped: readonly StoppedReview[];
+  listed: readonly Pick<ReviewCandidate, "number" | "headRefOid">[];
+  done: ReadonlySet<string>;
+  room: number;
+  repo: string;
+  isLocked: (lockKey: string) => boolean;
+  budgetsLeft: (owner?: string) => boolean;
+}): StoppedReview[] {
+  const heads = new Map(o.listed.map((p) => [p.number, p.headRefOid] as const));
+  const taken = new Set<string>();
+  const out: StoppedReview[] = [];
+  for (const s of o.stopped) {
+    if (out.length >= o.room) break;
+    const lockKey = `${o.repo}#${s.pr}`;
+    if (heads.get(s.pr) !== s.head || o.done.has(resumeKey(s.runId, s.finishedAt)) || taken.has(lockKey)) continue;
+    if (o.isLocked(lockKey) || !o.budgetsLeft(s.owner)) continue;
+    taken.add(lockKey);
+    out.push(s);
+  }
+  return out;
+}
+
+/** Highest first page a check starts at (as for review comments). */
+export const MAX_REVIEW_PAGE = 100_000;
+
+/** The page the next check starts at: the next window after one that was cut off, else page 1. */
+export function nextReviewPage(first: number, pages: number, more: boolean): number {
+  return more && first + pages <= MAX_REVIEW_PAGE ? first + pages : 1;
+}
+
+/** Was the whole list of open pull requests read (from page 1 to its end)? */
+export const reviewListComplete = (first: number, more: boolean): boolean => first === 1 && !more;
 
 /** The sentence for the limit that stops new reviews, or undefined when none does. */
 export function reviewLimitReason(o: { cap?: number; today: number; repoLeft: boolean; ownerLeft: boolean; budgetLeft: boolean }): string | undefined {

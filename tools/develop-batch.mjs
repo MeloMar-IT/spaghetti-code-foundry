@@ -9,6 +9,8 @@
 //   develop-batch.mjs withdraw <run-dir>  merge_develop, as soon as it has the turn
 //   develop-batch.mjs landed <run-dir>    exit 0: this story is in develop already, tested in a batch (workspace moved there)
 //   develop-batch.mjs plan <run-dir>      after the own merge: stack the waiting stories on it (<run-dir>/batch.json)
+//                                         exit 3: develop could not be set back to the own merge, or the batch record could not be removed
+//                                         (merge_develop stops)
 //   develop-batch.mjs next <run-dir>      exit 0: a commit to test is checked out; exit 1: nothing (more) to test
 //   develop-batch.mjs result <run-dir> pass|fail|unfinished
 //   develop-batch.mjs drop <run-dir>      back to the own merge alone; this run does not lead or join a batch again
@@ -236,7 +238,7 @@ function plan() {
   const no = whyNot();
   if (no) {
     if (size() > 1) console.log(`batch: off for this merge — ${no}`);
-    return;
+    return 0;
   }
   const first = git("rev-parse", "HEAD"); // the own merge
   const branch = text(own("feature-branch"));
@@ -245,7 +247,7 @@ function plan() {
   if (bad) {
     noteLeft(bad.batch);
     console.log(`batch: off for this merge — the tests failed with this story in batch ${safeId(bad.batch)}`);
-    return;
+    return 0;
   }
   const items = [{ runId, issue: env.FACTORY_VAR_ISSUE ?? "", branch, tip, commit: first }];
   let head = first;
@@ -267,18 +269,36 @@ function plan() {
       items.push({ ...item, commit });
       head = commit;
     }
+    if (items.length < 2) {
+      restoreDevelop(first);
+      return 0;
+    }
+    remove(own("batch-alone-red"));
+    write(own("batch.json"), { id: runId, items, lo: 0, results: {}, started: Date.now(), runs: { github: 0, here: 0, reused: 0 }, tests: 0, ...(env.FACTORY_SIGNING === "on" ? { signed: true } : {}) });
   } catch (e) {
-    git("checkout", "-q", "-f", "-B", dev, first);
-    console.log(`batch: could not be made (${String(e.message).split("\n")[0]}) — this story is tested on its own`);
-    return;
+    // Anything that failed since the own merge: develop goes back to it, and no half-written batch record stays (#1910).
+    const why = String(e?.message ?? e).split("\n")[0];
+    try {
+      try { rmSync(`${own("batch.json")}.${process.pid}.tmp`, { force: true, recursive: true }); } catch { /* the record itself is checked below */ }
+      rmSync(own("batch.json"), { force: true, recursive: true });
+      restoreDevelop(first);
+      if (existsSync(own("batch.json"))) throw new Error("the batch record is still there");
+    } catch (r) {
+      console.log(`batch: could not be made (${why}), and develop could not be set back to this story's own merge (${String(r?.message ?? r).split("\n")[0]})`);
+      return 3;
+    }
+    console.log(`batch: could not be made (${why}) — this story is tested on its own`);
+    return 0;
   }
-  if (items.length < 2) {
-    git("checkout", "-q", "-f", "-B", dev, first);
-    return;
-  }
-  remove(own("batch-alone-red"));
-  write(own("batch.json"), { id: runId, items, lo: 0, results: {}, started: Date.now(), runs: { github: 0, here: 0, reused: 0 }, tests: 0, ...(env.FACTORY_SIGNING === "on" ? { signed: true } : {}) });
-  console.log(`batch ${runId}: ${items.map(label).join(", ")} are tested together (one full test run)`);
+  if (items.length >= 2) console.log(`batch ${runId}: ${items.map(label).join(", ")} are tested together (one full test run)`);
+  return 0;
+}
+
+/** Puts develop back on the own merge and checks that it is there. Throws when it is not. `g` runs git (a test gives a fake). */
+export function restoreDevelop(first, g = git) {
+  g("checkout", "-q", "-f", "-B", dev, first);
+  const at = g("rev-parse", "HEAD");
+  if (at !== first) throw new Error(`${dev} is on ${short(at)}, not on this story's own merge ${short(first)}`);
 }
 
 const state = () => read(own("batch.json"));
@@ -578,7 +598,7 @@ if (isMain) {
   let code = 0;
   if (cmd === "offer") code = offer();
   else if (cmd === "withdraw") remove(file("offer", runId));
-  else if (cmd === "plan") plan();
+  else if (cmd === "plan") code = plan();
   else if (cmd === "next") code = next();
   else if (cmd === "result") result(arg);
   else if (cmd === "drop") drop(arg);

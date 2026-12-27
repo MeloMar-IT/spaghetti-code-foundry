@@ -525,7 +525,7 @@ describe("a target one bad event from a used-up budget (#1527)", () => {
     const seen = new Date(T0.getTime() - HOUR).toISOString();
     saveFindings(Array.from({ length: n }, (_, i) => ({
       detector: "restart-loop", fingerprint: `seed-${i}`, severity: "minor", summary: "seed", about: "foundry", repo: "acme/app", evidence: {},
-      firstSeen: seen, evidenceAt: i < late ? new Date(T0.getTime() - 6 * HOUR).toISOString() : seen, lastSeen: seen, count: 1, gone: true,
+      firstSeen: seen, detectableAt: i < late ? new Date(T0.getTime() - 6 * HOUR).toISOString() : seen, lastSeen: seen, count: 1, gone: true,
     })));
   };
 

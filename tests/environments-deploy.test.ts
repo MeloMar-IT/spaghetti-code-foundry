@@ -79,6 +79,16 @@ class FakeGh implements DeployGitHub {
     if (this.runFails || !this.runs.has(runId)) throw new GitHubFailed("failed");
     return this.runs.get(runId);
   }
+  runList: unknown = { total_count: 0, workflow_runs: [] };
+  listFails = false;
+  /** Called inside listRuns, before it answers (a test changes the stored state here). */
+  duringList: () => void = () => undefined;
+  async listRuns(_repo: string, workflow: string, branch: string): Promise<unknown> {
+    this.calls.push(`listRuns ${workflow} ${branch}`);
+    this.duringList();
+    if (this.listFails) throw new GitHubFailed("unclear");
+    return this.runList;
+  }
 }
 
 let home: string;
@@ -287,7 +297,8 @@ describe("failures of the dispatch", () => {
     now += 999;
     await s.refresh(REPO, "staging");
     expect(record().state).toBe("queued");
-    expect(gh.calls.some((c) => c.startsWith("run "))).toBe(false); // nothing is matched by time or branch
+    expect(gh.calls).toContain("listRuns deploy.yml develop"); // the run is looked for by workflow, branch and time
+    expect(gh.calls.some((c) => c.startsWith("run "))).toBe(false); // there is no run id to ask for
     now += 1;
     await s.refresh(REPO, "staging");
     expect(record()).toMatchObject({ state: "unknown" });

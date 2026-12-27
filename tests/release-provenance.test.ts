@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { publicKeyLine, signSsh } from "../src/delivery/sshsig.js";
 import { parseReleaseSource, PROVENANCE_NAMESPACE, provenanceStatement, provenanceText, releaseSubjects, signProvenance, verifyProvenance, type ReleaseSource } from "../src/release/provenance.js";
-import { provenanceNote, renderAssetSums, withProvenanceNote } from "../src/release/upload.js";
+import { PROVENANCE_FILE, PROVENANCE_SIG_FILE, provenanceNote, renderAssetSums, withProvenanceNote } from "../src/release/upload.js";
 
 const PKCS8 = Buffer.from("302e020100300506032b657004220420", "hex");
 const keyOf = (n: number): KeyObject => createPrivateKey({ key: Buffer.concat([PKCS8, Buffer.alloc(32, n)]), format: "der", type: "pkcs8" });
@@ -113,6 +113,21 @@ describe("releaseSubjects", () => {
     put("e.txt", "x");
     await expect(releaseSubjects(tmp, { maxEntries: 3 })).rejects.toThrow(/too many entries/);
     await expect(releaseSubjects(tmp, { maxEntries: 50 })).resolves.toHaveLength(1);
+  });
+
+  it("counts the files the caller adds next against the file limit (#1832)", async () => {
+    put("a.txt", "1");
+    put("b.txt", "2");
+    await expect(releaseSubjects(tmp, { maxFiles: 3, alsoKnown: ["provenance.intoto.json"] })).resolves.toHaveLength(2);
+    await expect(releaseSubjects(tmp, { maxFiles: 3, alsoKnown: ["p.json", "p.json"] })).resolves.toHaveLength(2);
+    await expect(releaseSubjects(tmp, { maxFiles: 3, alsoKnown: ["p.json", "p.json.sig"] })).rejects.toThrow(/more than 3 release files/);
+    put("c.txt", "3");
+    await expect(releaseSubjects(tmp, { maxFiles: 3 })).resolves.toHaveLength(3);
+  });
+
+  it("rejects 999 files plus the statement and its signature at the real limit (#1832)", async () => {
+    for (let i = 0; i < 999; i++) put(`f${String(i).padStart(3, "0")}.txt`, "x");
+    await expect(releaseSubjects(tmp, { alsoKnown: [PROVENANCE_FILE, PROVENANCE_SIG_FILE] })).rejects.toThrow(/more than 1000 release files/);
   });
 
   it("stops before it lists the folders when the signal is already aborted", async () => {

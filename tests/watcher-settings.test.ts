@@ -1,3 +1,5 @@
+// test-budget: about 50 s alone, but the cases are pure checks (no process, no git). The time is the transform of the imported config and
+// watcher modules on a cold cache, which the import of every case shares; the file has no slow case of its own.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -145,6 +147,16 @@ describe("loadWatcherFlow", () => {
       file({ ...base, source: "issues", flow: "default", vars: { risk_threshold } }, { describe: (w: { flow: string; source: string }) => loadWatcherFlow(w, dir).var_info });
     expect(problems(check("abc")).map((p) => p.path)).toEqual(["vars.risk_threshold"]);
     expect(check("60").ok).toBe(true);
+  });
+
+  it("checks review_status of a pr-review watcher against the flow", () => {
+    const check = (review_status: string) =>
+      file({ ...base, source: "pr-review", flow: "default", vars: { review_status } }, { describe: (w: { flow: string; source: string }) => loadWatcherFlow(w, dir).var_info });
+    const bad = problems(check("urgent"));
+    expect(bad.map((p) => p.path)).toEqual(["vars.review_status"]);
+    expect(bad[0]!.message).toMatch(/one of: off, critical, high, medium, low/);
+    expect(check("high").ok).toBe(true);
+    expect(check("off").ok).toBe(true);
   });
 });
 

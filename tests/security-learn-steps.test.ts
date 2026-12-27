@@ -276,6 +276,96 @@ describe("security_learn_pr: the pull request", () => {
   });
 });
 
+/** Runs `fn` with the data folder read-only, so no lock folder can be made in it; the folder is writable again afterwards. */
+async function withReadOnlyData<T>(fn: () => Promise<T>): Promise<T> {
+  chmodSync(data, 0o555);
+  try {
+    return await fn();
+  } finally {
+    chmodSync(data, 0o755);
+  }
+}
+// a read-only folder does not stop the user root
+const notRoot = process.getuid?.() !== 0;
+
+describe("the store saves of security_learn_pr and security_learn", () => {
+  const K2 = ruleKey("fk", "fx/r2") as string;
+  it.skipIf(!notRoot)("tells SECURITY LEARN: nothing and pushes nothing when the last store save fails after the commit was made", async () => {
+    stories(3);
+    await step("security_learn");
+    said("security_learn_write", `RULE 1: ${LINE}`);
+    await step("security_learn", CLAUDE);
+    said("security_learn_check", "LINE 1: OK");
+    const pr = await withReadOnlyData(() => step("security_learn_pr", { ...CLAUDE, ...CODEX }));
+    // the commit was made (the text of the pull request is written after it), then the save failed
+    expect(existsSync(join(data, "runs", "r1", "security-learn", "pr.md"))).toBe(true);
+    expect(pr.output).toMatch(/^SECURITY LEARN: nothing — /m);
+    expect(pr.output).not.toContain("SECURITY COMMIT");
+    expect(remoteBranches()).not.toContain("security-rules/r1");
+    expect(creates()).toHaveLength(0);
+    // the claim is still there: the store could not be written
+    expect(rule()).toMatchObject({ state: "claimed", run: "r1" });
+  });
+  it.skipIf(!notRoot)("tells a note when choose cannot save the tries of a dropped line, and the last save repairs it: only the committed rule is done", async () => {
+    stories(3, [KEY, K2]);
+    const [first, dropped] = [KEY, K2].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) as [string, string];
+    await step("security_learn");
+    said("security_learn_write", `RULE 1: ${LINE}`);
+    const second = await withReadOnlyData(() => step("security_learn", CLAUDE));
+    expect(second.output).toMatch(/^SECURITY LEARN: check — 1 lines/);
+    expect(second.output).toMatch(/^SECURITY LEARN: note — the store of the counted rules could not be updated/m);
+    said("security_learn_check", "LINE 1: OK");
+    const pr = await step("security_learn_pr", { ...CLAUDE, ...CODEX });
+    expect(pr.output).toMatch(/SECURITY LEARN: ready — 1 lines/);
+    const rules = store().repos[REPO]?.rules ?? {};
+    expect(rules[first]).toMatchObject({ state: "done", tries: 0 });
+    expect(rules[dropped]?.state).toBeUndefined();
+    expect(rules[dropped]?.tries).toBe(1);
+  });
+  it("settles the tries of a visit whose every line is dropped at once", async () => {
+    stories(3, undefined, "never open a user supplied path directly");
+    await step("security_learn");
+    said("security_learn_write", "RULE 1: Please never open a user supplied path directly anywhere.");
+    const second = await step("security_learn", CLAUDE);
+    expect(second.output).toMatch(/^SECURITY LEARN: nothing — no line passed the checks/);
+    expect(rule()).toMatchObject({ tries: 1 });
+    expect(rule()?.state).toBeUndefined();
+  });
+  it.skipIf(!notRoot)("tells the note when a visit with every line dropped cannot save, and keeps the claim it could not settle", async () => {
+    stories(3, undefined, "never open a user supplied path directly");
+    await step("security_learn");
+    said("security_learn_write", "RULE 1: Please never open a user supplied path directly anywhere.");
+    const second = await withReadOnlyData(() => step("security_learn", CLAUDE));
+    expect(second.output).toMatch(/^SECURITY LEARN: nothing — no line passed the checks/);
+    expect(second.output).toMatch(/^SECURITY LEARN: note — the store of the counted rules could not be updated \(in use\)/m);
+    // the store could not be written: the claim stays, and the next reconcile settles it (without this try)
+    expect(rule()).toMatchObject({ state: "claimed", run: "r1", tries: 0 });
+  });
+  it("opens one pull request for each waiting branch, each with the rules and the run id of its own branch", async () => {
+    const at = "2026-12-01T00:00:00.000Z";
+    const pushed = (run: string) => ({ stories: ["issue:1"], samples: [], first: at, last: at, tries: 0, state: "pushed" as const, run, branch: `security-rules/${run}`, at });
+    const s: SecurityStore = { version: 1, ingested: [], repos: { [REPO]: { rules: { [KEY]: pushed("rA"), [K2]: pushed("rB") } } } };
+    writeFileSync(join(data, "security-rules.json"), `${JSON.stringify(s)}\n`);
+    for (const run of ["rA", "rB"]) git(work, "push", "-q", "origin", `HEAD:refs/heads/security-rules/${run}`);
+    const r = await step("security_learn_reconcile", {}, {}, { run: "r2" });
+    expect(r.output).toContain("SECURITY LEARN: done — security-rules/rA");
+    expect(r.output).toContain("SECURITY LEARN: done — security-rules/rB");
+    expect(creates()).toHaveLength(2);
+    const prs = JSON.parse(readFileSync(`${log}.prs.json`, "utf8")) as { headRefName: string; url: string }[];
+    const bodies = JSON.parse(readFileSync(`${log}.bodies.json`, "utf8")) as Record<string, { title: string; body: string }>;
+    const bodyOf = (run: string) => bodies[prs.find((p) => p.headRefName === `security-rules/${run}`)?.url ?? ""]?.body ?? "";
+    expect(bodyOf("rA")).toContain(`\`${KEY}\``);
+    expect(bodyOf("rA")).toContain("run=rA ");
+    expect(bodyOf("rA")).not.toContain(K2);
+    expect(bodyOf("rB")).toContain(`\`${K2}\``);
+    expect(bodyOf("rB")).toContain("run=rB ");
+    expect(bodyOf("rB")).not.toContain(KEY);
+    const rules = store().repos[REPO]?.rules ?? {};
+    expect(rules[KEY]?.state).toBe("done");
+    expect(rules[K2]?.state).toBe("done");
+  });
+});
+
 describe("failures and the next run's reconcile", () => {
   it("a pull request that was created but whose answer was lost is recorded as done, and no second one is opened", async () => {
     stories(3);

@@ -121,13 +121,14 @@ describe("the channel", () => {
   });
   const ID = (i: number) => i.toString(16).padStart(16, "0");
 
-  function start(over: { engine?: Engine; broker?: (ctx: BrokerContext, req: unknown, grant: RepoGrant | undefined) => Promise<BrokerResult>; stopMs?: number } = {}) {
+  function start(over: { engine?: Engine; broker?: (ctx: BrokerContext, req: unknown, grant: RepoGrant | undefined) => Promise<BrokerResult>; stopMs?: number; query?: (req: unknown) => Promise<{ outcome: "done" | "failed" | "refused"; output: string }> } = {}) {
     supplyFake();
     const runDir = runDirOf();
     const engine = over.engine ?? engineOf(runDir);
     const env = platformStepEnv(engine, scopeOf(), { id: "a", repo_access: true }, { contained: false });
     const own = env.own!;
     const calls: { ctx: BrokerContext; req: unknown; grant: RepoGrant | undefined }[] = [];
+    const queries: unknown[] = [];
     const broker = over.broker ?? (async () => ({ outcome: "done", output: "ok" }) as BrokerResult);
     const prepare = () => {
       const channel = startPlatformChannel({
@@ -136,11 +137,15 @@ describe("the channel", () => {
           calls.push({ ctx, req, grant });
           return broker(ctx, req, grant);
         }) as never,
+        query: (async (_ctx: unknown, req: unknown) => {
+          queries.push(req);
+          return (over.query ?? (async () => ({ outcome: "done", output: "queried" })))(req);
+        }) as never,
       });
       stoppable.push(channel);
       return channel;
     };
-    return { own, calls, runDir, prepare };
+    return { own, calls, queries, runDir, prepare };
   }
   const put = (own: string, i: number, body: unknown) => writeFileSync(join(own, `${ID(i)}.req.json`), typeof body === "string" ? body : JSON.stringify(body));
   const answerOf = async (own: string, i: number) => {
@@ -162,6 +167,29 @@ describe("the channel", () => {
     // the request file is gone, and stop leaves no problem
     expect(existsSync(join(t.own, `${ID(1)}.req.json`))).toBe(false);
     expect(await channel.stop()).toBeUndefined();
+  });
+
+  it("sends the query operations to the query handler and every other operation to the broker (#1968)", async () => {
+    const t = start();
+    t.prepare();
+    const sent = [{ op: "checks", ref: "feat/x" }, { op: "reviews", id: 1 }, { op: "comment", id: 1, body: "x" }, { op: "ci-last", commit: "a".repeat(40) }];
+    for (const [i, req] of sent.entries()) {
+      put(t.own, i + 1, req);
+      expect(await answerOf(t.own, i + 1)).toEqual({ outcome: "done", output: "queried" });
+    }
+    expect(t.queries).toEqual(sent);
+    expect(t.calls).toHaveLength(0);
+    put(t.own, 9, OPEN);
+    await answerOf(t.own, 9);
+    expect(t.calls).toHaveLength(1);
+    expect(t.queries).toHaveLength(4);
+  });
+
+  it("answers failed when the query handler throws", async () => {
+    const t = start({ query: async () => Promise.reject(new Error("boom")) });
+    t.prepare();
+    put(t.own, 1, { op: "checks", ref: "feat/x" });
+    expect(await answerOf(t.own, 1)).toEqual({ outcome: "failed", output: "the operation could not run" });
   });
 
   it("gives a request that is not a pull request or a merge no grant", async () => {

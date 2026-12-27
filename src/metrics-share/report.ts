@@ -24,7 +24,7 @@ export const PARTS_EDGES = [2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
 /** The flows the Foundry ships (the `name` of each flows/*.yaml). */
 export const SHIPPED_FLOWS = [
-  "base-check", "contracts-nightly", "daily-pr", "deps-weekly", "epic-questions", "issue-code-daily", "issue-gitflow", "issue-plan", "nightly-slow-tests", "pr-fix", "pr-review", "refine-brief", "refine-round", "release-build", "release-daily", "repo-review", "skill-write",
+  "base-check", "contracts-nightly", "daily-pr", "deps-weekly", "epic-questions", "issue-code-daily", "issue-gitflow", "issue-plan", "jira-story", "nightly-slow-tests", "pr-fix", "pr-review", "refine-brief", "refine-round", "release-build", "release-daily", "repo-review", "skill-write",
 ] as const;
 
 /** The step ids of the shipped flows. */
@@ -43,6 +43,7 @@ export const SHIPPED_STEPS = [
   "security_gate", "security_review", "security_round", "address_security", "run_tests_security", "fix_tests_security", "security_settle",
   "read_pr", "check_review", "post_review", "read_fix", "check_change", "reply_fix",
   "risky_collect", "findings_list", "rule_fix", "fix_findings", "findings_confirm",
+  "pull_repo", "open_pr", "address_review",
   "risky_approve", "risky_gate_develop", "risky_gate_back", "risky_check_back", "reliability_review_back", "risky_back_stop",
 ] as const;
 
@@ -55,7 +56,7 @@ export const KNOWN_MODELS = [
 ] as const;
 
 /** Where runs come from: the watcher sources, `manual` (not started by a watcher) and `unknown` (a watcher that is gone). */
-export const SHARE_SOURCES = ["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "pr-review", "manual", "unknown"] as const;
+export const SHARE_SOURCES = ["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "pr-review", "jira", "manual", "unknown"] as const;
 
 export type FlowKey = (typeof SHIPPED_FLOWS)[number] | typeof CUSTOM;
 export type StepKey = (typeof SHIPPED_STEPS)[number] | typeof CUSTOM;

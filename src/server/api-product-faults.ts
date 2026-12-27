@@ -312,8 +312,9 @@ async function handleAlert(ctx: ApiContext, req: IncomingMessage, res: ServerRes
       throw new HttpError(503, BUSY);
     }
   }
+  if (out.partial) log?.(`product-signals: the fault record was damaged; a copy was kept and some history may be lost`);
   log?.(`product-signals: fault ${out.fault.id.slice(0, 12)} of ${repo} (count ${out.fault.count})`);
-  send(res, 200, { ok: true, id: out.fault.id, count: out.fault.count, created: out.created, ...(out.partial ? { partial: true } : {}), ...(urgent ? { urgent: true } : {}) });
+  send(res, 200, { ok: true, id: out.fault.id, count: out.fault.count, created: out.created, ...(out.partial ? { partial: true } : {}), ...(out.reset ? { reset: true } : {}), ...(urgent ? { urgent: true } : {}) });
 }
 
 /**
@@ -465,8 +466,8 @@ export const productFaultRoutes: Route = async (ctx, req, res, seg, method, user
     if (!mine) throw new HttpError(404, "no such repository");
   }
   try {
-    const r = listProductFaults(repo);
-    send(res, 200, { repo: repo.toLowerCase(), faults: r.faults, ...(r.partial ? { partial: true } : {}) });
+    const r = listProductFaults(repo, undefined, new Date((ctx.opts.signInClock ?? Date.now)()));
+    send(res, 200, { repo: repo.toLowerCase(), faults: r.faults, ...(r.partial ? { partial: true } : {}), ...(r.lostAt ? { lostAt: r.lostAt } : {}) });
   } catch (e) {
     ctx.opts.log?.(`product-signals: the fault list cannot be read (${errorName(e)})`);
     throw new HttpError(500, LIST_FAILED);

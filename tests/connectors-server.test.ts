@@ -66,4 +66,51 @@ describe("GET /api/connectors", () => {
       s.close();
     }
   });
+
+  it("reads the file at each call: an edit shows at once, a bad file gives 409, a save applies it (#1780)", async () => {
+    const path = join(home, "config.yaml");
+    writeFileSync(path, CONFIG);
+    const s = await startTestServer({ repo: tmp, runsDir: join(tmp, "runs"), watchers: false, claudeBin: resolve("tests/fixtures/fake-claude.mjs") });
+    try {
+      const admin = await signInAs(s.base);
+      const call = (method: string, p: string, body?: unknown) =>
+        fetch(`${s.base}/api/${p}`, { method, headers: { ...(body ? { "content-type": "application/json" } : {}), ...admin.headers(method) }, body: body ? JSON.stringify(body) : undefined });
+      type Answer = { connectors: { id: string }[]; applied: boolean };
+
+      const first = (await (await call("GET", "connectors")).json()) as Answer;
+      expect(first.applied).toBe(true);
+      expect(first.connectors).toHaveLength(2);
+
+      writeFileSync(path, `${CONFIG}  - id: extra\n    title: Extra\n    transport: { type: plugin, plugin: extra-plugin }\n    hosts: []\n    tools: [{ name: extra/get, access: read }]\n`);
+      const edited = await call("GET", "connectors");
+      expect(edited.status).toBe(200);
+      const editedBody = (await edited.json()) as Answer;
+      expect(editedBody.connectors.map((c) => c.id)).toEqual(["jira", "wiki", "extra"]);
+      expect(editedBody.applied).toBe(false);
+
+      writeFileSync(path, CONFIG.replace("access: write", "access: admin"));
+      const bad = await call("GET", "connectors");
+      expect(bad.status).toBe(409);
+      const badText = await bad.text();
+      expect(badText).toContain('connectors.0.tools.1.access (connector \\"jira\\")');
+      expect(badText).not.toContain(home);
+
+      writeFileSync(path, "connectors: [\n");
+      const notYaml = await call("GET", "connectors");
+      expect(notYaml.status).toBe(409);
+      expect(await notYaml.text()).toContain("is not valid YAML");
+
+      writeFileSync(path, CONFIG);
+      const settings = (await (await call("GET", "config")).json()) as Record<string, unknown>;
+      expect((await call("PUT", "config", { ...settings, concurrency: 3 })).status).toBe(200);
+      const saved = (await (await call("GET", "connectors")).json()) as Answer;
+      expect(saved.applied).toBe(true);
+      expect(saved.connectors).toHaveLength(2);
+
+      rmSync(path);
+      expect(await (await call("GET", "connectors")).json()).toEqual({ connectors: [], applied: false });
+    } finally {
+      s.close();
+    }
+  });
 });

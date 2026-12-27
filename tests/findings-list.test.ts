@@ -73,12 +73,16 @@ describe("the sources", () => {
     expect(list[0]).toMatchObject({ sources: ["budget"], blocking: false });
   });
 
-  it("a code review: tagged lines, nothing for an approval, one finding for CHANGES without a line", () => {
+  it("a code review: tagged lines (also of an approval), nothing for a bare approval, one finding for CHANGES without a line", () => {
     const review = "- [high] src/a.ts:12 wrong result, fix it\n[low] a nit\nSEVERITY: high\nVERDICT: CHANGES";
     const list = found(reviewFindings(review));
     expect(list.map((f) => [f.severity, f.blocking, f.file, f.line])).toEqual([["high", false, "src/a.ts", 12], ["low", false, undefined, undefined]]);
     expect(reviewFindings("fine\nVERDICT: APPROVE")).toEqual([]);
-    expect(reviewFindings("[low] a nit\nVERDICT: APPROVE")).toEqual([]);
+    const kept = found(reviewFindings("[low] a nit\nVERDICT: APPROVE"));
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toMatchObject({ sources: ["review"], severity: "low", blocking: false });
+    const located = found(reviewFindings("[medium] src/a.ts:3 x\nVERDICT: APPROVE"));
+    expect([located[0]!.file, located[0]!.line, located[0]!.blocking]).toEqual(["src/a.ts", 3, false]);
     expect(reviewFindings("")).toEqual([]);
     const none = found(reviewFindings("Please change the loop.\nVERDICT: CHANGES"));
     expect(none).toHaveLength(1);
@@ -222,6 +226,14 @@ describe("the collect pass", () => {
     FACTORY_OUT_REVIEW_1: "fine\nVERDICT: APPROVE", ...extra,
   });
 
+  it("the tagged points of an approving code review reach the list, and do not block (#1898)", () => {
+    const r = collectFindings(ENV({ FACTORY_OUT_REVIEW_1: "[medium] src/a.ts:3 a missing check\nVERDICT: APPROVE" }), dir);
+    const list = found(r.findings);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ sources: ["review"], severity: "medium", blocking: false });
+    expect(r.text.trimEnd().endsWith("NEXT: fix")).toBe(true);
+  });
+
   it("an empty list prints NEXT: none and writes the file", () => {
     const r = collectFindings(ENV(), dir);
     expect(r.findings).toEqual([]);
@@ -339,6 +351,22 @@ describe("the confirm pass", () => {
     const saved = readSnapshot(dir);
     expect(saved.collect!.findings).toHaveLength(1);
     expect(saved.confirm!.findings).toEqual([]);
+  });
+
+  const STILL_FAILING = { FACTORY_FAILED_RUN_TESTS_1: "1", FACTORY_OUT_RUN_TESTS_1: "result: FAILED (exit 1)" };
+
+  it("failing tests after the first fix ask for one more fix round", () => {
+    const r = confirmFindings(ENV(STILL_FAILING), dir, true);
+    expect(r.ok).toBe(true);
+    expect(r.text).toContain("FINDINGS_LEFT: 1 (1 block)");
+    expect(r.text).toMatch(/\nNEXT: fix$/);
+  });
+
+  it("failing tests after the second fix stop the run, with the list", () => {
+    const r = confirmFindings(ENV({ ...STILL_FAILING, FACTORY_RAN_FINDINGS_LIST: "5", FACTORY_RAN_FINDINGS_CONFIRM: "6" }), dir, true);
+    expect(r.ok).toBe(false);
+    expect(r.text).toContain("after the last fix round");
+    expect(r.text).not.toContain("NEXT: fix");
   });
 
   it("failing tests after the fix stop the run, with the list", () => {
@@ -465,6 +493,12 @@ describe("the confirm pass", () => {
     const r = confirmFindings(ENV({ FACTORY_OUT_REVIEW_2: "[high] src/a.ts:3 still odd\nVERDICT: CHANGES" }), dir);
     expect(r.ok).toBe(true);
     expect(r.text).toContain("FINDINGS_LEFT: 1 (0 block)");
+  });
+
+  it("a run saved with the older step (no second round asked) stops on a blocker, as before", () => {
+    const r = confirmFindings(ENV(STILL_FAILING), dir);
+    expect(r.ok).toBe(false);
+    expect(r.text).not.toContain("NEXT: fix");
   });
 
   it("a reliability blocker that is still there stops the run", () => {

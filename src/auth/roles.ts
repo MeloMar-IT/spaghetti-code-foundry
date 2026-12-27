@@ -376,7 +376,7 @@ export function deleteRole(name: string, opts: ChangeOptions = {}): void {
 }
 
 const grantKey = (g: Grant): string => `${g.role}|${repoGrant(g) ? `repo:${g.repo}` : `workspace:${g.workspace}`}`;
-const grantText = (g: Grant): string => `${g.role}@${repoGrant(g) ? `repo:${g.repo}` : `workspace:${g.workspace}`}`;
+export const grantText = (g: Grant): string => `${g.role}@${repoGrant(g) ? `repo:${g.repo}` : `workspace:${g.workspace}`}`;
 
 /**
  * Replaces the grants of one person (an empty list removes them). Every grant names `user` or an existing custom role, and a

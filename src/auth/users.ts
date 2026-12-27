@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { removeCredentialsLocked } from "../credentials/store.js";
@@ -165,7 +166,7 @@ const UserSchema = z
     actsFor: z.uuid().optional(),
     /** Only a person: the answer to "may the metrics of my runs be shared?" (#887). Missing means not asked yet. */
     metricsSharing: z.object({ answer: z.enum(["yes", "no"]), changed: z.iso.datetime() }).strict().optional(),
-    /** Only a person who is not an admin: roles for one workspace or repository (#1702). They only narrow what `role` gives. Missing means none. */
+    /** Only a person who is not an admin: roles for one workspace or repository (#1702). They only narrow what `role` gives. Missing means none. An older version rejects this field: `scf user downgrade` (users-downgrade.ts) takes it out. */
     grants: z.array(GrantSchema).max(20).optional(),
     /** Only a provider account whose access comes from identity provider groups (#1705): the workspaces those groups give. Its `grants` are the ones from the groups. */
     groupAccess: z.object({ workspaces: z.array(z.string().regex(WORKSPACE_ID_RE)).max(20) }).strict().optional(),
@@ -219,13 +220,34 @@ const FileSchema = z
   });
 
 export type User = z.infer<typeof UserSchema>;
+/** The account fields that only newer versions know (grants, group access, hand grants); see users-downgrade.ts. */
+export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true });
+/** Every key of an account record. */
+export const ACCOUNT_FIELDS: readonly string[] = Object.keys(UserSchema.shape);
+/** Why `file` is not a valid users.json, or undefined. */
+export function usersFileProblem(file: unknown): string | undefined {
+  const r = FileSchema.safeParse(file);
+  return r.success ? undefined : (r.error.issues[0]?.message ?? "not valid");
+}
 export type PublicUser = Omit<User, "passwordHash" | "passwordLink" | "token">;
 export type UsersFile = z.infer<typeof FileSchema>;
 
 const read = (): UsersFile => readJsonFile(usersPath(), FileSchema, { version: 1, users: [] });
 export const readUsersFile = read;
-/** Writes users.json. Only inside withAuthLock. */
-export function writeUsersFileLocked(file: UsersFile): void {
+/** The sidecar of `scf user downgrade` (users-downgrade.ts): present while users.json is prepared for an older version. */
+export const usersDowngradePath = (): string => join(dataHome(), "users-downgrade.json");
+
+/** True for an account that holds a field the older version does not know (grants, group access, hand grants). */
+export const holdsNewerFields = (u: User): boolean => u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined;
+
+/**
+ * Writes users.json. Only inside withAuthLock. While a downgrade is prepared, no account may hold a newer field: the older
+ * version would then reject the whole file again. `downgradeUndo` is the one writer that restores them.
+ */
+export function writeUsersFileLocked(file: UsersFile, opts: { downgradeUndo?: boolean } = {}): void {
+  if (!opts.downgradeUndo && file.users.some(holdsNewerFields) && existsSync(usersDowngradePath())) {
+    throw new Error("users.json is prepared for an older version: grants and group access cannot be written until scf user downgrade-undo has run");
+  }
   writeJsonFile(usersPath(), file);
 }
 

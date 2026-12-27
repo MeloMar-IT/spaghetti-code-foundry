@@ -34,9 +34,14 @@ function hold(c: ChildProcess): void {
  * A `gh` call with a time limit; resolves with stdout, fails with the error shape of `execFile`. At the limit the child and every
  * process it started (a `gh` behind a wrapper script) are killed before the call rejects with `killed: true`, so nothing of it
  * can still change something after the caller goes on. Only a process that leaves the group itself (`setsid`) escapes.
+ * `abort` ends the call the same way (rejects with `killed: true` once the process has closed); an aborted signal starts no process.
  */
-export function ghTimed(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number, input?: string): Promise<string> {
+export function ghTimed(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number, input?: string, abort?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
+    if (abort?.aborted) {
+      reject(Object.assign(new Error("gh: the call was stopped"), { cmd: [bin, ...args].join(" "), killed: true, code: "ABORT_ERR" }));
+      return;
+    }
     const child = spawn(bin, args, { env, detached: GROUPS, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     hold(child);
     let stdout = "";
@@ -49,6 +54,12 @@ export function ghTimed(bin: string, args: string[], env: NodeJS.ProcessEnv, tim
       child.stdout.destroy();
       child.stderr.destroy();
     };
+    let stopped = false;
+    const onAbort = () => {
+      stopped = true;
+      stop();
+    };
+    abort?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
       expired = true;
       stop();
@@ -71,9 +82,11 @@ export function ghTimed(bin: string, args: string[], env: NodeJS.ProcessEnv, tim
     });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
+      abort?.removeEventListener("abort", onAbort);
       live.delete(child);
       const failed = `Command failed: ${[bin, ...args].join(" ")}\n${stderr}`;
       if (expired) fail(`${failed}gh: timeout — the call was stopped after ${Math.round(timeoutMs / 1000)} s`, { killed: true, code, signal });
+      else if (stopped) fail(`${failed}gh: the call was stopped`, { killed: true, code, signal });
       else if (tooMuch) fail("gh: output larger than maxBuffer", { killed: true, code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", signal });
       else if (spawnError) fail(spawnError.message, { killed: false, code: spawnError.code, signal });
       else if (code === 0) resolve(stdout);

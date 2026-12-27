@@ -23,12 +23,20 @@ export const IDENTITY_DOWN_TEXT = "The account system is not answering right now
 /** The link of a provider that signs in at another site (#1706); it only starts the sign-in, the page never redirects by itself. */
 export const PROVIDER_LINK_TEXT = "Sign in with your company account";
 
+/** Shown on the sign-in form while a directory session cannot be rechecked (#1708): local accounts still sign in. */
+export const DIRECTORY_DOWN_TEXT = "The directory is not answering right now. Try again in a moment; local accounts can sign in below.";
+
+/** The label of the first field of the sign-in form: with a directory (#1708) and no identity provider, a directory user name works too. */
+export const signInLabel = (session) => (session?.directory && !session?.identityProvider ? "E-mail or directory user name" : "E-mail");
+
 /**
  * The texts of the sign-in form for a session answer: { heading, note, alert, forgot, reset, providerLink }. `reset`: offer Forgot
  * password by e-mail. `providerLink`: show the link to /api/identity/start.
  */
 export function signInCopy(session) {
-  if (!session?.identityProvider) return { heading: "Sign in", note: "", alert: "", forgot: true, reset: session?.passwordReset === true, providerLink: false };
+  if (!session?.identityProvider) {
+    return { heading: "Sign in", note: "", alert: session?.directoryError ? DIRECTORY_DOWN_TEXT : "", forgot: true, reset: session?.passwordReset === true, providerLink: false };
+  }
   return {
     heading: EMERGENCY_HEADING,
     note: PROVIDER_NOTE,
@@ -224,7 +232,7 @@ function renderForm(a, kind, reload, { state, page, token, note, session } = {})
     ? [input("password", "New password", "password", "new-password"), input("repeat", "Repeat password", "password", "new-password")]
     : [
         ...(setup ? [input("name", "Name", "text", "name")] : []),
-        input("email", "E-mail", setup ? "email" : "text", "username"),
+        input("email", kind === "signin" ? signInLabel(session) : "E-mail", setup ? "email" : "text", "username"),
         input("password", "Password", "password", setup ? "new-password" : "current-password"),
         ...(setup ? [input("repeat", "Repeat password", "password", "new-password")] : []),
       ];
