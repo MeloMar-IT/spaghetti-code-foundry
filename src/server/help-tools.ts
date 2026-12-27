@@ -6,6 +6,7 @@ import { GUARD_MAX, GuardError, guardExcerpt, type GuardOptions } from "../help/
 import type { ListRunsArgs, ToolCall, ToolResult, ToolRunner } from "../help/tools.js";
 import type { Asker, Source } from "../help/turn.js";
 import { sinceMs } from "../since-date.js";
+import { answered } from "./access-scope.js";
 import { runsFor } from "./api-runs.js";
 import { currentAccount, runWithNext } from "./help-context.js";
 import { STATE_EXCERPT_MAX, stateId } from "./help-evidence.js";
@@ -15,7 +16,7 @@ import { issuePullsTool, issueTool, type GithubToolOptions } from "./help-github
 import { NOT_FOUND, failingTests, stepLog } from "./help-log-tools.js";
 import { workspaceLook } from "./help-workspace.js";
 import { nextFor, ownRecord } from "./next.js";
-import { authorize, findRule } from "./permissions.js";
+import { authorizeAsking, findRule } from "./permissions.js";
 import type { RunFilter } from "./run-filter.js";
 import type { ApiContext } from "./server.js";
 import { hidePaths, userError, userRecord, userRun, userTask } from "./user-view.js";
@@ -64,7 +65,7 @@ async function listRuns(ctx: ApiContext, asker: Asker, args: ListRunsArgs, guard
   const rule = findRule("GET", ["runs"]);
   if (!user || !rule) return nothing(NO_RUNS);
   try {
-    authorize(ctx, user, rule, ["runs"]);
+    await authorizeAsking(ctx, user, rule, ["runs"]);
   } catch {
     return nothing(NO_RUNS);
   }
@@ -170,7 +171,8 @@ export function helpTools(ctx: ApiContext, options: GithubToolOptions & ReadOpti
   };
   return async (asker, call) => {
     try {
-      return await run(asker, call, { patterns: ctx.config().help.sensitive_patterns ?? [] });
+      // a look-up only reads, so it is tried again with the answers of the access decider (#1710) it missed
+      return await answered(() => run(asker, call, { patterns: ctx.config().help.sensitive_patterns ?? [] }));
     } catch (e) {
       if (e instanceof GuardError) throw e;
       ctx.diagLog?.("help: a look-up could not be done");

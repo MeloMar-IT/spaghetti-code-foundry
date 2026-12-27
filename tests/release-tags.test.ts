@@ -6,7 +6,7 @@ import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { checkReleaseTags, isRefusal, releaseTagMarker, type ReleaseTagCheck, type ReleaseTagEvent } from "../src/queue/release-tags.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
-import { markTagCommit, readTagRelease, readTagState, releasesClosing, releaseTagsDir, tagMark, writeTagRelease, writeTagState } from "../src/release/tag-claims.js";
+import { markTagCommit, readTagRefs, readTagRelease, readTagState, releasesClosing, releaseTagsDir, tagMark, writeTagRelease, writeTagState } from "../src/release/tag-claims.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
 const A = "a".repeat(40), B = "b".repeat(40), C = "c".repeat(40), D = "d".repeat(40);
@@ -123,6 +123,50 @@ describe("release tags", () => {
     expect(tags()).toEqual(["release-2026-12-03"]);
     expect(readTagRelease("acme/app", B)).toMatchObject({ closes: [3], checks: [7] });
     expect(releasesClosing("acme/app")).toEqual([expect.objectContaining({ sha: B, rec: expect.objectContaining({ closes: [3], checks: [7] }) })]);
+  });
+
+  // #1994: more than 100 issues, and the full list (refs file) lost or unusable.
+  const longBody = `${Array.from({ length: 150 }, (_, i) => `Closes #${i + 1}`).join("\n")}\n\n<!-- claude-factory run=r1 release -->`;
+  const refsDir = () => join(releaseTagsDir(), readdirSync(releaseTagsDir()).find((d) => d !== "state.json") ?? "", "refs", B.slice(0, 2));
+  const waiting = () => writeTagRelease("acme/app", B, { state: "wait", name: "release-2026-12-03", at: "2026-12-02T23:30:00.000Z", madeAt: "2026-12-03T09:00:00.000Z", pr: 7, body: longBody, closes: Array.from({ length: 150 }, (_, i) => i + 1) });
+
+  it("repairs the full lists of a release from its stored body before finishing it, and keeps the body when it cannot (#1994)", async () => {
+    started();
+    merged(pr(7, B, { body: longBody }));
+    waiting();
+    markTagCommit("acme/app", B, "tagged release-2026-12-03");
+    rmSync(refsDir(), { recursive: true });
+    writeFileSync(refsDir(), "x"); // not a folder: the repair cannot write
+    await check();
+    // finished, but the body stays: it is the only full copy
+    expect(readTagRelease("acme/app", B)).toMatchObject({ state: "made", body: longBody });
+    expect(releasesClosing("acme/app")[0]).toMatchObject({ rec: { closes: expect.arrayContaining([150]) } });
+    expect(releasesClosing("acme/app")[0]?.incomplete).toBeUndefined();
+    // the folder is usable again, and the next waiting record is repaired and finished without the body
+    rmSync(refsDir());
+    writeTagRelease("acme/app", B, { state: "wait", name: "release-2026-12-03", at: "2026-12-02T23:30:00.000Z", madeAt: "2026-12-03T09:00:00.000Z", pr: 7, body: longBody, closes: Array.from({ length: 100 }, (_, i) => i + 1) });
+    await check();
+    expect(readTagRelease("acme/app", B)?.body).toBeUndefined();
+    expect(readTagRelease("acme/app", B)?.state).not.toBe("wait"); // the draft release exists from the first pass: "left"
+    expect(releasesClosing("acme/app")[0]?.rec.closes).toHaveLength(150);
+    expect(releasesClosing("acme/app")[0]?.incomplete).toBeUndefined();
+  });
+
+  it("rebuilds the full lists from the saved body when a stop came before the record and the refs file is gone (#1994)", async () => {
+    writeTagState("acme/app", {
+      firstAt: "x", notices: [],
+      pending: { sha: B, name: "release-2026-12-03", day: "2026-12-03", pr: 7, rec: { at: "2026-12-02T23:30:00.000Z", madeAt: "2026-12-03T09:00:00.000Z", closes: Array.from({ length: 100 }, (_, i) => i + 1), body: longBody } },
+    });
+    process.env.FAKE_GH_TAGS = JSON.stringify({ "release-2026-12-03": B });
+    await check(); // rebuilds the record (waiting) with the full lists
+    expect(readTagRelease("acme/app", B)).toMatchObject({ state: "wait" });
+    expect(readTagRefs("acme/app", B)?.closes).toHaveLength(150);
+    rmSync(refsDir(), { recursive: true }); // the refs are lost again before the record is finished
+    await check();
+    expect(readTagRelease("acme/app", B)).toMatchObject({ state: "made" });
+    expect(readTagRelease("acme/app", B)?.body).toBeUndefined();
+    expect(releasesClosing("acme/app")[0]?.rec.closes).toHaveLength(150);
+    expect(releasesClosing("acme/app")[0]?.incomplete).toBeUndefined();
   });
 
   it("an older Foundry that rewrites the release record without the new fields does not lose the links (#1806)", () => {

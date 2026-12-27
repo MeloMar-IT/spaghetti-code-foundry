@@ -121,7 +121,7 @@ export interface StepRetryAsk extends ShellRetryAsk {
   agentRetries?: number;
   /** the adapter saw the agent's execution fail (a structured event), not only the text of the error */
   crashed?: boolean;
-  /** the step has repository operations: the broker carries out pushes, pull requests or comments after it, so a repeat could repeat them */
+  /** the broker carried out repository requests, or a connector may have written, in this try (pushes, pull requests, comments or connector writes), so a repeat could repeat them */
   externalEffects?: boolean;
 }
 

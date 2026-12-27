@@ -1,3 +1,6 @@
+// test-budget: this file runs the real Monitor and Reporter against the fake GitHub (a repository and a process-backed `gh`), which is
+// what the day-limit chain needs (#1804, #1852, #1990). Its cases take 0.1-1.3 s each, and it was over the 20 s budget before #1990 with
+// the existing cases alone; the three cases added for #1990 take about 0.6 s together. Splitting it would not remove that cost.
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { repairFile, repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
@@ -12,6 +15,9 @@ import { Monitor } from "../src/monitor/monitor.js";
 import { readLedger, storyLedgerFile, storyMadeId } from "../src/monitor/story-ledger.js";
 import { buildLabelFor, Reporter } from "../src/monitor/report.js";
 import { markerFor } from "../src/monitor/story.js";
+import { mergeAlert } from "../src/product-faults/model.js";
+import { pendingFaultStories } from "../src/product-faults/stories.js";
+import { saveFaultStory, storiesFile } from "../src/product-faults/story-files.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { fakeGithub, type FakeIssue } from "./helpers/fake-github.js";
 
@@ -507,6 +513,34 @@ describe("bug stories from the monitor", () => {
     limits = { per_day: 1, per_check: 1 };
     pendingFaults = () => 1; // a create whose answer got lost: its story may exist and is not counted
     found = [fi("a")];
+    await check(0);
+    await check(1);
+    expect(gh.createdBodies()).toHaveLength(0);
+    expect(stored()[0]!.due).toBeDefined();
+  });
+
+  it("holds the day limit for a real pending product-fault story with no log and no count (#1990)", async () => {
+    limits = { per_day: 1, per_check: 1 };
+    const faultFile = join(gh.tmp, "product-faults.json");
+    const fault = mergeAlert([], { repo: TARGET, title: "TypeError", frame: "at f (app.js:1:2)", text: "boom" }, at(0), (t) => t).fault;
+    writeFileSync(faultFile, JSON.stringify({ version: 1, faults: [fault] }));
+    saveFaultStory(fault.id, () => ({ at: at(0).toISOString(), pending: { at: at(0).toISOString() } }), at(0), faultFile);
+    expect(pendingFaultStories(faultFile)).toBe(1);
+    pendingFaults = () => pendingFaultStories(faultFile);
+    rmSync(logFile(), { force: true });
+    rmSync(storyLedgerFile(), { force: true });
+    await check(0);
+    await check(1);
+    expect(gh.createdBodies()).toHaveLength(0);
+    expect(stored()[0]!.due).toBeDefined();
+  });
+
+  it("makes no story when the fault story file is damaged (#1990)", async () => {
+    limits = { per_day: 3, per_check: 1 };
+    const faultFile = join(gh.tmp, "product-faults.json");
+    writeFileSync(storiesFile(faultFile), "{ broken");
+    expect(pendingFaultStories(faultFile)).toBeUndefined();
+    pendingFaults = () => pendingFaultStories(faultFile);
     await check(0);
     await check(1);
     expect(gh.createdBodies()).toHaveLength(0);

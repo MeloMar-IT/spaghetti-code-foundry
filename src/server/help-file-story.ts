@@ -15,6 +15,8 @@ import { ActionRefused, ConfirmBody, PrepareBody, asAsker, auditOf, bad, checkRo
 import { GH_TIMEOUT_MS, signIn } from "./help-story-actions.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
+import { placesOfWatcher } from "./access-check.js";
+import { placesOfName } from "./access-scope.js";
 import type { ApiContext } from "./server.js";
 import { ownsWatcher } from "./turn-actions.js";
 
@@ -67,14 +69,15 @@ const notFound = () => new ActionRefused("not-owner", 404, "repository not found
 export function repoWatcherFor(ctx: ApiContext, account: User, repo: string): WatcherConfig {
   const seg = ["your-turn", "act"];
   const rule = findRule("POST", seg);
+  const name = repo.toLowerCase();
+  const found = (ctx.config().watchers ?? []).filter((w) => w.source === "issues" && w.github_repo.toLowerCase() === name);
   try {
     if (!rule) throw new Error("no rule");
-    authorize(ctx, account, rule, seg);
+    // the access decider (#1710) is asked about the repository itself, which the rule cannot name
+    authorize(ctx, account, rule, seg, () => (found.length ? found.flatMap(placesOfWatcher) : placesOfName(repo)));
   } catch {
     throw notFound();
   }
-  const name = repo.toLowerCase();
-  const found = (ctx.config().watchers ?? []).filter((w) => w.source === "issues" && w.github_repo.toLowerCase() === name);
   const admin = account.role === "admin";
   if (!found.length || !found.every((w) => ownsWatcher(ctx, w, account, admin))) throw notFound();
   if (found.length > 1) throw new ActionRefused("not-applies", 409, "more than one watcher looks after this repository, so Ask Foundry does not file a story in it");

@@ -9,7 +9,7 @@ import { NO_NAMES } from "../src/monitor/clean.js";
 import { gapPolicyFor } from "../src/monitor/gap-stories.js";
 import type { IncidentSources } from "../src/monitor/incident-check.js";
 import { readIncidents, saveIncidents, type Incident } from "../src/monitor/incidents.js";
-import { ownMarked } from "../src/monitor/own-issues.js";
+import { ownMarked, requiredLogin } from "../src/monitor/own-issues.js";
 import { checkPostmortems } from "../src/monitor/postmortem-check.js";
 import { postmortemHash, postmortemMarker, type ProductFaultFacts } from "../src/monitor/postmortem.js";
 
@@ -214,13 +214,112 @@ describe("recovery of a product fault's postmortem", () => {
     expect(ref().gaps!.every((g) => g.attempt === undefined && g.by === undefined)).toBe(true);
   });
 
-  it("when the login cannot be read the issue and the stories are still made, without a saved login", async () => {
-    mem.hooks.loginFails = true;
-    const seen: (string | undefined)[] = [];
-    mem.hooks.onCreate = () => seen.push(record().postmortem?.attempt?.by);
-    await run();
-    expect(created()).toHaveLength(3);
-    expect(seen[0]).toBeUndefined();
+  describe("a product fault needs a readable login before anything is made (#2004)", () => {
+    const seen: { labels: string[]; by?: string; gapBy: (string | undefined)[] }[] = [];
+    beforeEach(() => {
+      seen.length = 0;
+      mem.hooks.onCreate = (labels) => {
+        const p = record().postmortem!;
+        seen.push({ labels, by: p.attempt?.by, gapBy: (p.gaps ?? []).filter((g) => g.attempt).map((g) => g.by) });
+      };
+    });
+    const pm = () => created().filter((c) => c.labels?.includes("postmortem") && !c.labels.includes("postmortem-gap"));
+
+    it("a failed login call makes nothing; the next check makes the issue and both stories once", async () => {
+      mem.hooks.loginFails = true;
+      await run();
+      expect(mem.calls).toEqual([]);
+      expect(ref().attempt).toBeUndefined();
+      expect(ref().issue).toBeUndefined();
+      expect(ref().triedAt).toBeDefined();
+      expect(logs.join("\n")).toContain("cannot be read");
+      mem.hooks.loginFails = false;
+      await run(later(1));
+      expect(created()).toHaveLength(3);
+      expect(seen[0]).toMatchObject({ labels: ["postmortem"], by: "foundry-bot" });
+      expect(seen[1]!.gapBy).toEqual(["foundry-bot"]);
+      expect(seen[2]!.gapBy).toEqual(["foundry-bot"]);
+      expect(ref().gapsListed).toBe(true);
+      await run(later(2));
+      expect(created()).toHaveLength(3);
+    });
+
+    it("an empty answer makes nothing", async () => {
+      mem.author.login = "  ";
+      await run();
+      expect(mem.calls).toEqual([]);
+      expect(logs.join("\n")).toContain("cannot be read");
+      mem.author.login = "foundry-bot";
+      await run(later(1));
+      expect(pm()).toHaveLength(1);
+      expect(stories()).toHaveLength(2);
+    });
+
+    it("an incomplete search makes nothing; the next check makes the issue with the login saved", async () => {
+      mem.hooks.forceCut = true;
+      mem.hooks.loginFails = true;
+      await run();
+      expect(created()).toEqual([]);
+      expect(mem.calls).toEqual([]);
+      mem.hooks.forceCut = false;
+      mem.hooks.loginFails = false;
+      await run(later(1));
+      expect(pm()).toHaveLength(1);
+      expect(seen[0]).toMatchObject({ by: "foundry-bot" });
+    });
+
+    it("the issue is filed earlier and the login fails at the gaps step: no story and no label until it is readable", async () => {
+      const policy = sources.gapPolicy;
+      sources.gapPolicy = undefined;
+      await run();
+      expect(pm()).toHaveLength(1);
+      expect(stories()).toEqual([]);
+      sources.gapPolicy = policy;
+      mem.hooks.loginFails = true;
+      mem.calls.length = 0;
+      await run(later(1));
+      expect(created()).toEqual([]);
+      expect(JSON.stringify(mem.calls)).not.toContain("postmortem-gap");
+      expect(ref().gaps!.every((g) => g.issue === undefined && g.attempt === undefined)).toBe(true);
+      expect(ref().gapsTriedAt).toBeDefined();
+      expect(logs.join("\n")).toMatch(/gap stories.*cannot be read/);
+      mem.hooks.loginFails = false;
+      seen.length = 0;
+      await run(later(2));
+      expect(stories()).toHaveLength(2);
+      expect(seen.map((s) => s.gapBy)).toEqual([["foundry-bot"], ["foundry-bot"]]);
+    });
+
+    it("a login that fails right after the issue is made stops the stories; the next check makes both", async () => {
+      const first = mem.hooks.onCreate;
+      mem.hooks.onCreate = (labels) => {
+        first?.(labels);
+        if (labels.includes("postmortem") && !labels.includes("postmortem-gap")) mem.hooks.loginFails = true;
+      };
+      await run();
+      expect(pm()).toHaveLength(1);
+      expect(stories()).toEqual([]);
+      expect(ref().gapsTriedAt).toBeDefined();
+      mem.hooks.onCreate = undefined;
+      mem.hooks.loginFails = false;
+      await run(later(1));
+      expect(stories()).toHaveLength(2);
+      expect(pm()).toHaveLength(1);
+    });
+
+    it("an App without a session login makes nothing; with a known login it files once", async () => {
+      sources.repoSignIn = (_r, fn) => withGhEnv({ stamp: "app", app: true }, fn);
+      await run();
+      expect(mem.calls).toEqual([]);
+      expect(mem.hooks.loginCalls).toBe(0);
+      expect(ref().triedAt).toBeDefined();
+      expect(logs.join("\n")).toContain("cannot be read");
+      mem.author.login = "foundry-app[bot]";
+      sources.repoSignIn = (_r, fn) => withGhEnv({ stamp: "app", app: true, login: "Foundry-App[bot]" }, fn);
+      await run(later(1));
+      expect(pm()).toHaveLength(1);
+      expect(seen[0]).toMatchObject({ by: "foundry-app[bot]" });
+    });
   });
 
   it("takes up the postmortem issue made by the earlier account after the sign-in changed", async () => {
@@ -338,6 +437,33 @@ describe("recovery of a product fault's postmortem", () => {
     await run();
     expect(liveCalls).toBeGreaterThan(0);
     expect(issueFile()).toContain("The incident ended.");
+  });
+});
+
+describe("requiredLogin", () => {
+  beforeEach(() => {
+    mem.author.login = "FOUNDRY-BOT";
+    mem.hooks.loginFails = false;
+  });
+  it("returns the login in lower case", async () => {
+    expect(await requiredLogin(REPO, 1000)).toBe("foundry-bot");
+  });
+  it("rejects when the call fails, and says why", async () => {
+    mem.hooks.loginFails = true;
+    const err = await requiredLogin(REPO, 1000).catch((e: unknown) => e);
+    expect(String(err)).toMatch(/cannot be read.*no login/);
+  });
+  it("rejects for an empty answer", async () => {
+    mem.author.login = " ";
+    await expect(requiredLogin(REPO, 1000)).rejects.toThrow(/cannot be read/);
+  });
+  it("rejects for an App without a session login and resolves with one", async () => {
+    await withGhEnv({ stamp: "app", app: true }, async () => {
+      await expect(requiredLogin(REPO, 1000)).rejects.toThrow(/cannot be read/);
+    });
+    await withGhEnv({ stamp: "app", app: true, login: "Foundry-App[bot]" }, async () => {
+      expect(await requiredLogin(REPO, 1000)).toBe("foundry-app[bot]");
+    });
   });
 });
 

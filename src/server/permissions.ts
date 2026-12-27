@@ -6,8 +6,9 @@ import { HttpError, NAME_RE } from "./http.js";
 import type { ApiContext } from "./server.js";
 import { CLASS_KEYS, GRANTABLE_CLASSES, INBOX_FAMILIES, type DataClass, type GrantableClass } from "./data-classes.js";
 import { checkPlatformScope, checkScope } from "./workspace-scope.js";
-import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type Permission } from "../auth/roles.js";
+import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type GrantTarget, type Permission } from "../auth/roles.js";
 import { checkGrants, permissionOf } from "./role-check.js";
+import { askAccess, asksInHandler, checkAccessVerdict, keptAccess, needsAccessAnswer } from "./access-check.js";
 
 export type { DataClass };
 
@@ -245,6 +246,8 @@ export const RULES: Rule[] = [
   r("POST", "repos/:id/publish-remote", "no", "Yes, publish for the plain push to the folder's remote (only the owner of the local project): `{ dryRun: true, settings? }` shows the remote of the develop and of the main branch (addresses without sign-in), the branches and the tags, and answers a single-use `confirm` token; `{ confirm, settings? }` then saves the settings and turns `pushRemote` on in one step; 409 when the token does not fit, the remotes or the settings changed since the check, or the folder has no remote; writes an audit line"),
   r("POST", "repos/:id/test", "yes", "test the connection of your repository (an admin: any repository); the result is saved as its connection status"),
   r("GET", "repos/:id/ready", "yes", "the Definition of Ready of your repository (an admin: any repository)"),
+  r("GET", "repos/:id/review-acceptance", "yes", "how often people act on each kind of pull request review comment on your repository (an admin: any repository): posted, accepted, rejected, rate and whether the kind is no longer posted; security is never dropped"),
+  r("PUT", "repos/:id/review-acceptance", "yes", "turn dropping of rarely accepted comment kinds on or off for your repository (an admin: any repository): { drop, minRate? 1-100, minComments? 5-1000 }; writes an audit line"),
   r("GET", "repos/:id/epics", "yes", "the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository)"),
   r("GET", "campaigns", "yes", "your campaigns (one change written once, with the repositories it applies to), newest first, without their text; only those in your workspaces (an admin: the campaigns of all accounts, and `damaged`, the number of campaign files that cannot be read)", "list"),
   r("POST", "campaigns", "yes", "make a campaign in state `draft`: `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories as `repos` (at most 200 names, `owner/name` or `local:…`) or `search` (part of a name, any case, over your repositories); optional `workspace` (one of yours); a repository that is not yours or not in your workspaces answers 400 like an unknown one; at most 500 campaigns per account; optional header `Idempotency-Key` (8 to 200 visible ASCII characters): a repeat with the same key and body answers with the same campaign, the same key with another body answers 422", "list"),
@@ -475,8 +478,31 @@ export function findRule(method: string, seg: string[]): Rule | undefined {
  * queue entry), never from the request. Then the rule's scope is checked (see workspace-scope.ts): an object of the user's that is outside their
  * workspaces answers 404, the same as an unknown one. Last, the roles granted to the account for the workspace or repository of the
  * call are checked (role-check.ts, #1702); they can only take a right away, never give one.
+ * The access decider of a plugin (#1710) comes last: with one set, a deny or no answer gives 403, also for an admin. This
+ * synchronous form cannot ask it. It uses the answers the request already has (`settleAccess` in access-scope.ts gets them first)
+ * and fails closed (403) without one. `at` names the places when the caller knows them better than the rule does.
  */
-export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
+export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[], at?: () => readonly GrantTarget[]): void {
+  ownChecks(ctx, user, rule, seg);
+  if (needsAccessAnswer()) checkAccessVerdict(true, keptAccess(ctx, user, rule, seg, at));
+}
+
+/**
+ * Like `authorize()`, then asks the access decider (#1710) when one is set and the own checks passed. Whether an answer is
+ * required is fixed before the call is awaited, so a decider that is disposed meanwhile cannot waive a pending deny.
+ * `signal` is the request's disconnect signal; it aborts the decider's call.
+ */
+export async function authorizeAsking(ctx: ApiContext, user: User, rule: Rule, seg: string[], signal?: AbortSignal): Promise<void> {
+  ownChecks(ctx, user, rule, seg);
+  // POST runs is asked by its handler at the repository the run works on (askPermissionsAt), not at the route's workspace
+  if (asksInHandler(rule)) return;
+  const required = needsAccessAnswer();
+  const verdict = required ? await askAccess(ctx, user, rule, seg, signal ? { signal } : {}) : undefined;
+  checkAccessVerdict(required, verdict);
+}
+
+/** The Foundry's own checks of `authorize()`: role, ownership, workspace, platform access and grants. */
+function ownChecks(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
   if (user.kind === "service") {
     // A service account (#866) passes only a rule listed in its scope, and never one that can not be granted (also not when the file was edited by hand).
     if (!serviceAllows(user, rule)) throw new HttpError(403, "outside the scope of this service account");

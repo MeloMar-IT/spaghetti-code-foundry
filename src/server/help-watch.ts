@@ -17,6 +17,8 @@ import { ActionRefused, ConfirmBody, PrepareBody, asAsker, auditOf, bad, checkRo
 import { currentAccount } from "./help-context.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
+import { needsAccessAnswer } from "./access-check.js";
+import { ownAccessScope, settleAccess } from "./access-scope.js";
 import type { ApiContext } from "./server.js";
 
 /** How often the server looks at the watched runs, in ms. */
@@ -27,7 +29,7 @@ const notFound = () => new ActionRefused("not-owner", 404, "run not found");
 const ended = () => new ActionRefused("not-applies", 409, "this run has already ended; there is nothing to watch");
 
 /** The rule of reading the run's page, and that the run is the account's own (an admin too, as for every action). */
-function maySee(ctx: ApiContext, user: User, runId: string): boolean {
+export function maySee(ctx: ApiContext, user: User, runId: string): boolean {
   const seg = ["runs", runId];
   const rule = findRule("GET", seg);
   if (!rule) return false;
@@ -189,6 +191,8 @@ export class RunWatches {
   /** Pushes held back by the quiet hours. In memory: the conversation has the message either way. */
   private held: Push[] = [];
   private told = false;
+  /** True while a look waits for the access decider. */
+  private asking = false;
 
   constructor(
     private readonly ctx: ApiContext,
@@ -198,7 +202,7 @@ export class RunWatches {
   start(everyMs = WATCH_EVERY_MS, off: () => boolean = () => false): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      if (!off()) this.check();
+      if (!off()) void this.checkAsking(off);
     }, everyMs);
     this.timer.unref();
   }
@@ -212,10 +216,41 @@ export class RunWatches {
     return (this.deps.now ?? (() => new Date()))();
   }
 
-  /** One look. Never throws; a problem that stays is logged once. */
-  check(): void {
+  /**
+   * One look after the access decider (#1710) was asked about every watched run. A run it gave no answer for is left for the next
+   * look: a watch is dropped for a deny only, not because the company's system could not be asked. Never throws.
+   */
+  async checkAsking(off: () => boolean = () => false): Promise<void> {
+    if (!needsAccessAnswer()) return this.check();
+    if (this.asking) return;
+    this.asking = true;
+    try {
+      await ownAccessScope(async () => {
+        const skip = new Set<string>();
+        for (const { owner, watch } of listWatches({ now: () => this.now })) {
+          const user = this.accountOf(owner);
+          if (user && !(await settleAccess(() => maySee(this.ctx, user, watch.run)))) skip.add(`${owner}|${watch.run}`);
+        }
+        if (!off()) this.check(skip);
+      });
+    } catch {
+      if (!this.told) this.ctx.diagLog?.("help: the watched runs could not be read");
+      this.told = true;
+    } finally {
+      this.asking = false;
+    }
+  }
+
+  private accountOf(owner: string): User | undefined {
+    const stored = getUser(owner);
+    return stored ? currentAccount({ id: owner, role: stored.role === "admin" ? "admin" : "user" }) : undefined;
+  }
+
+  /** One look. Never throws; a problem that stays is logged once. `skip` holds the watches (`owner|run`) that are not looked at now. */
+  check(skip?: ReadonlySet<string>): void {
     try {
       for (const w of listWatches({ now: () => this.now })) {
+        if (skip?.has(`${w.owner}|${w.watch.run}`)) continue;
         try {
           this.one(w.owner, w.conversation, w.watch);
         } catch (e) {
@@ -231,8 +266,7 @@ export class RunWatches {
   }
 
   private one(owner: string, conversation: string, watch: Watch): void {
-    const stored = getUser(owner);
-    const user = stored ? currentAccount({ id: owner, role: stored.role === "admin" ? "admin" : "user" }) : undefined;
+    const user = this.accountOf(owner);
     const opts = { now: () => this.now };
     if (!user) return dropWatch(conversation, watch, opts);
     const late = this.now.getTime() - Date.parse(watch.since) >= WATCH_MS;

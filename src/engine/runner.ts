@@ -5,11 +5,13 @@ import { basename, delimiter, dirname, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
 import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryLine, stepRetryAction } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
+import { repoEffectsMayHaveRun } from "./repo-requests.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
 import { listAllRepos } from "../auth/repos.js";
 import { decideTechnicalFor, skillLibraryFor, type RepoSettings } from "../auth/repo-settings.js";
 import { standingDecisionsEnv } from "../repos/standing-decisions.js";
+import { reviewDropEnv } from "../repos/review-acceptance.js";
 import { defaultOwner, isRefinementRun } from "../auth/run-owner.js";
 import { nextStepEnv } from "../next-step.js";
 import { loadConfig, loadRepoVars, type Config } from "../config.js";
@@ -85,7 +87,10 @@ import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pauseEntry, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
 import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isPausedForUpdate, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, runUpdatedAt, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
-import { outsideGateStep, outsideRequestBase } from "./outside-gate.js";
+import { outsideGateStep, outsideRequestBase, resolveGateName, type OutsideOutcome } from "./outside-gate.js";
+import { approveExactCommit, prepareExactCommit, recordApprovalOutcome, verifyChange } from "../merge-approval.js";
+import { gateCommands } from "../merge-scan-gate.js";
+import { ranInContainer } from "../containers/workspace-record-read.js";
 import { render } from "./template.js";
 import { isPersonActor, type OutputClassifier } from "./untrusted.js";
 import { carryDepsInContainer, carryRunSkills, markPlanCheckFailed, PLAN_CHECK_STEP } from "./plan-carry.js";
@@ -108,7 +113,7 @@ import { issueLimitStop } from "./issue-limit.js";
 import { askPluginChecks, hasPluginChecks, type CheckPoint, type PluginCheckInput } from "../plugins/checks.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { unrecordedTestRuns } from "../steps/slot-waits.js";
-import { actorOf, runRecorder, stepIdentity, SYSTEM_ACTOR, type RunRecorder } from "../evidence/record.js";
+import { actorOf, runHeadCommit, runRecorder, stepIdentity, SYSTEM_ACTOR, type RunRecorder } from "../evidence/record.js";
 import { snapshotToolProfile } from "../tool-profile/session.js";
 import { configureTelemetry } from "../telemetry/telemetry.js";
 import { emitRunMeasured } from "../monitor/measures.js";
@@ -724,6 +729,8 @@ async function drive(
       FACTORY_DECIDE_TECHNICAL: decideTechnicalEnv(summary.vars.github_repo),
       // The style rules the owner accepts for a while (#1758), read at every start and resume; "" when none or unreadable.
       FACTORY_STANDING_DECISIONS: standingDecisionsEnv(summary.vars.github_repo),
+      // The kinds of pr-review comments this repository's people rarely accept (#1737); "" when none, off or unreadable.
+      FACTORY_REVIEW_DROP_KINDS: reviewDropEnv(summary.vars.github_repo),
       ...localRepoEnv(summary.vars.github_repo),
       ...githubReleaseTagEnv(summary.vars.github_repo, summary.owner),
       // the team's and the repository's review rules for pr-review (#1733); FACTORY_REVIEW_RULES_ERROR when one cannot be read
@@ -1067,7 +1074,7 @@ export class AnswerRefused extends Error {
 }
 
 /** Saves an answer with a stopped run that no engine runs. Throws AnswerRefused and writes nothing when it cannot. `undo` puts the old bytes of run.json back. */
-export function saveAnswer(runsDir: string, runId: string, text: string, by: string): { run: RunSummary; undo: () => void } {
+export function saveAnswer(runsDir: string, runId: string, text: string, by: string, comments?: string[]): { run: RunSummary; undo: () => void } {
   const s = loadRun(runsDir, runId);
   if (!s || s.status !== "stopped" || !s.flowDef || !s.state?.next) throw new AnswerRefused("state", "this run did not stop with questions");
   let clean: string;
@@ -1078,7 +1085,7 @@ export function saveAnswer(runsDir: string, runId: string, text: string, by: str
   }
   if (Buffer.byteLength(clean) > answerRoom(s)) throw new AnswerRefused("size", `the task and all answers together can be at most ${TASK_MAX_BYTES} bytes`);
   const before = readFileSync(runFile(s.runDir));
-  s.answers = [...(Array.isArray(s.answers) ? s.answers : []), { at: new Date().toISOString(), text: clean, by }];
+  s.answers = [...(Array.isArray(s.answers) ? s.answers : []), { at: new Date().toISOString(), text: clean, by, ...(comments?.length ? { comments: [...comments] } : {}) }];
   saveRun(s);
   return { run: s, undo: () => writeFileSync(runFile(s.runDir), before) };
 }
@@ -1377,17 +1384,53 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
           // would ask about "visit 1" again. The saved history is not cleared; an interrupted ask records nothing, so a resume
           // keeps its number, and each recorded pass or refusal gives the next occurrence a new one.
           const occurrence = summary.history.filter((h) => h.id === step.id).length + 1;
-          const got = await outsideGateStep({ on_failure: step.on_failure, outside: step.outside }, outsideRequestBase(summary, step.id, occurrence, step.outside.wait_for), {
-            log: (l) => engine.log(redactText(l)),
-            signal: engine.signal,
-            lost: engine.lost,
-            message: redactText(render(step.message, ctx)),
-            // a plugin's pass is an approval decision: the policy sees it as one
-            beforePass: () => {
-              const consumed = engine.policy?.at("approval.consume", { step: step.id }, identity);
-              return consumed?.denied ? refuseByPolicy(engine, identity, consumed.denied) : undefined;
-            },
-          });
+          // the gate may be named by a setting (`{{vars.merge_approval_gate}}`); an exact-commit approval (#1722) also reads the facts of the change
+          const gateName = resolveGateName(step.outside.gate, (s) => render(s, ctx));
+          const requestBase = outsideRequestBase(summary, step.id, occurrence, step.outside.wait_for);
+          const exact = step.outside.exact_commit === true;
+          const recordAs = (commit: string) => ({ step: step.id, gate: gateName ?? "-", commit, at: new Date().toISOString() });
+          const record = (commit: string, o: OutsideOutcome): void => {
+            // every outcome is a record; a record that cannot be written is said, and there is no approval either way
+            const written = recordApprovalOutcome(summary.runDir, { ...recordAs(commit), ...o, reason: redactText(o.reason), ...(o.answeredCommit ? { answeredCommit: o.answeredCommit } : {}) });
+            if (!written) engine.log("! the outside approval could not be recorded — there is no approval");
+          };
+          const asked = exact ? prepareExactCommit(summary.runDir, runHeadCommit(summary)) : undefined;
+          // the facts file is written by a step: where the engine has git, it counts the change again and makes the security part from the run folder
+          const prepared = asked && "change" in asked
+            ? verifyChange(summary.workdir, summary.runDir, asked.change, { gateOn: gateCommands(summary.vars?.merge_gate_cmds).commands.length > 0, inContainer: ranInContainer(summary) })
+            : asked;
+          const preflight = gateName === undefined
+            ? "the approval gate name is not valid (1 to 40 lower-case letters, digits or dashes)"
+            : prepared && "stop" in prepared ? prepared.stop : undefined;
+          let got: StepResult | "cancelled";
+          if (preflight !== undefined) {
+            const commit = prepared && "change" in prepared ? prepared.change.commit : (runHeadCommit(summary) ?? "0".repeat(40));
+            if (exact) record(commit, { outcome: "none", reason: preflight });
+            engine.log(redactText(`! outside approval: ${preflight}`));
+            got = { ok: false, output: preflight, error: preflight, outsideStop: preflight };
+          } else {
+            const change = prepared && "change" in prepared ? prepared.change : undefined;
+            got = await outsideGateStep({ on_failure: step.on_failure, outside: { ...step.outside, gate: gateName ?? step.outside.gate } }, { ...requestBase, ...(change ? { change } : {}) }, {
+              log: (l) => engine.log(redactText(l)),
+              signal: engine.signal,
+              lost: engine.lost,
+              message: redactText(render(step.message, ctx)),
+              // a plugin's pass is an approval decision: the policy sees it as one
+              beforePass: ({ plugin, answer }) => {
+                const consumed = engine.policy?.at("approval.consume", { step: step.id }, identity);
+                if (consumed?.denied) return refuseByPolicy(engine, identity, consumed.denied);
+                if (!change) return undefined;
+                // the yes names this commit (waitForOutsideGate checked); the approval is the server's, written only when its record is
+                const reason = redactText(answer.reason ?? "");
+                if (approveExactCommit(summary.runDir, { ...recordAs(change.commit), plugin, reason })) return undefined;
+                const why = "the outside approval could not be recorded — resume the run to ask again";
+                return { ok: false, output: why, error: why, outsideStop: why };
+              },
+              decided: (o) => {
+                if (change) record(change.commit, { ...o, reason: o.reason });
+              },
+            });
+          }
           if (engine.lost?.()) return lostResult();
           if (got === "cancelled") {
             // nothing is recorded: the step asks again when the run goes on (a restart resumes it here)
@@ -1468,7 +1511,8 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     // only the top level keeps a resume position, so only there a crashed agent step can be tried again safely
     const agentRetries = top ? agentFailureRetries() : 0;
     const ownFailurePath = step.on_failure !== undefined || (step.type === "claude" && step.on_no_result !== undefined);
-    const externalEffects = step.type === "claude" && stepRepoOps(step) !== undefined;
+    // a repo_ops step whose requests did not run and that has no connectors has no effect to repeat (requests run only after success)
+    const externalEffects = step.type === "claude" && repoEffectsMayHaveRun(step, res);
     const shellRetryBefore = summary.shellRetry;
     const notRun = !res.ok && ownTestRunNotStarted(res.output, logFile);
     // set before the record is saved: the failed record and the retry used are written together

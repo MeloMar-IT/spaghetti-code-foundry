@@ -56,8 +56,16 @@ describe("agentRetryAction", () => {
     expect(agentRetryAction({ ...base, error: "unexpected status 401 Unauthorized", crashed: true })).toBeUndefined();
   });
 
-  it("does not retry a step with repository operations, whose effects repeat", () => {
+  it("does not retry a step whose repository or connector effects may have run, and they would repeat", () => {
     expect(agentRetryAction({ ...base, externalEffects: true })).toBeUndefined();
+  });
+
+  it("retries a crash of a step with repository operations when none ran, up to the limit", () => {
+    const none = { ...base, externalEffects: false };
+    expect(agentRetryAction(none)).toEqual({ attempt: 1, of: 2, waitMs: 10, cause: "agent" });
+    expect(agentRetryAction({ ...none, tries: 1 })).toMatchObject({ attempt: 2, of: 2 });
+    expect(agentRetryAction({ ...none, tries: 2 })).toBeUndefined();
+    expect(noRetryLeft({ stepType: "claude", ownFailurePath: false, error: crash, ranAndFailed: true, tries: 2, externalEffects: false })).toBe(true);
   });
 
   it("does not retry what is not a crash of an agent step", () => {

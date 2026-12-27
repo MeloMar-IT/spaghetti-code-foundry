@@ -16,6 +16,7 @@ import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
 import { CODE_PLATFORM_NAME_RE } from "./code-platforms/contract.js";
+import { GITHUB_SOURCE_NAME, WORK_SOURCE_NAME_RE } from "./work-sources/contract.js";
 import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/rules.js";
 import { ConnectorIdListSchema, WorkspaceListSchema } from "./workspaces/list.js";
 import { GroupRoleListSchema } from "./auth/group-roles.js";
@@ -36,7 +37,7 @@ const watcherShape = {
      * ci-failures: CI red on the default branch → ci-fix. schedule: run a chore every `every`.
      * pr-review: every open pull request a person opened → pr-review (one run per head commit).
      */
-    source: z.enum(["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "pr-review", "jira"]).default("issues"),
+    source: z.enum(["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "pr-review", "jira", "work-source"]).default("issues"),
     /** "default": the flow for the source (issues → issue-gitflow, schedule → release-daily). */
     flow: z.string().default("default"),
     /** Empty for a monitor (source "monitor": checks the Foundry itself, only one allowed). */
@@ -112,6 +113,8 @@ const watcherShape = {
     jira_assignee: z.string().regex(/^[A-Za-z0-9:_-]{1,90}$/, "a Jira account id").optional(),
     /** jira: move the ticket to these workflow statuses (the Jira plugin's status_in_progress / status_done) when a run starts and when it succeeds. */
     jira_transitions: z.object({ started: JiraStatusName.optional(), done: JiraStatusName.optional() }).strict().optional(),
+    /** work-source: the name of the plugin work source (api.workSource) this watcher reads. config.yaml only (#1967). */
+    work_source: z.string().regex(WORK_SOURCE_NAME_RE, "1 to 40 lower-case letters, digits or dashes, starting with a letter").optional(),
 };
 
 /** The folder of a reference copy under `<run folder>/reference`: "Acme/Lib" → "acme-lib". */
@@ -146,7 +149,7 @@ const REVIEWS_ISSUE = { message: "only a pr-review watcher has max_reviews_per_d
  * The options of a watcher that belongs to a repository (stored in repo-watchers.json): the same as in config.yaml,
  * except `github_repo` and `owner`, which come from the repository record, and without source "monitor".
  */
-const { github_repo: _repo, owner: _owner, jira_assignee: _jiraAssignee, jira_transitions: _jiraTransitions, ...repoWatcherShape } = watcherShape;
+const { github_repo: _repo, owner: _owner, jira_assignee: _jiraAssignee, jira_transitions: _jiraTransitions, work_source: _workSource, ...repoWatcherShape } = watcherShape;
 const RepoWatcherSchema = z
   .object({ ...repoWatcherShape, source: z.enum(["issues", "pr-feedback", "ci-failures", "schedule", "pr-review"]).default("issues") })
   .strict()
@@ -165,7 +168,17 @@ const WatcherSchema = z
   .refine(reviewsNeedPrReview, REVIEWS_ISSUE)
   .refine((w) => w.jira_assignee === undefined || w.source === "jira", jiraOnly("jira_assignee"))
   .refine((w) => w.jira_transitions === undefined || w.source === "jira", jiraOnly("jira_transitions"))
+  .refine((w) => w.work_source === undefined || w.source === "work-source", { message: "only a work-source watcher has work_source", path: ["work_source"] })
   .superRefine((w, ctx) => {
+    if (w.source === "work-source") {
+      if (w.work_source === undefined) ctx.addIssue({ code: "custom", message: "a work-source watcher needs work_source (the name of a plugin work source)", path: ["work_source"] });
+      else if (w.work_source === GITHUB_SOURCE_NAME) ctx.addIssue({ code: "custom", message: `"${GITHUB_SOURCE_NAME}" is the built-in source: use source "issues"`, path: ["work_source"] });
+      // the limits the work source handle puts on a status name
+      if (!JiraStatusName.safeParse(w.label).success) ctx.addIssue({ code: "custom", message: "a label has 1 to 100 characters, no control characters", path: ["label"] });
+      for (const [k, v] of Object.entries(w.status_labels)) {
+        if (!JiraStatusName.safeParse(v).success) ctx.addIssue({ code: "custom", message: "a status label has 1 to 100 characters, no control characters", path: ["status_labels", k] });
+      }
+    }
     if (w.source === "jira" && w.jira_assignee === undefined && (w.label === "" || /\s/.test(w.label))) {
       ctx.addIssue({ code: "custom", message: "a Jira label has no spaces", path: ["label"] });
     }

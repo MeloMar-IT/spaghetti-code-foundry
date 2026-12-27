@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { auditPath } from "../src/auth/audit.js";
 import { userCommand, type UserIo } from "../src/auth/cli.js";
+import { providerEmail, startProviderSession } from "../src/auth/provider-users.js";
 import { intentsPath } from "../src/auth/role-pending.js";
 import { addSessionLocked, readSessions } from "../src/auth/sessions.js";
 import { withAuthLock } from "../src/auth/store.js";
@@ -87,6 +88,20 @@ describe("the older reader", () => {
     expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(false);
     prepareDowngrade();
     expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(true);
+  });
+
+  it("rejects a group-managed account written by a provider sign-in, accepts it after the downgrade, and gets the fields back on undo (#1847)", () => {
+    const pia = person(PIA, "Pia", { email: providerEmail(PIA), source: "provider", workspace: "default", passwordHash: undefined, grants: [GRANT] });
+    put([pia]);
+    const identity = { id: PIA, name: "Pia", role: "user" as const, workspace: "default", groups: { grants: [{ role: "user", workspace: "default" }], workspaces: ["default"] } };
+    expect(startProviderSession(identity).kind).toBe("ok");
+    expect(stored(PIA)).toMatchObject({ groupAccess: { workspaces: ["default"] }, handGrants: [GRANT] });
+    expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(false);
+    prepareDowngrade();
+    expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(true);
+    expect(startProviderSession(identity)).toEqual({ kind: "blocked" });
+    undoDowngrade();
+    expect(stored(PIA)).toMatchObject({ groupAccess: { workspaces: ["default"] }, handGrants: [GRANT] });
   });
 
   it("knows every account field the current schema has, except the newer fields (guard)", () => {

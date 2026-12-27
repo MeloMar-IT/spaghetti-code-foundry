@@ -126,6 +126,7 @@ import { selfBuild } from "../engine/guards.js";
 import { monitorOff, ownRepoTarget, packageRepo, withMonitor } from "../monitor/builtin.js";
 import { getUser } from "../auth/users.js";
 import { moveConfigWatchers } from "../repos/migrate-watchers.js";
+import { foldAcceptanceRun, recoverPendingFolds } from "../repos/review-acceptance.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import { settleFinished } from "../refinement/architect.js";
 import { advanceChange } from "../refinement/change-request.js";
@@ -162,7 +163,9 @@ import { containerTarget } from "../containers/requests.js";
 import { DependencyHealth, diskState, serverDependencyChecks } from "../health/dependencies.js";
 import { DependencyRepair, PERIODS_FILE, containerServiceControl, indexedStaleRuns, type ServiceControl } from "../health/repair.js";
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
-import { authorize, findRule, ruleKey, type Rule } from "./permissions.js";
+import { authorizeAsking, findRule, ruleKey, type Rule } from "./permissions.js";
+import { prepareSight } from "./access-check.js";
+import { ownAccessScope } from "./access-scope.js";
 import { sinceRoutes } from "./since.js";
 import { turnIssues, yourTurnRoutes } from "./your-turn.js";
 import { USER_ERROR, movedText } from "./user-view.js";
@@ -570,6 +573,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     onFinished: (s) => {
       // A new succeeded run is a new sample: the next estimate must see it.
       if (s.status === "succeeded") forgetHistory(ctx);
+      // The kinds of line comments people accepted or rejected (#1737): folded into the data file; never throws, a failed fold is retried at start-up.
+      if (s.flow === "pr-review") foldAcceptanceRun({ flow: s.flow, githubRepo: s.vars?.github_repo, runDir: s.runDir }, log);
       ctx.feed?.kick();
       // while something is down, every finished run is a chance to see it came back
       if (s.status === "failed" || repairs?.hasOpen()) checkHealth();
@@ -890,7 +895,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     throw new HttpError(503, STARTING, { "retry-after": "5" });
   }
 
-  async function apiRequest(req: IncomingMessage, res: ServerResponse, method: string, seg: string[], call?: ServiceCall) {
+  /** One request, with its own answers of the access decider (#1710). */
+  function apiRequest(req: IncomingMessage, res: ServerResponse, method: string, seg: string[], call?: ServiceCall): Promise<void> {
+    return ownAccessScope(() => answerRequest(req, res, method, seg, call));
+  }
+
+  async function answerRequest(req: IncomingMessage, res: ServerResponse, method: string, seg: string[], call?: ServiceCall): Promise<void> {
     // The guard comes first: without a session nothing is answered, not even the moved-folder message with its path.
     const as = asParam(req);
     if (as !== undefined && method !== "GET") throw new HttpError(403, READ_ONLY);
@@ -912,7 +922,18 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       where = rule.path;
       // the GitHub reads for platform access (#1711) happen here, so that authorize() and the list filters stay synchronous
       await preparePlatformAccess(user);
-      authorize(ctx, user, rule, seg);
+      // a request that disconnects aborts the call to the access decider (#1710)
+      const gone = new AbortController();
+      const onClose = (): void => gone.abort();
+      res.on("close", onClose);
+      try {
+        await authorizeAsking(ctx, user, rule, seg, gone.signal);
+        // the answers that the filters of a list need are asked here too, so that they can stay synchronous
+        await prepareSight(ctx, user, rule, seg, gone.signal);
+      } finally {
+        res.off("close", onClose);
+      }
+      if (gone.signal.aborted) return;
       checkServiceRepos(ctx, user, rule, seg, new URL(req.url ?? "/", "http://x").searchParams);
       const moved = method === "GET" ? undefined : homeMoved();
       if (moved) throw new HttpError(503, movedText(moved, admin));
@@ -1142,6 +1163,21 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       endHold?.(); // the queue starts
       if (runIndex.ready) firstLook();
       else void runIndex.build().then(firstLook);
+      // Comment outcomes of pr-review runs whose fold failed earlier (#1737), in the background once the run index can list the runs.
+      void runIndex
+        .whenReady()
+        .then(() =>
+          recoverPendingFolds(scheduler.newestWhere((b) => b.flow === "pr-review", Number.MAX_SAFE_INTEGER), {
+            load: (id) => {
+              const s = scheduler.get(id);
+              return s && { githubRepo: s.vars?.github_repo, runDir: s.runDir };
+            },
+            busy: (id) => scheduler.isActive(id) || scheduler.isQueued(id),
+            stopped: () => closed,
+            log,
+          }),
+        )
+        .catch((e: unknown) => log(`[review-acceptance] pending folds were not retried: ${e instanceof Error ? e.message : String(e)}`));
       if (opts.watchers !== false) watchers.sync();
       workspaceCleaner?.start();
       supervisor.start();

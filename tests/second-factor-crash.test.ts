@@ -90,28 +90,53 @@ function startChild(armed: boolean): Promise<{ port: number; closed: Promise<str
     c.once("close", (_code, signal) => done(signal));
   });
   childClosed = closed;
-  return new Promise((ok, fail) => {
-    const startup = setTimeout(() => c.kill("SIGKILL"), STARTUP_MS);
-    // a spawn failure (for example EAGAIN) ends the wait with an error instead of an unhandled event
-    c.once("error", (e) => {
-      clearTimeout(startup);
-      fail(e);
-    });
+  return waitForPort(c, closed, STARTUP_MS).then((port) => ({ port, closed }));
+}
+
+/**
+ * Waits for the child's first stdout line and returns the port in it. At most `startupMs`: after that it sends SIGKILL
+ * and rejects at once, without waiting for `close`. Rejects on a child `error` (for example EAGAIN at spawn), on a
+ * close before the line, or on a line that is not JSON. The `error` listener stays for the child's life; an error after
+ * the wait has settled is written with console.error, never left unhandled. Every timer is cleared.
+ */
+function waitForPort(c: ChildProcess, closed: Promise<string | null>, startupMs: number): Promise<number> {
+  return new Promise<number>((ok, fail) => {
+    let settled = false;
     let text = "";
     const onData = (d: Buffer) => {
       text += d.toString();
-      if (!text.includes("\n")) return;
-      clearTimeout(startup);
-      c.stdout?.off("data", onData);
+      if (settled || !text.includes("\n")) return;
+      settle();
       try {
-        ok({ port: (JSON.parse(text.split("\n")[0]!) as { port: number }).port, closed });
+        ok((JSON.parse(text.split("\n")[0]!) as { port: number }).port);
       } catch (e) {
         fail(e);
       }
     };
+    const startup = setTimeout(() => {
+      if (settled) return;
+      settle();
+      c.kill("SIGKILL");
+      fail(new Error(`the server child did not listen in ${startupMs} ms`));
+    }, startupMs);
+    function settle() {
+      settled = true;
+      clearTimeout(startup);
+      c.stdout?.off("data", onData);
+    }
+    // for the child's whole life: a spawn failure (for example EAGAIN) rejects the wait, a later error is only logged
+    c.on("error", (e) => {
+      if (settled) {
+        console.error(`the server child ${c.pid}: ${e.message}`);
+        return;
+      }
+      settle();
+      fail(e);
+    });
     c.stdout?.on("data", onData);
     void closed.then(() => {
-      clearTimeout(startup);
+      if (settled) return;
+      settle();
       fail(new Error("the server child ended before it listened"));
     });
   });
@@ -182,6 +207,7 @@ class FakeChild extends EventEmitter {
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
   readonly signals: string[] = [];
+  readonly stdout = new EventEmitter();
   constructor(private readonly ignores: string[] = []) {
     super();
   }
@@ -248,5 +274,62 @@ describe("stopChild and within (fake child, fake clock)", () => {
     const failure = expect(within(new Promise<void>(() => undefined), 500, "slow")).rejects.toThrow("slow: no answer in 500 ms");
     await vi.advanceTimersByTimeAsync(500);
     await failure;
+  });
+
+  it("waitForPort reads the port from a first line split over two chunks and clears its timer", async () => {
+    const f = new FakeChild();
+    const p = waitForPort(asChild(f), closeOf(f), 500);
+    f.stdout.emit("data", Buffer.from('{"port":'));
+    f.stdout.emit("data", Buffer.from("4321}\n"));
+    await expect(p).resolves.toBe(4321);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a spawn error rejects the wait; a later error is logged, not unhandled", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const f = new FakeChild();
+      const p = waitForPort(asChild(f), closeOf(f), 500);
+      const failure = expect(p).rejects.toThrow("spawn EAGAIN");
+      f.emit("error", Object.assign(new Error("spawn EAGAIN"), { code: "EAGAIN" }));
+      await failure;
+      expect(vi.getTimerCount()).toBe(0);
+      expect(() => f.emit("error", new Error("kill failed"))).not.toThrow();
+      const line = String(spy.mock.calls[0]?.[0]);
+      expect(line).toContain("kill failed");
+      expect(line).toContain("4242");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("no line within the limit: SIGKILL and a rejection even when close never comes", async () => {
+    const f = new FakeChild();
+    const p = waitForPort(asChild(f), new Promise<string | null>(() => undefined), 500);
+    const failure = expect(p).rejects.toThrow("did not listen in 500 ms");
+    await vi.advanceTimersByTimeAsync(499);
+    expect(f.signals).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    await failure;
+    expect(f.signals).toEqual(["SIGKILL"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a child that closes before its line rejects", async () => {
+    const f = new FakeChild();
+    const p = waitForPort(asChild(f), closeOf(f), 500);
+    const failure = expect(p).rejects.toThrow("ended before it listened");
+    f.emit("close", 1, null);
+    await failure;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a first line that is not JSON rejects", async () => {
+    const f = new FakeChild();
+    const p = waitForPort(asChild(f), closeOf(f), 500);
+    const failure = expect(p).rejects.toBeInstanceOf(SyntaxError);
+    f.stdout.emit("data", Buffer.from("oops\n"));
+    await failure;
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

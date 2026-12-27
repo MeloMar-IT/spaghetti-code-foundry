@@ -2,6 +2,7 @@
 // Pure: tools/pr-review does the input and output around it. Agent text is untrusted: it is redacted and made safe before it reaches
 // GitHub, so it cannot plant a marker or a mention. The text of the pull request goes to the agents only as files, never into a prompt.
 import { extractJson, parseReview, safeBlock, type Finding, type Severity } from "./stories.js";
+import { kindMarker, kindOf, stripKindMarker, type LeftOut, type ReviewKind, type ThreadSignals } from "./acceptance.js";
 
 /** A full commit id. */
 export const SHA = /^[0-9a-f]{40}$/;
@@ -155,7 +156,7 @@ export function trustedReviewIds(reviews: readonly ReviewOfChange[], login: stri
 }
 
 /** A review thread as GitHub has it; only its first comment is read. */
-export interface ThreadOfChange { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number;
+export interface ThreadOfChange extends ThreadSignals { id: string; path: string; line: number; comments: number; author: string; body: string; reviewId: number;
   /** GitHub says the account gh acts as wrote it (viewerDidAuthor); read only when no login is known. */
   mine?: boolean;
 }
@@ -172,7 +173,7 @@ export function openComments(threads: readonly ThreadOfChange[], login: string |
   const out: OpenComment[] = [];
   for (const t of threads) {
     if (out.length >= MAX_OPEN_COMMENTS) break;
-    if (isFoundryThread(t, login, trusted)) out.push({ id: `C${out.length + 1}`, thread: t.id, path: t.path, line: t.line, outdated: t.isOutdated, text: safeBlock(t.body, 1500) });
+    if (isFoundryThread(t, login, trusted)) out.push({ id: `C${out.length + 1}`, thread: t.id, path: t.path, line: t.line, outdated: t.isOutdated, text: safeBlock(stripKindMarker(t.body), 1500) });
   }
   return out;
 }
@@ -306,7 +307,7 @@ export function outcomeStatus(c: SeverityCounts, failAt: Severity, url?: string)
   return status;
 }
 
-export interface LineComment { path: string; line: number; side: "RIGHT"; body: string }
+export interface LineComment { path: string; line: number; side: "RIGHT"; body: string; kind: ReviewKind }
 export interface PlannedReview { commitId: string; body: string; comments: LineComment[]; event: "COMMENT" }
 
 const REF = /^(.+):(\d+)(?:-(\d+))?$/;
@@ -330,7 +331,7 @@ function anchor(f: Finding, changed: ChangedLines): { path: string; line: number
   return undefined;
 }
 
-export interface PlanInput { findings: readonly Finding[]; answer: Pick<ConfirmAnswer, "confirmed" | "dropped">; since?: string; changed: ChangedLines; head: string; runId: string; pr: number }
+export interface PlanInput { findings: readonly Finding[]; answer: Pick<ConfirmAnswer, "confirmed" | "dropped">; since?: string; changed: ChangedLines; head: string; runId: string; pr: number; leftOut?: LeftOut }
 
 /** The review to post: line comments for confirmed findings on added lines, everything else in the body, the marker last. */
 export function planReview(i: PlanInput): PlannedReview {
@@ -342,7 +343,8 @@ export function planReview(i: PlanInput): PlannedReview {
   const rest: Finding[] = [];
   for (const f of picked) {
     const a = comments.length < MAX_COMMENTS ? anchor(f, i.changed) : undefined;
-    if (a) comments.push({ path: a.path, line: a.line, side: "RIGHT", body: `**${f.severity}** ${inline(f.title, 200)}\n\n${safeBlock(f.detail, 3000)}` });
+    const kind = kindOf(f.category);
+    if (a) comments.push({ path: a.path, line: a.line, side: "RIGHT", body: `**${f.severity}** ${inline(f.title, 200)}\n\n${safeBlock(f.detail, 3000)}\n\n${kindMarker(kind)}`, kind });
     else rest.push(f);
   }
   const lines: string[] = [];
@@ -358,6 +360,10 @@ export function planReview(i: PlanInput): PlannedReview {
         lines.push(`- **${f.severity}** ${inline(f.title, 200)}${refs ? ` (${refs})` : ""}`, ...safeBlock(f.detail, 2000).split("\n").map((l) => `  ${l}`));
       }
     }
+  }
+  if (i.leftOut && i.leftOut.count > 0) {
+    const n = i.leftOut.count;
+    lines.push("", `${n} confirmed finding${n === 1 ? " was" : "s were"} not posted: people on this repository rarely act on these kinds (${i.leftOut.kinds.join(", ")}).`);
   }
   const tail = `\n\n${countsMarker(confirmedCounts(i.findings, i.answer))}\n${reviewMarker(i.runId, i.head)}`;
   let body = lines.join("\n");

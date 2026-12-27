@@ -41,8 +41,14 @@ const REVIEWS = String.raw`
   (.comments[] | select(.body | (contains("claude-factory") or contains("spaghetti-code-foundry")) | not) | "--- \(.author.login):\n\(.body)\n")`;
 
 // The review threads of a pull request: one page of 100, `$endCursor` and `pageInfo` as `gh api --paginate` needs them; only the first comment of a thread.
-const THREADS_QUERY = String.raw`query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line originalLine comments(first:1){totalCount nodes{author{login} viewerDidAuthor body pullRequestReview{fullDatabaseId}}}}}}}}`;
-const THREADS_JQ = String.raw`.data.repository.pullRequest.reviewThreads.nodes[] | {id, isResolved, isOutdated, path: (.path // ""), line: (.line // .originalLine // 0), comments: .comments.totalCount, author: (.comments.nodes[0].author.login // ""), body: (.comments.nodes[0].body // ""), reviewId: ((.comments.nodes[0].pullRequestReview.fullDatabaseId // "0") | tonumber), mine: (.comments.nodes[0].viewerDidAuthor == true)}`;
+const THREADS_QUERY = String.raw`query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated resolvedBy{login} path line originalLine comments(first:20){totalCount nodes{author{login __typename} viewerDidAuthor body isMinimized pullRequestReview{fullDatabaseId} reactionGroups{content users(first:20){nodes{login __typename}}}}}}}}}}`;
+// `up` and `down` are the logins of people (not bots) who reacted 👍 ❤️ 🎉 🚀, or 👎 😕, to the first comment; `replies` are the later comments (#1737).
+const reacted = (contents: string): string => `[.comments.nodes[0].reactionGroups[]? | select(.content | IN(${contents})) | .users.nodes[]? | select((.__typename // "") != "Bot") | .login]`;
+const THREADS_JQ = String.raw`.data.repository.pullRequest.reviewThreads.nodes[] | {id, isResolved, isOutdated, path: (.path // ""), line: (.line // .originalLine // 0), comments: .comments.totalCount, author: (.comments.nodes[0].author.login // ""), body: (.comments.nodes[0].body // ""), reviewId: ((.comments.nodes[0].pullRequestReview.fullDatabaseId // "0") | tonumber), mine: (.comments.nodes[0].viewerDidAuthor == true), resolvedBy: (.resolvedBy.login // ""), minimized: (.comments.nodes[0].isMinimized // false), up: `
+  + reacted('"THUMBS_UP","HEART","HOORAY","ROCKET"')
+  + ", down: "
+  + reacted('"THUMBS_DOWN","CONFUSED"')
+  + String.raw`, replies: [.comments.nodes[1:][]? | select((.author.__typename // "") != "Bot") | {author: (.author.login // ""), body: ((.body // "")[0:1000])}]}`;
 /** The reviews the viewer wrote: GitHub's answer for a token with no login (a GitHub App). A null id prints `null`, which the parser rejects. */
 const OWN_REVIEWS_QUERY = String.raw`query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviews(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{fullDatabaseId viewerDidAuthor}}}}}`;
 /** One JSON object per review of each page; the viewer's own are picked by `parseOwnReviewLines`, which checks every id. */
@@ -81,6 +87,34 @@ const RUN_MARKER = /^<!-- claude-factory run=[A-Za-z0-9._-]{1,100}(?: [a-z][a-z-
 const KEEP_COMMENT_BUDGET_MS = 120_000;
 const lastLine = (s: string): string => (s.replace(/\r\n/g, "\n").trimEnd().split("\n").at(-1) ?? "").trim();
 const THREAD_ID = /^[A-Za-z0-9_=-]{1,200}$/;
+
+/** A list of at most 20 short logins; anything else is not a list (the field is left out). */
+function logins(v: unknown): string[] | undefined {
+  // four reaction groups of up to 20 users each can be joined: at most 80 entries
+  if (!Array.isArray(v) || v.length > 80) return undefined;
+  return v.every((x) => typeof x === "string" && x.length >= 1 && x.length <= 100) ? [...new Set(v as string[])] : undefined;
+}
+
+/** The optional feedback fields of a thread (#1737). A field that is missing or not valid is left out; the thread is kept. */
+function threadSignals(r: Record<string, unknown>): Pick<ReviewThread, "resolvedBy" | "minimized" | "up" | "down" | "replies"> {
+  const out: Pick<ReviewThread, "resolvedBy" | "minimized" | "up" | "down" | "replies"> = {};
+  if (typeof r.resolvedBy === "string" && r.resolvedBy.length >= 1 && r.resolvedBy.length <= 100) out.resolvedBy = r.resolvedBy;
+  if (typeof r.minimized === "boolean") out.minimized = r.minimized;
+  const up = logins(r.up);
+  if (up) out.up = up;
+  const down = logins(r.down);
+  if (down) out.down = down;
+  const replies = r.replies;
+  if (Array.isArray(replies) && replies.length <= 20) {
+    const ok = replies.every((x: unknown) => {
+      if (typeof x !== "object" || x === null) return false;
+      const e = x as { author?: unknown; body?: unknown };
+      return typeof e.author === "string" && e.author.length <= 100 && typeof e.body === "string" && e.body.length <= 1000;
+    });
+    if (ok) out.replies = (replies as { author: string; body: string }[]).map((e) => ({ author: e.author, body: e.body }));
+  }
+  return out;
+}
 
 /** A branch as gh takes it: it must not become an option. Empty passes (a detached HEAD sends one today). */
 function branchRef(branch: string): string {
@@ -565,10 +599,12 @@ export class GitHubStore implements StoryStore {
       timeoutMs,
     );
   }
-  async openChangesForReview(pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }> {
+  /** `firstPage`: the first page to read (default 1), so a list of more than `pages` pages is read in windows. */
+  async openChangesForReview(pages: number, timeoutMs?: number, firstPage = 1): Promise<{ entries: unknown[]; more: boolean }> {
     if (!whole(pages, 100)) throw new Error("not a page count");
+    if (!whole(firstPage, 100_000)) throw new Error("not a page number");
     const entries: unknown[] = [];
-    for (let page = 1; page <= pages; page++) {
+    for (let page = firstPage; page < firstPage + pages; page++) {
       // REST, oldest first, 100 to a page: gh pr list cannot go past its own limit
       const list = await ghJson<unknown>(["api", `repos/${this.repo}/pulls?state=open&sort=created&direction=asc&per_page=100&page=${page}`], undefined, timeoutMs);
       if (!Array.isArray(list)) throw new Error("gh gave no list of pull requests");
@@ -693,7 +729,7 @@ export class GitHubStore implements StoryStore {
       if (typeof path !== "string" || typeof line !== "number" || !Number.isSafeInteger(line) || line < 0) continue;
       if (typeof comments !== "number" || !Number.isSafeInteger(comments) || comments < 0) continue;
       if (typeof author !== "string" || typeof body !== "string" || typeof reviewId !== "number" || !Number.isSafeInteger(reviewId) || reviewId < 0) continue;
-      list.push({ id, isResolved, isOutdated, path, line, comments, author, body, reviewId, mine: mine === true });
+      list.push({ id, isResolved, isOutdated, path, line, comments, author, body, reviewId, mine: mine === true, ...threadSignals(r) });
     }
     return list;
   }

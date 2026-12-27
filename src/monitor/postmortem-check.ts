@@ -17,7 +17,7 @@ import { fileGaps } from "./gap-stories.js";
 import { causeSigns, noCommonCause } from "./common-cause.js";
 import { failuresByStep, gapFailureLines, MAX_GAP_FAILURES, type GapEvidence, type GapFailure } from "./gaps.js";
 import { markLost } from "../reliability/record.js";
-import { actingLogin, ownMarked } from "./own-issues.js";
+import { ownMarked, requiredLogin } from "./own-issues.js";
 import { incidentsFile, readIncidents, saveIncidents, type Incident, type PostmortemRef } from "./incidents.js";
 import {
   buildPostmortem, isPostmortemFileName, POSTMORTEM_LABEL, postmortemDue, postmortemFileName, postmortemHash,
@@ -342,8 +342,9 @@ async function fileOne(c: Context, i: Incident, ref: PostmortemRef, target: stri
   if (!(await clear(target, pages))) return;
   const body = await issueBody(c, i, ref.file, target);
   // Saved before the call: a lost answer or save is found by the next search. Without this save nothing is made.
-  // A product fault: the account is saved with the marker, best effort, so the issue is found again after a sign-in change (#1921).
-  const by = i.kind === "product-fault" ? await actingLogin(target, timeout).catch(() => undefined) : undefined;
+  // A product fault: the account is saved with the marker, so the issue is found again after a sign-in change and a copied marker is
+  // never ours (#1921). The login is required: without a readable one nothing is made and the step stays pending (#2004).
+  const by = i.kind === "product-fault" ? await requiredLogin(target, timeout) : undefined;
   ref.attempt = { repo: target, at: now, pages, ...(by ? { by } : {}) };
   c.save();
   const store = storeFor(target);

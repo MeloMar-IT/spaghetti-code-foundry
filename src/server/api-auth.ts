@@ -240,8 +240,11 @@ const groupRowsOf = (ctx: ApiContext) => () => ctx.config().identity.group_roles
 /** The recheck of a session, or undefined when it needs none (a local or break-glass account). See recheckProviderSession and recheckDirectorySession. */
 function recheckOf(ctx: ApiContext, req: IncomingMessage, cur: Current): Promise<SessionCheck> | undefined {
   if (cur.user.source !== "provider") return undefined;
-  if (hasIdentityProvider()) return recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx));
-  return recheckDirectorySession(cur, groupRowsOf(ctx));
+  const check = hasIdentityProvider() ? recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx)) : recheckDirectorySession(cur, groupRowsOf(ctx));
+  return check.then((c) => {
+    if (c.kind === "ok" && c.auditFailed) auditLost(ctx); // a grant-change line is pending or lost (#1847)
+    return c;
+  });
 }
 
 /** GET /api/session while an identity provider is active: recheck a live provider session, else sign in whoever the provider names. */
@@ -251,7 +254,10 @@ async function providerSessionView(ctx: ApiContext, req: IncomingMessage, res: S
   if (cur) {
     if (cur.user.source !== "provider") return send(res, 200, { ...sessionBody(cur), ...flags }); // break-glass: no recheck
     const check = await guarded(ctx, () => recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx)));
-    if (check.kind === "ok") return send(res, 200, { ...sessionBody({ token: cur.token, user: check.user }), ...flags });
+    if (check.kind === "ok") {
+      if (check.auditFailed) auditLost(ctx);
+      return send(res, 200, { ...sessionBody({ token: cur.token, user: check.user }), ...flags });
+    }
     if (check.kind === "error") return send(res, 200, { user: null, identityError: true, ...flags });
     clearCookie(ctx, req, res); // revoked or refused: the next call signs in again
     return send(res, 200, { user: null, ...flags });

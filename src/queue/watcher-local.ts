@@ -91,7 +91,8 @@ function localAccess(repo: string): WatcherRepoAccess {
 export const watcherRepoAccess = (repo: string): WatcherRepoAccess => (isLocalRepoName(repo) ? localAccess(repo) : githubAccess(repo));
 export const isLocalWatcher = (cfg: Pick<WatcherConfig, "github_repo">): boolean => isLocalRepoName(cfg.github_repo);
 
-/** A local repository's watcher uses `go` as its trigger label; any other config is returned unchanged. */
+/** A local repository's watcher uses `go` as its trigger label; any other config is returned unchanged. A work-source watcher keeps its label: its items come from a plugin, not from the project's story files (#1967). */
 export function localWatcherConfig(cfg: WatcherConfig): WatcherConfig {
+  if (cfg.source === "work-source") return cfg;
   return isLocalWatcher(cfg) && cfg.label !== GO_STATE ? { ...cfg, label: GO_STATE } : cfg;
 }

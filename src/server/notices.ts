@@ -7,9 +7,16 @@ import {
   appendNotices, clearEndedTurns, emptyNotices, noticesAnswer, parseNotices, pruneNotices,
   type NoticeState, type NoticesAnswer, type RaisedNotice,
 } from "../notices.js";
+import { listAllRepos } from "../auth/repos.js";
+import type { User } from "../auth/users.js";
+import { needsAccessAnswer, prepareSight } from "./access-check.js";
+import { seesRecord } from "./access-scope.js";
+import { opaqueKey } from "./turn-actions.js";
+import { seesRunId } from "./workspace-scope.js";
+import { turnFor } from "./your-turn.js";
 import { sessionUser } from "./api-auth.js";
 import { HttpError, send } from "./http.js";
-import { authorize, findRule } from "./permissions.js";
+import { authorizeAsking, findRule } from "./permissions.js";
 import type { ApiContext, Route } from "./server.js";
 import { checkServiceRepos } from "./service-requests.js";
 
@@ -163,7 +170,18 @@ export class NoticeLog {
   }
 }
 
-export const noticesRoutes: Route = async (ctx: ApiContext, req, res, seg, method) => {
+/**
+ * The notices that the access decider (#1710) lets the account see. A notice is text that can name any repository: one that is about
+ * no run and no current item is shown only to an account that may see every repository.
+ */
+function seenNotices(ctx: ApiContext, user: User, a: NoticesAnswer): NoticesAnswer {
+  if (!needsAccessAnswer() || !a.notices.length) return a;
+  const all = listAllRepos().map((r) => seesRecord(user, r)).every(Boolean);
+  const items = new Set(turnFor(ctx, new Date(), user).all.map((i) => opaqueKey(i.key)));
+  return { ...a, notices: a.notices.filter((n) => (n.runId !== undefined ? seesRunId(ctx, user, n.runId) : all || (n.key !== undefined && items.has(n.key)))) };
+}
+
+export const noticesRoutes: Route = async (ctx: ApiContext, req, res, seg, method, user) => {
   if (seg[0] !== "notices" || seg[1] || method !== "GET") return false;
   const log = ctx.notices;
   if (!log) throw new HttpError(503, "notices are not running");
@@ -175,7 +193,7 @@ export const noticesRoutes: Route = async (ctx: ApiContext, req, res, seg, metho
     if (e instanceof FeedQueryError) throw new HttpError(400, e.message);
     throw e;
   }
-  let a = log.answer(q.since);
+  let a = seenNotices(ctx, user, log.answer(q.since));
   // A view as another account holds nothing: it answers at once.
   if (q.wait > 0 && url.searchParams.get("as") === null && !a.reset && !a.notices.length) {
     const gone = new AbortController();
@@ -190,9 +208,10 @@ export const noticesRoutes: Route = async (ctx: ApiContext, req, res, seg, metho
         if (gone.signal.aborted) return true;
         // The caller is looked up again: a revoked token, a removed scope, a demoted admin or a closed repository never leaks a notice.
         const who = sessionUser(ctx, req);
-        authorize(ctx, who, rule, ["notices"]);
+        await authorizeAsking(ctx, who, rule, ["notices"], gone.signal);
+        await prepareSight(ctx, who, rule, ["notices"], gone.signal);
         checkServiceRepos(ctx, who, rule, ["notices"], url.searchParams);
-        a = log.answer(q.since);
+        a = seenNotices(ctx, who, log.answer(q.since));
         if (a.reset || a.notices.length || log.isStopped || Date.now() >= deadline) break;
       }
     } finally {

@@ -6,7 +6,7 @@ import type { RunBrief, RunSummary } from "../engine/state.js";
 import { cleanLine } from "../errors.js";
 import { safeSentence } from "../failure.js";
 import type { LiveRed } from "../red-base.js";
-import { failure, iso, uniq, type Detector, type DetectorInput, type FixRun } from "./detectors.js";
+import { failure, iso, reportable, uniq, type Detector, type DetectorInput, type FixRun } from "./detectors.js";
 import { mergeFindings, type Finding, type FindingInput, type Merged } from "./findings.js";
 
 /** How long a branch is red before the finding: half of RED_FOR_MS (1 hour) in incidents.ts, after which the red-branch incident is made. */
@@ -189,6 +189,7 @@ export const branchRed: Detector = {
         summary: `The branch ${clean(e.branch)} of ${clean(e.repo)} has been red for ${minutes} minutes: ${lines.join("; ")}.`,
         evidence: { counts: { red_minutes: minutes, sources: e.what.length }, times: [iso(e.since)], repos: [e.repo], lines: lines.slice(0, 5), sources: [...e.kinds].sort(compareCodeUnits), ...(commit ? { commit } : {}) },
         about: "project",
+        ...reportable([e.since + RED_SOON_MS]),
         repo: e.repo,
       });
     }
@@ -351,7 +352,7 @@ export const redFixFailed: Detector = {
   run({ now: nowDate, baseReds, ciReds, fixRuns }) {
     const now = nowDate.getTime();
     const runs = new Map((fixRuns ?? []).map((r) => [storyKey(r.repo, r.issue), r]));
-    const map = new Map<string, Branch & { steps: string[] }>();
+    const map = new Map<string, Branch & { steps: string[]; at: number[] }>();
     const add = (kind: Kind, r: { repo?: unknown; branch?: unknown; since?: unknown }, issue: unknown, line: (issue: number, detail: string) => string): void => {
       const { repo, branch, since: sinceText } = r;
       if (!text(repo) || !text(branch) || !text(sinceText) || !isIssue(issue)) return;
@@ -362,9 +363,10 @@ export const redFixFailed: Detector = {
       const end = Date.parse(failed.finishedAt ?? "");
       if (Number.isNaN(end) || end < since || end > now) return;
       const key = `${repo.toLowerCase()}|${branch}`;
-      const e = map.get(key) ?? { repo, branch, since, what: [], bases: [], kinds: new Set<Kind>(), steps: [] };
+      const e = map.get(key) ?? { repo, branch, since, what: [], bases: [], kinds: new Set<Kind>(), steps: [], at: [] };
       e.kinds.add(kind);
       e.since = Math.min(e.since, since);
+      e.at.push(end);
       const step = failed.step ? clean(failed.step) : "";
       const error = firstLine(failed.error ?? "");
       e.what.push(line(issue, `${step ? ` at step ${step}` : ""}${error ? `: ${why(error)}` : ""}`));
@@ -390,6 +392,8 @@ export const redFixFailed: Detector = {
         summary: `The branch ${clean(e.branch)} of ${clean(e.repo)} is red and the newest run of its fix story failed: ${lines.join("; ")}.`,
         evidence: { counts: { red_minutes: Math.trunc((now - e.since) / 60_000), sources: e.what.length }, times: [iso(e.since)], repos: [e.repo], lines: lines.slice(0, 5), sources: [...e.kinds].sort(compareCodeUnits), ...(steps.length ? { steps } : {}) },
         about: "project",
+        // Reportable once the fix run failed, not when the branch went red (#1989).
+        ...reportable(e.at),
         repo: e.repo,
       };
     });
@@ -406,7 +410,7 @@ export const redFixWaiting: Detector = {
   run({ now: nowDate, baseReds, ciReds, fixRuns }) {
     const now = nowDate.getTime();
     const runs = new Map((fixRuns ?? []).map((r) => [storyKey(r.repo, r.issue), r]));
-    const map = new Map<string, Branch & { steps: string[]; waited: number }>();
+    const map = new Map<string, Branch & { steps: string[]; waited: number; at: number[] }>();
     const add = (kind: Kind, r: { repo?: unknown; branch?: unknown; since?: unknown }, issue: unknown, line: (issue: number, detail: string) => string): void => {
       const { repo, branch, since: sinceText } = r;
       if (!text(repo) || !text(branch) || !text(sinceText) || !isIssue(issue)) return;
@@ -418,9 +422,10 @@ export const redFixWaiting: Detector = {
       const minutes = !Number.isNaN(waitFrom) && waitFrom <= now ? Math.trunc((now - waitFrom) / 60_000) : undefined;
       const step = run.waitStep ? clean(run.waitStep) : "";
       const key = `${repo.toLowerCase()}|${branch}`;
-      const e = map.get(key) ?? { repo, branch, since, what: [], bases: [], kinds: new Set<Kind>(), steps: [], waited: -1 };
+      const e = map.get(key) ?? { repo, branch, since, what: [], bases: [], kinds: new Set<Kind>(), steps: [], waited: -1, at: [] };
       e.kinds.add(kind);
       e.since = Math.min(e.since, since);
+      e.at.push(Number.isNaN(waitFrom) || waitFrom > now ? since : Math.max(since, waitFrom));
       e.what.push(line(issue, `${step ? ` at step ${step}` : ""}${minutes === undefined ? "" : ` for ${minutes} minutes`}`));
       if (step) e.steps.push(step);
       if (minutes !== undefined) e.waited = Math.max(e.waited, minutes);
@@ -445,6 +450,7 @@ export const redFixWaiting: Detector = {
         summary: `The branch ${clean(e.branch)} of ${clean(e.repo)} is red and its fix story waits for a person: ${lines.join("; ")}.`,
         evidence: { counts: { red_minutes: Math.trunc((now - e.since) / 60_000), sources: e.what.length, ...(e.waited >= 0 ? { wait_minutes: e.waited } : {}) }, times: [iso(e.since)], repos: [e.repo], lines: lines.slice(0, 5), sources: [...e.kinds].sort(compareCodeUnits), ...(steps.length ? { steps } : {}) },
         about: "project",
+        ...reportable(e.at),
         repo: e.repo,
       };
     });
