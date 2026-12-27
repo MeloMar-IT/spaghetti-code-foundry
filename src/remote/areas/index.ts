@@ -20,6 +20,8 @@ export const API_ONLY: Record<string, string> = {
   "PUT admin/repos/:id/agent-roles": "saves the own coder and reviewer of a repository (#1389), with a readiness check; `scf api PUT admin/repos/<id>/agent-roles` makes the call",
   "GET users/platform-logins": "the GitHub logins linked to accounts for platform access (#1711), for the Users page; `scf api GET users/platform-logins` makes the call. The logins are never shown in the audit trail",
   "PUT users/:id/platform-login": "links, changes or removes the GitHub login of an account (#1711), for the Users page; `scf api PUT users/<id>/platform-login --data '{\"login\":\"<login>\"}'` makes the call",
+  "GET users/jira-accounts": "the Jira accounts mapped to person accounts (#1947), so Jira comments can be matched to people; `scf api GET users/jira-accounts` makes the call",
+  "PUT users/:id/jira-account": "maps or removes the Jira account id of a person account (#1947); `scf api PUT users/<id>/jira-account --data '{\"accountId\":\"<id>\"}'` makes the call",
   "GET access-report": "the Access report page (#1712); `scf api GET access-report` makes the call",
   "GET access-report/export": "the CSV or JSON download of the Access report page (#1712); `scf api GET access-report/export?format=json` makes the call",
   "GET live": "the liveness check of a container (#1369); on the server's computer `scf live` calls it",

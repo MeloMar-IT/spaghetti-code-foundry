@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { AUTONOMY_LEVELS } from "../src/governance/autonomy.js";
 import { gapPolicyFor, heldGaps } from "../src/monitor/gap-stories.js";
-import { GAP_KINDS, GAPS_OF, gapHash, gapLines, gapMarker, gapsOf, gapStory, gapTitle, withGaps } from "../src/monitor/gaps.js";
+import { GAP_KINDS, GAPS_OF, gapHash, gapLines, gapMarker, gapsOf, gapStory, gapTitle, withGaps, failuresByStep, NO_COMMON_CAUSE_INTRO, NO_COMMON_CAUSE_LINE } from "../src/monitor/gaps.js";
 import { INCIDENT_KINDS, readIncidents, saveIncidents, type Incident } from "../src/monitor/incidents.js";
 import { gapStoryLabels } from "../src/monitor/report.js";
 import { hashIn, markerFor, markerHash } from "../src/monitor/story.js";
@@ -132,5 +132,52 @@ describe("the gaps of a product fault (#1807)", () => {
     expect(s.body).toContain("Postmortem: #9");
     expect(s.body).toContain(gapMarker("product-fault", "cause-test", ID_A));
     expect(s.body).not.toContain("Epic");
+  });
+});
+
+describe("the failed steps of a gap story (#1973)", () => {
+  const failed = incident({ kind: "failed-runs" });
+
+  it("names each failed step before 'What to do', and keeps the marker last", () => {
+    const body = gapStory(failed, "retry", { postmortem: "#7", failures: [{ step: "test", error: "exit code 1" }, { step: "build", error: undefined }, { step: "a`b", error: "x" }] }).body;
+    expect(body).toContain("### What failed");
+    expect(body).toContain("- Step `test`: `exit code 1`");
+    expect(body).toContain("- Step `build`: (left out)");
+    expect(body).toContain("- Step `a'b`: `x`");
+    expect(body.indexOf("### What failed")).toBeLessThan(body.indexOf("### What to do"));
+    expect(hashIn(body)).toBe(gapHash("failed-runs", "retry"));
+  });
+
+  it("has no such section without failures, and the text is the old one", () => {
+    const o = { postmortem: "#7" };
+    expect(gapStory(failed, "retry", o).body).not.toContain("What failed");
+    expect(gapStory(failed, "retry", { ...o, failures: [] }).body).toBe(gapStory(failed, "retry", o).body);
+  });
+
+  it("writes at most 5 lines", () => {
+    const failures = Array.from({ length: 8 }, (_, n) => ({ step: `s${n}`, error: "e" }));
+    expect(gapStory(failed, "retry", { postmortem: "#7", failures }).body.match(/^- Step /gm)).toHaveLength(5);
+  });
+
+  it("keeps one entry per step, with the newest error, newest first", () => {
+    const out = failuresByStep([
+      { at: "2026-06-10T10:00:00Z", step: "test", error: "old" },
+      { at: "2026-06-10T12:00:00Z", step: "test", error: "newest" },
+      { at: "2026-06-10T11:00:00Z", step: "test", error: "mid" },
+      { at: "2026-06-10T13:00:00Z", step: "build", error: "b" },
+      { at: "not a date", step: "plan", error: "p" },
+      { at: "2026-06-10T14:00:00Z", step: "", error: "dropped" },
+    ]);
+    expect(out).toEqual([{ step: "build", error: "b" }, { step: "test", error: "newest" }, { step: "plan", error: "p" }]);
+    const many = Array.from({ length: 7 }, (_, n) => ({ at: `2026-06-10T1${n}:00:00Z`, step: `s${n}`, error: "e" }));
+    expect(failuresByStep(many)).toHaveLength(5);
+  });
+
+  it("writes the no-common-cause line into the Gaps section, once", () => {
+    const text = withGaps("# T\n\n<!-- claude-factory x -->", [NO_COMMON_CAUSE_LINE], NO_COMMON_CAUSE_INTRO);
+    expect(text).toContain(NO_COMMON_CAUSE_LINE);
+    expect(text).toContain(NO_COMMON_CAUSE_INTRO);
+    expect(text).not.toContain("Each gap has one story");
+    expect(withGaps(text, [NO_COMMON_CAUSE_LINE], NO_COMMON_CAUSE_INTRO)).toBe(text);
   });
 });

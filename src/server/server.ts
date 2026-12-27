@@ -60,7 +60,7 @@ import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
 import { suppliedAlertSources } from "../alert-sources/contract.js";
-import { alertsOfIncidents, resumeAlerts, sendAlerts } from "./alert-service.js";
+import { alertsOfIncidents, sendAlerts, startAlertRetrySweep } from "./alert-service.js";
 import { startAlertSourceSweep } from "./alert-source-sweep.js";
 import { startSendBackProposals } from "./send-back-service.js";
 import { startWeekReport } from "./week-report-service.js";
@@ -107,7 +107,7 @@ import { inContainer } from "../platform/setup.js";
 import { ACCOUNT_SWEEP_MS, accountActive, accountSweeper } from "./account-work.js";
 import { adoptRuns } from "../auth/run-owner.js";
 import { hasIdentityProvider } from "../auth/identity.js";
-import { hasAdmin, type User } from "../auth/users.js";
+import { hasAdmin, replayJiraAccountAudit, type User } from "../auth/users.js";
 import { repoRoutes } from "./api-repos.js";
 import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
@@ -214,6 +214,8 @@ export interface ServerOptions {
   signInSweepMs?: number;
   /** How often the alert sources that plugins supply are polled, in ms (#1774; default 60000). */
   alertSourceSweepMs?: number;
+  /** How often urgent alerts that not every channel got are tried again, in ms (default 60000; the backoff of 1 and 5 minutes still holds). */
+  alertRetrySweepMs?: number;
   /** The clock of the sign-in waits and locks, in ms (default Date.now). A test moves it. */
   signInClock?: () => number;
   /** The clock of the "view as user" previews, in ms (default Date.now). A test moves it. */
@@ -735,8 +737,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopDependencySweep: () => void = () => {};
   let stopHealthSweep: () => void = () => {};
   let stopAlertSourceSweep: () => Promise<void> = () => Promise.resolve();
-  const alertResume = new AbortController();
-  let alertsResumed: Promise<unknown> = Promise.resolve();
+  let stopAlertRetrySweep: () => Promise<void> = () => Promise.resolve();
   let stopCopilotRecovery: () => void = () => {};
   let stopDeployRecovery: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
@@ -806,10 +807,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // a held start (a new version not yet confirmed) holds the watchers too: no call and no write until it is confirmed
       off: () => retired() || importWaits() || !!ctx.startHeld || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
     }).stop;
-    // Urgent alerts that an earlier server did not finish are sent now.
-    if (!retired()) alertsResumed = resumeAlerts(ctx, alertResume.signal);
-    // Alert sources that plugins supply are polled every minute; their alerts go through sendAlerts like the built-in ones (#1774).
-    stopAlertSourceSweep = startAlertSourceSweep({ sources: () => suppliedAlertSources(), send: (a, signal) => sendAlerts(ctx, a, new Date(), signal), log: sink, off: retired }, opts.alertSourceSweepMs).stop;
+    // (the alert sweeps start in live(), once the notice log exists: an alert sent before it would skip that channel)
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, () => {
@@ -831,6 +829,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     replayRoleAudits(ctx.diagLog);
     replayDowngradeAudits(ctx.diagLog);
     replayPlatformLoginAudits(ctx.diagLog);
+    replayJiraAccountAudit(ctx.diagLog);
     void resumeResetMails(ctx, { off: retired });
   };
   if (!warming) writeAfterQueue();
@@ -1239,6 +1238,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     notices = record;
     ctx.notices = record;
     record.start();
+    // Urgent alerts that an earlier server did not finish are sent now and then every minute (after 1 and 5 minutes, then kept as failed).
+    stopAlertRetrySweep = startAlertRetrySweep(ctx, { off: retired, everyMs: opts.alertRetrySweepMs }).stop;
+    // Alert sources that plugins supply are polled every minute; their alerts go through sendAlerts like the built-in ones (#1774).
+    stopAlertSourceSweep = startAlertSourceSweep({ sources: () => suppliedAlertSources(), send: (a, signal) => sendAlerts(ctx, a, new Date(), signal), log: sink, off: retired }, opts.alertSourceSweepMs).stop;
     // Turn notices of a run that succeeded are removed, also when notifications are off.
     clearTimer = setInterval(() => {
       try {
@@ -1354,8 +1357,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopDependencySweep();
       stopHealthSweep();
       // deliveries in progress are cancelled; the close waits (at most 5 s) until they gave back their attempt
-      alertResume.abort();
-      const alertsIdle = Promise.race([Promise.all([stopAlertSourceSweep(), alertsResumed]), new Promise<void>((resolve) => setTimeout(resolve, 5000).unref())]);
+      const alertsIdle = Promise.race([Promise.all([stopAlertSourceSweep(), stopAlertRetrySweep()]), new Promise<void>((resolve) => setTimeout(resolve, 5000).unref())]);
       stopCopilotRecovery();
       stopDeployRecovery();
       deploysOf(ctx).stop();

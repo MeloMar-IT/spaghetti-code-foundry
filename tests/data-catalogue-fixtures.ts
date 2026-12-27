@@ -50,6 +50,8 @@ const wrongKind: Record<string, string[]> = {
   "user-delete": ["audit.jsonl"],
   // A folder in the place of a record file (it cannot be read), and the real pending file moved aside meanwhile.
   "reliability-alerts": ["reliability-alerts.json", "reliability-alerts-pending.json", "reliability-alerts-pending.json.kept"],
+  // The same, for the plugin and failed files, and files an older build or a stop would leave.
+  "reliability-alerts-record": ["reliability-alerts.json", "reliability-alerts-plugin.json", "reliability-alerts-pending.json", "reliability-alerts-failed.json"],
   "user-view": ["queue.json"],
   "watch-issue-list": ["issue-lists"],
   "watch-labels": ["monitor-repairs.jsonl"],

@@ -207,6 +207,7 @@ export function errorKind(raw: string | undefined): string {
 
 /** A line of a step's output that probably says what went wrong ("AssertionError: …", "npm ERR! …", "cannot …"). */
 const ERROR_HINT = /error|ERR!|\b(?:fail|failed|failing|failure|fatal|exception|panic|cannot|could not|unable to|denied|refused|not found|no such file|timed out|assert|assertion)\b/i;
+export const looksLikeError = (line: string): boolean => ERROR_HINT.test(line);
 /** Only the end of an output is read, and only the start of each line is matched (the cost stays small on huge logs). */
 const OUTPUT_TAIL_LINES = 200;
 const OUTPUT_LINE_CHARS = 500;
