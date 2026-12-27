@@ -142,6 +142,8 @@ Usage:
   scf auth set-deploy-token | clear-deploy-token   Keep the GitHub deploy token in the secret store (the set command takes no option; no step of a flow gets it)
   scf monitor off|on|status|steps|changes [days]  Stop or allow the monitor's bug stories; print the state; step measures; setting outcomes
   scf incidents list [--json]                    List the incidents the Foundry recorded by itself
+  scf alerts list [--json]                       List urgent alerts that failed after their last attempt
+  scf alerts retry <key>|all                     Send failed urgent alerts again
   scf metrics preview [--day YYYY-MM-DD]         Print the numbers-only shared metrics report of a day (default yesterday); nothing is sent
   scf metrics send [--day YYYY-MM-DD]            Send the shared metrics report of one ended day (default yesterday) to the receiver now
   scf components [kind]                          Print the version, SHA-256 and governance of each flow, policy pack, tool profile, model route set and context selector
@@ -1087,6 +1089,11 @@ async function main(argv: string[]): Promise<number> {
     case "incidents": {
       const { incidentsCommand } = await import("./monitor/incident-check.js");
       return incidentsCommand(positionals.slice(1), { json: values.json }, (line) => void process.stdout.write(line + "\n"));
+    }
+
+    case "alerts": {
+      const { alertsCommand } = await import("./reliability/alerts-cli.js");
+      return alertsCommand(positionals.slice(1), { json: values.json }, (line) => void process.stdout.write(line + "\n"));
     }
 
     case "metrics": {
