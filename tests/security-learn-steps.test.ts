@@ -13,6 +13,8 @@ import { findingsContent, parseSecuritySection, readStoreFile, ruleKey, type Sec
 // The steps of the learned security rules (#1719): security_learn_reconcile, security_learn and security_learn_pr run alone on a real git
 // checkout with a bare remote and the fake gh; the answers of Claude and Codex are made up. The decisions are unit tests
 // (tests/security-learn.test.ts).
+// The runner-driven chain (the real release-daily through runFlow, with a stop and resume, and a team's run in the OS sandbox) is in
+// tests/security-learn-flow.test.ts and tests/security-learn-sandbox-run.test.ts (#1988).
 // test-budget: each case runs a few real shell steps on real git repositories.
 const IDENTITY = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
 const git = (dir: string, ...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
