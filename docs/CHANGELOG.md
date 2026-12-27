@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1951, follow-up of the reliability review of #1854): the `ci-fix` flow's CI log step no longer writes a temporary file. The log streams through `tail -200`, so a cancelled or killed step (SIGTERM, which the EXIT-only trap missed) leaves nothing behind in the temporary folder. The output and the failure messages are unchanged. Memory is bounded by line count, not bytes: a log with very long lines can still use a lot of memory.
 - Fixed (#1912, follow-up of the reliability review of #1758), four findings in the standing decisions' follow-up stories (`tools/standing-decisions.mjs`, `tools/story`).
   - **Queued follow-ups are tried by later runs.** A run with no accepted rule now works off the repository's queue, so a pending follow-up is retried even when the later runs are clean or their decisions have expired. With no queue, it makes no call. A busy or broken queue there logs "was not looked at" and does not fail the step.
   - **A given-up or filed follow-up is remembered.** Records are kept in `<queue>.done` (version 1, a separate file, so an older writer that rewrites the queue cannot erase them). A given-up rule is not recreated with zero attempts, and a renewal keeps its decision's start. Filed records are pruned 30 days after the decision ends (at most 200); given-up records are kept (up to 1000).
