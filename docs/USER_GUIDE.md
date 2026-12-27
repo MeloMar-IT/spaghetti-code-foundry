@@ -5891,7 +5891,9 @@ a limited time: 14 days by default, or 1 to 30 days when you give `days`.
 - **Follow-up stories.** While a decision is valid, each accepted rule files one follow-up story per
   repository and decision, not one per story. The story is found again by a hidden marker
   (`<!-- claude-factory standing-decision rule=… decision=… -->`), so a second run does not file it
-  twice. It gets the trigger label of the run's issues watcher, so it is picked up like any story. A failed filing is tried again within the same run, at most three attempts in all.
+  twice. It gets the trigger label of the run's issues watcher, so it is picked up like any story. A failed filing is tried again, at most three attempts in all, and the marker is searched in open and closed stories alike. A filed or given-up follow-up is recorded in `<queue>.done` next to the queue, so it is never filed twice and its attempts are not restarted; a record of a filed follow-up is dropped 30 days after its decision ended.
+- **Queued follow-ups in later runs.** A follow-up that could not be filed stays in the repository's queue. Later runs try it again even when they have no accepted rule of their own, and a run without any accepted rule and without a queue makes no call. If the queue cannot be read in such a run, the step logs that it was not looked at and still passes.
+- **Time limits.** Creating a follow-up story is stopped after 60 seconds, including the `gh` process it started, so a late creation cannot happen after the run has recorded a failure.
 - **Fail closed.** When the list cannot be read, or the decision file is broken, nothing is accepted
   and the static check blocks as before.
 
