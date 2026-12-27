@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addRepo } from "../src/auth/repos.js";
 import { createUser } from "../src/auth/users.js";
 import { ConfigSchema } from "../src/config.js";
@@ -108,7 +108,66 @@ describe("repo_ops in an admin run", { timeout: 60_000 }, () => {
   });
 });
 
-describe("a policy denial of a repository request", { timeout: 60_000 }, () => {
+describe("a crashed step with repo_ops", { timeout: 60_000 }, () => {
+  let home: string;
+  let repo: string;
+  let saved: string | undefined;
+  beforeEach(() => {
+    vi.stubEnv("FACTORY_AGENT_FAILURE_RETRIES", "2");
+    vi.stubEnv("FACTORY_TRANSIENT_RETRY_MS", "10,10");
+    saved = process.env.FACTORY_HOME;
+    home = mkdtempSync(join(tmpdir(), "repo-broker-crash-"));
+    process.env.FACTORY_HOME = join(home, "home");
+    mkdirSync(process.env.FACTORY_HOME, { recursive: true });
+    repo = join(home, "repo");
+    mkdirSync(repo);
+    const git = (...a: string[]) => execFileSync("git", ["-C", repo, ...a], { stdio: "ignore" });
+    git("init", "-q");
+    git("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "start");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    if (saved === undefined) delete process.env.FACTORY_HOME;
+    else process.env.FACTORY_HOME = saved;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const run = (steps: string) =>
+    runFlow(parseFlow(`name: rb\nworkspace: inplace\nvars: { github_repo: acme/app }\nsteps:\n${steps}`), {
+      task: "t",
+      repo,
+      runsDir: join(home, "runs"),
+      claudeBin,
+      vars: { github_repo: "acme/app" },
+      config: ConfigSchema.parse({ isolate_agents: false, protected_branches: [], bot: { name: "Bot", email: "bot@example.com" } }),
+    });
+  const log = (...a: string[]) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8" }).trim();
+  const live = (s: RunSummary) => readFileSync(join(s.runDir, "live.log"), "utf8");
+  const commit = 'REQUEST {"op":"commit","message":"agent work"}';
+
+  it("is tried again, and its requests are carried out once, by the try that succeeds", async () => {
+    const once = join(home, "once");
+    const s = await run(agent("a", lines("WRITE out.txt hi", commit, `NO_RESULT_ONCE ${once}`, "SAY done"), "    repo_ops: [commit]\n"));
+    expect(s.status).toBe("succeeded");
+    expect(s.history.filter((h) => h.id === "a").map((h) => h.ok)).toEqual([false, true]);
+    expect(live(s)).toContain("↻ a:");
+    expect(live(s)).toContain("retry 1 of 2");
+    expect(log("log", "--format=%s")).toBe("agent work\nstart");
+    expect(repoOps(s).map((e) => [e.operation, e.outcome])).toEqual([["commit", "done"]]);
+  });
+
+  it("stops after the limit and carries out no request", async () => {
+    const s = await run(agent("a", lines("WRITE out.txt hi", commit, "NO_RESULT"), "    repo_ops: [commit]\n"));
+    expect(s.status).toBe("failed");
+    expect(s.history.filter((h) => h.id === "a")).toHaveLength(3);
+    expect(live(s)).toContain("retry 2 of 2");
+    expect(live(s)).toContain("no retry left");
+    expect(repoOps(s)).toHaveLength(0);
+    expect(log("log", "--format=%s")).toBe("start");
+  });
+});
+
+describe("a policy denial of a repository request",{ timeout: 60_000 }, () => {
   let gh: ReturnType<typeof fakeGithub>;
   let kc: FakeKeychain;
   beforeEach(async () => {
