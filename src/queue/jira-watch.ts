@@ -20,6 +20,7 @@ export const JIRA_SOURCE_NAME = "jira";
 export const JIRA_LIST_LIMIT = 100;
 /** When every ticket of a full list has a run already, the next list asks for twice as many, up to this many. */
 export const JIRA_LIST_MAX = 800;
+const LIST_FULL = `Jira: the oldest ${JIRA_LIST_MAX} open tickets of this watcher all have a run or cannot start; later tickets wait. Close finished tickets or remove their label`;
 export const JIRA_RETRY_BASE_MS = 60_000;
 export const JIRA_RETRY_MAX_MS = 3_600_000;
 export const JIRA_POSTS_PER_CHECK = 20;
@@ -296,18 +297,27 @@ async function deliver(d: JiraCheckDeps, ref: JiraRunRef, wanted: JiraPost[]): P
       const current = await d.source.read(ref.ticketId);
       if (!current) throw new Error("the ticket cannot be read (it may be deleted)");
       if (current.item.statuses.some((s) => sameName(s, to))) {
-        d.posts.add(ref.runId, `${p.key}:transition`); // already there
-        continue;
+        // A label that an earlier try left behind (its move was not verified) looks the same as a status: take it away and look again.
+        if (!d.alive()) return false;
+        await d.source.removeStatus(ref.ticketId, to);
+        const again = await d.source.read(ref.ticketId);
+        if (!again) throw new Error("the ticket cannot be read (it may be deleted)");
+        if (again.item.statuses.some((s) => sameName(s, to))) {
+          d.posts.add(ref.runId, `${p.key}:transition`); // already there
+          continue;
+        }
       }
       if (!d.alive()) return false;
       await d.source.addStatus(ref.ticketId, to);
       const moved = await d.source.read(ref.ticketId);
-      if (moved?.item.statuses.some((s) => sameName(s, to))) {
+      if (!moved) throw new Error("the ticket cannot be read (it may be deleted)");
+      if (moved.item.statuses.some((s) => sameName(s, to))) {
         // A name that is not a workflow status of the plugin only becomes a label. Taking the name away again removes such a label
         // and leaves a real status alone, so a second look tells the two apart.
         await d.source.removeStatus(ref.ticketId, to);
         const after = await d.source.read(ref.ticketId);
-        if (after?.item.statuses.some((s) => sameName(s, to))) {
+        if (!after) throw new Error("the ticket cannot be read (it may be deleted)");
+        if (after.item.statuses.some((s) => sameName(s, to))) {
           d.posts.add(ref.runId, `${p.key}:transition`);
           continue;
         }
@@ -323,7 +333,10 @@ async function postPhase(d: JiraCheckDeps): Promise<void> {
   const deadline = d.now() + JIRA_POST_PHASE_MS;
   const keep = new Set<string>();
   let worked = 0;
-  const own = d.runs().runs.filter((r) => r.watcherId === d.watcherId).sort((a, b) => (a.startedAt ?? "").localeCompare(b.startedAt ?? ""));
+  const own = d.runs().runs.filter((r) => r.watcherId === d.watcherId).sort(
+    // runs without a failure first, then the ones that failed before (fewest failures first); the oldest first within a group
+    (a, b) => (d.retry.get(a.runId)?.n ?? 0) - (d.retry.get(b.runId)?.n ?? 0) || (a.startedAt ?? "").localeCompare(b.startedAt ?? ""),
+  );
   for (const ref of own) {
     if (!d.alive()) return;
     if (worked >= JIRA_POSTS_PER_CHECK || d.now() > deadline) {
@@ -372,6 +385,7 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
   const errors: unknown[] = [];
   let started = 0;
   let limit = JIRA_LIST_LIMIT;
+  const tried = new Set<number>();
   for (;;) {
     const items = await d.source.listOpen(d.trigger, limit);
     if (!d.alive()) throw new Error("this check was given up");
@@ -380,17 +394,17 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
       d.actOnce("no new Jira runs: some run records cannot be read");
       return;
     }
-    let candidates = 0;
     for (const listed of items) {
       if (started >= d.maxPerTick) break;
       if (listed.state !== "open" || listed.statuses.some((s) => excluded.has(s.toLowerCase()))) continue;
       if (hasRun(before.runs, listed.id) || d.isLocked(jiraLockKey(d.repo, listed.id))) continue;
-      candidates++;
+      if (tried.has(listed.id)) continue; // read already in this check
       const hold = d.holdReason();
       if (hold) {
         d.actOnce(`no new Jira runs: ${hold}`);
         return;
       }
+      tried.add(listed.id);
       let ticket: Awaited<ReturnType<WorkSourceHandle["read"]>>;
       try {
         ticket = await d.source.read(listed.id);
@@ -418,8 +432,11 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
       started++;
       d.act(`Jira ${key} → run ${runId}`);
     }
-    // A full list in which every ticket has a run already may hide later tickets: look further, up to a limit.
-    if (candidates > 0 || started > 0 || items.length < limit || limit >= JIRA_LIST_MAX) break;
+    // A full list that did not fill this check may hide later tickets (they have a run, or cannot start): look further, up to a limit.
+    if (started >= d.maxPerTick || items.length < limit || limit >= JIRA_LIST_MAX) {
+      if (limit >= JIRA_LIST_MAX && items.length >= limit && started < d.maxPerTick) d.actOnce(LIST_FULL);
+      break;
+    }
     limit = Math.min(limit * 2, JIRA_LIST_MAX);
   }
   if (errors.length > 0) throw new Error(`${errors.length} Jira ticket${errors.length === 1 ? "" : "s"} could not be read: ${failure(errors[0])}`);
