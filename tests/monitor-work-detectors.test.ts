@@ -802,6 +802,13 @@ describe("develop is red", () => {
       expect(find("develop-red", { runs: [staticRed(60), failedOn(30)] })).toHaveLength(1);
     });
 
+    it("counts failed static checks apart from stories that share one named test", () => {
+      const two = find("develop-red", { runs: [staticRed(60), staticRed(30)] });
+      expect(two[0]!.evidence.counts).toEqual({ failures_in_a_row: 2, stories: 2, stories_with_unnamed_tests: 0, stories_with_one_same_test: 0, stories_with_failed_static_checks: 2 });
+      const mixed = find("develop-red", { runs: [staticRed(60), failedOn(30)] });
+      expect(mixed[0]!.evidence.counts).toMatchObject({ stories_with_unnamed_tests: 1, stories_with_one_same_test: 0, stories_with_failed_static_checks: 1 });
+    });
+
     it("does not match a test item named (static checks) with a static-check red", () => {
       expect(find("develop-red", { runs: [staticRed(60), failedOn(30, "(static checks): failure")] })).toEqual([]);
     });
