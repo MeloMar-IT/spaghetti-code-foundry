@@ -248,6 +248,39 @@ export function readMade(from: Date, o: MadeOptions = {}): LedgerEntry[] | undef
   return all.filter((e) => Date.parse(e.at) >= since && (o.detector === undefined || e.detector === o.detector));
 }
 
+/** A story a writer refers to (a finding's `report`): its repository, issue and the time it was made. */
+export interface HeldRef {
+  repo: string;
+  issue: number;
+  at: string;
+}
+
+/**
+ * The places of the daily limit that are taken (#1990), one count for every writer of bug stories: the `made` entries since `from`, plus
+ * the stories that `refs` refer to (made since `from`, not already in `made` by id or by repository and issue, each story once), plus
+ * `pending` (creates whose answer may be lost). Undefined when `made` or `pending` cannot be read, so the limit fails closed. A reference
+ * whose time cannot be read counts. Never throws.
+ */
+export function placesTaken(from: Date, made: readonly LedgerEntry[] | undefined, refs: readonly HeldRef[], pending: number | undefined): number | undefined {
+  if (made === undefined || pending === undefined) return undefined;
+  try {
+    const have = new Set(made.flatMap((e) => [...(e.id ? [e.id] : []), ...(e.repo !== undefined && e.issue !== undefined ? [storyMadeId(e.repo, e.issue)] : [])]));
+    const since = from.getTime();
+    let extra = 0;
+    for (const r of refs) {
+      const at = Date.parse(r.at);
+      if (!Number.isNaN(at) && at < since) continue;
+      const k = storyMadeId(r.repo, r.issue);
+      if (have.has(k)) continue;
+      have.add(k);
+      extra++;
+    }
+    return made.length + extra + pending;
+  } catch {
+    return undefined;
+  }
+}
+
 /** How many stories were made since `from`, or undefined when that cannot be told (see `readMade`). */
 export const countMade = (from: Date, o: MadeOptions = {}): number | undefined => readMade(from, o)?.length;
 
