@@ -2,7 +2,7 @@ import type { MonitorConfig } from "../config.js";
 import type { RepairClass } from "./repairs.js";
 import { cleanLine, outputErrorLines } from "../errors.js";
 import { stepVisits } from "../estimate.js";
-import { baselineVerdict, baselineReason, isKnownRedStop } from "../failure.js";
+import { baselineVerdict, baselineReason, isKnownRedStop, isStoryFindingsStop } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
 import { bugStoryLive, honestHold, judgedWait, LONG_WAIT_KINDS } from "../queue/wait-reason.js";
@@ -106,7 +106,7 @@ const stuckRun: Detector = {
 const sameStepFailing: Detector = {
   name: "same-step-failing",
   repair: "auto",
-  description: "The same step failed the run for several different issues in a short time, so the cause is probably the step or the project. A stop for a known red base or a held merge turn of develop is not counted.",
+  description: "The same step failed the run for several different issues in a short time, so the cause is probably the step or the project. A stop for a known red base, a held develop turn or the story's own findings is not counted.",
   run({ now, config, runs }) {
     const { issues, within_hours } = config.same_step_failing;
     const from = now.getTime() - within_hours * HOUR;
@@ -125,6 +125,8 @@ const sameStepFailing: Detector = {
       if (!step) continue;
       // waited too long for the merge turn another run held: develop-turn-held reports it
       if (developTurnTimeout({ step, type, output })) continue;
+      // the story's own blocking findings after its one fix pass: a verdict on the story, not on the step
+      if (type === "shell" && step === "findings_confirm" && isStoryFindingsStop(output)) continue;
       const repo = repoOf(run);
       const key = `${repo}|${run.flow}|${step}`;
       const g = groups.get(key) ?? { flow: run.flow, step, repo, issues: new Set(), runs: 0, times: [], line: "", more: [], newest: 0 };
