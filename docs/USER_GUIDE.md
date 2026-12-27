@@ -5218,6 +5218,7 @@ monitor:
   **Tried before** section with the facts and the line it takes. **Needs you** shows one line per
   earlier story with what it tried. Changed files are read from the fix commit; a commit that
   cannot be read in time is retried later: after 3 failed reads the monitor tries again every 6 hours, and the log says once that the tries ran out. A run read without a fix commit is not read again. At most 10 such commits are read per check: the stories never tried come first, then those tried longest ago, so a story whose run cannot be read does not keep the others from being read.
+- **The daily count is kept before a story.** The monitor holds a place in `monitor-stories.json` before it asks GitHub for a story, so a crash or a failed count cannot lose it. If that place cannot be saved, no story is made now and the Reporter's note says so. A place is given back only when GitHub refused the story; after a timeout or an unreadable answer it keeps counting, because the story may exist. A story that the findings file knows but the count file cannot take in makes the count unknown, so no story is made until it can be counted.
 - **Two tries, then a person.** The monitor counts the bug stories it made for a finding. After
   two that did not fix it, it makes no third: the finding *needs you*, the log says so once
   (`story-skipped`, reason `two_tries`), and **Needs you** on **Today** shows one item for it. A story that
