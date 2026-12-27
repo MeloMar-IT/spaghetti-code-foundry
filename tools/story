@@ -6,7 +6,7 @@
 //   story comment [--marker "<!-- claude-factory run=<id> [word] -->"]
 //                                                              post stdin as a comment; prints the link. With --marker:
 //                                                              update our comment that ends with it, or post it
-//   story create --title <title> [--label <label>]...          create a story from stdin; prints its address
+//   story create --title <title> [--label <label>]... [--timeout-sec <1-3600>]   create a story from stdin; prints its address (gh is stopped after the time limit)
 //   story close --reason <completed|"not planned">             close the issue
 //   story label [--add <label>] [--remove <label>]...          change the labels of the issue
 //   story open-stories --limit <1-1000> [--comments] [--state open|all] [--timeout-sec <1-3600>]   the open stories (`--state all`: closed ones too, with `state`) as JSON (live gh: its exit status)
@@ -97,8 +97,8 @@ const COMMANDS = new Map([
     run: (c) => (c.values.has("--marker") && c.store.stepKeepComment ? c.store.stepKeepComment(c.issue, c.text, c.values.get("--marker")) : c.store.stepComment(c.issue, c.text)),
   }],
   ["create", {
-    stdin: true, values: ["--title"], repeats: ["--label"], required: ["--title"], nonEmpty: ["--title"],
-    run: (c) => c.store.stepCreate({ title: c.values.get("--title"), body: c.text, labels: c.repeats.get("--label") ?? [] }),
+    stdin: true, values: ["--title", "--timeout-sec"], repeats: ["--label"], required: ["--title"], nonEmpty: ["--title"],
+    run: (c) => c.store.stepCreate({ title: c.values.get("--title"), body: c.text, labels: c.repeats.get("--label") ?? [] }, timeoutMs(c)),
   }],
   ["close", {
     issue: true, values: ["--reason"], required: ["--reason"], oneOf: { "--reason": ["completed", "not planned"] },
