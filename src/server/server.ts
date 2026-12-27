@@ -126,6 +126,7 @@ import { selfBuild } from "../engine/guards.js";
 import { monitorOff, ownRepoTarget, packageRepo, withMonitor } from "../monitor/builtin.js";
 import { getUser } from "../auth/users.js";
 import { moveConfigWatchers } from "../repos/migrate-watchers.js";
+import { foldAcceptanceRun, recoverPendingFolds } from "../repos/review-acceptance.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import { settleFinished } from "../refinement/architect.js";
 import { advanceChange } from "../refinement/change-request.js";
@@ -572,6 +573,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     onFinished: (s) => {
       // A new succeeded run is a new sample: the next estimate must see it.
       if (s.status === "succeeded") forgetHistory(ctx);
+      // The kinds of line comments people accepted or rejected (#1737): folded into the data file; never throws, a failed fold is retried at start-up.
+      if (s.flow === "pr-review") foldAcceptanceRun({ flow: s.flow, githubRepo: s.vars?.github_repo, runDir: s.runDir }, log);
       ctx.feed?.kick();
       // while something is down, every finished run is a chance to see it came back
       if (s.status === "failed" || repairs?.hasOpen()) checkHealth();
@@ -1160,6 +1163,21 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       endHold?.(); // the queue starts
       if (runIndex.ready) firstLook();
       else void runIndex.build().then(firstLook);
+      // Comment outcomes of pr-review runs whose fold failed earlier (#1737), in the background once the run index can list the runs.
+      void runIndex
+        .whenReady()
+        .then(() =>
+          recoverPendingFolds(scheduler.newestWhere((b) => b.flow === "pr-review", Number.MAX_SAFE_INTEGER), {
+            load: (id) => {
+              const s = scheduler.get(id);
+              return s && { githubRepo: s.vars?.github_repo, runDir: s.runDir };
+            },
+            busy: (id) => scheduler.isActive(id) || scheduler.isQueued(id),
+            stopped: () => closed,
+            log,
+          }),
+        )
+        .catch((e: unknown) => log(`[review-acceptance] pending folds were not retried: ${e instanceof Error ? e.message : String(e)}`));
       if (opts.watchers !== false) watchers.sync();
       workspaceCleaner?.start();
       supervisor.start();

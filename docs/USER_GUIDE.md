@@ -4597,6 +4597,20 @@ A status blocks a merge only when GitHub requires it. Once per repository, add t
 - **Retries.** A failed run is tried again on the next check, up to the same limit as any failed review. After that, push a new commit or start the review by hand.
 - **Other reviews of the repository.** The `pending` status is set while the run holds the repository's `@pr-review` lock, the same lock that posts a review. If the lock is not free in time (10 minutes by default), the run fails with `error` and sets no `pending`, so a finished review's status is never overwritten. The lock is released when the run fails too, and a release that fails stops the run with a message that names the lock.
 
+#### Which review comments people accept
+
+Each line comment that the review posts has a kind: security, correctness, error handling, data loss, tests, performance, rules, style or other. The Foundry counts, per repository, how many comments of each kind it posted and how many people accepted or rejected them.
+
+- **Accepted** when a later push resolves the thread with a fix, when someone with write access gives the comment a 👍, or when they reply with thanks, agreement or a `/fix` request.
+- **Rejected** when someone with write access resolves the thread without a change, gives it a 👎, hides it, or replies that it is not a bug, a false positive or by design.
+
+Only people with write access count; anyone else's reaction or reply is ignored. The outcomes are read at the start of a later review run and saved when that run ends. A failed save is tried again at the next start of the Foundry.
+
+- **Rates.** The rate of a kind is accepted ÷ (accepted + rejected), in percent. Comments that nobody has decided yet count as posted only.
+- **Dropping (on by default).** A kind stops being posted for that repository when it has at least **minComments** decided comments (default 20) and its rate is below **minRate** (default 20 %). Security, correctness, error handling and data loss are never dropped, whatever their rate. The review body says how many findings were left out and of which kinds; those findings are not counted in the merge check. A dropped kind gets no new comments, so it stays dropped until you change the settings.
+- **Settings.** `PUT /api/repos/:id/review-acceptance` takes `drop` (true or false), `minRate` (1 to 100) and `minComments` (5 to 1,000). A key you leave out keeps its value. The owner of the repository or an admin may change them; each change writes an audit line. The next review run uses the new settings.
+- **View.** `GET /api/repos/:id/review-acceptance` shows the posted, accepted and rejected counts and the rate for each kind, and whether it is dropped now. It is in the table of routes above.
+
 ### Fix a review comment with /fix
 
 On a pull request that a watcher of source `pr-review` reviewed, you can ask the Foundry to fix a finding instead of fixing it yourself. Reply in the review comment's thread with a line that starts with `/fix` (any capitals), and add a note under it if you like:
@@ -8685,6 +8699,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/repos/:id/publish-remote` | yes | no | secret | Yes, publish for the plain push to the folder's remote (only the owner of the local project): `{ dryRun: true, settings? }` shows the remote of the develop and of the main branch (addresses without sign-in), the branches and the tags, and answers a single-use `confirm` token; `{ confirm, settings? }` then saves the settings and turns `pushRemote` on in one step; 409 when the token does not fit, the remotes or the settings changed since the check, or the folder has no remote; writes an audit line |
 | `POST /api/repos/:id/test` | yes | yes | admin | test the connection of your repository (an admin: any repository); the result is saved as its connection status |
 | `GET /api/repos/:id/ready` | yes | yes | summary | the Definition of Ready of your repository (an admin: any repository) |
+| `GET /api/repos/:id/review-acceptance` | yes | yes | summary | how often people act on each kind of pull request review comment on your repository (an admin: any repository): posted, accepted, rejected, rate and whether the kind is no longer posted; security is never dropped |
+| `PUT /api/repos/:id/review-acceptance` | yes | yes | admin | turn dropping of rarely accepted comment kinds on or off for your repository (an admin: any repository): { drop, minRate? 1-100, minComments? 5-1000 }; writes an audit line |
 | `GET /api/repos/:id/epics` | yes | yes | summary | the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository) |
 | `GET /api/campaigns` | yes | yes | summary | your campaigns (one change written once, with the repositories it applies to), newest first, without their text; only those in your workspaces (an admin: the campaigns of all accounts, and `damaged`, the number of campaign files that cannot be read) |
 | `POST /api/campaigns` | yes | yes | summary | make a campaign in state `draft`: `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories as `repos` (at most 200 names, `owner/name` or `local:…`) or `search` (part of a name, any case, over your repositories); optional `workspace` (one of yours); a repository that is not yours or not in your workspaces answers 400 like an unknown one; at most 500 campaigns per account; optional header `Idempotency-Key` (8 to 200 visible ASCII characters): a repeat with the same key and body answers with the same campaign, the same key with another body answers 422 |

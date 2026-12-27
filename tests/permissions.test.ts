@@ -323,6 +323,8 @@ const EXAMPLES: Record<string, Example> = {
   "POST repos/:id/publish-remote": no(`repos/${UNKNOWN}/publish-remote`, 404, {}),
   "POST repos/:id/test": { path: `repos/${UNKNOWN}/test`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ready": { path: `repos/${UNKNOWN}/ready`, user: 404, admin: 404 },
+  "GET repos/:id/review-acceptance": { path: `repos/${UNKNOWN}/review-acceptance`, user: 404, admin: 404 },
+  "PUT repos/:id/review-acceptance": { path: `repos/${UNKNOWN}/review-acceptance`, body: { drop: false }, user: 404, admin: 404 },
   "GET repos/:id/epics": { path: `repos/${UNKNOWN}/epics`, user: 404, admin: 404 },
   "GET repos/:id/epics/:issue": { path: `repos/${UNKNOWN}/epics/1`, user: 404, admin: 404 },
   "GET campaigns": { path: "campaigns", user: 200, admin: 200 },
