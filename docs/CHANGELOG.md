@@ -4,6 +4,14 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1994, follow-up of the reliability review of #1908): a release that names more than 100 issues no longer loses the extra ones silently when its full list is missing or damaged.
+  - **The links file says when the full lists are needed.** `TagLinks` has a `more` marker, set whenever the full lists exist or are needed. A later rewrite with only the first 100 keeps it. Older Foundries ignore the field.
+  - **Missing and failed reads are told apart.** `readTagRefsChecked` (`src/release/tag-claims.ts`) returns none, ok, unreadable or damaged. `releasesClosing` reports a problem as `missing`, `unreadable`, `damaged` or `other-tag`, and then falls back to the first 100 only when the stored body cannot give the full lists. The record's stored body of the same tag is used to rebuild them in memory.
+  - **The stored body is kept for repair.** `keepForRecovery` rewrites the refs file from the body when a release finishes. If that write fails, the finished record keeps its `body`, so the next check can still repair it. It never throws.
+  - **A restart rebuilds the full lists.** A `wait` record rebuilt after a restart takes its lists from the stored body when the body names more than 100 (`src/queue/release-tags.ts`).
+  - **One log line per incomplete release.** `src/product-faults/verify.ts` logs `product fault checks: <repo>: the release <tag> names more than 100 issues, but its full list <reason>; only the first 100 per list are checked`, once per pass, with the whole tag name.
+  - Docs: `docs/USER_GUIDE.md` ("Check after the release").
+  - Tests: `tests/release-tag-refs.test.ts` (each problem kind, rebuild and repair, a failed repair write, an unreadable refs file, mixed versions), `tests/product-fault-checks.test.ts` (the log line, including a real-files case), `tests/release-tags.test.ts` (a failed repair keeps the body; the restart rebuild).
 - Fixed (#1989): the reliability target "fault found in time" no longer counts a fault as late because the monitor saw its evidence early. The target now measures from when the fault could first be found, not from its earliest evidence (`detectableTime` in `src/monitor/findings.ts`).
   - **Each finding gets a `detectableAt` time once.** It is set when the finding is first seen and kept on later checks. It comes from the detector's `reportableAt` (when its condition passed the limit, the N-th event happened, or the event that makes it a fault happened), capped at the check time; without one, the earliest evidence time that is not in the future. `reportableAt` is never stored.
   - **Old records are left out, not judged.** A finding without `detectableAt` is counted as left out in `faultEvents` (`src/reliability/targets.ts`). A malformed stored value is dropped and the finding stays. `evidenceAt` is still written as before, so older versions keep working.
