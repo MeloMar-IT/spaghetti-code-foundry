@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { githubKey } from "../auth/repo-url.js";
 import { writeAtomic } from "../engine/policy-store.js";
 import { acquireLock, releaseLock } from "../home-migrate.js";
-import { findingsFile, readFindings, STORY_COUNT_DAYS } from "./findings.js";
+import { findingsFile, readFindings, RESERVATION_RE, STORY_COUNT_DAYS } from "./findings.js";
 import { guardFile, LOCK_WAIT_MS, logFile, olderLogFile, writeLog, type LogEntry } from "./guard.js";
 
 /**
@@ -35,8 +35,7 @@ export interface LedgerEntry {
   settles?: string;
 }
 
-/** The id of a place held before a story is made (#2001). */
-export const RESERVATION_RE = /^rs-[0-9a-f]{24}$/;
+export { RESERVATION_RE };
 
 export type LedgerRead = { ok: true; entries: LedgerEntry[] } | { ok: false };
 
@@ -219,6 +218,8 @@ export function readFindingStories(file = findingsFile(), now = new Date()): { o
       const e = tidyEntry({
         at: rep.at, detector: typeof detector === "string" ? detector.slice(0, MAX_DETECTOR) : "",
         id: storyMadeId(rep.repo, rep.issue), repo: rep.repo.slice(0, MAX_REPO), issue: rep.issue,
+        // The place the story held (#2021). A malformed one is ignored: the count may be one too high, never unknown.
+        settles: typeof rep.reservation === "string" && RESERVATION_RE.test(rep.reservation) ? rep.reservation : undefined,
       });
       if (!e) return { ok: false };
       entries.push(e);
@@ -252,14 +253,16 @@ export function readMade(from: Date, o: MadeOptions = {}): LedgerEntry[] | undef
   if (!log.ok) return undefined;
   const found = readFindingStories(o.findingsFile, o.now);
   if (!found.ok) return undefined;
-  // A log line that names a reservation settles it: the story it replaces is counted by the line (#2001).
-  const settled = new Set(log.entries.flatMap((e) => (e.settles ? [e.settles] : [])));
+  // A log line or a findings report that names a reservation settles it: the story it replaces is counted by that entry (#2001, #2021).
+  const byFindings = new Set(found.entries.flatMap((e) => (e.settles ? [e.settles] : [])));
+  const settled = new Set([...log.entries.flatMap((e) => (e.settles ? [e.settles] : [])), ...byFindings]);
   const live = cur.entries.filter((e) => e.id === undefined || !settled.has(e.id));
   const drop = cur.entries.flatMap((e) => (e.id !== undefined && settled.has(e.id) ? [e.id] : []));
   const have = new Set(cur.entries.flatMap((e) => { const k = ledgerKey(e); return k ? [k] : []; }));
   const window = (o.now ?? new Date()).getTime() - LEDGER_KEEP_DAYS * DAY_MS;
   const extra: LedgerEntry[] = [];
-  let fromFindings = false;
+  // A place that only the findings file settles: if it cannot be dropped, the place and the story would both count.
+  let fromFindings = drop.some((id) => byFindings.has(id));
   for (const e of [...log.entries, ...found.entries.map((x) => ({ ...x, fromFindings: true }))]) {
     const k = ledgerKey(e);
     if (!k || have.has(k) || Date.parse(e.at) < window) continue;
