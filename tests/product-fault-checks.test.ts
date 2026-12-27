@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -104,6 +104,15 @@ describe("the chain from a release record to the closed story, with a restart an
     expect(ours("back")).toBe(1);
     expect(issue.state).toBe("open");
   });
+
+  it("logs a release whose full list was damaged, read from the real files", async () => {
+    writeTagRelease(REPO, SHA, { state: "made", name: "release-2026-01-10", at: STORY_AT, madeAt: MADE.toISOString(), closes: [3, ...Array.from({ length: 149 }, (_, i) => i + 10)] });
+    const root = releaseTagsDir();
+    const hash = readdirSync(root).find((d) => d !== "state.json") ?? "";
+    writeFileSync(join(root, hash, "refs", SHA.slice(0, 2), SHA), "x");
+    await checkFaultFixes(at(1), realDeps(fakeStore()));
+    expect(logs.filter((l) => l.includes("is damaged"))).toHaveLength(1);
+  });
 });
 
 describe("a check after the release", () => {
@@ -112,6 +121,30 @@ describe("a check after the release", () => {
     expect(check()).toMatchObject({ state: "verifying", issue: 3, tag: "release-2026-01-10", until: at(24).toISOString(), hours: 24 });
     expect(listProductFaults(REPO, file).faults[0]).toMatchObject({ state: "verifying", check: { tag: "release-2026-01-10", state: "verifying" } });
     expect(calls).toEqual([]);
+  });
+
+  it("logs a release with an unusable full issue list once, however many faults the repository has, and a good one never", async () => {
+    const other = mergeAlert([], { repo: REPO, title: "RangeError", frame: "at g (app.js:3:4)", text: "bang" }, new Date("2026-01-01T00:00:00.000Z"), (t) => t).fault;
+    writeFileSync(file, JSON.stringify({ version: 1, faults: [{ ...FAULT, count: 1, lastSeen: "2026-01-05T00:00:00.000Z" }, { ...other, count: 1, lastSeen: "2026-01-05T00:00:00.000Z" }] }));
+    saveFaultStory(other.id, () => ({ at: STORY_AT, issue: 4 }), MADE, file);
+    releases = [{ ...release(MADE.toISOString(), [3, 4]), incomplete: "damaged" }];
+    await run(at(1));
+    const lines = logs.filter((l) => l.includes("release-2026-01-10"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(`${REPO}: the release release-2026-01-10 names more than 100 issues, but its full list is damaged; only the first 100 per list are checked`);
+    logs = [];
+    releases = [release(MADE.toISOString(), [3, 4])];
+    await run(at(2));
+    expect(logs.filter((l) => l.includes("names more than 100"))).toEqual([]);
+  });
+
+  it("keeps the whole repository, tag and reason in the line for the longest valid names", async () => {
+    const tag = `release-${"x".repeat(91)}`;
+    releases = [{ ...release(), rec: { ...release().rec, name: tag }, incomplete: "missing" }];
+    await run(at(1), { config: () => cfg() });
+    const line = logs.find((l) => l.includes("names more than 100"));
+    expect(line).toContain(tag);
+    expect(line).toContain("its full list is missing; only the first 100 per list are checked");
   });
 
   it("takes the window of the repository's verify_hours", async () => {

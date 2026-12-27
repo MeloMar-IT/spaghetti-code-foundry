@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { githubKey } from "../auth/repo-url.js";
 import { writeAtomic } from "../engine/policy-store.js";
 import { acquireLock, releaseLock } from "../home-migrate.js";
+import { findingsFile, readFindings } from "./findings.js";
 import { guardFile, LOCK_WAIT_MS, logFile, olderLogFile, writeLog, type LogEntry } from "./guard.js";
 
 /**
@@ -38,6 +39,10 @@ const sha = (t: string): string => createHash("sha256").update(t).digest("hex");
 
 /** The id of a made story: its repository (normalized) and issue number, so the same story is one entry and #101 of two repositories are two. At most 40 characters. */
 export const storyMadeId = (repo: string, issue: number): string => `sm-${sha(githubKey(repo)).slice(0, 12)}-${issue}`;
+
+/** The one key that drops duplicates: the story of a repository and issue, otherwise the id; undefined when there is neither. */
+export const ledgerKey = (e: Pick<LedgerEntry, "id" | "repo" | "issue">): string | undefined =>
+  e.repo !== undefined && e.issue !== undefined ? storyMadeId(e.repo, e.issue) : e.id;
 
 const isTime = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
 
@@ -99,12 +104,13 @@ export function addEntries(list: readonly LedgerEntry[], o: { now?: Date; file?:
   try {
     const cur = readLedger(file);
     if (!cur.ok) throw new Error("the count of bug stories (monitor-stories.json) cannot be read");
-    const seen = new Set(cur.entries.flatMap((e) => (e.id ? [e.id] : [])));
+    const seen = new Set(cur.entries.flatMap((e) => { const k = ledgerKey(e); return k ? [k] : []; }));
     const fresh: LedgerEntry[] = [];
     for (const e of checked) {
-      if (e.id) {
-        if (seen.has(e.id)) continue;
-        seen.add(e.id);
+      const k = ledgerKey(e);
+      if (k) {
+        if (seen.has(k)) continue;
+        seen.add(k);
       }
       fresh.push(e);
     }
@@ -157,10 +163,48 @@ export function readLogStories(files: readonly string[] = [olderLogFile(), logFi
   return { ok: true, entries };
 }
 
+/**
+ * The stories the Reporter saved with its findings (`finding.report`, the last 7 days). Only read, never written. Not ok when the findings
+ * file cannot be read. Never throws.
+ */
+export function readFindingStories(file = findingsFile(), now = new Date()): { ok: true; entries: LedgerEntry[] } | { ok: false } {
+  try {
+    if (readFindings(file).broken) return { ok: false };
+    if (!existsSync(file)) return { ok: true, entries: [] };
+    // The reference is read as it is stored, not as the findings reader tidies it: the reader drops a report with a malformed optional
+    // field, and the Reporter would then see no story for that finding. A report whose accounting fields are malformed makes the count
+    // unknown, so nothing is made on top of a story that cannot be counted (#1985).
+    const data = JSON.parse(readFileSync(file, "utf8")) as { findings?: unknown };
+    if (!Array.isArray(data.findings)) return { ok: false };
+    const window = now.getTime() - LEDGER_KEEP_DAYS * DAY_MS;
+    const entries: LedgerEntry[] = [];
+    for (const raw of data.findings) {
+      if (!raw || typeof raw !== "object") return { ok: false };
+      const { report, detector } = raw as Record<string, unknown>;
+      if (report === undefined) continue;
+      if (!report || typeof report !== "object") return { ok: false };
+      const rep = report as Record<string, unknown>;
+      if (typeof rep.repo !== "string" || typeof rep.issue !== "number" || !Number.isSafeInteger(rep.issue) || rep.issue < 1 || !isTime(rep.at)) return { ok: false };
+      if (Date.parse(rep.at) < window) continue;
+      const e = tidyEntry({
+        at: rep.at, detector: typeof detector === "string" ? detector.slice(0, MAX_DETECTOR) : "",
+        id: storyMadeId(rep.repo, rep.issue), repo: rep.repo.slice(0, MAX_REPO), issue: rep.issue,
+      });
+      if (!e) return { ok: false };
+      entries.push(e);
+    }
+    return { ok: true, entries };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export interface MadeOptions {
   detector?: string;
   file?: string;
   logFiles?: string[];
+  /** The Reporter's findings file (default `monitor-findings.json`). */
+  findingsFile?: string;
   now?: Date;
 }
 
@@ -174,12 +218,15 @@ export function readMade(from: Date, o: MadeOptions = {}): LedgerEntry[] | undef
   if (!cur.ok) return undefined;
   const log = readLogStories(o.logFiles);
   if (!log.ok) return undefined;
-  const have = new Set(cur.entries.flatMap((e) => (e.id ? [e.id] : [])));
+  const found = readFindingStories(o.findingsFile, o.now);
+  if (!found.ok) return undefined;
+  const have = new Set(cur.entries.flatMap((e) => { const k = ledgerKey(e); return k ? [k] : []; }));
   const window = (o.now ?? new Date()).getTime() - LEDGER_KEEP_DAYS * DAY_MS;
   const extra: LedgerEntry[] = [];
-  for (const e of log.entries) {
-    if (!e.id || have.has(e.id) || Date.parse(e.at) < window) continue;
-    have.add(e.id);
+  for (const e of [...log.entries, ...found.entries]) {
+    const k = ledgerKey(e);
+    if (!k || have.has(k) || Date.parse(e.at) < window) continue;
+    have.add(k);
     extra.push(e);
   }
   if (extra.length) {
@@ -190,7 +237,15 @@ export function readMade(from: Date, o: MadeOptions = {}): LedgerEntry[] | undef
     }
   }
   const since = from.getTime();
-  return [...cur.entries, ...extra].filter((e) => Date.parse(e.at) >= since && (o.detector === undefined || e.detector === o.detector));
+  const once = new Set<string>();
+  const all = [...cur.entries, ...extra].filter((e) => {
+    const k = ledgerKey(e);
+    if (!k) return true;
+    if (once.has(k)) return false;
+    once.add(k);
+    return true;
+  });
+  return all.filter((e) => Date.parse(e.at) >= since && (o.detector === undefined || e.detector === o.detector));
 }
 
 /** A story a writer refers to (a finding's `report`): its repository, issue and the time it was made. */

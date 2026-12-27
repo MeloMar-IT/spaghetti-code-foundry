@@ -23,7 +23,7 @@ import { ensureInstall, isInstallId } from "./install.js";
 import { mapPath, plainPath, type PathContext } from "./import-paths.js";
 import { HOLD_FILES, SIGNING_FILES, settleCopiedHold, settleCopiedSigning } from "./import-sonar-hold.js";
 import { clearSwitchJournal, importSwitchPending, readSwitchJournal, settleImportSwitch, writeSwitchJournal, switchJournalPath } from "./import-switch.js";
-import { PathReport, rewriteConfigText, rewriteQueue, rewriteRepos, rewriteRepoWatchers, rewriteRun, runJsonFolder, type PathChange, type Unmapped } from "./import-rewrite.js";
+import { PathReport, rewriteConfigText, rewriteQueue, rewriteRepos, rewriteRepoWatchers, rewriteRun, rewriteWatchersDowngrade, runJsonFolder, type PathChange, type Unmapped } from "./import-rewrite.js";
 import { checkBundle, DATA_PREFIX, MANIFEST_NAME, parseManifest, printable, type Manifest } from "./manifest.js";
 import { MigrateError, NewerDataError, upgradeFile } from "./migrators.js";
 import { listFromData } from "./redo-gather.js";
@@ -399,7 +399,7 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
       }
       const out = { path, bytes: content, mode: m.mode, mtime: m.mtime };
       // these depend on what the other files turn out to hold
-      if (path === "queue.json" || path === "repo-watchers.json") deferred.push(out);
+      if (path === "queue.json" || path === "repo-watchers.json" || path === "repo-watchers-downgrade.json") deferred.push(out);
       else if (HOLD_FILES.has(path)) holdFiles.set(path, out);
       else if (SIGNING_FILES.has(path)) signingFiles.set(path, out);
       else {
@@ -417,6 +417,7 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
 
     for (const f of deferred) {
       if (f.path === "repo-watchers.json") f.bytes = rewriteRepoWatchers(f.bytes, droppedRepos);
+      else if (f.path === "repo-watchers-downgrade.json") f.bytes = rewriteWatchersDowngrade(f.bytes, droppedRepos);
       else {
         f.bytes = rewriteQueue(ctx, report, f.bytes, (id) => runIds.has(id));
         if (ctx.source.dataFolder && ctx.source.dataFolder !== home) f.bytes = Buffer.from(rewriteJsonPaths(f.bytes.toString("utf8"), ctx.source.dataFolder, home));
