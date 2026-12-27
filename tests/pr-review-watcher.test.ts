@@ -235,6 +235,7 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
 
   it("holds a head whose posting step failed twice: no fresh run, and nothing posted again", async () => {
     git("commit", "-q", "--allow-empty", "-m", "a third head");
+    git("push", "-q", "-f", "origin", "HEAD:refs/pull/7/head");
     const head3 = git("rev-parse", "HEAD").trim();
     gh.setPrView({ number: 7, state: "OPEN", title: "A change", body: "Please review", baseRefName: "main", headRefOid: head3 });
     listing(head3);
