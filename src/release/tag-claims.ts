@@ -195,7 +195,7 @@ export interface TagLinks {
   madeAt: string;
   closes: number[];
   checks: number[];
-  /** The full lists are in `refs/<ab>/<sha>`; these hold only the first 100 (#1994). An older Foundry ignores this field. */
+  /** The full lists are needed: they are in `refs/<ab>/<sha>`, or the record's stored body names more than 100; these hold only the first 100 (#1994, #2002). An older Foundry ignores this field. */
   more?: boolean;
 }
 
@@ -234,7 +234,8 @@ export function writeTagRelease(repo: string, sha: string, rec: TagReleaseRecord
     writeTagRefs(repo, sha, { name: rec.name, madeAt: rec.madeAt, closes: rec.closes ?? [], checks: rec.checks ?? [] });
   }
   if (capped.madeAt && (capped.closes?.length || capped.checks?.length)) {
-    const more = overflow || priorMore(repo, sha, { name: capped.name, madeAt: capped.madeAt });
+    // A stored body that names more than 100 proves the full lists are needed, even when the refs file could not be written (#2002).
+    const more = overflow || !!fullFromBody(capped) || priorMore(repo, sha, { name: capped.name, madeAt: capped.madeAt });
     const links: TagLinks = { name: capped.name, at: capped.at, madeAt: capped.madeAt, closes: capped.closes ?? [], checks: capped.checks ?? [], ...(more ? { more: true } : {}) };
     if (validLinks(links)) writeAtomic(shaFile(repo, "links", sha), JSON.stringify(links));
   }
