@@ -1,4 +1,5 @@
 import type { CheckRun } from "../delivery/handoff.js";
+import type { ThreadSignals } from "../review/acceptance.js";
 import type { Comment, Issue, RestIssue, UpsertOptions, UpsertResult } from "../github.js";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { GitHubStore } from "./github-store.js";
@@ -17,7 +18,7 @@ export interface ChangeForReview { number: number; state: string; title: string;
 /** A review of a pull request: its text, the commit it was made for and its author. */
 export interface ChangeReview { body: string; commitId: string; login: string; id?: number }
 /** A review thread of a pull request; only its first comment is read. `reviewId` is the id of the review that comment belongs to (0 when none). */
-export interface ReviewThread { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number }
+export interface ReviewThread extends ThreadSignals { id: string; path: string; line: number; comments: number; author: string; body: string; reviewId: number }
 /** One review to post: a line comment is on a line of the new file (`RIGHT`). */
 export interface ReviewToPost { commitId: string; body: string; comments: { path: string; line: number; side: "RIGHT"; body: string }[] }
 /** A commit status to set (the merge check of the pr-review flow). */

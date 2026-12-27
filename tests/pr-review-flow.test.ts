@@ -65,7 +65,7 @@ describe("pr-review flow", { timeout: 60_000 }, () => {
     const [one, ...more] = posted();
     expect(more).toEqual([]);
     expect(one!.commit_id).toBe(head);
-    expect(one!.comments).toEqual([{ path: "src/app.js", line: 2, side: "RIGHT", body: "**high** Finding F1\n\nd" }]);
+    expect(one!.comments).toEqual([{ path: "src/app.js", line: 2, side: "RIGHT", body: "**high** Finding F1\n\nd\n\n<!-- claude-factory pr-review kind=correctness -->" }]);
     expect(one!.body).toContain("Off the diff");
     expect(one!.body).not.toContain("Dropped finding");
     expect(one!.body).toContain(`pr-review head=${head} -->`);
