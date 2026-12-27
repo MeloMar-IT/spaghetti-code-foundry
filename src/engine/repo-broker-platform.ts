@@ -77,7 +77,8 @@ export function readChanges(file: string, runId: string): ChangeRecord[] | { pro
   }
 }
 
-function syncFolder(dir: string): void {
+/** Flushes a folder's entries to disk. Throws. */
+export function syncFolder(dir: string): void {
   const fd = openSync(dir, constants.O_RDONLY);
   try {
     fsyncSync(fd);
@@ -90,7 +91,7 @@ function syncFolder(dir: string): void {
  * Makes the folder and every folder above it that is missing, and syncs the parent of each one made: the new folder's own entry
  * must be on disk before a record in it is trusted (a crash must not lose the intent before a platform call). Throws.
  */
-function makeFolder(dir: string): void {
+export function makeFolder(dir: string): void {
   const missing: string[] = [];
   for (let d = dir; !existsSync(d); d = dirname(d)) missing.unshift(d);
   if (missing.length === 0) return;

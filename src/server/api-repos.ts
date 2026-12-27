@@ -7,6 +7,7 @@ import { REPO_METHODS, type RepoRecord, RepoError, addRepo, allowRemotePush, che
 import { checkRepoSettings } from "../auth/repo-settings.js";
 import { checkReviewRulesBody, readReviewRules, setRepoReviewRules } from "../auth/review-rules.js";
 import { checkStandingInput, readStandingDecisions, standingAuditDetail, standingKeyOf, standingView, writeStandingDecisions } from "../repos/standing-decisions.js";
+import { acceptanceAuditDetail, acceptanceView, checkAcceptanceSettings, readAcceptance, settingsOf, writeAcceptanceSettings } from "../repos/review-acceptance.js";
 import { localHasRemote, localRepoName } from "../auth/local-repo.js";
 import { RecipeError, parseRecipe } from "../release/recipe.js";
 import { readyView } from "../refinement/ready-list.js";
@@ -54,7 +55,7 @@ import type { ApiContext, Route } from "./server.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const INTERNAL = "the repository list is not working; see the server log";
-const STATUS = { "bad-name": 400, "bad-url": 400, "bad-auth": 400, duplicate: 409, taken: 409, limit: 400, "not-found": 404, "no-owner": 404, "bad-settings": 400, "bad-owner": 400, blocked: 409, "no-credential": 409, "bad-ready": 400, "needs-publish": 409 } as const;
+const STATUS = { "bad-name": 400, "bad-url": 400, "bad-auth": 400, duplicate: 409, taken: 409, limit: 400, "not-found": 404, "no-owner": 404, "bad-settings": 400, "bad-owner": 400, blocked: 409, "no-credential": 409, "bad-ready": 400, "needs-publish": 409, unfinished: 409 } as const;
 
 /**
  * Runs repository-list code. Input errors become 4xx; everything else is logged (the file name and the kind, never
@@ -285,10 +286,11 @@ function budgetView(ctx: ApiContext, rec: RepoRecord) {
   };
 }
 
-async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string, by: string): Promise<boolean> {
+async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string, caller: User): Promise<boolean> {
+  const by = caller.id;
   if (seg[1] !== "repos") return false;
   if (seg.length === 2 && method === "GET") {
-    const all = guardedRepos(ctx, () => listAllRepos());
+    const all = scopedRepos(caller, guardedRepos(ctx, () => listAllRepos()));
     const remotes = await remoteFlags(all);
     const rows = guardedRepos(ctx, () => {
       const users = new Map(listUsers().map((u) => [u.id, u]));
@@ -744,7 +746,7 @@ async function publishRemote(ctx: ApiContext, req: IncomingMessage, user: User, 
 
 /** The caller's own repositories: list, add, change how to reach one, remove. A token is only ever accepted, a private key never leaves the server. */
 export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
-  if (seg[0] === "admin") return adminRepos(ctx, req, res, seg, method, caller.id);
+  if (seg[0] === "admin") return adminRepos(ctx, req, res, seg, method, caller);
   if (seg[0] !== "repos") return false;
   const user = caller;
   if (seg.length === 1 && method === "GET") {
@@ -820,6 +822,21 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
     const rec = guardedRepos(ctx, () => getRepo(seg[1]!));
     if (!rec || (rec.owner !== user.id && user.role !== "admin")) throw new HttpError(404, "no such repository");
     return send(res, 200, readyView(rec.definitionOfReady)), true;
+  }
+  if (seg.length === 3 && seg[2] === "review-acceptance" && (method === "GET" || method === "PUT")) {
+    const rec = guardedRepos(ctx, () => getRepo(seg[1]!));
+    if (!rec || (rec.owner !== user.id && user.role !== "admin")) throw new HttpError(404, "no such repository");
+    const key = standingKeyOf(rec);
+    if (!key) throw new HttpError(409, "this repository has no name its runs use");
+    if (method === "GET") return send(res, 200, acceptanceView(key, guardedRepos(ctx, () => readAcceptance(key)))), true;
+    const body: unknown = await readJson(req);
+    const settings = guardedRepos(ctx, () => {
+      const next = checkAcceptanceSettings(body, settingsOf(readAcceptance(key)));
+      writeAcceptanceSettings(key, next);
+      return next;
+    });
+    auditAction(ctx.diagLog, user.id, "repo-change", rec.id, acceptanceAuditDetail(settings));
+    return send(res, 200, acceptanceView(key, guardedRepos(ctx, () => readAcceptance(key)))), true;
   }
   if (seg.length === 3 && seg[2] === "run-image" && (method === "GET" || method === "PUT")) {
     const rec = guardedRepos(ctx, () => getRepo(seg[1]!));

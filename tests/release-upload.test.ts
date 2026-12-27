@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { releaseMarker, tagPattern } from "../src/release/recipe.js";
-import { assetName, formatSize, keepReleaseFiles, pickPrune, stageFiles, uploadRelease, UploadError, type GhRelease, type GhRunner, type KeepInput } from "../src/release/upload.js";
+import { assetName, formatSize, keepReleaseFiles, partName, partOf, pickPrune, stageFiles, uploadRelease, UploadError, type GhRelease, type GhRunner, type KeepInput } from "../src/release/upload.js";
 
 const RECIPE = { version: "{commit_datetime}", tag: "v{version}" };
 const MARKER = releaseMarker(RECIPE);
@@ -37,11 +37,14 @@ describe("tagPattern", () => {
 });
 
 /** A GitHub in memory: the REST calls the upload makes, and a record of every call. */
-function fakeGh(initial: GhRelease[], hooks: { rename?: boolean; failDelete?: number; draftOnRecheck?: boolean; tagOnRecheck?: string; publishOnRecheck?: number; publishAfterUploads?: number } = {}) {
+function fakeGh(initial: GhRelease[], hooks: {
+  rename?: boolean; failDelete?: number; draftOnRecheck?: boolean; tagOnRecheck?: string; publishOnRecheck?: number; publishAfterUploads?: number;
+  startId?: number; noSize?: boolean; noState?: boolean; nullAnswer?: boolean; failUploadOf?: string; failRename?: boolean; badSize?: boolean; publishAfter?: "upload" | "delete";
+} = {}) {
   const releases = initial.map((r) => ({ ...r, assets: r.assets.map((a) => ({ ...a })) }));
   const calls: string[] = [];
   const uploaded: { id: number; name: string; size: number }[] = [];
-  let seq = 9000;
+  let seq = hooks.startId ?? 9000;
   const rest = (r: GhRelease) => ({
     id: r.id, tag_name: r.tag, draft: r.draft, prerelease: r.prerelease, created_at: r.createdAt, html_url: r.url, upload_url: r.uploadUrl, body: r.body, assets: r.assets,
   });
@@ -55,15 +58,33 @@ function fakeGh(initial: GhRelease[], hooks: { rename?: boolean; failDelete?: nu
     const method = args[args.indexOf("-X") + 1];
     let m: RegExpExecArray | null;
     if (args.includes("--paginate")) return releases.map((r) => JSON.stringify(rest(r))).join("\n");
-    if ((m = /^https:\/\/uploads\.github\.com\/repos\/[^/]+\/[^/]+\/releases\/(\d+)\/assets\?name=(.*)$/.exec(path))) {
+    if ((m = /^https:\/\/uploads\.github\.com\/repos\/[^/]+\/[^/]+\/releases\/(\d+)\/assets\?(.*)$/.exec(path))) {
       const r = releases.find((x) => x.id === Number(m![1]))!;
-      const name = decodeURIComponent(m[2]!);
+      const query = new URLSearchParams(m[2]!);
+      const name = query.get("name")!;
+      const label = query.get("label") ?? undefined;
+      if (hooks.failUploadOf !== undefined && name.startsWith(hooks.failUploadOf)) throw new Error("gh api failed: HTTP 500");
       if (r.assets.some((a) => a.name === name)) throw new Error("already_exists");
       const size = statSync(args[args.indexOf("--input") + 1]!).size;
-      r.assets.push({ id: seq++, name, size });
+      const asset = { id: seq++, name, size, state: "uploaded", ...(label === undefined ? {} : { label }) };
+      r.assets.push(asset);
       uploaded.push({ id: r.id, name, size });
-      if (hooks.publishAfterUploads === uploaded.length) r.draft = false;
-      return JSON.stringify({ name: hooks.rename ? `renamed-${name}` : name });
+      if (hooks.publishAfterUploads === uploaded.length || (hooks.publishAfter === "upload" && name.includes(".part-"))) r.draft = false;
+      if (hooks.nullAnswer && label !== undefined) return "null";
+      return JSON.stringify({
+        id: asset.id, name: hooks.rename ? `renamed-${name}` : name, ...(hooks.noSize ? {} : { size: hooks.badSize ? size + 1 : size }),
+        ...(hooks.noState ? {} : { state: "uploaded" }), ...(label === undefined ? {} : { label }),
+      });
+    }
+    if (method === "PATCH" && (m = /releases\/assets\/(\d+)$/.exec(path))) {
+      if (hooks.failRename) throw new Error("gh api failed: HTTP 500");
+      const r = releases.find((x) => x.assets.some((a) => a.id === Number(m![1])))!;
+      const asset = r.assets.find((a) => a.id === Number(m![1]))!;
+      const name = field("-f", "name")!;
+      if (r.assets.some((a) => a !== asset && a.name === name)) throw new Error("already_exists");
+      asset.name = name;
+      if (field("-f", "label") === "") delete asset.label;
+      return JSON.stringify({ id: asset.id, name, size: asset.size });
     }
     if (method === "POST" && /^repos\/[^/]+\/[^/]+\/releases$/.test(path)) {
       const r: GhRelease = {
@@ -76,7 +97,10 @@ function fakeGh(initial: GhRelease[], hooks: { rename?: boolean; failDelete?: nu
       return JSON.stringify(rest(r));
     }
     if (method === "DELETE" && (m = /releases\/assets\/(\d+)$/.exec(path))) {
-      for (const r of releases) r.assets = r.assets.filter((a) => a.id !== Number(m![1]));
+      for (const r of releases) {
+        if (hooks.publishAfter === "delete" && r.assets.some((a) => a.id === Number(m![1]))) r.draft = false;
+        r.assets = r.assets.filter((a) => a.id !== Number(m![1]));
+      }
       return "";
     }
     if (method === "DELETE" && (m = /releases\/(\d+)$/.exec(path))) {
@@ -161,11 +185,140 @@ describe("uploadRelease", () => {
     const r = await run(g);
     expect(r.created).toBe(false);
     expect(g.calls.some((c) => c.includes("-X POST repos/acme/app/releases "))).toBe(false);
+    const up = g.calls.findIndex((c) => /releases\/7\/assets\?name=cli-app\.tgz\.part-[0-9a-f]{8}&label=foundry-part /.test(c));
     const del = g.calls.findIndex((c) => c === "api -X DELETE repos/acme/app/releases/assets/70");
-    const up = g.calls.findIndex((c) => c.includes("releases/7/assets?name=cli-app.tgz"));
-    expect(del).toBeGreaterThan(-1);
-    expect(up).toBeGreaterThan(del);
+    const patch = g.calls.findIndex((c) => /^api -X PATCH repos\/acme\/app\/releases\/assets\/9\d+ -f name=cli-app\.tgz -f label=$/.test(c));
+    expect(up).toBeGreaterThan(-1);
+    expect(del).toBeGreaterThan(up);
+    expect(patch).toBeGreaterThan(del);
     expect(g.releases[0]!.assets.map((a) => [a.name, a.size])).toEqual([["other.bin", 5], ["cli-app.tgz", 9], ["notes.txt", 5]]);
+  });
+
+  describe("a replacement of a file that is already on the draft", () => {
+    const old = () => rel(7, TAG, { assets: [{ id: 70, name: "cli-app.tgz", size: 1 }] });
+    const names = (g: ReturnType<typeof fakeGh>) => g.releases[0]!.assets.map((a) => a.name).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+    it("keeps the old file when the temporary upload fails", async () => {
+      const g = fakeGh([old()], { failUploadOf: "cli-app.tgz.part-" });
+      await expect(run(g)).rejects.toThrow(UploadError);
+      expect(g.releases[0]!.assets.some((a) => a.id === 70)).toBe(true);
+      expect(g.calls).not.toContain("api -X DELETE repos/acme/app/releases/assets/70");
+    });
+
+    it("keeps the old file and removes the temporary one when the answer has the wrong size", async () => {
+      const g = fakeGh([old()], { badSize: true });
+      await expect(run(g)).rejects.toThrow(UploadError);
+      expect(names(g)).toEqual(["cli-app.tgz"]);
+      expect(g.releases[0]!.assets[0]!.id).toBe(70);
+      expect(g.calls).not.toContain("api -X DELETE repos/acme/app/releases/assets/70");
+      expect(g.calls.filter((c) => c.includes("-X DELETE"))).toHaveLength(1);
+    });
+
+    it("keeps the old file when the answer has another name", async () => {
+      const g = fakeGh([old()], { rename: true });
+      await expect(run(g)).rejects.toThrow(/stored "cli-app\.tgz\.part-[0-9a-f]{8}" as "renamed-/);
+      expect(g.releases[0]!.assets.some((a) => a.id === 70)).toBe(true);
+    });
+
+    it("is finished by the next upload when the rename failed after the delete", async () => {
+      const g = fakeGh([old()], { failRename: true });
+      await expect(run(g)).rejects.toThrow(/HTTP 500/);
+      expect(names(g).filter((n) => n.includes(".part-"))).toHaveLength(1);
+      expect(g.releases[0]!.assets.some((a) => a.name === "cli-app.tgz")).toBe(false);
+      const again = fakeGh(g.releases, { startId: 9500 });
+      await run(again);
+      expect(names(again)).toEqual(["cli-app.tgz", "notes.txt"]);
+      expect(again.releases[0]!.assets.find((a) => a.name === "cli-app.tgz")!.size).toBe(9);
+      expect(log).toContain("RESTORED: cli-app.tgz (from an upload that was stopped)");
+    });
+
+    it("stops without a delete or a rename when the draft was published after the temporary upload", async () => {
+      const g = fakeGh([old()], { publishAfter: "upload" });
+      await expect(run(g)).rejects.toThrow(/published or changed during the upload of cli-app\.tgz/);
+      expect(g.calls.some((c) => c.includes("-X DELETE") || c.includes("-X PATCH"))).toBe(false);
+    });
+
+    it("still gives the new file its name when the draft was published after the delete, so the download is not lost", async () => {
+      const g = fakeGh([old()], { publishAfter: "delete" });
+      await expect(run(g)).rejects.toThrow(UploadError);
+      expect(names(g)).toEqual(["cli-app.tgz"]);
+      expect(g.releases[0]!.assets[0]!.size).toBe(9);
+    });
+
+    it("finishes a replacement that a stop and a publish left under its temporary name, and changes nothing else", async () => {
+      const g = fakeGh([rel(7, TAG, { draft: false, assets: [
+        { id: 71, name: "cli-app.tgz.part-0123abcd", size: 9, label: "foundry-part", state: "uploaded" },
+        { id: 72, name: "o.bin.part-0123abcd", size: 1, label: "foundry-part" },
+        { id: 73, name: "o.bin", size: 1 },
+      ] })]);
+      await expect(run(g)).rejects.toThrow(/already published.*Only 1 unfinished replacement/);
+      expect(names(g)).toEqual(["cli-app.tgz", "o.bin", "o.bin.part-0123abcd"]);
+      expect(g.calls.some((c) => c.includes("-X DELETE"))).toBe(false);
+    });
+
+    it("does not take a completed file named like a temporary one for a leftover, in repeated uploads", async () => {
+      writeFileSync(join(out, "app.part-0123abcd"), "p");
+      writeFileSync(join(out, "app"), "a");
+      const first = fakeGh([rel(7, TAG, { assets: [{ id: 70, name: "app.part-0123abcd", size: 1 }, { id: 71, name: "app", size: 1 }] })]);
+      await run(first);
+      const second = fakeGh(first.releases, { startId: 9500 });
+      await run(second);
+      expect(names(second)).toEqual(["app", "app.part-0123abcd", "cli-app.tgz", "notes.txt"]);
+      expect(second.releases[0]!.assets.every((a) => a.label === undefined)).toBe(true);
+      // each of the four files was replaced once; none was taken for a leftover and removed or renamed away
+      expect(second.calls.filter((c) => c.includes("-X DELETE")).length).toBe(4);
+      expect(second.releases[0]!.assets.every((a) => a.size === (a.name === "cli-app.tgz" ? 9 : a.name === "notes.txt" ? 5 : 1))).toBe(true);
+    });
+
+    for (const [what, hook] of [["has no size", "noSize"], ["has no state", "noState"], ["is null", "nullAnswer"]] as const) {
+      it(`keeps the old file when the upload answer ${what}`, async () => {
+        const g = fakeGh([old()], { [hook]: true });
+        await expect(run(g)).rejects.toThrow(UploadError);
+        expect(g.releases[0]!.assets.some((a) => a.id === 70)).toBe(true);
+        expect(g.calls).not.toContain("api -X DELETE repos/acme/app/releases/assets/70");
+      });
+    }
+  });
+
+  describe("leftovers of a stopped upload", () => {
+    it("deletes a labelled leftover whose file exists, or that never finished, and restores one whose file is gone", async () => {
+      const g = fakeGh([rel(7, TAG, { assets: [
+        { id: 70, name: "x.bin", size: 1 }, { id: 71, name: "x.bin.part-0123abcd", size: 1, label: "foundry-part" },
+        { id: 72, name: "y.bin.part-89abcdef", size: 1, label: "foundry-part", state: "starter" },
+        { id: 73, name: "z.bin.part-0011aabb", size: 1, label: "foundry-part", state: "uploaded" },
+      ] })]);
+      await run(g);
+      const names = g.releases[0]!.assets.map((a) => a.name).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      expect(names).toEqual(["cli-app.tgz", "notes.txt", "x.bin", "z.bin"]);
+      expect(g.calls).toContain("api -X DELETE repos/acme/app/releases/assets/71");
+      expect(g.calls).toContain("api -X DELETE repos/acme/app/releases/assets/72");
+      expect(g.calls).toContain("api -X PATCH repos/acme/app/releases/assets/73 -f name=z.bin -f label=");
+      expect(log).toContain("REMOVED: x.bin.part-0123abcd (left by an upload that was stopped)");
+      expect(log).toContain("RESTORED: z.bin (from an upload that was stopped)");
+    });
+
+    it("never touches a .part- asset without the label", async () => {
+      const g = fakeGh([rel(7, TAG, { assets: [{ id: 70, name: "w.bin", size: 1 }, { id: 71, name: "w.bin.part-0123abcd", size: 1 }] })]);
+      await run(g);
+      expect(g.releases[0]!.assets.some((a) => a.id === 71)).toBe(true);
+      expect(g.calls).not.toContain("api -X DELETE repos/acme/app/releases/assets/71");
+    });
+
+    it("changes nothing when the draft was published", async () => {
+      const g = fakeGh([rel(7, TAG, { assets: [{ id: 71, name: "w.bin.part-0123abcd", size: 1, label: "foundry-part" }] })], { publishOnRecheck: 7 });
+      await expect(run(g)).rejects.toThrow(UploadError);
+      expect(g.calls.some((c) => c.includes("-X DELETE") || c.includes("-X PATCH"))).toBe(false);
+    });
+  });
+
+  describe("partName and partOf", () => {
+    it("makes a unique temporary name and reads the final name back", () => {
+      expect(partName("a")).toMatch(/^a\.part-[0-9a-f]{8}$/);
+      expect(partName("a")).not.toBe(partName("a"));
+      expect(partOf("a.tgz.part-0123abcd")).toBe("a.tgz");
+      expect(partOf("a.part-0123abcd.part-89abcdef")).toBe("a.part-0123abcd");
+      for (const bad of [".part-0123abcd", "a.part-0123ABCD", "a.part-012", "a.part-0123abcde", "plain"]) expect(partOf(bad), bad).toBeUndefined();
+    });
   });
 
   it("reconciles a reused draft: the signature of an earlier signed build goes when this build is unsigned, and the note follows (#1723)", async () => {
@@ -212,7 +365,8 @@ describe("uploadRelease", () => {
     const g = fakeGh([rel(3, TAG, { draft: false }), rel(4, TAG)]);
     await expect(run(g)).rejects.toThrow(UploadError);
     await expect(run(g)).rejects.toThrow(/already published/);
-    expect(g.calls.every((c) => c.includes("--paginate"))).toBe(true);
+    // the list, and a read of the published release (to finish a replacement left by an earlier upload): no write
+    expect(g.calls.every((c) => c.includes("--paginate") || c === "api repos/acme/app/releases/3")).toBe(true);
   });
 
   it("sees a published release on a late page of a long list", async () => {

@@ -43,7 +43,7 @@ describe("plugins at server start", () => {
       expect(r.status).toBe(200);
       const text = await r.text();
       expect(text).not.toContain("SECRET-OPT");
-      expect(JSON.parse(text)).toMatchObject({ apiVersion: "0.11", plugins: [{ label: "order-a.mjs", version: "1.0.0" }, { label: "order-b.mjs", version: "2.0.0" }], problems: [] });
+      expect(JSON.parse(text)).toMatchObject({ apiVersion: "0.13", plugins: [{ label: "order-a.mjs", version: "1.0.0" }, { label: "order-b.mjs", version: "2.0.0" }], problems: [] });
       const user = await signInAs(s.base, { email: "user@example.com", role: "user", name: "User" });
       expect((await call(s.base, user, "GET", "/api/plugins")).status).toBe(403);
       expect((await fetch(`${s.base}/api/plugins`)).status).toBe(401);
@@ -64,8 +64,8 @@ describe("plugins at server start", () => {
     const dir = mkdtempSync(join(tmpdir(), "factory-plugins-new-"));
     try {
       const file = join(dir, "needs-new.mjs");
-      writeFileSync(file, 'export const apiVersion = "0.12";\nexport function register() { throw new Error("must not run"); }\n');
-      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.12, but this Foundry has plugin API 0\.11/);
+      writeFileSync(file, 'export const apiVersion = "0.14";\nexport function register() { throw new Error("must not run"); }\n');
+      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.14, but this Foundry has plugin API 0\.13/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -88,6 +88,26 @@ describe("plugins at server start", () => {
     // without the provider today's rule stands, and nothing is left registered
     writeFileSync(configPath(), "server:\n  listen: 0.0.0.0\n");
     await expect(startTestServer({ repo: tmp, runsDir: join(tmp, "runs"), watchers: false, claudeBin: resolve("tests/fixtures/fake-claude.mjs") })).rejects.toThrow(/scf user create --admin/);
+  });
+
+  it("asks the access decider for each call: an allow passes, a deny gives 403 also for an admin", async () => {
+    const { hasAccessDecider } = await import("../src/auth/access-decider.js");
+    const holder = globalThis as { __scfAccessDecision?: { decision: string } };
+    holder.__scfAccessDecision = { decision: "allow" };
+    const s = await start([fx("access-decider.mjs")]);
+    try {
+      expect(s.ctx.plugins!.plugins[0]!.registered).toEqual([{ point: "access", name: "accessDecider" }]);
+      const admin = await asAdmin(s.base);
+      expect((await call(s.base, admin, "GET", "/api/plugins")).status).toBe(200);
+      holder.__scfAccessDecision = { decision: "deny" };
+      const denied = await call(s.base, admin, "GET", "/api/plugins");
+      expect(denied.status).toBe(403);
+      expect(await denied.text()).toContain("your company's access system does not allow this here");
+    } finally {
+      delete holder.__scfAccessDecision;
+      s.close();
+    }
+    expect(hasAccessDecider()).toBe(false);
   });
 
   it("refuses a plugin inside the runs folder without importing it", async () => {

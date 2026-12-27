@@ -61,6 +61,9 @@ import { asParam } from "./view-as.js";
 import { importIssue, removeBuildLabel } from "./api-refinement-import.js";
 import { callerWorkspaces, findScopedProject, inWorkspaces, repoReachable, sessionInScope, sessionPlatformRefusal } from "./workspace-scope.js";
 import { platformAllows } from "./platform-access.js";
+import { readProgress } from "../onboarding/progress-store.js";
+import { askWhileOpen } from "./access-check.js";
+import { placeOfRecord, placesOfName, seesRecord } from "./access-scope.js";
 import { guideSession } from "./api-starters.js";
 import type { ApiContext, Route } from "./server.js";
 
@@ -315,7 +318,7 @@ export const refinementRoutes: Route = async (ctx, req, res, seg, method, user) 
         sessions: listSessions(admin ? undefined : user.id).filter((s) => sessionInScope(user, s) && sessionPlatformRefusal(user, s) === undefined).map((s) => summary(s, user, ownerName)),
         repos: sessionRepoNames(user.id, callerWorkspaces(user), (r) => {
           const rec = getRepo(r.id);
-          return rec !== undefined && repoReachable(user, r) && platformAllows(user, { rec }, "write");
+          return rec !== undefined && repoReachable(user, r) && seesRecord(user, rec) && platformAllows(user, { rec }, "write");
         }),
       };
     });
@@ -327,9 +330,14 @@ export const refinementRoutes: Route = async (ctx, req, res, seg, method, user) 
       // The guide's own session (Get started, step 6): the server builds the idea from the saved answers; nothing else may be sent.
       if (body.guide !== true) throw new HttpError(400, "guide must be true");
       for (const k of ["repo", "idea", "title", "issue", "fromHelp"]) if (body[k] !== undefined) throw new HttpError(400, `guide cannot be combined with ${k}`);
+      const project = readProgress(user.id)?.answers.repoId;
+      const rec = typeof project === "string" ? getRepo(project) : undefined;
+      if (rec && !(await askWhileOpen(res, user, ["start-work"], placeOfRecord(rec)))) return true;
       const made = await guardedAsync(ctx, () => guideSession(ctx, user));
       return send(res, made.existing ? 200 : 201, guarded(ctx, () => view(ctx, made.session, user))), true;
     }
+    // the repository is in the body, so the access decider (#1710) is asked here
+    if (typeof body.repo === "string" && !(await askWhileOpen(res, user, ["start-work"], placesOfName(body.repo, user.id)))) return true;
     if (body.issue !== undefined) {
       let made: Session;
       try {

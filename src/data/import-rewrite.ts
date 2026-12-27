@@ -133,6 +133,14 @@ export function rewriteRepoWatchers(bytes: Buffer, dropped: ReadonlySet<string>)
   return json({ ...doc, watchers: doc.watchers.filter((w: unknown) => !(isObject(w) && dropped.has(String(w.repoId)))) });
 }
 
+/** repo-watchers-downgrade.json: the entries of dropped repositories leave both lists. Unchanged bytes when nothing is dropped. */
+export function rewriteWatchersDowngrade(bytes: Buffer, dropped: ReadonlySet<string>): Buffer {
+  const doc = parsed(bytes);
+  if (!dropped.size || !isObject(doc)) return bytes;
+  const keep = (list: unknown): unknown => (Array.isArray(list) ? list.filter((e: unknown) => !(isObject(e) && dropped.has(String(e.repoId)))) : list);
+  return json({ ...doc, watchers: keep(doc.watchers), options: keep(doc.options) });
+}
+
 /**
  * A run.json. `folder` is where the run folder will be: its own paths follow it. A repository folder that cannot be
  * mapped is emptied, and the run cannot be resumed (`lostRepo`).

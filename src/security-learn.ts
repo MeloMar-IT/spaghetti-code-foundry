@@ -4,7 +4,7 @@
 // Pure logic, plus the locked store file. tools/security-learn.mjs does the git and the file work.
 // Everything from outside (scanner rule ids and messages, the store file, agent answers) is data: it is read strictly and quoted.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { githubKey } from "./auth/repo-url.js";
 import { hideTokens } from "./fast-scan.js";
@@ -38,6 +38,12 @@ export const COMMIT_SUBJECT = "Security: learned rules from the fast scanners";
 const KEY_FORM = /^[\w.-]{1,60}-[0-9a-f]{16}$/;
 export const isSecurityKey = (v: unknown): v is string => typeof v === "string" && KEY_FORM.test(v);
 const BRANCH_FORM = /^security-rules\/[\w.-]{1,60}$/;
+/** A pull request address as the tool and the channel accept it. */
+export const PR_URL_FORM = /^https:\/\/[\w./#?=&%-]{1,280}$/;
+/** The largest request the security channel reads (#1987). */
+export const SECURITY_REQUEST_BYTES_MAX = 16 * 1024;
+/** The runs counted in one locked store change of a request. */
+export const INGEST_BATCH = 20;
 const plain = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 /** `security_learn_stories`: 0 to 50; 3 for anything else. 0 turns the proposals off. */
@@ -238,34 +244,60 @@ export function countFindings(s: SecurityStore, repo: string, story: string, rul
   return { store, counted };
 }
 
-/** A finished run's findings, once: the run id is recorded, so a second ingest of the same run adds nothing. */
-export function ingestRun(s: SecurityStore, runId: string, file: FindingsFile, now: string): { store: SecurityStore; counted: number } {
-  if (s.ingested.includes(runId)) return { store: s, counted: 0 };
+const REVISION_RUN_CHARS = 83;
+const REVISION_HASH_CHARS = 16;
+
+/**
+ * The entry of the ingested list for one run and one text of its findings: `<run id cut to 83>#<first 16 hex of SHA-256 of the text>`,
+ * at most 100 characters (what older readers accept). A run that is resumed writes a new text, so it gets a new entry.
+ */
+export const findingsRevision = (runId: string, findings: string): string =>
+  `${runId.slice(0, REVISION_RUN_CHARS)}#${createHash("sha256").update(findings).digest("hex").slice(0, REVISION_HASH_CHARS)}`;
+
+/** Whether the entry belongs to the run: an old entry is the plain run id, a new one is `<run id cut>#<16 hex>`. */
+function isEntryOf(entry: string, runId: string): boolean {
+  if (entry === runId) return true;
+  const cut = runId.slice(0, REVISION_RUN_CHARS);
+  return entry.length === cut.length + 1 + REVISION_HASH_CHARS && entry.startsWith(`${cut}#`);
+}
+
+/** The list with one entry for the run: the earlier entries of the run are dropped, the new one is last. */
+const withEntry = (ingested: readonly string[], runId: string, revision: string): string[] => [...ingested.filter((e) => !isEntryOf(e, runId)), revision].slice(-INGESTED_MAX);
+
+/**
+ * A finished run's findings, once per text: the revision is recorded, so a second ingest of the same text adds nothing. A run that wrote
+ * a new text (it was resumed) is read again; its stories that are counted already add nothing.
+ */
+export function ingestRun(s: SecurityStore, runId: string, file: FindingsFile, now: string, revision: string = findingsRevision(runId, findingsContent(file))): { store: SecurityStore; counted: number } {
+  if (s.ingested.includes(revision)) return { store: s, counted: 0 };
   const r = countFindings(s, file.repo, file.story, file.rules, now);
-  r.store.ingested = [...r.store.ingested, runId].slice(-INGESTED_MAX);
+  r.store.ingested = withEntry(r.store.ingested, runId, revision);
   return r;
 }
 
 /**
- * Counts the findings of the finished runs that are not counted yet. The caller gives every run, in one order; a run that was ingested
- * adds nothing, and a run that is still going is left for a later release. The ingested list is kept short, so an older run may be
- * read again: its stories are then counted already and add nothing.
+ * Counts the findings of the finished runs whose text was not counted yet. The caller gives every run, in one order; a run whose
+ * revision is recorded adds nothing, and a run that is still going is left for a later release. An entry of an older version (the plain
+ * run id) means "revision unknown": the run is read once more and the entry is replaced. The ingested list is kept short, so an older
+ * run may be read again: its stories are then counted already and add nothing.
  */
 export function ingestEntries(s: SecurityStore, entries: Iterable<RunEntry>, now: string): { store: SecurityStore; counted: number } {
   let store = s;
   let counted = 0;
   for (const e of entries) {
-    if (store.ingested.includes(e.runId) || !isFinishedStatus(e.status) || e.findings === "") continue;
+    if (!isFinishedStatus(e.status) || e.findings === "") continue;
+    const rev = findingsRevision(e.runId, e.findings);
+    if (store.ingested.includes(rev)) continue;
     const file = parseFindings(e.findings);
-    const r = file ? ingestRun(store, e.runId, file, now) : { store: markIngested(store, e.runId), counted: 0 };
+    const r = file ? ingestRun(store, e.runId, file, now, rev) : { store: markIngested(store, e.runId, rev), counted: 0 };
     store = r.store;
     counted += r.counted;
   }
   return { store, counted };
 }
 
-/** The ids of the runs that were ingested, as a set. */
-export const markIngested = (s: SecurityStore, runId: string): SecurityStore => (s.ingested.includes(runId) ? s : { ...s, ingested: [...s.ingested, runId].slice(-INGESTED_MAX) });
+/** Records a revision of a run whose findings file cannot be read, so an unchanged broken file is not read again. */
+export const markIngested = (s: SecurityStore, runId: string, revision: string): SecurityStore => (s.ingested.includes(revision) ? s : { ...s, ingested: withEntry(s.ingested, runId, revision) });
 
 export interface DueRule {
   key: string;
@@ -337,7 +369,48 @@ export const setDone = (s: SecurityStore, repo: string, branch: string, pr: stri
 export const pendingBranches = (s: SecurityStore, repo: string): string[] =>
   [...new Set(Object.values(s.repos[repo]?.rules ?? {}).flatMap((r) => (r.branch !== undefined && (r.state === "claimed" || r.state === "pushed") ? [r.branch] : [])))].sort(plain);
 
-export type Settled = "done" | "open-pr" | "release" | "keep";
+/** The keys that are claimed by this run, sorted. */
+export const ownClaims = (s: SecurityStore, repo: string, run: string): string[] =>
+  Object.entries(s.repos[repo]?.rules ?? {})
+    .filter(([, r]) => ownClaim(r, run))
+    .map(([key]) => key)
+    .sort(plain);
+
+/** The keys of the rules that are claimed or pushed on one branch, sorted. */
+export const branchKeys = (s: SecurityStore, repo: string, branch: string): string[] =>
+  Object.entries(s.repos[repo]?.rules ?? {})
+    .filter(([, r]) => (r.state === "claimed" || r.state === "pushed") && r.branch === branch)
+    .map(([key]) => key)
+    .sort(plain);
+
+/** What happened to the claims of one `commit` visit. */
+export interface ClaimOutcome {
+  /** Lines that Claude wrote badly or not at all: a try each. */
+  dropped: readonly string[];
+  /** Lines that Codex did not approve. */
+  refused: readonly string[];
+  /** True when Codex's answer was fresh: a refused line is a try. Otherwise the claim is only released. */
+  refusedCounts: boolean;
+  /** The keys that went into the commit. */
+  committed: readonly string[];
+}
+
+/**
+ * The one final store change of a `commit` visit: tries for the dropped lines (and the refused ones when Codex answered), then every
+ * other claim of this run that is not committed is released. `lost` are committed keys that are no longer this run's claim; then
+ * nothing is committed, so all claims of the run are released. Only the claims of this run are touched, so a repeat is harmless.
+ */
+export function finishClaims(s: SecurityStore, repo: string, run: string, o: ClaimOutcome): { store: SecurityStore; lost: string[] } {
+  const own = new Set(ownClaims(s, repo, run));
+  const lost = o.committed.filter((k) => !own.has(k));
+  let store = recordTries(s, repo, run, o.dropped);
+  store = o.refusedCounts ? recordTries(store, repo, run, o.refused) : releaseClaims(store, repo, run, o.refused);
+  const keep = lost.length > 0 ? [] : o.committed;
+  const release = ownClaims(store, repo, run).filter((k) => !keep.includes(k));
+  return { store: releaseClaims(store, repo, run, release), lost };
+}
+
+export type Settled ="done" | "open-pr" | "release" | "keep";
 
 /**
  * What to do with the rules of one branch, from the facts of the remote. A pull request: done. A claim that is young is kept (its run
@@ -531,34 +604,114 @@ export interface DeadLock {
  * A lock is dead only when its owner is confirmed dead (its process does not exist). A live owner keeps its lock, however old it is: a
  * writer that was stopped for a while is never overwritten. A lock is published with its owner file in one rename (see `acquireLock`),
  * so a lock without a readable owner file is not one of ours and is never taken over by code. The cost: an owner id that another process
- * took over keeps the lock until a person removes the folder; the store is then "locked", never overwritten.
+ * took over keeps the lock until a person removes the folder; the store is then "locked", never overwritten. The token is a plain
+ * word (`[\w-]{1,64}`), because it becomes a part of a path.
  */
 export function confirmDeadLock(lock: string): DeadLock | undefined {
   const info = lockInfo(lock);
-  return info !== undefined && !processAlive(info.pid) ? { key: `owner-${info.token}` } : undefined;
+  // the token becomes a part of a path (the marker of the recovery), so only plain tokens are accepted; ours are 24 hex characters
+  return info !== undefined && TOKEN_FORM.test(info.token) && !processAlive(info.pid) ? { key: `owner-${info.token}` } : undefined;
+}
+
+const TOKEN_FORM = /^[\w-]{1,64}$/;
+const MARKER_KEY_FORM = /^owner-[\w-]{1,64}$/;
+const rmAll = (path: string): void => rmSync(path, { recursive: true, force: true });
+
+const GEN_FORM = /^gen-(\d{1,9})$/;
+
+/** The generation numbers of one key's recovery folder, as numbers; a folder that is not a generation is not one. */
+function generations(dir: string): number[] {
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names.flatMap((n) => {
+    const m = GEN_FORM.exec(n);
+    return m?.[1] === undefined ? [] : [Number.parseInt(m[1], 10)];
+  });
 }
 
 /**
- * Takes a dead lock away. Each dead lock is recovered once: the taker first makes a marker folder named by the key of that lock, and only
- * the first one can (the others get EEXIST). A contender that confirmed a dead lock and was stopped for a while therefore finds the
- * marker when it goes on, and does not move the lock that a live writer holds by then (the key belongs to the old lock). The marker stays:
- * if the taker itself died between the marker and the rename, the store stays "locked" until a person removes the folder, never overwritten.
+ * Publishes generation `n` of a key: the folder is made and filled with its owner file under a private name, then renamed to
+ * `gen-<n>`. A rename onto a generation that exists fails, so one contender gets each number.
  */
-export function takeOverDeadLock(lock: string, dead: DeadLock, token: string): boolean {
-  const recovered = `${lock}.recovered`;
+function publishGeneration(dir: string, n: number, token: string): boolean {
+  const mine = join(dir, `.new-${token}`);
   try {
-    mkdirSync(recovered, { recursive: true });
-    mkdirSync(join(recovered, dead.key));
+    mkdirSync(mine);
+    writeFileSync(join(mine, OWNER_FILE), JSON.stringify({ token, pid: process.pid }));
+    renameSync(mine, join(dir, `gen-${n}`));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmAll(mine);
+  }
+}
+
+/**
+ * Makes this contender the one that recovers the lock with this key. Each recovery of a key is a new generation `<recovered>/<key>/gen-<n>`
+ * with its owner file. A contender may act only when the newest generation has no live owner: a live newest generation is another
+ * contender at work, and nothing is removed or moved in the recovery folder, so no contender can take a live marker away from its owner.
+ * A recovery that was cut off (its owner died) is continued by the next contender, with the next number.
+ */
+function claimRecovery(recovered: string, key: string, token: string): boolean {
+  const dir = join(recovered, key);
+  try {
+    mkdirSync(dir, { recursive: true });
   } catch {
     return false;
   }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const gens = generations(dir);
+    const last = Math.max(0, ...gens);
+    if (last > 0) {
+      const newest = lockInfo(join(dir, `gen-${last}`));
+      if (newest !== undefined && processAlive(newest.pid)) return false;
+    }
+    if (publishGeneration(dir, last + 1, token)) return true;
+  }
+  return false;
+}
+
+/**
+ * Takes a dead lock away. Each dead lock is recovered by one contender: it first publishes a marker `<lock>.recovered/<key>` (the key
+ * belongs to that one lock) that holds its own owner file. A marker of a live contender stops the others; a marker whose owner died, or
+ * an old empty one, is replaced, so a recovery that was cut off never leaves the store locked. While it holds the marker, the contender
+ * moves the lock only if it is still the lock with this key, and checks the moved folder again: a live writer's new lock is given back.
+ * A contender that was stopped for a while therefore never takes the lock that a live writer holds by then. The marker stays.
+ */
+export function takeOverDeadLock(lock: string, dead: DeadLock, token: string, beforeMove?: () => void): boolean {
+  if (!MARKER_KEY_FORM.test(dead.key) || !TOKEN_FORM.test(token)) return false;
+  const recovered = `${lock}.recovered`;
+  try {
+    mkdirSync(recovered, { recursive: true });
+  } catch {
+    return false;
+  }
+  if (!claimRecovery(recovered, dead.key, token)) return false;
+  if (confirmDeadLock(lock)?.key !== dead.key) return false;
+  // a test seam: the moment between the check and the move, where a live writer may take the lock
+  beforeMove?.();
   const moved = `${lock}.stale-${token}`;
   try {
     renameSync(lock, moved);
   } catch {
     return false;
   }
-  rmSync(moved, { recursive: true, force: true });
+  if (confirmDeadLock(moved)?.key !== dead.key) {
+    try {
+      renameSync(moved, lock);
+    } catch {
+      // the place is taken again; the moved folder is removed only when no live owner is in it
+      const info = lockInfo(moved);
+      if (info === undefined || !processAlive(info.pid)) rmAll(moved);
+    }
+    return false;
+  }
+  rmAll(moved);
   return true;
 }
 
@@ -573,28 +726,87 @@ function breakStale(lock: string, token: string): void {
  * tries of 25 ms.
  */
 function acquireLock(lock: string): string | undefined {
+  const c = makeContender(lock);
+  if (c === undefined) return undefined;
+  for (let i = 0; i < LOCK_TRIES; i++) {
+    const r = takeLock(lock, c);
+    if (r === "taken") return c.token;
+    if (r === "failed") break;
+    sleep(LOCK_WAIT_MS);
+  }
+  rmSync(c.mine, { recursive: true, force: true });
+  return undefined;
+}
+
+const LOCK_TRIES = 200;
+const LOCK_WAIT_MS = 25;
+
+/** The contender folder of one try to take a lock: made and filled under a private name. Undefined when it cannot be made. */
+function makeContender(lock: string): { token: string; mine: string } | undefined {
   const token = randomBytes(12).toString("hex");
   const mine = `${lock}.new-${token}`;
   try {
     mkdirSync(mine);
     writeFileSync(join(mine, OWNER_FILE), JSON.stringify({ token, pid: process.pid }));
+    return { token, mine };
   } catch {
     rmSync(mine, { recursive: true, force: true });
     return undefined;
   }
-  for (let i = 0; i < 200; i++) {
-    try {
-      renameSync(mine, lock);
-      return token;
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST" && code !== "ENOTEMPTY") break;
-    }
-    breakStale(lock, token);
-    sleep(25);
+}
+
+/** One try: the rename that publishes the lock. "busy" after a held lock (a dead one is taken over first); "failed" for any other error. */
+function takeLock(lock: string, c: { token: string; mine: string }): "taken" | "busy" | "failed" {
+  try {
+    renameSync(c.mine, lock);
+    return "taken";
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== "EEXIST" && code !== "ENOTEMPTY") return "failed";
   }
-  rmSync(mine, { recursive: true, force: true });
-  return undefined;
+  breakStale(lock, c.token);
+  return "busy";
+}
+
+/** A wait that ends early when the signal aborts; its listener and timer are removed on both ways out. */
+function waitOrAbort(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) return resolve();
+    const done = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+export interface AsyncLockOptions {
+  /** An extra stop: an abort during a wait gives "locked" at once. The deadline of the tries stays. */
+  signal?: AbortSignal;
+  attempts?: number;
+  waitMs?: number;
+}
+
+/** The same lock as `acquireLock`, with the wait between tries a timer that the server's event loop can run beside. */
+async function acquireLockAsync(lock: string, o: AsyncLockOptions): Promise<string | undefined> {
+  if (o.signal?.aborted) return undefined;
+  const c = makeContender(lock);
+  if (c === undefined) return undefined;
+  try {
+    for (let i = 0; i < (o.attempts ?? LOCK_TRIES); i++) {
+      if (o.signal?.aborted) return undefined;
+      const r = takeLock(lock, c);
+      if (r === "taken") return c.token;
+      if (r === "failed") return undefined;
+      await waitOrAbort(o.waitMs ?? LOCK_WAIT_MS, o.signal);
+    }
+    return undefined;
+  } finally {
+    // after a rename that worked the contender folder is the lock itself and is gone from this name
+    rmSync(c.mine, { recursive: true, force: true });
+  }
 }
 
 /** Removes the lock folder only when it is still ours: the folder is moved to a private name first, so a new owner's lock is never removed. */
@@ -619,20 +831,46 @@ function releaseLock(lock: string, token: string): void {
 
 /**
  * Changes the store under its lock folder (200 tries of 25 ms), written atomically with mode 0600. The lock has an owner token. A stale
- * lock (over 30 s) is taken over by a rename. A writer whose lock was taken over writes nothing ("locked") and removes nothing.
+ * lock whose owner process is dead is taken over by a rename (see `takeOverDeadLock`). A writer whose lock was taken over writes nothing ("locked") and removes nothing.
  */
-export function updateStoreFile<T>(file: string, change: (s: SecurityStore) => { store: SecurityStore; result: T }): { ok: true; result: T } | { ok: false; why: "broken" | "locked" | "write" } {
+export type StoreUpdate<T> = { ok: true; result: T } | { ok: false; why: "broken" | "locked" | "write" };
+
+export function updateStoreFile<T>(file: string, change: (s: SecurityStore) => { store: SecurityStore; result: T }): StoreUpdate<T> {
   const lock = `${file}.lock`;
   mkdirSync(dirname(file), { recursive: true });
   const token = acquireLock(lock);
   if (token === undefined) return { ok: false, why: "locked" };
+  return changeLocked(file, lock, token, change);
+}
+
+/**
+ * The same change for the server (#1987): the wait for the lock is a timer between tries (the same deadline: 200 tries of 25 ms by
+ * default), so the event loop runs beside it. The signal is an extra stop, never a replacement of the deadline: it gives "locked" at
+ * once during a wait, and it is checked again right before the rename, so an abort never leaves a half-done change.
+ */
+export async function updateStoreFileAsync<T>(file: string, change: (s: SecurityStore) => { store: SecurityStore; result: T }, o: AsyncLockOptions = {}): Promise<StoreUpdate<T>> {
+  const lock = `${file}.lock`;
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+  } catch {
+    return { ok: false, why: "write" };
+  }
+  const token = await acquireLockAsync(lock, o);
+  if (token === undefined) return { ok: false, why: "locked" };
+  return changeLocked(file, lock, token, change, o.signal);
+}
+
+/** The read, change, write and release of one locked store change; the lock is released only after the rename. */
+function changeLocked<T>(file: string, lock: string, token: string, change: (s: SecurityStore) => { store: SecurityStore; result: T }, signal?: AbortSignal): StoreUpdate<T> {
   const tmp = `${file}.${process.pid}.tmp`;
   try {
     const s = readStoreFile(file);
     if (s === "broken") return { ok: false, why: "broken" };
     const { store, result } = change(s);
     const text = storeContent(store);
-    if (text.length > STORE_BYTES_MAX) return { ok: false, why: "write" };
+    // the limit is in bytes of the file (UTF-8), the size that readStoreFile checks, not in characters
+    if (Buffer.byteLength(text, "utf8") > STORE_BYTES_MAX) return { ok: false, why: "write" };
+    if (signal?.aborted) return { ok: false, why: "locked" };
     writeFileSync(tmp, text, { mode: 0o600 });
     if (lockOwner(lock) !== token) return { ok: false, why: "locked" };
     renameSync(tmp, file);
@@ -642,5 +880,218 @@ export function updateStoreFile<T>(file: string, change: (s: SecurityStore) => {
   } finally {
     rmSync(tmp, { force: true });
     releaseLock(lock, token);
+  }
+}
+
+// ── the requests of a sandboxed step (#1987) ──
+// A step in the OS sandbox cannot open the runs folders or the store. It writes small requests; the engine does the store work for the
+// step's own workspace. The request names no path, workspace, repository or run: the engine takes those from the run itself.
+
+/** One request of a sandboxed security step. */
+export type SecurityRequest =
+  | { op: "ingest" }
+  | { op: "claim"; section: string[] }
+  | { op: "release" }
+  | { op: "tries"; keys: string[] }
+  | { op: "finish"; dropped: string[]; refused: string[]; refusedCounts: boolean; committed: string[] }
+  | { op: "own-claims" }
+  | { op: "list" }
+  | { op: "settle"; branch: string; exists: boolean; pr?: string }
+  | { op: "pushed" }
+  | { op: "done"; pr: string };
+
+const FIELDS: Record<SecurityRequest["op"], readonly string[]> = {
+  ingest: [],
+  claim: ["section"],
+  release: [],
+  tries: ["keys"],
+  finish: ["dropped", "refused", "refusedCounts", "committed"],
+  "own-claims": [],
+  list: [],
+  settle: ["branch", "exists", "pr"],
+  pushed: [],
+  done: ["pr"],
+};
+
+/** A list of rule keys: at most `max`, each a rule key, no duplicate. */
+function keyList(v: unknown, max: number): string[] | undefined {
+  if (!Array.isArray(v) || v.length > max) return undefined;
+  const out: string[] = [];
+  for (const k of v as unknown[]) {
+    if (!isSecurityKey(k) || out.includes(k)) return undefined;
+    out.push(k);
+  }
+  return out;
+}
+
+const goodBranch = (v: unknown): v is string => typeof v === "string" && BRANCH_FORM.test(v) && !v.includes("..") && !/\/[.-]/.test(v);
+const goodUrl = (v: unknown): v is string => typeof v === "string" && PR_URL_FORM.test(v);
+
+/** A request as the engine reads it: exact fields, checked values; anything else is refused with a reason. Never throws. */
+export function parseSecurityRequest(raw: unknown): SecurityRequest | { invalid: string } {
+  if (!isObj(raw)) return { invalid: "the request is not an object" };
+  const op = raw.op;
+  if (typeof op !== "string" || !Object.hasOwn(FIELDS, op)) return { invalid: "the request names an operation that is not known" };
+  const known = op as SecurityRequest["op"];
+  const allowed = new Set(["op", ...FIELDS[known]]);
+  if (Object.keys(raw).some((k) => !allowed.has(k))) return { invalid: "the request has a field that is not allowed" };
+  const bad = (what: string): { invalid: string } => ({ invalid: `the request has ${what} that is not valid` });
+  switch (known) {
+    case "ingest":
+    case "release":
+    case "own-claims":
+    case "list":
+    case "pushed":
+      return { op: known };
+    case "claim": {
+      const section = keyList(raw.section, SECTION_MAX);
+      return section ? { op: "claim", section } : bad("a section");
+    }
+    case "tries": {
+      const keys = keyList(raw.keys, CANDIDATES_MAX);
+      return keys ? { op: "tries", keys } : bad("keys");
+    }
+    case "finish": {
+      const dropped = keyList(raw.dropped, CANDIDATES_MAX);
+      const refused = keyList(raw.refused, CANDIDATES_MAX);
+      const committed = keyList(raw.committed, CANDIDATES_MAX);
+      if (!dropped || !refused || !committed || typeof raw.refusedCounts !== "boolean") return bad("a list or a flag");
+      return { op: "finish", dropped, refused, refusedCounts: raw.refusedCounts, committed };
+    }
+    case "settle": {
+      if (!goodBranch(raw.branch) || typeof raw.exists !== "boolean") return bad("a branch or a flag");
+      if (raw.pr === undefined) return { op: "settle", branch: raw.branch, exists: raw.exists };
+      return goodUrl(raw.pr) ? { op: "settle", branch: raw.branch, exists: raw.exists, pr: raw.pr } : bad("an address");
+    }
+    case "done":
+      return goodUrl(raw.pr) ? { op: "done", pr: raw.pr } : bad("an address");
+    default:
+      return known satisfies never;
+  }
+}
+
+/** What the engine knows about the run of the request; nothing in it comes from the request. */
+export interface SecurityRequestContext {
+  storeFile: string;
+  repo: string;
+  runId: string;
+  threshold: number;
+  /** The names of the other runs of the workspace, in order. */
+  names: () => readonly string[];
+  /** One batch of runs, read the careful way. */
+  runEntries: (names: readonly string[]) => Promise<RunEntry[]>;
+  now: () => string;
+  nowMs: () => number;
+  signal?: AbortSignal;
+  /** Tests only: the lock deadline. */
+  lock?: AsyncLockOptions;
+}
+
+export type StoreAnswer = { ok: true; result: unknown } | { ok: false; why: "broken" | "locked" | "write" | "timeout" };
+
+/** The entry of one run from its files: `read` gives a file of the runs folder by its relative path, "" when it cannot be read. */
+export function runEntryOf(runId: string, read: (rel: string) => string): RunEntry {
+  let status = "";
+  try {
+    const doc: unknown = JSON.parse(read(`${runId}/run.json`));
+    status = isObj(doc) ? String(doc.status ?? "") : "";
+  } catch {
+    status = "";
+  }
+  // the findings of a run that is still going are read by a later release
+  return { runId, status, findings: isFinishedStatus(status) ? read(`${runId}/security-learn/${FINDINGS_FILE}`) : "" };
+}
+
+const nextTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+/** Counts the runs in batches: one locked store change for each, and a turn of the event loop between them. */
+async function ingestBatched(c: SecurityRequestContext): Promise<StoreAnswer> {
+  const names = c.names();
+  let counted = 0;
+  for (let i = 0; i < names.length; i += INGEST_BATCH) {
+    if (c.signal?.aborted) return { ok: false, why: "timeout" };
+    const entries = await c.runEntries(names.slice(i, i + INGEST_BATCH));
+    const r = await updateStoreFileAsync(
+      c.storeFile,
+      (s) => {
+        const x = ingestEntries(s, entries, c.now());
+        return { store: x.store, result: x.counted };
+      },
+      { signal: c.signal, ...c.lock },
+    );
+    if (!r.ok) return c.signal?.aborted ? { ok: false, why: "timeout" } : r;
+    counted += r.result;
+    await nextTurn();
+  }
+  return { ok: true, result: counted };
+}
+
+const dueOf = (s: SecurityStore, repo: string, keys: readonly string[]): DueRule[] =>
+  keys
+    .map((key) => ({ key, stories: s.repos[repo]?.rules[key]?.stories.length ?? 0, samples: s.repos[repo]?.rules[key]?.samples ?? [] }))
+    .sort((a, b) => b.stories - a.stories || plain(a.key, b.key));
+
+/** Does the work of one request on the store of the step's own workspace. Never throws. */
+export async function serveSecurityRequest(r: SecurityRequest, c: SecurityRequestContext): Promise<StoreAnswer> {
+  const lock = { signal: c.signal, ...c.lock };
+  const run = c.runId;
+  const own = securityBranch(run);
+  const update = async <T>(change: (s: SecurityStore) => { store: SecurityStore; result: T }): Promise<StoreAnswer> => {
+    const x = await updateStoreFileAsync(c.storeFile, change, lock);
+    if (x.ok) return { ok: true, result: x.result };
+    return c.signal?.aborted ? { ok: false, why: "timeout" } : x;
+  };
+  try {
+    if (r.op === "list" || r.op === "own-claims") {
+      const s = readStoreFile(c.storeFile);
+      if (s === "broken") return { ok: false, why: "broken" };
+      return { ok: true, result: r.op === "list" ? pendingBranches(s, c.repo) : ownClaims(s, c.repo, run) };
+    }
+    // a run id that cannot be a branch name changes nothing
+    if (own === undefined) return { ok: false, why: "write" };
+    switch (r.op) {
+      case "ingest": {
+        const x = await ingestBatched(c);
+        return x.ok ? { ok: true, result: { counted: x.result } } : x;
+      }
+      case "claim": {
+        const x = await ingestBatched(c);
+        if (!x.ok) return x;
+        const section = new Set(r.section);
+        // a claim is replay-safe: a run that holds claims gets the same rules and claims nothing more
+        return update((s) => {
+          const mine = ownClaims(s, c.repo, run);
+          if (mine.length > 0) return { store: s, result: dueOf(s, c.repo, mine) };
+          const x2 = claimDue(s, c.repo, c.threshold, section, run, c.now());
+          return { store: x2.store, result: x2.claimed };
+        });
+      }
+      case "release":
+        return update((s) => ({ store: releaseClaims(s, c.repo, run), result: null }));
+      case "tries":
+        return update((s) => ({ store: recordTries(s, c.repo, run, r.keys), result: null }));
+      case "finish":
+        return update((s) => {
+          const x = finishClaims(s, c.repo, run, { dropped: r.dropped, refused: r.refused, refusedCounts: r.refusedCounts, committed: r.committed });
+          return { store: x.store, result: x.lost };
+        });
+      case "settle":
+        return update((s) => {
+          const keep = { store: s, result: { action: "keep" as Settled, keys: [] as string[] } };
+          // only this run's own branch: the engine cannot verify another run's remote state, so facts about a foreign branch are never trusted (#1987)
+          if (r.branch !== own) return keep;
+          if (!pendingBranches(s, c.repo).includes(r.branch)) return keep;
+          const x = reconcileBranch(s, c.repo, r.branch, { branchExists: r.exists, prUrl: r.pr }, c.nowMs());
+          return { store: x.store, result: { action: x.action, keys: x.action === "open-pr" ? branchKeys(x.store, c.repo, r.branch) : [] } };
+        });
+      case "pushed":
+        return update((s) => ({ store: setPushed(s, c.repo, run), result: null }));
+      case "done":
+        return update((s) => ({ store: setDone(s, c.repo, own, r.pr), result: null }));
+      default:
+        return r satisfies never;
+    }
+  } catch {
+    return { ok: false, why: "write" };
   }
 }

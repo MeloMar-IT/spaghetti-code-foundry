@@ -15,6 +15,8 @@
 # pad it). Without them nothing changes.
 # $FAKE_GH_LIST_LIMIT=<n>: "issue list" (not --search, not --state closed) returns at most the first n issues.
 # "host" when GH_CONFIG_DIR is unset (else the number of entries in that folder), and the arguments.
+# $FAKE_GH_PR_MERGE_STATE (JSON): the answer of "pr view <branch> --json state,headRefOid,baseRefName,reviewDecision,reviews" (story pr-merge-state); unset: no pull
+# request is found. $FAKE_GH_HANG=1: that call never answers (a timeout test).
 # $FAKE_GH_CONTRACT=1 (the store contract, tests/store-contract.ts; with FAKE_GH_STORIES): a story that does not exist is not found ("issue
 # view|comment|edit|close", and the graphql state is null with NOT_FOUND), "api …/pulls/<n>" falls back to the pull requests of "pr create" in
 # $FAKE_GH_LOG.prs.json (OPEN, CLOSED or MERGED), and "pr merge <n>" marks that one MERGED. Without it nothing here changes.
@@ -44,6 +46,10 @@ if [ -n "$FAKE_GH_NO_USER" ] && [ "$1 $2" = "api user" ]; then echo "HTTP 403: R
 # $FAKE_GH_EXPECT_TOKEN (set, also when empty): a call whose GH_TOKEN differs fails like GitHub does for a bad token.
 if [ -n "${FAKE_GH_EXPECT_TOKEN+x}" ] && [ "$GH_TOKEN" != "$FAKE_GH_EXPECT_TOKEN" ]; then echo "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2; exit 1; fi
 if [ -n "$FAKE_GH_SLEEP" ]; then sleep "$FAKE_GH_SLEEP"; fi
+# $FAKE_GH_PIDFILE=<file>: the call writes its process id there first (a test checks that the process is gone).
+[ -n "$FAKE_GH_PIDFILE" ] && echo $$ > "$FAKE_GH_PIDFILE"
+# $FAKE_GH_CHILD_PIDFILE=<file>: the call starts a long-lived child (sleep 300) and writes its process id there (a test checks that the children die too).
+if [ -n "$FAKE_GH_CHILD_PIDFILE" ]; then sleep 300 > /dev/null 2>&1 & echo $! > "$FAKE_GH_CHILD_PIDFILE"; fi
 # $FAKE_GH_HOLD=<file>: the call waits while that file exists; $FAKE_GH_HOLD_ON=<text>: only a call with this text waits (empty: every call).
 if [ -n "$FAKE_GH_HOLD" ]; then case "$*" in *"$FAKE_GH_HOLD_ON"*) while [ -e "$FAKE_GH_HOLD" ]; do sleep 0.05; done ;; esac; fi
 # $FAKE_GH_HOLD2=<file> and $FAKE_GH_HOLD2_ON=<text>: the same, a second hold, so a test can release one call and keep another.
@@ -116,7 +122,9 @@ all="$*"
 # $FAKE_GH_FAIL_API=review-lost: kept, then the call fails (the answer got lost). "api user" with $FAKE_GH_NO_USER=1 models a token without a login.
 # The review list also gives each review an "id" (its 1-based place in the list). "api graphql --paginate … reviewThreads …" prints the threads of
 # $FAKE_GH_LOG.pr-threads.json (already flat: id, isResolved, isOutdated, path, line, comments, author, body, reviewId), one per line;
-# $FAKE_GH_FAIL_API=threads makes it fail. "api graphql … resolveReviewThread … -f id=<id>" logs "--- resolve thread <id>", sets isResolved in that
+# $FAKE_GH_FAIL_API=threads makes it fail; each printed thread carries "mine" (as planted; default: its author is $FAKE_GH_LOGIN). "api graphql
+# --paginate … reviews(first: …" (the own-reviews query, viewerDidAuthor) prints the ids of the reviews by $FAKE_GH_LOGIN, one per line ("null" for a
+# planted id null); $FAKE_GH_FAIL_API=own-reviews makes it fail. "api graphql … resolveReviewThread … -f id=<id>" logs "--- resolve thread <id>", sets isResolved in that
 # file and prints true; $FAKE_GH_FAIL_API=resolve fails it (nothing changes), =resolve-after-one lets the first resolve work and fails the rest,
 # $FAKE_GH_LOSE_RESPONSE=resolve does the change and then fails (the answer got lost). $FAKE_GH_REPLY_AFTER_READ=<id>: after each read of the
 # threads, that thread has a second comment (a person replied meanwhile). $FAKE_GH_HEAD_AFTER_RESOLVE=<sha>: after each resolve the pull request
@@ -126,15 +134,16 @@ all="$*"
 PRV_JS='const fs=require("fs"),e=process.env;const f=e.FAKE_GH_LOG+".pr-reviews.json";const read=(p,d)=>fs.existsSync(p)?JSON.parse(fs.readFileSync(p,"utf8")):d;const what=process.argv[1];
 if(what==="view"){const p=e.FAKE_GH_LOG+".pr-view.json";if(!fs.existsSync(p)){console.error("GraphQL: Could not resolve to a PullRequest");process.exit(1)}console.log(JSON.stringify(read(p,{})))}
 if(what==="list"){read(f,[]).forEach((r,i)=>console.log(JSON.stringify({id:i+1,...r})))}
+if(what==="own"){if(e.FAKE_GH_FAIL_API==="own-reviews"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}const me=e.FAKE_GH_LOGIN||"foundry-owner";read(f,[]).forEach((r,i)=>console.log(JSON.stringify({fullDatabaseId:r.id===null?null:String(r.id??i+1),viewerDidAuthor:r.login===me})))}
 if(what==="status"){const s=fs.readFileSync(0,"utf8");if(e.FAKE_GH_FAIL_API==="status"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
  fs.appendFileSync(e.FAKE_GH_LOG,"--- commit status "+process.argv[2]+":\n"+s+"\n--- end commit status\n");
  if(e.FAKE_GH_BREAK_TMP){fs.mkdirSync(e.FAKE_GH_BREAK_TMP)}console.log("{\"id\":1}")}
-if(what==="threads"){if(e.FAKE_GH_FAIL_API==="threads"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}const tp=e.FAKE_GH_LOG+".pr-threads.json";const all=read(tp,[]);for(const t of all)console.log(JSON.stringify(t));
+if(what==="threads"){if(e.FAKE_GH_FAIL_API==="threads"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}const tp=e.FAKE_GH_LOG+".pr-threads.json";const all=read(tp,[]);for(const t of all)console.log(JSON.stringify({...t,mine:t.mine??t.author===(e.FAKE_GH_LOGIN||"foundry-owner")}));
  if(e.FAKE_GH_REPLY_AFTER_READ){const t=all.find((x)=>x.id===e.FAKE_GH_REPLY_AFTER_READ);if(t){t.comments=2;fs.writeFileSync(tp,JSON.stringify(all))}}}
 if(what==="resolve"){const a=process.argv.slice(2);let id="";a.forEach((x,i)=>{if(a[i-1]==="-f"&&x.startsWith("id="))id=x.slice(3)});const mode=e.FAKE_GH_FAIL_API;const cf=e.FAKE_GH_LOG+".resolves";const n=fs.existsSync(cf)?Number(fs.readFileSync(cf,"utf8")):0;
  if(mode==="resolve"||(mode==="resolve-after-one"&&n>=1)){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
  const p=e.FAKE_GH_LOG+".pr-threads.json";const l=read(p,[]);const t=l.find((x)=>x.id===id);if(!t){console.error("Could not resolve to a node with the global id of \x27"+id+"\x27");process.exit(1)}
- t.isResolved=true;fs.writeFileSync(p,JSON.stringify(l));fs.writeFileSync(cf,String(n+1));fs.appendFileSync(e.FAKE_GH_LOG,"--- resolve thread "+id+"\n");
+ t.isResolved=true;t.resolvedBy=e.FAKE_GH_LOGIN||"foundry-owner";fs.writeFileSync(p,JSON.stringify(l));fs.writeFileSync(cf,String(n+1));fs.appendFileSync(e.FAKE_GH_LOG,"--- resolve thread "+id+"\n");
  if(e.FAKE_GH_HEAD_AFTER_RESOLVE){const vp=e.FAKE_GH_LOG+".pr-view.json";if(fs.existsSync(vp)){const v=read(vp,{});v.headRefOid=e.FAKE_GH_HEAD_AFTER_RESOLVE;fs.writeFileSync(vp,JSON.stringify(v))}}
  if(e.FAKE_GH_LOSE_RESPONSE==="resolve"){console.error("connection lost");process.exit(1)}console.log("true")}
 if(what==="post"){const j=JSON.parse(fs.readFileSync(0,"utf8"));const mode=e.FAKE_GH_FAIL_API;if(mode==="review"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
@@ -171,6 +180,7 @@ case "$all" in
   "pr view "*"--json number,state,title,body,baseRefName,headRefOid") node -e "$PRV_JS" view; exit $? ;;
   "api --paginate repos/"*"/pulls/"*"/reviews?per_page=100 --jq "*) node -e "$PRV_JS" list; exit $? ;;
   "api -X POST repos/"*"/pulls/"*"/reviews --input -") node -e "$PRV_JS" post; exit $? ;;
+  "api graphql --paginate "*"reviews(first:"*) node -e "$PRV_JS" own; exit $? ;;
   "api graphql --paginate "*reviewThreads*) node -e "$PRV_JS" threads; exit $? ;;
   "api graphql "*resolveReviewThread*) node -e "$PRV_JS" resolve "$@"; exit $? ;;
   "api -X POST repos/"*"/statuses/"*" --input -") sha=${all##*/statuses/}; sha=${sha%% *}; node -e "$PRV_JS" status "$sha"; exit $? ;;
@@ -300,6 +310,7 @@ case "$all" in
 esac
 # REST calls for bug stories. State: $FAKE_GH_LOG.issues.json (issues made by the POST). $FAKE_GH_FAIL_API=list|read|create|update|ci makes that call fail.
 # "api repos/…/issues/<n> -X PATCH --input -" sets the title and body of that issue and logs "--- updated issue <n> (api):" with the JSON from stdin.
+# $FAKE_GH_LOSE_RESPONSE=create keeps the issue and loses the answer; $FAKE_GH_AFTER_CREATE_BLOCK=<path> puts a folder at <path> after a kept create (see below).
 # $FAKE_GH_FAIL_CREATE_AT=<n>: the nth create call (the count is kept in $FAKE_GH_LOG.creates) fails with $FAKE_GH_FAIL_TEXT (default "boom").
 api_fail() { [ "$FAKE_GH_FAIL_API" = "$1" ] && { printf '%s\n' "${FAKE_GH_FAIL_TEXT:-boom}" >&2; exit 1; }; }
 # "api repos/R/actions/runs?branch=…" (story ci-last) answers $FAKE_GH_CI_RUNS (the JSON of the runs list), or no runs when it is unset;
@@ -323,7 +334,15 @@ case "$all" in
       if [ "$cn" = "$FAKE_GH_FAIL_CREATE_AT" ]; then printf '%s\n' "${FAKE_GH_FAIL_TEXT:-boom}" >&2; exit 1; fi
     fi
     repo=${all#api repos/}; repo=${repo%%/issues*}
-    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const f=process.argv[1],fs=require("fs");const l=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const b=JSON.parse(s);const n=Math.max(100,...l.map(x=>x.number))+1;const i={number:n,state:"open",state_reason:null,title:b.title,body:b.body,labels:(b.labels||[]).map(name=>({name})),html_url:"https://github.com/"+process.argv[2]+"/issues/"+n,created_at:new Date().toISOString(),updated_at:new Date().toISOString(),closed_at:null};l.push(i);fs.writeFileSync(f,JSON.stringify(l));fs.appendFileSync(process.env.FAKE_GH_LOG,"--- created issue (api):\n"+s+"\n--- end issue\n");console.log(JSON.stringify(i))})' "$FAKE_GH_LOG.issues.json" "$repo"
+    created=$(node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const f=process.argv[1],fs=require("fs");const l=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const b=JSON.parse(s);const n=Math.max(100,...l.map(x=>x.number))+1;const i={number:n,state:"open",state_reason:null,title:b.title,body:b.body,labels:(b.labels||[]).map(name=>({name})),html_url:"https://github.com/"+process.argv[2]+"/issues/"+n,created_at:new Date().toISOString(),updated_at:new Date().toISOString(),closed_at:null};l.push(i);fs.writeFileSync(f,JSON.stringify(l));fs.appendFileSync(process.env.FAKE_GH_LOG,"--- created issue (api):\n"+s+"\n--- end issue\n");console.log(JSON.stringify(i))})' "$FAKE_GH_LOG.issues.json" "$repo")
+    # $FAKE_GH_LOSE_RESPONSE=create: the issue is kept but the answer is lost (the call fails like a dropped connection).
+    if [ "$FAKE_GH_LOSE_RESPONSE" = "create" ]; then printf 'connection lost\n' >&2; exit 1; fi
+    # $FAKE_GH_AFTER_CREATE_BLOCK=<path>: after a kept create that path moves to <path>.aside and a folder takes its place (a local save that fails).
+    if [ -n "$FAKE_GH_AFTER_CREATE_BLOCK" ] && [ ! -d "$FAKE_GH_AFTER_CREATE_BLOCK" ]; then
+      [ -e "$FAKE_GH_AFTER_CREATE_BLOCK" ] && mv "$FAKE_GH_AFTER_CREATE_BLOCK" "$FAKE_GH_AFTER_CREATE_BLOCK.aside"
+      mkdir "$FAKE_GH_AFTER_CREATE_BLOCK"
+    fi
+    printf '%s\n' "$created"
     exit 0 ;;
   "api repos/"*"/issues?"*)
     api_fail list
@@ -490,12 +509,14 @@ esac
 # "api repos/R/releases/latest" answers {"tag_name": T, "draft": false, "prerelease": false} with T from $FAKE_GH_LATEST_RELEASES (JSON {"owner/name": "v4.2.0"}); an unknown
 # repository gives "gh: Not Found (HTTP 404)" and exit 1. "api repos/R/commits/TAG --jq .sha" prints the SHA in $FAKE_GH_TAG_SHAS (JSON {"owner/name@TAG": "<40 hex>"}), else 404.
 # $FAKE_GH_FAIL_API=release-latest|commit makes those calls fail.
+# "api -X PATCH repos/R/releases/assets/<id> -f name=X -f label=" renames an asset (and sets its label) and answers {id,name,size,label,state} (422 already_exists when the release has that name;
+# $FAKE_GH_FAIL_API=release-rename makes it fail). An upload with "&label=L" keeps the label and the answer shows it.
 REL_JS='const fs=require("fs");const f=process.argv[1];const a=process.argv.slice(2);
 const load=()=>fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const save=(l)=>fs.writeFileSync(f,JSON.stringify(l,null,1));
 const die=(m,c)=>{console.error(m);process.exit(c||1)};const failOn=(n)=>{if(process.env.FAKE_GH_FAIL_API===n)die(process.env.FAKE_GH_FAIL_TEXT||"boom")};
 const l=load();const nextId=()=>Math.max(999,...l.map((x)=>x.id))+1;const nextAsset=()=>Math.max(4999,...l.flatMap((x)=>x.assets.map((y)=>y.id)))+1;
 const stamp=()=>{const newest=Math.max(0,...l.map((x)=>Date.parse(x.created_at)));return new Date(Math.max(Date.now(),newest+1000)).toISOString()};
-const view=(r)=>({id:r.id,tag_name:r.tag_name,draft:r.draft,prerelease:r.prerelease,created_at:r.created_at,html_url:r.html_url,upload_url:r.upload_url,body:r.body,assets:r.assets.map((x)=>({id:x.id,name:x.name,size:x.size}))});
+const view=(r)=>({id:r.id,tag_name:r.tag_name,draft:r.draft,prerelease:r.prerelease,created_at:r.created_at,html_url:r.html_url,upload_url:r.upload_url,body:r.body,assets:r.assets.map((x)=>({id:x.id,name:x.name,size:x.size,...(x.label!==undefined?{label:x.label}:{}),...(x.state!==undefined?{state:x.state}:{})}))});
 const mk=(repo,o)=>{const id=nextId();const r={id,tag_name:o.tag,name:o.name||o.tag,target_commitish:o.target||"",draft:o.draft,prerelease:o.prerelease,created_at:stamp(),body:o.body||"",
  html_url:"https://github.com/"+repo+"/releases/tag/"+(o.draft?"untagged-"+id:o.tag),upload_url:"https://uploads.github.com/repos/"+repo+"/releases/"+id+"/assets{?name,label}",assets:[]};l.push(r);return r};
 const addAsset=(r,name,file)=>{const st=fs.statSync(file);const x={id:nextAsset(),name,size:st.size};if(st.size<100000)x.text=fs.readFileSync(file,"utf8");r.assets.push(x);return x};
@@ -520,12 +541,16 @@ if(m=/^https:\/\/uploads\.github\.com\/repos\/([^/]+\/[^/]+)\/releases\/(\d+)\/a
  const r=l.find((x)=>x.id===Number(m[2]));if(!r)nf();const name=new URLSearchParams(m[3]).get("name");
  if(!input||!fs.existsSync(input))die("gh: no such file: "+input);
  if(r.assets.some((x)=>x.name===name))die("gh: Validation Failed (HTTP 422)\n{\"errors\":[{\"code\":\"already_exists\",\"field\":\"name\"}]}");
- const x=addAsset(r,name,input);save(l);console.log(JSON.stringify({id:x.id,name:x.name,size:x.size}));process.exit(0)}
+ const x=addAsset(r,name,input);const label=new URLSearchParams(m[3]).get("label");if(label!==null)x.label=label;save(l);console.log(JSON.stringify({id:x.id,name:x.name,size:x.size,label:x.label===undefined?"":x.label,state:"uploaded"}));process.exit(0)}
 if(m=/^repos\/([^/]+\/[^/]+)\/releases\?per_page=100$/.exec(path)){failOn("release-list");const order=process.env.FAKE_GH_RELEASE_ORDER||"newest";
  const s=l.slice().sort((x,y)=>order==="oldest"?Date.parse(x.created_at)-Date.parse(y.created_at):order==="reverse-id"?y.id-x.id:Date.parse(y.created_at)-Date.parse(x.created_at));
  for(const r of s)console.log(JSON.stringify(view(r)));process.exit(0)}
 if(m=/^repos\/([^/]+\/[^/]+)\/releases$/.exec(path)){if(method!=="POST")process.exit(99);
  const r=mk(m[1],{tag:fields.tag_name,name:fields.name,target:fields.target_commitish,body:fields.body,draft:fields.draft==="true",prerelease:fields.prerelease==="true"});save(l);console.log(JSON.stringify(view(r)));process.exit(0)}
+if((m=/^repos\/([^/]+\/[^/]+)\/releases\/assets\/(\d+)$/.exec(path))&&method==="PATCH"){failOn("release-rename");
+ const r=l.find((x)=>x.assets.some((y)=>y.id===Number(m[2])));if(!r)nf();const y=r.assets.find((z)=>z.id===Number(m[2]));
+ if(r.assets.some((z)=>z!==y&&z.name===fields.name))die("gh: Validation Failed (HTTP 422)\n{\"errors\":[{\"code\":\"already_exists\",\"field\":\"name\"}]}");
+ y.name=fields.name;if(fields.label!==undefined)y.label=fields.label;save(l);console.log(JSON.stringify({id:y.id,name:y.name,size:y.size,label:y.label===undefined?"":y.label,state:"uploaded"}));process.exit(0)}
 if(m=/^repos\/([^/]+\/[^/]+)\/releases\/assets\/(\d+)$/.exec(path)){if(method!=="DELETE")process.exit(99);failOn("release-delete");
  const r=l.find((x)=>x.assets.some((y)=>y.id===Number(m[2])));if(!r)nf();r.assets=r.assets.filter((y)=>y.id!==Number(m[2]));save(l);process.exit(0)}
 if(m=/^repos\/([^/]+\/[^/]+)\/releases\/(\d+)$/.exec(path)){const r=l.find((x)=>x.id===Number(m[2]));
@@ -674,6 +699,8 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
     cn=$(($(cat "$FAKE_GH_LOG.comments" 2>/dev/null || echo 0) + 1)); echo "$cn" > "$FAKE_GH_LOG.comments"
     # FAKE_GH_COMMENT_MKDIR=<dir>: runs mkdir -p on that folder after logging the comment (a test points it at <runDir>/decided.json/x so the commit after the post fails).
     [ -n "$FAKE_GH_COMMENT_MKDIR" ] && mkdir -p "$FAKE_GH_COMMENT_MKDIR"
+    # FAKE_GH_COMMENT_THEN_FAIL=1: the comment is logged and counted, then the call fails (GitHub took it, the answer got lost).
+    if [ -n "$FAKE_GH_COMMENT_THEN_FAIL" ]; then printf '%s\n' "${FAKE_GH_FAIL_TEXT:-boom}" >&2; exit 1; fi
     echo "https://github.com/owner/repo/issues/$3#issuecomment-$cn" ;;
   "issue create") n=$(($(cat "$FAKE_GH_LOG.created" 2>/dev/null || echo 100) + 1)); echo "$n" > "$FAKE_GH_LOG.created"
                   echo "--- created issue: $*" >> "$FAKE_GH_LOG"; case "$*" in *--body-file*) cat >> "$FAKE_GH_LOG" ;; esac
@@ -734,6 +761,11 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
                  if [ -n "$FAKE_GH_CREATE_THEN_FAIL" ]; then printf '%s\n' "${FAKE_GH_FAIL_TEXT:-boom}" >&2; exit 1; fi ;;
   "pr view")
     case "$*" in
+      *"--json state,headRefOid,baseRefName,reviewDecision,reviews"*)
+        # the merge state (story pr-merge-state): $FAKE_GH_PR_MERGE_STATE (JSON), else "no pull requests found"; $FAKE_GH_HANG=1: the call never answers
+        [ -n "$FAKE_GH_HANG" ] && exec sleep 600
+        if [ -z "$FAKE_GH_PR_MERGE_STATE" ]; then echo "no pull requests found for branch \"$3\"" >&2; exit 1; fi
+        printf '%s\n' "$FAKE_GH_PR_MERGE_STATE" ;;
       *reviewRequests,reviews*) [ -n "$FAKE_GH_REVIEWERS_FAIL" ] && { echo boom >&2; exit 1; }
         node -e 'const f=process.argv[1],fs=require("fs");const m=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):{};console.log(JSON.stringify({reviewRequests:(m[process.argv[2]]||[]).map(login=>({__typename:"User",login})),reviews:[]}))' "$FAKE_GH_LOG.reviewers.json" "$3" ;;
       *"--json title,body"*) node -e 'const f=process.argv[1],fs=require("fs");const m=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):{};const v=m[process.argv[2]];if(!v)process.exit(1);console.log(JSON.stringify(v))' "$FAKE_GH_LOG.bodies.json" "$3" || exit 1 ;;
@@ -764,6 +796,8 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
                    *"--json workflowName,headSha,headBranch,url"*)
                      if [ -n "${FAKE_GH_RUN_SUMMARY+x}" ]; then printf '%s\n' "$FAKE_GH_RUN_SUMMARY"
                      else printf 'workflow: CI\ncommit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbranch: main\nurl: https://github.com/o/r/actions/runs/%s\n' "$3"; fi ;;
+                   *" --log") # the whole log of a run as text; a run without one is a 404
+                     if [ -n "${FAKE_GH_RUN_LOG+x}" ]; then printf '%s\n' "$FAKE_GH_RUN_LOG"; else echo "HTTP 404: Not Found" >&2; exit 1; fi ;;
                    *) if [ -n "${FAKE_GH_FAILED_LOG+x}" ]; then printf '%s\n' "$FAKE_GH_FAILED_LOG"; else echo "FAIL src/app.test.js: expected 2, got 3"; fi ;;
                  esac ;;
   "pr merge")    # $FAKE_GH_CONTRACT: "pr merge <n>" marks that pull request of $FAKE_GH_LOG.prs.json as MERGED

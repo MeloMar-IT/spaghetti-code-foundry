@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -99,6 +99,35 @@ const pidIn = async (c: Ctx, name: string) => {
 };
 
 describe.concurrent("test-env silence", () => {
+  // A test of a batch search (#1867): the rerun is counted in batch.json before it starts, and the limits hold for it too.
+  const batch = (c: Ctx, here: number) => {
+    const file = join(c.tmp, "batch.json");
+    writeFileSync(file, JSON.stringify({ id: "r1", items: [], started: Date.now(), ledgerBase: 0, runs: { github: 0, here, reused: 0 }, tests: here }));
+    return { env: { FACTORY_BATCH_RUN_DIR: c.tmp, FACTORY_RUN_ID: "r1" }, here: () => JSON.parse(readFileSync(file, "utf8")).runs.here as number };
+  };
+
+  it("counts the rerun of a batch search before it starts, so a rerun that is cut off is still counted", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    const b = batch(c, 1); // the first run is counted already
+    const child = spawn(process.execPath, args(c, "echo run >> runs; sleep 60"), { cwd: c.tmp, env: envOf(b.env), stdio: "ignore" });
+    c.spawned.push(child);
+    await until(() => existsSync(join(c.tmp, "runs")) && runs(c) === 2, "the second run");
+    child.kill("SIGTERM"); // the step is cancelled while the second run goes on
+    await finish(child);
+    expect(b.here()).toBe(2);
+  });
+
+  it("does not run the tests of a batch search once more when the search is at its limit", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    const b = batch(c, 12);
+    const r = await toFile(c, "echo run >> runs; sleep 60", b.env);
+    expect(r.status).toBe(125);
+    expect(lastLine(r.out)).toMatch(/^test-silence: stopped — .*the batch search allows no other test run$/);
+    expect(r.out).toContain("the search needed 12 test runs");
+    expect(runs(c)).toBe(1);
+    expect(b.here()).toBe(12);
+  });
+
   it("stops a silent command, runs it once more, and counts the activity of the second run only", async ({ onTestFinished }) => {
     const c = setup(onTestFinished);
     // Each run records one activity line; the stopped run's line must not be counted again.

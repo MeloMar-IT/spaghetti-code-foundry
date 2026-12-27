@@ -9,6 +9,7 @@ import { runShellStepAlone } from "../src/flow/step-harness.js";
 // The failure paths of the release_pr step of release-daily (#1690), run alone with the fake gh: a failed lookup of the open
 // pull request is never "none", a body that cannot be written stops before GitHub changes, and a failed edit or checks comment
 // stops the step before "PR:". FACTORY_GH_RETRY_MS is empty, so every "gh pr list" call is one attempt of the shell loop.
+// test-budget: every case runs the real shell step with the real story tool (node start-up per gh call), about 1.5 s each; 16 cases.
 const flow = parseFlow(readFileSync(resolve("flows/release-daily.yaml"), "utf8"));
 const BAD_GATEWAY = "HTTP 502: Bad Gateway";
 const MARKER = "<!-- claude-factory run=r-1 release -->";
@@ -45,16 +46,18 @@ const seed = () =>
   writeFileSync(`${log}.prs.json`, JSON.stringify([{ number: 41, headRefName: "develop", state: "OPEN", isDraft: false, author: { login: "foundry-owner", is_bot: false }, url: "https://github.com/owner/repo/pull/41" }]));
 const open = () => (JSON.parse(readFileSync(`${log}.prs.json`, "utf8")) as { number: number; state: string }[]).filter((p) => p.state === "OPEN").map((p) => p.number);
 
-const release = async (gh: Record<string, string> = {}) => {
+const ghLines = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((l) => l.startsWith("gh ")) : []);
+const release = async (gh: Record<string, string> = {}, opts: { keepLog?: boolean } = {}) => {
   vi.unstubAllEnvs();
-  if (existsSync(log)) rmSync(log);
+  const before = opts.keepLog ? ghLines().length : 0; // with keepLog, calls and count cover only the lines this run adds
+  if (!opts.keepLog && existsSync(log)) rmSync(log);
   for (const [k, v] of Object.entries({ FAKE_GH_LOG: log, ...gh })) vi.stubEnv(k, v);
   const r = await runShellStepAlone({
     flow, stepId: "release_pr", workspace: work, runDir, runId: "r-1", fakeTools: join(tmp, "bin"),
     outputs: [["verify", "CHECKS: yes"]], vars: { github_repo: "acme/app", release_pr_waits: "0 0" },
     env: { FACTORY_GH_RETRY_MS: "" },
   });
-  const calls = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((l) => l.startsWith("gh ")) : [];
+  const calls = ghLines().slice(before);
   const count = (start: string) => calls.filter((l) => l.startsWith(start)).length;
   return { status: r.exitCode, out: r.output + r.stderr, stdout: r.output, calls, count };
 };
@@ -153,5 +156,85 @@ describe("release_pr failure paths", () => {
     expect(r.calls.filter((l) => l.startsWith("gh pr"))).toEqual([]);
     expect(readFileSync(join(runDir, "pr.md"), "utf8")).toBe("OLD\n");
     expect(existsSync(join(runDir, "pr.md.tmp"))).toBe(false);
+  });
+
+  // A folder in place of a report is "not empty" for [ -s ] but cat fails on it, also as root (a mode 000 file is read by root).
+  it("stops before any GitHub call when checks.md is missing", async () => {
+    seed();
+    rmSync(join(runDir, "checks.md"));
+    const r = await release();
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain("could not be written completely");
+    expect(r.calls.filter((l) => l.startsWith("gh pr"))).toEqual([]);
+    expect(r.stdout).not.toMatch(/^PR:/m);
+    expect(existsSync(join(runDir, "checks-comment.md.tmp"))).toBe(false);
+  });
+
+  it("stops before any GitHub call when checks.md is empty", async () => {
+    seed();
+    writeFileSync(join(runDir, "checks.md"), "");
+    const r = await release();
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain("could not be written completely");
+    expect(r.calls.filter((l) => l.startsWith("gh pr"))).toEqual([]);
+    expect(r.stdout).not.toMatch(/^PR:/m);
+    expect(existsSync(join(runDir, "checks-comment.md.tmp"))).toBe(false);
+  });
+
+  it("stops before any GitHub call when checks.md cannot be read", async () => {
+    seed();
+    rmSync(join(runDir, "checks.md"));
+    mkdirSync(join(runDir, "checks.md"));
+    const r = await release();
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain("could not be written completely");
+    expect(r.calls.filter((l) => l.startsWith("gh pr"))).toEqual([]);
+    expect(r.stdout).not.toMatch(/^PR:/m);
+    expect(existsSync(join(runDir, "checks-comment.md.tmp"))).toBe(false);
+  });
+
+  it("stops before any GitHub call when contracts.md is not empty but cannot be read", async () => {
+    seed();
+    mkdirSync(join(runDir, "contracts.md"));
+    const r = await release();
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain("could not be written completely");
+    expect(r.calls.filter((l) => l.startsWith("gh pr"))).toEqual([]);
+    expect(r.stdout).not.toMatch(/^PR:/m);
+    expect(existsSync(join(runDir, "checks-comment.md.tmp"))).toBe(false);
+  });
+
+  it("goes on when contracts.md is missing", async () => {
+    seed();
+    const r = await release();
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(/^PR: 41$/m);
+  });
+
+  it("a resume after GitHub took the comment but the answer was lost leaves one comment", async () => {
+    seed();
+    const lost = await release({ FAKE_GH_COMMENTS_FROM_LOG: "1", FAKE_GH_COMMENT_THEN_FAIL: "1" });
+    expect(lost.status).not.toBe(0);
+    expect(lost.out).toContain("could not be posted");
+    expect(lost.stdout).not.toMatch(/^PR:/m);
+    const again = await release({ FAKE_GH_COMMENTS_FROM_LOG: "1" }, { keepLog: true });
+    expect(again.status).toBe(0);
+    expect(again.stdout).toMatch(/^PR: 41$/m);
+    expect(again.count("gh pr comment")).toBe(0);
+    const text = readFileSync(log, "utf8");
+    expect(text.match(/^--- comment on #41:$/gm)).toHaveLength(1);
+    expect(text).toContain("<!-- claude-factory run=r-1 daily -->");
+  });
+
+  it("a second run after a full success leaves one comment and posts nothing", async () => {
+    seed();
+    const first = await release({ FAKE_GH_COMMENTS_FROM_LOG: "1" });
+    expect(first.status).toBe(0);
+    expect(first.count("gh pr comment")).toBe(1);
+    const second = await release({ FAKE_GH_COMMENTS_FROM_LOG: "1" }, { keepLog: true });
+    expect(second.status).toBe(0);
+    expect(second.stdout).toMatch(/^PR: 41$/m);
+    expect(second.count("gh pr comment")).toBe(0);
+    expect(readFileSync(log, "utf8").match(/^--- comment on #41:$/gm)).toHaveLength(1);
   });
 });

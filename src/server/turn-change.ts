@@ -5,7 +5,7 @@ import { signIn } from "./help-story-actions.js";
 import { HttpError, readJson, send, str } from "./http.js";
 import { runChange, viewChange, type ChangeOutcome, type ChangeView } from "./repo-change.js";
 import type { ApiContext, Route } from "./server.js";
-import { findItem } from "./turn-actions.js";
+import { findItem, settleItem } from "./turn-actions.js";
 import { markActed, wasActed } from "./your-turn.js";
 
 /**
@@ -67,5 +67,7 @@ export async function turnChange(ctx: ApiContext, user: User, req: ChangeBody, n
 
 export const turnChangeRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (seg[0] !== "your-turn" || seg[1] !== "change" || seg[2] || method !== "POST") return false;
-  return send(res, 200, await turnChange(ctx, user as User, readChange(await readJson(req)))), true;
+  const change = readChange(await readJson(req));
+  await settleItem(ctx, change.key, user);
+  return send(res, 200, await turnChange(ctx, user as User, change)), true;
 };

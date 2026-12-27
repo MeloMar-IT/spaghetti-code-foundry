@@ -1,5 +1,7 @@
 // Recovery of an unfinished deploy token change (#1789): a killed process, and a lock held at start.
 // The two kill cases run dist/cli.js (`npm run build` first).
+// test-budget: five cases start the real CLI (seven processes, about 3 s each on a busy machine), as they prove what a killed
+// or other process leaves behind; most of the rest is vitest loading modules. The recovery cases use fake timers (milliseconds).
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -201,12 +203,16 @@ describe("a deploy token changed by another process", () => {
 });
 
 describe("deploy token recovery in the background", () => {
-  it("does nothing without a record", () => {
+  it("watches without a record", () => {
     fakeTimers();
-    const r = start();
+    const r = start({ everyMs: 100 });
     expect(r.outcomes).toEqual(["done"]);
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
     expect(r.log).toEqual([]);
+    vi.advanceTimersByTime(100);
+    expect(r.outcomes).toEqual(["done", "done"]);
+    expect(r.log).toEqual([]);
+    expect(auditLines()).toEqual([]);
   });
 
   it("settles at once when the lock is free", () => {
@@ -217,7 +223,7 @@ describe("deploy token recovery in the background", () => {
     expect(auditLines()).toHaveLength(1);
     expect(auditText()).toContain(ref);
     expect(existsSync(deployTokenPendingPath())).toBe(false);
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
   });
 
   it("retries while the lock is held, then settles after the lock is released, not only at the next change", () => {
@@ -241,10 +247,10 @@ describe("deploy token recovery in the background", () => {
     expect(auditLines()).toHaveLength(1);
     expect(auditText()).toContain(ref);
     expect(existsSync(deployTokenPendingPath())).toBe(false);
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
   });
 
-  it("stops when another process removed the record, and writes nothing", () => {
+  it("goes back to watching when another process removed the record, and writes nothing", () => {
     fakeTimers();
     holdLock();
     plant();
@@ -254,7 +260,83 @@ describe("deploy token recovery in the background", () => {
     vi.advanceTimersByTime(10);
     expect(r.outcomes.at(-1)).toBe("done");
     expect(auditLines()).toEqual([]);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it("settles a record created after a clean start at the next check", () => {
+    fakeTimers();
+    const r = start({ retryMs: [10, 20], everyMs: 100, waitMs: 0 });
+    expect(r.outcomes).toEqual(["done"]);
+    const ref = plant();
+    vi.advanceTimersByTime(99);
+    expect(r.outcomes).toEqual(["done"]);
+    expect(existsSync(deployTokenPendingPath())).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(r.outcomes.at(-1)).toBe("written");
+    expect(auditLines()).toHaveLength(1);
+    expect(auditText()).toContain(ref);
+    expect(existsSync(deployTokenPendingPath())).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it("a new record after a settled one gets fresh retries and its own log lines", () => {
+    fakeTimers();
+    holdLock();
+    plant();
+    const r = start({ retryMs: [10, 20], everyMs: 100, waitMs: 0 });
+    vi.advanceTimersByTime(10);
+    vi.advanceTimersByTime(20);
+    releaseLock();
+    vi.advanceTimersByTime(100);
+    expect(r.outcomes.at(-1)).toBe("written");
+    holdLock();
+    plant();
+    vi.advanceTimersByTime(100);
+    expect(r.outcomes.at(-1)).toBe("locked");
+    expect(r.log.filter((m) => m.includes("waits for auth.lock"))).toHaveLength(2);
+    const count = r.outcomes.length;
+    vi.advanceTimersByTime(10);
+    expect(r.outcomes).toHaveLength(count + 1);
+    expect(r.outcomes.at(-1)).toBe("locked");
+    releaseLock();
+    vi.advanceTimersByTime(20);
+    expect(r.outcomes.at(-1)).toBe("written");
+    expect(auditLines()).toHaveLength(2);
+    expect(existsSync(deployTokenPendingPath())).toBe(false);
+  });
+
+  it("an idle periodic check does not take the lock", () => {
+    fakeTimers();
+    const r = start({ everyMs: 100, waitMs: 0 });
+    expect(r.outcomes).toEqual(["done"]);
+    holdLock();
+    vi.advanceTimersByTime(100);
+    expect(r.outcomes).toEqual(["done", "done"]);
+    expect(r.log).toEqual([]);
+    expect(auditLines()).toEqual([]);
+  });
+
+  it("skips checks while retired during watching", () => {
+    fakeTimers();
+    let off = true;
+    const r = start({ everyMs: 100, waitMs: 0, off: () => off });
+    plant();
+    vi.advanceTimersByTime(100);
+    expect(r.outcomes).toEqual(["done"]);
+    expect(existsSync(deployTokenPendingPath())).toBe(true);
+    off = false;
+    vi.advanceTimersByTime(100);
+    expect(r.outcomes.at(-1)).toBe("written");
+  });
+
+  it("the stop function ends the watch timer", () => {
+    fakeTimers();
+    const r = start({ everyMs: 100 });
+    expect(vi.getTimerCount()).toBe(1);
+    r.stop();
     expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(1000);
+    expect(r.outcomes).toEqual(["done"]);
   });
 
   it("logs a broken record once and keeps it", () => {

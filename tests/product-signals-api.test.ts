@@ -334,3 +334,24 @@ describe("what is shown and logged", () => {
     expect(log).not.toContain("LEAK-ME");
   });
 });
+
+// last on purpose: it resets the record
+describe("a fault record that cannot be read", () => {
+  it("is reset with a mark: the answer and the list say so", async () => {
+    const saved = existsSync(file()) ? readFileSync(file(), "utf8") : undefined;
+    try {
+      writeFileSync(file(), "not json");
+      tick();
+      const r = await signed(alertBody({ title: "After the reset" }));
+      expect(r.status).toBe(200);
+      expect(JSON.parse(r.text)).toMatchObject({ ok: true, partial: true, reset: true });
+      expect(logs.join("\n")).toContain("damaged");
+      const list = JSON.parse((await get(admin, "/api/product-faults?repo=acme/shop")).text) as { partial?: boolean; lostAt?: string };
+      expect(list.partial).toBe(true);
+      expect(typeof list.lostAt).toBe("string");
+    } finally {
+      if (saved !== undefined) writeFileSync(file(), saved);
+      rmSync(file() + ".lost", { force: true });
+    }
+  });
+});

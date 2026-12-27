@@ -11,6 +11,8 @@ export const ALL: Cmd[] = [...SYSTEM, ...WORK, ...SETUP, ...PEOPLE, ...REFINE, .
 
 /** Calls of the server that have no command, each with the reason. A test fails when a call is in neither list. */
 export const API_ONLY: Record<string, string> = {
+  "GET identity/start": "starts a sign-in at the identity provider (#1706): the browser is sent to the provider; it needs no session, so the command line has no command for it",
+  "GET identity/callback": "the provider sends the browser back here to finish the sign-in (#1706); it needs no session, so the command line has no command for it",
   "POST forgot-password": "asks for a set-password link by e-mail (#1374) before sign-in, for the sign-in page; it needs no session, so the command line (which signs in first) has no command for it",
   "GET agent-roles": "the coder and reviewer lists of the Models page (#1389); `scf api GET agent-roles` makes the call, and `roles` in config.yaml sets the same",
   "PUT agent-roles": "saves the coder and reviewer from the Models page (#1389), with a readiness check; `scf api PUT agent-roles` makes the call, and `roles` in config.yaml sets the same",
@@ -134,6 +136,8 @@ export const API_ONLY: Record<string, string> = {
   "GET repos/:id/deploys": "the deploy state lines of the Environments section of the repository page (#1790); `scf api GET repos/<id>/deploys` makes the call",
   "GET repos/:id/environments":"the Environments section of the repository page (#1813); `scf api GET repos/<id>/environments` makes the call",
   "PUT admin/repos/:id/review-rules": "sets or clears the review rules of one repository (#1733), for the repository page; `scf api PUT` makes the same call",
+  "GET repos/:id/review-acceptance": "which review comment kinds people accept, and the drop setting (#1737), for the repository page; `scf api GET repos/<id>/review-acceptance` makes the call",
+  "PUT repos/:id/review-acceptance": "turns dropping of rarely accepted review comment kinds on or off (#1737), for the repository page; `scf api PUT repos/<id>/review-acceptance` makes the call",
   "PUT admin/repos/:id/controller": "turns the controller on or off for one repository (#1317), for the repository page; `scf api PUT` makes the same call",
   "GET admin/mail":"the E-mail panel of the Settings page (#1373); a secret is never typed on a command line",
   "PUT admin/mail/password": "stores the SMTP password from the Settings page (#1373); a secret is never typed on a command line",

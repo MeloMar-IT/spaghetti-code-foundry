@@ -108,6 +108,25 @@ describe("story pr-open and pr-merge in shell steps on a plugin platform (#1876)
     expect(repoEvents(s.runDir).map((e) => [e.operation, e.outcome, e.credential])).toEqual([["pull-request", "done", "machine"], ["merge", "done", "machine"]]);
   });
 
+  it("reads the checks and the reviews and posts a comment through the server, with no gh call (#1968)", async () => {
+    const fake = supplyFake();
+    fake.setChecks("acme/app", "feat/x", [{ name: "build", state: "success" }]);
+    const s = await asAdmin(
+      header +
+        step("open", `${STORY} pr-open --head feat/x --base main --title T < /dev/null`) +
+        step("checks", `${STORY} pr-checks feat/x`) +
+        step("reviews", `${STORY} pr-reviews 1`) +
+        step("comment", `echo hi | ${STORY} pr-comment 1`),
+    );
+    expect(s.history.map((h) => [h.id, h.ok])).toEqual([["open", true], ["checks", true], ["reviews", true], ["comment", true]]);
+    expect(s.history[1]?.output).toContain("build\tpass");
+    expect(s.history[3]?.output.trim().split("\n").pop()).toBe("n1");
+    expect(s.status).toBe("succeeded");
+    expect(fake.calls).toEqual(["openChange acme/app feat/x", "checks acme/app feat/x", "reviews acme/app 1", "comment acme/app 1"]);
+    expect(fake.changes.get(1)?.comments).toEqual([{ id: "n1", body: "hi\n" }]);
+    expect(readFileSync(join(gh.tmp, "gh.log"), "utf8")).toBe("");
+  });
+
   it("refuses a step with repo_access on a platform no plugin supplies, with no gh call", async () => {
     const s = await go("nowhere", header + step("open", `${STORY} pr-open --head feat/x --base main --title T < /dev/null`));
     expect(s.status).toBe("failed");

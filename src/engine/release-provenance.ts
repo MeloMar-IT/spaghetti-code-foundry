@@ -270,6 +270,20 @@ async function containerProvenance(i: ProvenanceInput, transport: ReleaseTranspo
   }
 }
 
+/** The step a resume must start at instead of `from` (#1832): "resolve" for a shipped release build about to run `build`
+ *  without the server's source record (a run resolved by a version before #1723), else undefined. Never throws. */
+export function releaseSourceRestart(o: { flow: string; flowDef: Flow | undefined; runDir: string; from: string; shipped?: (f: Flow) => boolean }): "resolve" | undefined {
+  try {
+    if (o.flow !== RELEASE_BUILD_FLOW || o.from !== "build" || !o.flowDef) return undefined;
+    if (!(o.shipped ?? isShippedFlow)(o.flowDef) || !o.flowDef.steps.some((s) => s.id === "resolve")) return undefined;
+    lstatSync(join(o.runDir, RUN_PROVENANCE_DIR, RUN_PROVENANCE_SOURCE));
+    return undefined;
+  } catch (e) {
+    const code = e instanceof Error ? (e as NodeJS.ErrnoException).code : undefined;
+    return code === "ENOENT" || code === "ENOTDIR" ? "resolve" : undefined;
+  }
+}
+
 /** The removal of the marker, after the step is recorded (the runner); a crash before it is recovered by the next build. */
 export function clearPublishingMarker(runDir: string): void {
   try {

@@ -6,8 +6,9 @@ import { HttpError, NAME_RE } from "./http.js";
 import type { ApiContext } from "./server.js";
 import { CLASS_KEYS, GRANTABLE_CLASSES, INBOX_FAMILIES, type DataClass, type GrantableClass } from "./data-classes.js";
 import { checkPlatformScope, checkScope } from "./workspace-scope.js";
-import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type Permission } from "../auth/roles.js";
+import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type GrantTarget, type Permission } from "../auth/roles.js";
 import { checkGrants, permissionOf } from "./role-check.js";
+import { askAccess, asksInHandler, checkAccessVerdict, keptAccess, needsAccessAnswer } from "./access-check.js";
 
 export type { DataClass };
 
@@ -19,6 +20,7 @@ export type { DataClass };
  * /api/forgot-password (#1374) needs no session and is in the table.
  * /api/session/second-factor (#1704), the code step of a sign-in, needs no session and is not in the table.
  * /api/product-signals/… (#1799) needs no session and is in the table.
+ * /api/identity/start and /api/identity/callback (#1706) need no session and are in the table; they answer 404 without an identity provider that redirects.
  * /api/scim/v2/… (#1709) needs no session (a SCIM bearer token) and is in the table.
  * /api/live and /api/ready need no session either; /api/live is in the table so that the guide lists it.
  */
@@ -47,7 +49,7 @@ export type RuleScope = "admin" | "run" | "repo" | "repo-name" | "session" | "li
 
 /** The scope of every `yes` rule that is not a `repo`, `session` or `none` rule by its path (see scopeOfYes). */
 const LIST_PATHS = new Set(["feed", "changes", "queue", "runs", "run-filters", "outcomes", "test-times", "search", "repos", "refinement", "refinement/backlog", "help/context", "help/conversations/:id/actions", "help/conversations/:id/actions/confirm", "help/conversations/:id/handoffs"]);
-const NONE_PATHS = new Set(["plugins/ui","flows", "password", "me/view", "account/metrics-sharing", "account/metrics-sharing/preview", "account/mail-notifications", "account/second-factor", "account/second-factor/confirm", "account/second-factor/off", "account/second-factor/recovery-codes", "credentials", "credentials/:id", "repos/methods", "onboarding/progress"]);
+const NONE_PATHS = new Set(["plugins/ui","flows", "password", "me/view", "account/metrics-sharing", "account/metrics-sharing/preview", "account/mail-notifications", "account/second-factor", "account/second-factor/confirm", "account/second-factor/off", "account/second-factor/recovery-codes", "credentials", "credentials/:id", "identity/start", "identity/callback", "repos/methods", "onboarding/progress"]);
 
 function scopeOfYes(path: string): RuleScope | undefined {
   if (path === "repos/methods") return "none";
@@ -70,7 +72,7 @@ const r = (method: string, path: string, user: UserAccess, note: string, scope?:
 export const RULES: Rule[] = [
   r("GET", "info", "no", "server settings and today's cost"),
   r("GET", "config", "no", "read the settings from `config.yaml`; the `X-Config-Version` header names this version of the file. The Slack webhook is not returned: `notify.slack_webhook_set` says whether one is set. `plugins`, `services` and `connectors` are not returned"),
-  r("GET", "connectors", "no", "the approved MCP connectors from `config.yaml` (#1738): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; nothing is connected yet"),
+  r("GET", "connectors", "no", "the approved MCP connectors in `config.yaml` as the file is now (#1738, #1780): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path; `plugin`: the plugin's label), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; `applied` says whether new runs use this list yet (after a restart or a settings save; runs already started keep theirs); a file that is not valid gives 409 and its problems; nothing is connected yet"),
   r("GET", "plugins", "no", "the plugins loaded at server start, in order (label, module, version, kind, the plugin API version it declared and what each registered, and the settings, secret names and hosts it declared), and plugin problems; never their options or a secret value"),
   r("GET", "plugins/ui", "yes", "the pages and menu items that plugins added and your role may see (`pages`: plugin, id, title, module address, roles; `menu`: plugin, page, label); never a folder, a file path or a plugin option. With `?as=` the role of the viewed user"),
   r("PUT", "config", "no", "change the settings (not `plugins`, `services` or `connectors`: a body with one of these keys is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change"),
@@ -167,6 +169,8 @@ export const RULES: Rule[] = [
   r("GET", "next", "no", "what happens next, for all runs"),
   r("GET", "health", "no", "server health, with the package version (`package`)"),
   r("GET", "live", "yes", "liveness check of a container (`scf live` calls it): needs no session, answers only `{\"ok\":true}`; a service token is refused", "none"),
+  r("GET", "identity/start", "yes", "start an identity provider sign-in (#1706): needs no session; 404 without a provider that redirects; 503 when the provider fails; a service token is refused", "none"),
+  r("GET", "identity/callback", "yes", "finish an identity provider sign-in (#1706): the provider sends the browser back here; needs no session; 404 without a provider that redirects; 503 when the provider fails; a service token is refused", "none"),
   r("POST", "forgot-password", "yes", "ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused", "none"),
   r("POST", "product-signals/:owner/:name", "yes", "a product's signed alert for the repository `owner/name` (#1799): needs no session; JSON with `title` (and optional `text`, `stack`), or a health result `{ \"kind\": \"health\", \"ok\": false }` (#1806; a failed one is noted, `ok: true` stores nothing; 200 `{ ok, health }`), and the header `X-Signature: sha256=<hex>`, the HMAC-SHA256 of the body with the token the repository's `product_signals` setting names; 200 `{ ok, id, count, created }`; 400 for a body that is not an object with a `title`; 401 for a bad or missing signature or a repository without the setting (one text for all); 413 over 64 KB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret or the data folder cannot be used; 507 when the fault record is full (a new fault is refused, known faults still count); a service token is refused", "none"),
   r("GET", "scim/v2/Users", "yes","SCIM 2.0 (#1709): list the accounts the directory manages (`filter=userName eq \"…\"` or `externalId eq`, `startIndex`, `count`); needs no session, a SCIM bearer token (`scf_scim_…`, made by `scf user scim token`) and HTTPS (or this computer); 401 for a missing or wrong token or when SCIM is not set up; a service token is refused", "none"),
@@ -255,9 +259,11 @@ export const RULES: Rule[] = [
   r("POST", "repos/:id/publish-remote", "no", "Yes, publish for the plain push to the folder's remote (only the owner of the local project): `{ dryRun: true, settings? }` shows the remote of the develop and of the main branch (addresses without sign-in), the branches and the tags, and answers a single-use `confirm` token; `{ confirm, settings? }` then saves the settings and turns `pushRemote` on in one step; 409 when the token does not fit, the remotes or the settings changed since the check, or the folder has no remote; writes an audit line"),
   r("POST", "repos/:id/test", "yes", "test the connection of your repository (an admin: any repository); the result is saved as its connection status"),
   r("GET", "repos/:id/ready", "yes", "the Definition of Ready of your repository (an admin: any repository)"),
+  r("GET", "repos/:id/review-acceptance", "yes", "how often people act on each kind of pull request review comment on your repository (an admin: any repository): posted, accepted, rejected, rate and whether the kind is no longer posted; security is never dropped"),
+  r("PUT", "repos/:id/review-acceptance", "yes", "turn dropping of rarely accepted comment kinds on or off for your repository (an admin: any repository): { drop, minRate? 1-100, minComments? 5-1000 }; writes an audit line"),
   r("GET", "repos/:id/epics", "yes", "the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository)"),
-  r("GET", "campaigns", "yes", "your campaigns (one change written once, with the repositories it applies to), newest first, without their text; only those in your workspaces (an admin: the campaigns of all accounts)", "list"),
-  r("POST", "campaigns", "yes", "make a campaign in state `draft`: `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories as `repos` (at most 200 names, `owner/name` or `local:…`) or `search` (part of a name, any case, over your repositories); optional `workspace` (one of yours); a repository that is not yours or not in your workspaces answers 400 like an unknown one; at most 500 campaigns per account", "list"),
+  r("GET", "campaigns", "yes", "your campaigns (one change written once, with the repositories it applies to), newest first, without their text; only those in your workspaces (an admin: the campaigns of all accounts, and `damaged`, the number of campaign files that cannot be read)", "list"),
+  r("POST", "campaigns", "yes", "make a campaign in state `draft`: `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories as `repos` (at most 200 names, `owner/name` or `local:…`) or `search` (part of a name, any case, over your repositories); optional `workspace` (one of yours); a repository that is not yours or not in your workspaces answers 400 like an unknown one; at most 500 campaigns per account; optional header `Idempotency-Key` (8 to 200 visible ASCII characters): a repeat with the same key and body answers with the same campaign, the same key with another body answers 422", "list"),
   r("GET", "campaigns/:id", "yes", "one campaign with its text; a campaign that is not yours or not in your workspaces answers 404 like an unknown one (an admin: any campaign)", "list"),
   r("PATCH", "campaigns/:id", "yes", "change the `title`, `text` and/or repositories (`repos` or `search`) of a draft campaign; repositories are checked against the owner's repositories and workspaces; 409 when it is no longer a draft; 404 as for reading it", "list"),
   r("DELETE", "campaigns/:id", "yes", "delete a draft campaign; 409 when it is no longer a draft; 404 as for reading it", "list"),
@@ -279,7 +285,7 @@ export const RULES: Rule[] = [
   r("POST", "repos/:id/preview", "yes", "start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202"),
   r("GET", "repos/:id/environments", "yes", "the environments of your repository (an admin: any repository) with the commit GitHub's deployments say is live in each, when and its address; read with the repository's own sign-in, never the server's login; cached 5 minutes (60 seconds after a failed read); `unknown` with a reason when it cannot be told; with `?issues=1,2` (at most 50 numbers, 400 otherwise) also `stories`: per issue the commit of its newest merged run and whether each environment has it, `unknown` when the checks take longer than 20 seconds"),
   r("POST", "repos/:id/environments/:env/deploy", "yes", "deploy `{ ref }` to one environment of your repository (an admin: any repository), by starting the environment's `workflow` on GitHub with the stored deploy token: `ref` is develop, main (the configured names) or a 40-character commit that is on one of them, any other ref gets 409 with the reason; with `dryRun: true` only the checks run and the commit is answered; 202 with the deploy (`queued`); 409 with a plain sentence and nothing sent when there is no stored deploy token, no `workflow` setting, no such environment, or a deploy of it is still running; 502 when GitHub refuses, or does not clearly answer (the owner then checks the Actions page); another user gets 404; no service account can be given this call; each request writes one `deploy-start` audit line"),
-  r("GET", "repos/:id/deploys", "yes", "the newest deploy of each environment of your repository (an admin: any repository), as the Foundry stored it: state (`starting`, `queued`, `running`, `succeeded`, `failed` or `unknown`), ref, commit, link to the run on GitHub and a fixed reason; no call to GitHub is made"),
+  r("GET", "repos/:id/deploys", "yes", "the newest deploy of each environment of your repository (an admin: any repository), as the Foundry stored it: state (`starting`, `queued`, `running`, `succeeded`, `failed` or `unknown`), ref, commit, link to the run on GitHub and a fixed reason; no call to GitHub is made; 503 with a plain sentence when the stored deploys cannot be read (a missing file is an empty list)"),
   r("GET", "repos/:id/preview", "yes","the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository)"),
   r("DELETE", "repos/:id/preview", "yes", "stop the preview of your repository and remove its folder"),
   r("DELETE", "repos/:id", "yes", "remove your repository and its stored token or key"),
@@ -485,8 +491,31 @@ export function findRule(method: string, seg: string[]): Rule | undefined {
  * queue entry), never from the request. Then the rule's scope is checked (see workspace-scope.ts): an object of the user's that is outside their
  * workspaces answers 404, the same as an unknown one. Last, the roles granted to the account for the workspace or repository of the
  * call are checked (role-check.ts, #1702); they can only take a right away, never give one.
+ * The access decider of a plugin (#1710) comes last: with one set, a deny or no answer gives 403, also for an admin. This
+ * synchronous form cannot ask it. It uses the answers the request already has (`settleAccess` in access-scope.ts gets them first)
+ * and fails closed (403) without one. `at` names the places when the caller knows them better than the rule does.
  */
-export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
+export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[], at?: () => readonly GrantTarget[]): void {
+  ownChecks(ctx, user, rule, seg);
+  if (needsAccessAnswer()) checkAccessVerdict(true, keptAccess(ctx, user, rule, seg, at));
+}
+
+/**
+ * Like `authorize()`, then asks the access decider (#1710) when one is set and the own checks passed. Whether an answer is
+ * required is fixed before the call is awaited, so a decider that is disposed meanwhile cannot waive a pending deny.
+ * `signal` is the request's disconnect signal; it aborts the decider's call.
+ */
+export async function authorizeAsking(ctx: ApiContext, user: User, rule: Rule, seg: string[], signal?: AbortSignal): Promise<void> {
+  ownChecks(ctx, user, rule, seg);
+  // POST runs is asked by its handler at the repository the run works on (askPermissionsAt), not at the route's workspace
+  if (asksInHandler(rule)) return;
+  const required = needsAccessAnswer();
+  const verdict = required ? await askAccess(ctx, user, rule, seg, signal ? { signal } : {}) : undefined;
+  checkAccessVerdict(required, verdict);
+}
+
+/** The Foundry's own checks of `authorize()`: role, ownership, workspace, platform access and grants. */
+function ownChecks(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
   if (user.kind === "service") {
     // A service account (#866) passes only a rule listed in its scope, and never one that can not be granted (also not when the file was edited by hand).
     if (!serviceAllows(user, rule)) throw new HttpError(403, "outside the scope of this service account");

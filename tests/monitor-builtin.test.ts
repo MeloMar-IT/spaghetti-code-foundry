@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema, type Config } from "../src/config.js";
 import { currentGhSession } from "../src/github.js";
+import { Reporter } from "../src/monitor/report.js";
 import { monitorAlarm, monitorOff, ownRepoTarget, packageRepo, withMonitor, withRepoSignIn } from "../src/monitor/builtin.js";
 
 const NOW = new Date("2026-10-01T12:00:00Z");
@@ -144,6 +145,25 @@ describe("withRepoSignIn", () => {
     await r.report([], NOW, () => {});
     await r.storyNow([], "f", NOW, "me", () => {});
     expect(seen).toEqual(["token:r1", "token:r1"]);
+  });
+
+  it("hands the GitHub calls already spent to the reporter (#1965)", async () => {
+    const got: (number | undefined)[] = [];
+    const stamps: (string | undefined)[] = [];
+    const spy = {
+      report: async (findings: never[], _now: Date, _save: unknown, used?: number) => (got.push(used), stamps.push(currentGhSession()?.stamp), { findings, actions: [], notes: [] }),
+      storyNow: reporter.storyNow,
+    };
+    const r = withRepoSignIn(spy, { prepare: async () => ({ stamp: "token:r1" }) }, () => {});
+    await r.report([], NOW, () => {}, 4);
+    expect(got).toEqual([4]);
+    expect(stamps).toEqual(["token:r1"]);
+
+    const names = { target: "acme/app", users: [], emails: [], repos: [], watchers: [], complete: true };
+    const real = new Reporter({ config: () => ConfigSchema.parse({}).monitor, buildLabel: () => "go", names: () => names, builtinSteps: () => ({}), log: () => {} });
+    const signed = withRepoSignIn(real, { prepare: async () => ({ stamp: "token:r1" }) }, () => {});
+    expect((await signed.report([], NOW, () => {}, 4)).calls).toBe(4);
+    expect((await signed.report([], NOW, () => {})).calls).toBe(0);
   });
 
   it("makes no call, and says why, when the sign-in does not work", async () => {

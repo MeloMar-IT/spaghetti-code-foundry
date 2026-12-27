@@ -42,6 +42,7 @@ import { cleanRuns } from "./clean.js";
 import { controlsReportText, runEval, runSafetyEvals } from "./evals.js";
 import { Scheduler } from "./queue/scheduler.js";
 import { DEFAULT_FLOWS, Watcher, loadWatcherFlow } from "./queue/watcher.js";
+import { PreviewEnvService } from "./environments/preview.js";
 import { currentPlatform } from "./platform/index.js";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
@@ -133,6 +134,8 @@ Usage:
   scf user break-glass <e-mail> on|off           Mark the emergency local admin
   scf user block <e-mail> [--stop-work] | unblock <e-mail>   Block or unblock an account
   scf user delete <e-mail>                       Delete an account and wipe its stored credentials
+  scf watchers downgrade                         Prepare repo-watchers.json for the version before pr-review watchers
+  scf watchers downgrade-undo [--discard <id>]   Put the saved watchers and options back after the upgrade
   scf plugins install <module> [--yes]          Add a plugin to config.yaml (it runs with full rights: you are asked first)
   scf plugins check [--json]                     Load the plugins without starting the server and report problems
   scf credential rotate-key | check              Re-encrypt stored credentials; check the secret store
@@ -361,6 +364,7 @@ async function main(argv: string[]): Promise<number> {
       signature: { type: "string" },
       artifact: { type: "string" },
       "stop-work": { type: "boolean" },
+      discard: { type: "string" },
       name: { type: "string" },
       owner: { type: "string" },
       reviewer: { type: "string" },
@@ -650,14 +654,17 @@ async function main(argv: string[]): Promise<number> {
       const scheduler = new Scheduler({ runsDir, config: () => config });
       const statusComments = new StatusComments(cfg.github_repo, (m) => log(`[${cfg.id}] ${m}`), { publicUrl: () => config.server.public_url, installId: () => ensureInstall(factoryHome())?.id });
       const watcher = new Watcher(cfg, { scheduler, runsDir, repo, dailyBudget: () => config.daily_budget_usd, publicUrl: () => config.server.public_url, log, statusComments });
+      // Checks the saved "ready" previews itself (memory only, writes nothing), so the status comments can show their links (#1914).
+      const previews = new PreviewEnvService({ candidates: () => [], home: process.env.FACTORY_HOME ?? factoryHome(), log: (m) => log(`[${cfg.id}] ${m}`), verifyOnly: true });
       if (values.once) {
+        await previews.tick();
         await watcher.tick();
         if (watcher.status.lastError) throw new Error(watcher.status.lastError);
         await scheduler.idle();
         return 0;
       }
       let stopping = false;
-      process.on("SIGINT", () => {
+      const onSignal = (): void => {
         if (stopping) {
           for (const a of scheduler.queue().active) scheduler.cancel(a.runId, { kind: "cli" });
           log("cancelling running runs (they resume on the next start)…");
@@ -668,9 +675,14 @@ async function main(argv: string[]): Promise<number> {
         watcher.stop();
         const n = scheduler.queue().active.length;
         log(n ? `\nstopped watching; waiting for ${n} running run(s) — Ctrl+C again to cancel them` : "\nstopped");
-        void scheduler.idle().then(() => exitAfterTelemetry(0));
-      });
+        // the check of the previews ends first (it may be reading from GitHub)
+        previews.stop().then(() => scheduler.idle()).then(() => exitAfterTelemetry(0)).catch(() => exitAfterTelemetry(1));
+      };
+      process.on("SIGINT", onSignal);
+      process.on("SIGTERM", onSignal);
       log(`watching ${github_repo} (${cfg.source}) every ${cfg.every} with flow ${cfg.flow} — Ctrl+C to stop`);
+      previews.start();
+      await previews.tick(); // the first comments can show the verified links
       watcher.start();
       return new Promise<number>(() => {});
     }
@@ -745,7 +757,11 @@ async function main(argv: string[]): Promise<number> {
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
       const { adminHint } = await import("./auth/cli.js");
       const hint = adminHint();
-      process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${factoryHome()}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n${hint ? `  ${hint}\n` : ""}`);
+      const { downgradeHint } = await import("./auth/users-downgrade.js");
+      const downgrade = downgradeHint();
+      const { watchersDowngradeHint } = await import("./repos/watchers-downgrade.js");
+      const watchersDowngrade = watchersDowngradeHint();
+      process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${factoryHome()}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n${hint ? `  ${hint}\n` : ""}${downgrade ? `  ${downgrade}\n` : ""}${watchersDowngrade ? `  ${watchersDowngrade}\n` : ""}`);
       if (cmd === "ui" && !values["no-open"] && !process.env.FACTORY_NO_OPEN && process.platform === "darwin") execFile("open", [url]);
       // While the server waits to restart nothing queued starts, so only the active runs are waited for (queued jobs are saved).
       const queueIdle = () => restartIdle(ctx.scheduler);
@@ -1009,6 +1025,13 @@ async function main(argv: string[]): Promise<number> {
       const { userCommand, terminalIo } = await import("./auth/cli.js");
       const { help: _h, ...given } = values;
       return userCommand({ positionals: positionals.slice(1), values: given }, terminalIo());
+    }
+
+    case "watchers": {
+      const { watchersCommand } = await import("./repos/watchers-downgrade.js");
+      const { terminalIo } = await import("./auth/cli.js");
+      const { help: _h, ...given } = values;
+      return watchersCommand({ positionals: positionals.slice(1), values: given }, terminalIo(), () => listAllRepos().map((r) => r.id));
     }
 
     case "plugins": {

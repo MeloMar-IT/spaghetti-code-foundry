@@ -2,6 +2,8 @@ import type { RunSummary } from "../engine/state.js";
 import { storeFor } from "../stories/store.js";
 import { buildSince, isReleaseBody, MAX_REPOS, MAX_RUNS, MERGED_LIMIT, parseSince, type MergedRead, type SinceSummary } from "../since.js";
 import { runOrigin } from "../your-turn.js";
+import type { User } from "../auth/users.js";
+import { seesName, seesRun } from "./access-scope.js";
 import { HttpError, send } from "./http.js";
 import { indexReady, nextFor } from "./next.js";
 import type { ApiContext, Route } from "./server.js";
@@ -45,9 +47,11 @@ export function mergedPrs(repo: string, timeoutMs = GH_TIMEOUT_MS, now = Date.no
 
 export async function sinceFor(
   ctx: ApiContext, since: Date, now = new Date(),
-  o: { prs?: (repo: string) => Promise<MergedRead>; maxRuns?: number } = {},
+  /** `viewer`: only what the access decider (#1710) lets this account see. */
+  o: { prs?: (repo: string) => Promise<MergedRead>; maxRuns?: number; viewer?: Pick<User, "id" | "role"> } = {},
 ): Promise<SinceSummary> {
-  const { data, all } = turnFor(ctx, now);
+  const { viewer } = o;
+  const { data, all } = turnFor(ctx, now, viewer);
   const shown = new Set(data.groups.flatMap((g) => g.items.map((i) => i.key)));
   const waiting = all.filter((i) => shown.has(i.key));
 
@@ -58,7 +62,7 @@ export async function sinceFor(
     .filter((b) => {
       if (b.status !== "succeeded" && b.status !== "failed") return false;
       const t = b.finishedAt ? Date.parse(b.finishedAt) : Number.NaN;
-      if (!(t > from && t <= to)) return false;
+      if (!(t > from && t <= to) || (viewer && !seesRun(viewer, b))) return false;
       const origin = runOrigin(b.source);
       if (origin === "eval" || origin === "refinement") return false;
       return !(origin === "unknown" && (evalIds ??= evalRunIds()).has(b.runId));
@@ -77,7 +81,7 @@ export async function sinceFor(
   const repos: string[] = [];
   let reposCut = false;
   const add = (r: string | undefined) => {
-    if (!r || !REPO.test(r) || repos.includes(r)) return;
+    if (!r || !REPO.test(r) || repos.includes(r) || (viewer && !seesName(viewer, r))) return;
     if (repos.length < MAX_REPOS) repos.push(r);
     else reposCut = true;
   };
@@ -95,10 +99,10 @@ export async function sinceFor(
   return buildSince({ since, now, runs, merged, waiting, runsCut, reposCut });
 }
 
-export const sinceRoutes: Route = async (ctx, req, res, seg, method) => {
+export const sinceRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (seg[0] !== "since" || seg[1] || method !== "GET") return false;
   const since = parseSince(new URL(req.url ?? "/", "http://x").searchParams.get("since"));
   if (!since) throw new HttpError(400, '"since" must be a time');
   if (!(await indexReady(ctx, res))) return true;
-  return send(res, 200, await sinceFor(ctx, since)), true;
+  return send(res, 200, await sinceFor(ctx, since, new Date(), { viewer: user })), true;
 };

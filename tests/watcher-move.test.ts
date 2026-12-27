@@ -67,6 +67,16 @@ describe("moving the watchers of config.yaml", () => {
     expect(logs).toEqual([]);
   });
 
+  it("leaves a Jira watcher in config.yaml and connects no repository for it (#1745)", () => {
+    const yaml = "watchers:\n  - id: jira-1\n    source: jira\n    github_repo: acme/jira-app\n    label: factory\n";
+    write(yaml);
+    const r = run();
+    expect(r).toMatchObject({ moved: [], dropped: [], changed: false, left: [{ id: "jira-1", reason: "Jira watchers stay in config.yaml (#1745)" }] });
+    expect(text(cfgPath())).toBe(yaml);
+    expect(listAllRepos()).toEqual([]);
+    expect(loadConfig(cfgPath()).watchers.map((w) => w.id)).toEqual(["jira-1"]);
+  });
+
   it("moves watchers to repositories of the first admin, keeps the rest of the file and a backup", () => {
     write(TWO);
     const r = run();

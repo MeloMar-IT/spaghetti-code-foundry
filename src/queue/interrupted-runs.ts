@@ -1,5 +1,7 @@
 import type { RunSummary } from "../engine/state.js";
+import { WORK_SOURCE_NAME_RE } from "../work-sources/contract.js";
 import { releaseBuildLock } from "./release-trigger.js";
+import { workLockKey } from "./work-source-watch.js";
 
 /**
  * The lock key a watcher queued this run with, for the runs the watcher resumes itself after an interruption.
@@ -16,6 +18,12 @@ export function interruptedLockKey(watcherId: string, repo: string, run: Pick<Ru
     case "pr-fix": return vars.pr ? `${repo}#${vars.pr}` : undefined;
     case "pr": return vars.pr ? `${repo}#${vars.pr}` : undefined;
     case "release-build": return vars.ref ? releaseBuildLock(repo, vars.ref) : undefined;
+    case "jira": return /^\d+$/.test(vars.jira_issue ?? "") ? `${repo}#jira:${vars.jira_issue}` : undefined;
+    case "work": {
+      const name = vars.work_source ?? "";
+      const item = vars.work_item ?? "";
+      return WORK_SOURCE_NAME_RE.test(name) && /^[1-9]\d*$/.test(item) ? workLockKey(repo, name, Number.parseInt(item, 10)) : undefined;
+    }
     default: return undefined;
   }
 }

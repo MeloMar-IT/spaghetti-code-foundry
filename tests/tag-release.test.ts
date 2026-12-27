@@ -1,7 +1,7 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { firstTagNotes, hotfixNotes, makeTagRelease, storyNotes, tagReleaseMarker } from "../src/release/tag-release.js";
-import { ghRunner } from "../src/release/upload.js";
+import { ghRunner, type GhRunner } from "../src/release/upload.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
 // The GitHub release of a release tag (#1121), with the fake gh on PATH.
@@ -54,6 +54,22 @@ describe("makeTagRelease", () => {
     seed([rel(1, "release-2026-12-05", { created_at: "2026-12-05T00:00:00Z" })]);
     expect(await make()).toMatchObject({ kind: "created", latest: false });
     expect(gh.ghLog()).toContain("make_latest=false");
+  });
+
+  it("never takes the latest flag when the merge time is unknown, also when no release is newer (#1777)", async () => {
+    // an in-process runner: an empty release list, and the answer of the create call
+    const seen: string[][] = [];
+    const runner: GhRunner = async (args) => {
+      seen.push(args);
+      return args.includes("--paginate") ? "" : JSON.stringify({ id: 5, html_url: "https://example.invalid/r/5" });
+    };
+    expect(await make({ gh: runner, unknownAt: true })).toMatchObject({ kind: "created", latest: false });
+    const create = seen.find((a) => a.includes("POST"))!;
+    expect(create).toContain("make_latest=false");
+    expect(create).not.toContain("make_latest=legacy");
+    seen.length = 0;
+    expect(await make({ gh: runner })).toMatchObject({ kind: "created", latest: true });
+    expect(seen.find((a) => a.includes("POST"))).toContain("make_latest=legacy");
   });
 
   it("does not count drafts, pre-releases or older releases as newer", async () => {
