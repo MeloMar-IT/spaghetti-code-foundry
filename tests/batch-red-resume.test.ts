@@ -16,36 +16,44 @@ const real = (id: string) => generated.steps.find((s) => s.id === id) as ShellSt
 const LIMIT_MS = 50_000;
 
 describe("a batch red that is cut after the drop and resumed, through the engine", { timeout: 60_000 }, () => {
-  let gh: ReturnType<typeof fakeGithub>;
+  let gh: ReturnType<typeof fakeGithub> | undefined;
   // a fresh controller for every attempt (a retry must not start already aborted)
   let abort = new AbortController();
   const timer = { id: undefined as NodeJS.Timeout | undefined };
 
   beforeEach(() => {
-    abort = new AbortController();
+    gh = undefined;
+    // the controller and its deadline are made together; the deadline aborts its own attempt's controller
+    const own = new AbortController();
+    abort = own;
+    timer.id = setTimeout(() => own.abort(), LIMIT_MS);
   });
 
   afterEach(() => {
     clearTimeout(timer.id);
+    timer.id = undefined;
     abort.abort();
     vi.unstubAllEnvs();
-    gh.restore();
+    gh?.restore();
+    gh = undefined;
   });
 
   it("stays a batch red: the monitor does not count it", async () => {
-    gh = fakeGithub();
-    timer.id = setTimeout(() => abort.abort(), LIMIT_MS);
-    vi.stubEnv("FACTORY_HOME", join(gh.tmp, "home"));
-    vi.stubEnv("FACTORY_LOCK_DIR", join(gh.tmp, "locks"));
-    mkdirSync(join(gh.tmp, "home"), { recursive: true });
-    const runsDir = join(gh.tmp, "runs");
+    // a retry must start with a live signal
+    expect(abort.signal.aborted, "a retry must start with a live signal").toBe(false);
+    const g = fakeGithub();
+    gh = g;
+    vi.stubEnv("FACTORY_HOME", join(g.tmp, "home"));
+    vi.stubEnv("FACTORY_LOCK_DIR", join(g.tmp, "locks"));
+    mkdirSync(join(g.tmp, "home"), { recursive: true });
+    const runsDir = join(g.tmp, "runs");
     const runDir = join(runsDir, "r1");
     const config = ConfigSchema.parse({ protected_branches: [] });
-    const snap = join(gh.tmp, "run-at-cut.json");
+    const snap = join(g.tmp, "run-at-cut.json");
 
     // A fake `node` first on PATH fails the first `area-lock release` (the one after the drop) and copies run.json then:
     // that is what the disk holds when the process dies at that point. Everything else goes to the real node.
-    const bin = join(gh.tmp, "cut-bin");
+    const bin = join(g.tmp, "cut-bin");
     mkdirSync(bin);
     writeFileSync(join(bin, "node"), `#!/bin/sh\ncase "$1 $2" in */area-lock\\ release) if [ ! -e "${snap}" ]; then cp "${runDir}/run.json" "${snap}"; exit 1; fi;; esac\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
     vi.stubEnv("PATH", `${bin}:${process.env.PATH ?? ""}`);
@@ -82,7 +90,7 @@ describe("a batch red that is cut after the drop and resumed, through the engine
     const wsGit = (dir: string, ...a: string[]) => spawnSync("git", a, { cwd: dir, encoding: "utf8" }).stdout.trim();
 
     // 1. The first run: the drop is made, the release fails, and the run ends there.
-    const first = await runFlow(flow, { task: "t", repo: gh.tmp, runsDir, claudeBin, config, runId: "r1", signal: abort.signal });
+    const first = await runFlow(flow, { task: "t", repo: g.tmp, runsDir, claudeBin, config, runId: "r1", signal: abort.signal });
     expect(first.status).toBe("failed");
     expect(first.history.at(-1)?.id).toBe("red_develop");
     expect(first.history.at(-1)?.output).toMatch(/^BATCH_RED$/m);

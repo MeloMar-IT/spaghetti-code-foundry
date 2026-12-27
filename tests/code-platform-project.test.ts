@@ -74,7 +74,7 @@ describe("the refusal, the log line and the problems", () => {
   });
   it("writes a line for a plugin platform only", () => {
     supplyFake();
-    expect(codePlatformLine(cfg({ "acme/app": "fake" }), "acme/app")).toContain("the other pull request and CI commands of flow steps are refused");
+    expect(codePlatformLine(cfg({ "acme/app": "fake" }), "acme/app")).toContain("reads checks and reviews and posts comments through it for the story commands of shell steps; the CI run commands and the other pull request commands are refused");
     expect(codePlatformLine(cfg({ "acme/app": "nowhere" }), "acme/app")).toBeUndefined();
     expect(codePlatformLine(cfg(), "acme/app")).toBeUndefined();
   });

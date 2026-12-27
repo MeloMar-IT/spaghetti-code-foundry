@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -46,14 +46,15 @@ function withOld(flow: Flow, stepId: string, pairs: Array<[string, string]>): Fl
 
 interface Case { flow: Flow; stepId: string; vars?: Record<string, string>; outputs?: Array<[string, string]>; gh?: Record<string, string> }
 
-async function exec(c: Case, tag: string) {
+async function exec(c: Case, tag: string, extra?: { signal?: AbortSignal; env?: Record<string, string> }) {
   const log = join(home, `gh-${tag}.log`);
   const raw = `${log}.raw`; // the calls with their backslashes
   vi.unstubAllEnvs();
   for (const [k, v] of Object.entries({ FAKE_GH_LOG: log, ...c.gh })) vi.stubEnv(k, v);
   const r = await runShellStepAlone({
     flow: c.flow, stepId: c.stepId, workspace: join(home, "ws"), runDir: home, runId: "r-1", fakeTools: join(home, "bin"), outputs: c.outputs,
-    vars: { github_repo: "acme/app", ...c.vars }, env: { FACTORY_GH_RETRY_MS: "0", FACTORY_VAR_CI_SETTLE_SEC: "0" },
+    vars: { github_repo: "acme/app", ...c.vars }, env: { FACTORY_GH_RETRY_MS: "0", FACTORY_VAR_CI_SETTLE_SEC: "0", ...extra?.env },
+    signal: extra?.signal,
   });
   let ghLog = "";
   try {
@@ -61,7 +62,7 @@ async function exec(c: Case, tag: string) {
   } catch {
     // gh was never called
   }
-  return { output: r.output, exitCode: r.exitCode, calls: ghLog.split("\n").filter((l) => l.startsWith("gh ")) };
+  return { output: r.output, exitCode: r.exitCode, cancelled: r.cancelled, command: r.command, calls: ghLog.split("\n").filter((l) => l.startsWith("gh ")) };
 }
 
 /** Runs the step as it is and with the old text; the outputs and exit codes are equal. Returns both. */
@@ -166,7 +167,44 @@ describe("ci_logs", () => {
     expect(r.calls).toHaveLength(2);
   });
 
-  it("fails when the saved log cannot be printed", async () => {
+  it("writes nothing to the temporary folder, also when it is cancelled during the log call", async () => {
+    const tmp = join(home, "tmp");
+    mkdirSync(tmp);
+    const hold = join(home, "hold");
+    writeFileSync(hold, "");
+    const ac = new AbortController();
+    const c = ci({ ci_run: "31" }, { FAKE_GH_RUN_SUMMARY: summary, FAKE_GH_FAILED_LOG: lines, FAKE_GH_HOLD: hold, FAKE_GH_HOLD_ON: "--log-failed" });
+    const running = exec(c, "new", { signal: ac.signal, env: { TMPDIR: tmp } });
+    running.catch(() => undefined); // settled in finally, also when an assertion fails first
+    try {
+      await vi.waitFor(() => expect(readFileSync(join(home, "gh-new.log.raw"), "utf8")).toContain("--log-failed"), { timeout: 10_000, interval: 20 });
+      expect(readdirSync(tmp)).toEqual([]);
+      ac.abort();
+      const r = await running;
+      expect(r.cancelled).toBe(true);
+      expect(readdirSync(tmp)).toEqual([]);
+      expect(r.command).not.toContain("mktemp");
+      expect(r.command).not.toContain("trap");
+    } finally {
+      ac.abort();
+      rmSync(hold, { force: true });
+      await running.catch(() => undefined);
+    }
+  });
+
+  it("leaves the temporary folder empty on success and on a failed log call", async () => {
+    const tmp = join(home, "tmp");
+    mkdirSync(tmp);
+    const ok = await exec(ci({ ci_run: "31" }, { FAKE_GH_RUN_SUMMARY: summary, FAKE_GH_FAILED_LOG: lines }), "new", { env: { TMPDIR: tmp } });
+    expect(ok.exitCode).toBe(0);
+    expect(readdirSync(tmp)).toEqual([]);
+    const bad = await exec(ci({ ci_run: "31" }, { FAKE_GH_RUN_SUMMARY: summary, FAKE_GH_FAIL_ON: "--log-failed" }), "new", { env: { TMPDIR: tmp } });
+    expect(bad.exitCode).toBe(1);
+    expect(bad.output).toContain("could not read the failed job logs of CI run 31");
+    expect(readdirSync(tmp)).toEqual([]);
+  });
+
+  it("fails when the log cannot be printed", async () => {
     const fakeTail = join(home, "bin", "tail");
     writeFileSync(fakeTail, "#!/bin/sh\necho 'tail: cannot read' >&2\nexit 1\n");
     chmodSync(fakeTail, 0o755);

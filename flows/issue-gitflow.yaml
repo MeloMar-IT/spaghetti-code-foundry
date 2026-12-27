@@ -95,6 +95,7 @@ vars:
   static_check_cmd: auto
   scan_cmds: ""
   merge_gate_cmds: ""
+  merge_approval_gate: ""
   merge_gate_level: error
   flow_check: yes
   deps_check: yes
@@ -235,6 +236,10 @@ var_info:
     help: "One command per line, at most 10. Before a story is merged, each runs on the base and the head commit and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or its output. A finding the change adds at or above the gate level blocks the merge, and so does a scanner without a usable result. Empty: no gate."
     kind: list
     separator: line
+  merge_approval_gate:
+    label: Outside approval gate
+    help: "The name of an outside gate that a plugin supplies (api.outsideGate). Before a story, hotfix, back-merge or version commit reaches develop or main, the gate is asked about the exact commit; only a yes for that commit lets it through. A new commit needs a new yes. Empty: no outside approval."
+    kind: text
   merge_gate_level:
     label: Security gate level
     help: "The lowest SARIF level of a new finding that blocks the merge: error, warning or note."
@@ -428,7 +433,9 @@ steps:
       # Keep develop up to date with main (merged pull requests from elsewhere, hotfixes). Only when develop is free soon:
       # another run may hold it for hours while it tests a merge, and this step must not run out of time waiting.
       # Skipping is safe: the next run that finds develop free merges main.
-      if [ "$off" != yes ] && [ "$(git rev-list --count "origin/$dev..origin/$main")" -gt 0 ]; then
+      # With merge_approval_gate set (#1722) no commit reaches develop without the outside gate's yes: this merge is left out (skipping is safe).
+      if [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ]; then echo "note: $main is not merged into $dev here (merge_approval_gate is set: every commit that reaches $dev needs the outside approval)"
+      elif [ "$off" != yes ] && [ "$(git rev-list --count "origin/$dev..origin/$main")" -gt 0 ]; then
         if "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec "${FACTORY_DEVELOP_SYNC_WAIT_SEC:-300}" >/dev/null; then
           git fetch -q origin && git checkout -q -B "$dev" "origin/$dev"
           publish() { if [ "$loc" = yes ]; then node "$FACTORY_TOOLS/local-branch" update "$dev" >/dev/null; else git push -q origin "$dev"; fi; }
@@ -730,6 +737,9 @@ steps:
       Size limit: one issue must stay reviewable — at most {{vars.max_files}} files changed and about
       {{vars.max_code_lines}} lines of new or changed production code (tests and docs don't count). If your plan
       would exceed that, the issue is TOO_BIG: split it instead.
+      An issue that is itself a split part (a "Part N of M of #X" line) may be at most 25% over each limit:
+      answer READY for it, without a MECHANICAL line. The Foundry checks that it is a split part; if it is not, the plan is
+      split as usual. Further over than that, answer as before (NEEDS_INFO).
       Exception: a change that only moves, renames or changes imports, with no behaviour change, is not split for
       size — splitting it does not make it smaller. Answer READY and add the line
       MECHANICAL: yes — <one sentence why the file limit does not apply> (do not give the issue's request as the reason).
@@ -933,7 +943,8 @@ steps:
       Keep the "## Risk" section and the RISK_SCORE / RISK_REASON lines, updated if the review changed
       the picture (never lower the score just because the reviewer scored lower).
       Keep the SIZE, AREAS and MECHANICAL lines, updated to the final plan (keep MECHANICAL only if it still applies). If the final plan is over the size limit
-      ({{vars.max_files}} files / about {{vars.max_code_lines}} lines of production code) and has no `MECHANICAL: yes` line, answer TOO_BIG with a split instead.
+      ({{vars.max_files}} files / about {{vars.max_code_lines}} lines of production code) and has no `MECHANICAL: yes` line, answer TOO_BIG with a split instead
+      — unless the issue is a split part and the plan is at most 25% over each limit.
       A READY plan has these three sections, each with its own heading: ## Requirements, ## Constraints and ## Acceptance criteria.
       When a CONTEXT list is given above (between === CONTEXT and === END CONTEXT ===), end each item under
         ## Requirements, ## Constraints and ## Acceptance criteria with the ids of the entries it rests on, as
@@ -1269,7 +1280,7 @@ steps:
   - id: size_gate
     type: shell
     repo_access: true
-    description: Plans over the size limit are split instead of built (unless the change is mechanical)
+    description: Plans over the size limit are split instead of built (unless the change is mechanical, or a split part at most 25% over)
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
@@ -1289,10 +1300,7 @@ steps:
       echo "planned size: ${files:-?} files, ${lines:-?} lines of production code (limit ${FACTORY_VAR_MAX_FILES} files, ${FACTORY_VAR_MAX_CODE_LINES} lines)"
       over=no; if [ -n "$files" ] && [ "$files" -gt "$FACTORY_VAR_MAX_FILES" ] || { [ -n "$lines" ] && [ "$lines" -gt "$FACTORY_VAR_MAX_CODE_LINES" ]; }; then over=yes; fi
       [ "$over" = yes ] || { echo "SIZE: ok"; exit 0; }
-      mech=$(printf '%s\n' "$out" | grep -E '^MECHANICAL: *[Yy][Ee][Ss]([^A-Za-z]|$)' | tail -1)
-      [ -n "$mech" ] || { echo "SIZE: over"; exit 0; }
-      why=$(printf '%s\n' "$mech" | sed 's/^MECHANICAL: *[Yy][Ee][Ss] *//; s/^— *//; s/^- *//; s/^: *//')
-      if printf '%s\n' "$mech" | grep -qiE 'owner.s exception|one change'; then
+      trusted_text() {
         ok=""; checked=""
         case "$FACTORY_VAR_GITHUB_REPO" in
         local:*) ok="the owner of this machine"; checked="a local repository" ;;
@@ -1304,7 +1312,30 @@ steps:
           case "$p" in admin|maintain|write) ok=$l; break ;; esac
         done ;;
         esac
-        [ -n "$ok" ] || { echo "the owner's exception does not count: nobody with write access wrote or last edited the issue text (${checked:-could not check})"; echo "SIZE: over"; exit 0; }
+        [ -n "$ok" ]
+      }
+      room_files=$((FACTORY_VAR_MAX_FILES * (100 + 25) / 100)); room_lines=$((FACTORY_VAR_MAX_CODE_LINES * (100 + 25) / 100))
+      if { [ -z "$files" ] || [ "$files" -le "$room_files" ]; } && { [ -z "$lines" ] || [ "$lines" -le "$room_lines" ]; }; then
+        if fam=$(node "$FACTORY_TOOLS/split-family" 2>&1); then
+          if printf '%s\n' "$fam" | grep -q '(could not read it)'; then
+            echo "could not check whether this issue is a split part (a parent could not be read); the size limit holds"
+          elif [ "$(printf '%s\n' "$fam" | grep '^FAMILY:' | tail -1)" = "FAMILY: part" ]; then
+            if trusted_text; then
+              echo "over the size limit, but within the room of a split part (at most 25% over: $room_files files, $room_lines lines) — built as one change"
+              echo "SIZE: room"
+              exit 0
+            fi
+            echo "the room of a split part does not count: nobody with write access wrote or last edited the issue text (${checked:-could not check}); the size limit holds"
+          fi
+        else
+          printf 'could not check whether this issue is a split part (%s); the size limit holds\n' "$(printf '%s\n' "$fam" | head -1)"
+        fi
+      fi
+      mech=$(printf '%s\n' "$out" | grep -E '^MECHANICAL: *[Yy][Ee][Ss]([^A-Za-z]|$)' | tail -1)
+      [ -n "$mech" ] || { echo "SIZE: over"; exit 0; }
+      why=$(printf '%s\n' "$mech" | sed 's/^MECHANICAL: *[Yy][Ee][Ss] *//; s/^— *//; s/^- *//; s/^: *//')
+      if printf '%s\n' "$mech" | grep -qiE 'owner.s exception|one change'; then
+        trusted_text || { echo "the owner's exception does not count: nobody with write access wrote or last edited the issue text (${checked:-could not check})"; echo "SIZE: over"; exit 0; }
       fi
       echo "over the size limit, but mechanical — built as one change${why:+: $why}"
       echo "SIZE: mechanical"
@@ -1461,7 +1492,7 @@ steps:
       if [ -n "$FACTORY_VAR_REVIEW_PLAN_LABEL" ] && node "$FACTORY_TOOLS/story" labels 2>/dev/null | grep -qx "$FACTORY_VAR_REVIEW_PLAN_LABEL"; then
         gate=yes; why="${why:+$why, and }the issue has the \`$FACTORY_VAR_REVIEW_PLAN_LABEL\` label"
       fi
-      size_note=$(printf '%s\n' "$FACTORY_OUT_SIZE_GATE" | grep '^over the size limit, but mechanical' | tail -1)
+      size_note=$(printf '%s\n' "$FACTORY_OUT_SIZE_GATE" | grep '^over the size limit, but ' | tail -1)
       if printf '%s\n' "$FACTORY_OUT_SIZE_GATE" | grep -q "^the owner's exception does not count"; then gate=yes; why="${why:+$why, and }the plan is over the size limit and the owner's exception did not count"; fi
       plan=$(printf '%s\n' "$out" | sed '/^PLAN_STATUS:/d; /^RISK_SCORE:/d; /^RISK_REASON:/d; /^MECHANICAL:/d')
       [ "$gate" = yes ] && [ -f "{{run.dir}}/hotfix" ] && why="$why. This is a hotfix: after the reviews it goes straight to \`$FACTORY_VAR_MAIN_BRANCH\`, so a person should look at the plan first"
@@ -2180,15 +2211,23 @@ steps:
       if [ "$code" -ne 0 ]; then printf '%s\n' "$out"; echo "reliability question: the question could not be recorded — the run stops here"; exit 1; fi
       if ! printf '%s\n' "$out" | grep -q '^QUESTION: ask '; then printf '%s\n' "$out"; echo "NEXT: risky_round"; exit 0; fi
       first="$FACTORY_FIRST_QUESTIONS"; if printf '%s\n' "$out" | grep -q '^QUESTION_FOR: person$'; then first="$FACTORY_FIRST_QUESTIONS_PERSON"; fi
-      view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }
-      printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" posted "{{run.dir}}"; pc=$?
       body=$( { echo "$first"; echo
         node "$FACTORY_TOOLS/risky-findings.mjs" comment "{{run.dir}}"; } ) || { echo "reliability question: the comment could not be made"; exit 1; }
-      case "$pc" in
-        0) ;; # already on the issue: not posted again
-        1) printf '%s\n' "$body" | node "$FACTORY_TOOLS/story" comment >/dev/null || { echo "reliability question: the comment could not be posted"; exit 1; } ;;
-        *) echo "reliability question: it could not be checked whether the question is on the issue — nothing was posted"; exit 1 ;;
-      esac
+      set -- ${FACTORY_GH_POST_WAITS:-20 60}; perr="{{run.dir}}/reliability-post.err"
+      while :; do
+        view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }
+        printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" posted "{{run.dir}}"; pc=$?
+        case "$pc" in
+          0) break ;; # already on the issue: not posted again
+          1) ;;
+          *) echo "reliability question: it could not be checked whether the question is on the issue — nothing was posted"; exit 1 ;;
+        esac
+        if printf '%s\n' "$body" | node "$FACTORY_TOOLS/story" comment >/dev/null 2>"$perr"; then break; fi
+        tail -n 3 "$perr" >&2
+        if grep -Eiq "HTTP (40[134]|422)|rate limit" "$perr" || ! grep -Eiq "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF" "$perr"; then echo "reliability question: the comment could not be posted (not a short GitHub failure, so not tried again)"; exit 1; fi
+        if [ "$#" -eq 0 ]; then echo "reliability question: GitHub is failing — the comment could not be posted, even after waiting and trying again. Resume the run from reliability_question when GitHub works again; the question is never posted twice."; exit 1; fi
+        echo "reliability question: GitHub failed for a moment — looking again in $1 s whether the question is on the issue, then posting it"; sleep "$1"; shift
+      done
       node "$FACTORY_TOOLS/risky-findings.mjs" asked "{{run.dir}}" || { echo "reliability question: the question was posted but could not be recorded — the run stops here, a retry does not post it again"; exit 1; }
       printf '%s\n' "$body"
     routes:
@@ -2568,7 +2607,7 @@ steps:
       - if: "^NEXT: merge_develop\\s*$"
         goto: merge_develop
       - if: "^NEXT: push_back\\s*$"
-        goto: push_back
+        goto: backmerge_approval_facts
     on_success: docs
   - id: findings_list
     type: shell
@@ -3370,7 +3409,7 @@ steps:
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       # A new merge is never pushed on the strength of an earlier test.
-      rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked" "{{run.dir}}/batch-red-commit" "{{run.dir}}/sign-rebuild"
+      rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked" "{{run.dir}}/batch-github-helper" "{{run.dir}}/batch-uncounted" "{{run.dir}}/batch-stopped" "{{run.dir}}/batch-red-commit" "{{run.dir}}/sign-rebuild"
       # This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_develop does.
       out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?
       if [ "$code" -ne 0 ]; then
@@ -3633,7 +3672,7 @@ steps:
         fi
       }
       alone_red
-      gh_on=""; if [ -f "{{run.dir}}/batch.json" ] && [ ! -f "{{run.dir}}/baseline-red.json" ] && [ -f "{{run.dir}}/github-tests.json" ] && [ "$FACTORY_VAR_GITHUB_TESTS" != no ]; then gh_on=yes; fi
+      gh_on=""; if [ -f "{{run.dir}}/batch.json" ] && [ ! -f "{{run.dir}}/baseline-red.json" ] && { [ -f "{{run.dir}}/github-tests.json" ] || [ -f "{{run.dir}}/batch-github-helper" ]; } && [ "$FACTORY_VAR_GITHUB_TESTS" != no ]; then gh_on=yes; fi
       gh_ready() {
         [ -z "$gh_on" ] && return 0
         node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" >/dev/null 2>&1; [ $? -le 1 ] && return 0
@@ -3675,8 +3714,8 @@ steps:
               { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
             else
               node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
-              FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
-              if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+              node "$FACTORY_TOOLS/develop-batch.mjs" ran "{{run.dir}}"; rc=$?; [ "$rc" -eq 0 ] || { if [ "$rc" -eq 6 ]; then touch "{{run.dir}}/batch-stopped"; else echo "batch: this test run could not be counted — it is not started"; touch "{{run.dir}}/batch-uncounted"; fi; exit 1; }; FACTORY_BATCH_RUN_DIR="{{run.dir}}" FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+              if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/develop-batch.mjs" ran "{{run.dir}}"; rc=$?; [ "$rc" -eq 0 ] || { if [ "$rc" -eq 6 ]; then touch "{{run.dir}}/batch-stopped"; else echo "batch: this test run could not be counted — it is not started"; touch "{{run.dir}}/batch-uncounted"; fi; exit 1; }; FACTORY_BATCH_RUN_DIR="{{run.dir}}" FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
               tail -150 "{{run.dir}}/tests.log"
               echo; echo "=== summary ==="
               { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -3686,6 +3725,8 @@ steps:
               if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf 'run %s, %s, checked %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi
             fi
             exit "$code" ); bcode=$?
+          if [ -f "{{run.dir}}/batch-stopped" ]; then rm -f "{{run.dir}}/batch-stopped"; node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; echo "BATCH_GITHUB"; exit 0; fi
+          if [ -f "{{run.dir}}/batch-uncounted" ]; then rm -f "{{run.dir}}/batch-uncounted"; node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; exit 1; fi
           if [ -s "$FACTORY_ENV_STOP_FILE" ]; then node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; exit 1; fi
           outcome=fail; [ "$bcode" -ne 0 ] || outcome=pass
           if [ "$bcode" -ne 0 ] && grep -qs "^test-silence: " "{{run.dir}}/tests.log"; then outcome=unfinished; fi
@@ -4004,6 +4045,84 @@ steps:
       else echo "security gate: off — no scanners are set (merge_gate_cmds)"; fi
       exit 0
     on_success: merge_develop
+  - id: merge_approval_facts
+    type: shell
+    jump_only: true
+    max_visits: 10
+    description: "Outside approval: ask the outside gate about the exact merge commit on develop that is tested and pushed. With no merge_approval_gate it only says so"
+    run: |-
+      onto="$FACTORY_VAR_DEVELOP_BRANCH"
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
+      if [ "$appr_on" = no ]; then echo "outside approval: off — no approval gate is set (merge_approval_gate)"; echo "MERGE_APPROVAL: off"; exit 0; fi
+      node "$FACTORY_TOOLS/merge-approval.mjs" facts "{{run.dir}}" "$onto"
+    routes:
+      - if: "^MERGE_APPROVAL: off\\s*$"
+        goto: push_develop
+    on_success: merge_approval
+  - id: merge_approval
+    type: approval
+    jump_only: true
+    max_visits: 10
+    message: Merge commit for {{vars.github_repo}}#{{vars.issue}}?
+    outside:
+      gate: "{{vars.merge_approval_gate}}"
+      wait_for: approval
+      exact_commit: true
+      every_sec: 60
+      wait_sec: 86400
+    on_success: push_develop
+  - id: hotfix_approval_facts
+    type: shell
+    jump_only: true
+    max_visits: 10
+    description: "Outside approval: ask the outside gate about the exact merge commit on main that is tested and pushed. With no merge_approval_gate it only says so"
+    run: |-
+      onto="$FACTORY_VAR_MAIN_BRANCH"
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
+      if [ "$appr_on" = no ]; then echo "outside approval: off — no approval gate is set (merge_approval_gate)"; echo "MERGE_APPROVAL: off"; exit 0; fi
+      node "$FACTORY_TOOLS/merge-approval.mjs" facts "{{run.dir}}" "$onto"
+    routes:
+      - if: "^MERGE_APPROVAL: off\\s*$"
+        goto: push_main
+    on_success: hotfix_approval
+  - id: hotfix_approval
+    type: approval
+    jump_only: true
+    max_visits: 10
+    message: Merge commit for {{vars.github_repo}}#{{vars.issue}}?
+    outside:
+      gate: "{{vars.merge_approval_gate}}"
+      wait_for: approval
+      exact_commit: true
+      every_sec: 60
+      wait_sec: 86400
+    on_success: push_main
+  - id: backmerge_approval_facts
+    type: shell
+    jump_only: true
+    max_visits: 10
+    description: "Outside approval: ask the outside gate about main merged into develop (with any repair) before develop is pushed. With no merge_approval_gate it only says so"
+    run: |-
+      onto="$FACTORY_VAR_DEVELOP_BRANCH"
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
+      if [ "$appr_on" = no ]; then echo "outside approval: off — no approval gate is set (merge_approval_gate)"; echo "MERGE_APPROVAL: off"; exit 0; fi
+      node "$FACTORY_TOOLS/merge-approval.mjs" facts "{{run.dir}}" "$onto"
+    routes:
+      - if: "^MERGE_APPROVAL: off\\s*$"
+        goto: push_back
+    on_success: backmerge_approval
+  - id: backmerge_approval
+    type: approval
+    jump_only: true
+    max_visits: 10
+    message: Merge commit for {{vars.github_repo}}#{{vars.issue}}?
+    outside:
+      gate: "{{vars.merge_approval_gate}}"
+      wait_for: approval
+      exact_commit: true
+      every_sec: 60
+      wait_sec: 86400
+    on_success: push_back
   - id: risky_gate_develop
     on_failure: fail
     type: shell
@@ -4036,7 +4155,7 @@ steps:
     routes:
       - if: "^RISKY_RECHECK:"
         goto: risky_check
-    on_success: push_develop
+    on_success: merge_approval_facts
   - id: push_develop
     on_failure: fail
     type: shell
@@ -4048,10 +4167,13 @@ steps:
       # Only the commit that test_develop passed is pushed (it is recorded in develop-tested); anything else is refused.
       f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null); tested=$(cat "{{run.dir}}/develop-tested" 2>/dev/null)
       refuse() { echo "$1 — nothing was pushed to $dev."; echo "Resume this run at merge_develop (scf resume $FACTORY_RUN_ID --from merge_develop): it merges the feature branch with the newest develop again and tests that merge. Changes in the workspace are kept; commit a fix on the feature branch first."; exit 1; }
+      # With merge_approval_gate set (#1722), only a commit the outside gate said yes to is pushed; a batch commit is never approved.
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
       # A signed batch that lost a story is made again by sign_rebuild and tested again first; until then this is not the commit to push.
       node "$FACTORY_TOOLS/develop-batch.mjs" signed-due "{{run.dir}}" || { echo "a signed rebuild of the batch is due, so this is not the commit to push — nothing was pushed to $dev. Resume this run at sign_rebuild (scf resume $FACTORY_RUN_ID --from sign_rebuild)."; exit 1; }
       # Tested and pushed by the story that led a batch: nothing to push, once git shows the work really is in develop.
       if [ -s "{{run.dir}}/batch-landed" ]; then
+        [ "$appr_on" = no ] || refuse "a batch commit has no outside approval (merge_approval_gate is set)"
         read -r c id stories < "{{run.dir}}/batch-landed"
         git fetch -q origin "$dev" || refuse "cannot fetch $dev"
         tip=$(git rev-parse -q --verify "refs/heads/$f")
@@ -4072,6 +4194,8 @@ steps:
       [ -z "$(git status --porcelain --untracked-files=no)" ] || refuse "$dev has changes that are not committed, so it is not the tested commit (they are kept)"
       tip=""; [ -n "$f" ] && tip=$(git rev-parse -q --verify "refs/heads/$f")
       [ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$tested" || refuse "$f has commits that are not in $dev"
+      # The commit pushed is the one the outside gate said yes to: the tested merge commit (merge_approval, right before this step).
+      [ "$appr_on" = no ] || { [ -n "$tested" ] && [ "$(cat "${FACTORY_MERGE_APPROVAL_FILE:-{{run.dir}}/merge-approval-commit}" 2>/dev/null)" = "$tested" ]; } || refuse "the outside approval did not say yes to commit ${tested:-?} (merge_approval_gate is set)"
       # A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop
       # sends it back; this is for a run that was resumed at this step).
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" events); rcode=$?; [ "$rcode" -eq 0 ] || { printf '%s\n' "$out"; refuse "the reliability approval is missing or out of date"; }
@@ -4280,6 +4404,7 @@ steps:
         printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
         echo; echo "=== summary ==="
         { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+        if [ "$code" -eq 0 ]; then printf '%s\n' "$tested" > "{{run.dir}}/main-tested"; fi
         exit "${code}"
       fi
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
@@ -4293,7 +4418,7 @@ steps:
       if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi
       if [ "$code" -eq 0 ]; then printf '%s\n' "$tested" > "{{run.dir}}/main-tested"; fi
       exit "$code"
-    on_success: push_main
+    on_success: hotfix_approval_facts
     on_failure: red_main
   - id: red_main
     on_failure: fail
@@ -4320,6 +4445,10 @@ steps:
       gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
       case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
       [ "$gate_on" = no ] || [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ] || { echo "the security gate did not approve this merge result of $main (merge_gate_cmds is set) — nothing was pushed to $main"; exit 1; }
+      # With merge_approval_gate set (#1722), only the merge result on main that the outside gate said yes to is pushed (hotfix_approval).
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
+      head=$(git rev-parse HEAD)
+      [ "$appr_on" = no ] || { [ -n "$head" ] && [ "$(cat "${FACTORY_MERGE_APPROVAL_FILE:-{{run.dir}}/merge-approval-commit}" 2>/dev/null)" = "$head" ]; } || { echo "the outside approval did not say yes to commit $head of $main (merge_approval_gate is set) — nothing was pushed to $main"; exit 1; }
       # If main moved meanwhile, merge again (the secret scan of the push could not even look at a main we do not have).
       git fetch -q origin "$main" 2>/dev/null; if ! git merge-base --is-ancestor "origin/$main" HEAD; then echo "$main moved meanwhile — merging again"; echo "MOVED"; exit 0; fi
       out=$(git push origin "$main" 2>&1); code=$?; printf '%s\n' "$out"
@@ -4766,7 +4895,7 @@ steps:
     routes:
       - if: "^RISKY_RECHECK:"
         goto: risky_check_back
-    on_success: push_back
+    on_success: backmerge_approval_facts
   - id: risky_check_back
     type: shell
     on_failure: risky_back_stop
@@ -4878,6 +5007,9 @@ steps:
       gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
       case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
       [ "$gate_on" = no ] || [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ] || behind "the security gate did not approve this merge result of $dev, so nothing was pushed"
+      # With merge_approval_gate set (#1722), only the commit the outside gate said yes to is pushed (backmerge_approval).
+      appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
+      [ "$appr_on" = no ] || { [ -n "$tested" ] && [ "$(cat "${FACTORY_MERGE_APPROVAL_FILE:-{{run.dir}}/merge-approval-commit}" 2>/dev/null)" = "$tested" ]; } || behind "the outside approval did not say yes to commit ${tested:-?} (merge_approval_gate is set), so nothing was pushed"
       [ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"
       # A repair of the merge after the reliability approval is checked again (risky_gate_back sends it back; this is for a resumed run).
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" stale); rcode=$?; [ "$rcode" -eq 0 ] || { printf '%s\n' "$out"; behind "the reliability approval is out of date after a repair of the merge, so nothing was pushed"; }

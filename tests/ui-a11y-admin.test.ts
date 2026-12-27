@@ -652,6 +652,8 @@ describe("repository administration dialogs", () => {
     }
   });
   it("a server sentence about a setting marks that setting", async () => {
+    // the dialog loads the stored SSH keys when it opens (#1818)
+    routes["GET /api/admin/credentials"] = [];
     void m.adminRepos.settingsDialog(r);
     await dialogUp();
     for (const [name, message] of [

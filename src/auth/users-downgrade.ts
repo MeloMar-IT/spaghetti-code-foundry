@@ -5,7 +5,7 @@ import { auditPath, prepareAuditBatchLocked } from "./audit.js";
 import { grantText, replayAuditsLocked } from "./roles.js";
 import { removeSessionsLocked } from "./sessions.js";
 import { withAuthLock, writeJsonFile } from "./store.js";
-import { NewerAccountFieldsSchema, holdsNewerFields, readUsersFile, usersDowngradePath, usersFileProblem, writeUsersFileLocked, type User, type UsersFile } from "./users.js";
+import { NewerAccountFieldsSchema, holdsAccessFields, holdsNewerFields, readUsersFile, settleJiraAuditLocked, usersDowngradePath, usersFileProblem, writeUsersFileLocked, type User, type UsersFile } from "./users.js";
 
 /**
  * Going back to the version before grants (release-2026-12-21, #1795).
@@ -22,7 +22,7 @@ import { NewerAccountFieldsSchema, holdsNewerFields, readUsersFile, usersDowngra
  */
 
 /** The account fields release-2026-12-21 does not know. A new account field goes here too (a test checks it). */
-export const NEWER_ACCOUNT_FIELDS = ["grants", "groupAccess", "handGrants"] as const;
+export const NEWER_ACCOUNT_FIELDS = ["grants", "groupAccess", "handGrants", "owedAudit", "jiraAccountId"] as const;
 
 export const downgradePath = usersDowngradePath;
 
@@ -88,11 +88,13 @@ const fieldsOf = (u: Newer): Newer => ({
   ...(u.grants !== undefined ? { grants: u.grants } : {}),
   ...(u.groupAccess !== undefined ? { groupAccess: u.groupAccess } : {}),
   ...(u.handGrants !== undefined ? { handGrants: u.handGrants } : {}),
+  ...(u.owedAudit !== undefined ? { owedAudit: u.owedAudit } : {}),
+  ...(u.jiraAccountId !== undefined ? { jiraAccountId: u.jiraAccountId } : {}),
 });
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 function stripped(u: User): User {
-  const { grants: _grants, groupAccess: _groupAccess, handGrants: _handGrants, ...rest } = u;
+  const { grants: _grants, groupAccess: _groupAccess, handGrants: _handGrants, owedAudit: _owedAudit, jiraAccountId: _jiraAccountId, ...rest } = u;
   return rest;
 }
 
@@ -100,6 +102,7 @@ function restoredText(e: Entry): string {
   const parts: string[] = [];
   if (e.grants?.length) parts.push(e.grants.map(grantText).join(", "));
   if (e.groupAccess) parts.push(`group access: ${e.groupAccess.workspaces.join(", ") || "none"}`);
+  if (e.jiraAccountId !== undefined) parts.push("Jira account mapping"); // never the id
   return (parts.join("; ") || "none").slice(0, 2000);
 }
 
@@ -213,6 +216,12 @@ export function prepareDowngrade(now = new Date()): DowngradeResult {
     if (storedConfigTree(readConfigText()).identity !== undefined) {
       throw new Error("config.yaml has an identity section, which the older version rejects: copy the section aside and remove it by hand, then run this again; put it back after downgrade-undo");
     }
+    // the owed audit line of a Jira mapping change is a top-level field of users.json that the older version rejects too
+    try {
+      settleJiraAuditLocked();
+    } catch {
+      throw new Error("a Jira account change is still waiting for its audit line; start the server once, or try again when the audit log can be written");
+    }
     const file = readUsersFile();
     const entries: Entry[] = [];
     const blocked: User[] = [];
@@ -220,7 +229,7 @@ export function prepareDowngrade(now = new Date()): DowngradeResult {
     const users = file.users.map((u) => {
       if (!holdsNewerFields(u)) return u;
       strippedRefs.push(ref(u));
-      const block = u.role === "user" && u.status === "active";
+      const block = u.role === "user" && u.status === "active" && holdsAccessFields(u); // a Jira account id alone changes no access
       entries.push(EntrySchema.parse({ id: u.id, ...fieldsOf(u), blocked: block }));
       const next = stripped(u);
       if (!block) return next;
@@ -276,8 +285,8 @@ export function undoDowngrade(now = new Date()): UndoResult {
       };
       if (!u) skip("the account no longer exists");
       else if (same(fieldsOf(u), fieldsOf(e))) done.push(e); // restored already
-      else if (u.kind === "service" || u.role !== "user") skip("the account is an admin or service account now");
-      else if (holdsNewerFields(u)) skip("the account has grants or group access again; check them by hand, then discard this entry");
+      else if (u.kind === "service" || (u.role !== "user" && holdsAccessFields(e))) skip("the account is an admin or service account now");
+      else if (holdsNewerFields(u)) skip("the account has grants, group access or a Jira account again; check them by hand, then discard this entry");
       else {
         const trial = usersFileProblem({ ...file, users: file.users.map((x) => (x.id === e.id ? { ...x, ...fieldsOf(e) } : x)) });
         if (trial) skip(`the saved fields are not valid for the account (${trial})`);

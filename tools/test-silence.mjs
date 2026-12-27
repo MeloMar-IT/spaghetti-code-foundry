@@ -9,12 +9,14 @@
 // by itself is kept, and when it fails the failing test files are run on their own to find the load-sensitive ones
 // (FACTORY_SELF_TEST_DIAGNOSE=no: the caller does that itself). That never changes the exit code.
 // Env: FACTORY_VAR_TEST_SILENCE_MINUTES (0 to 720; default 20; 0 = off), FACTORY_TEST_SILENCE_SEC (seconds instead, for
-//      tests), FACTORY_TEST_SILENCE_GRACE_MS (from SIGTERM to SIGKILL; 10000), FACTORY_TEST_SLOT_TRACK_MS (2000).
-import { spawn } from "node:child_process";
+//      tests), FACTORY_TEST_SILENCE_GRACE_MS (from SIGTERM to SIGKILL; 10000), FACTORY_TEST_SLOT_TRACK_MS (2000),
+//      FACTORY_BATCH_RUN_DIR (a test of a batch search: the second run is counted there first, and does not start over a limit).
+import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, fstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
 
 const HUNG = 125;
 /** The most output of a watched run that is kept (its end): enough for every file line and failure of the suite. */
@@ -24,6 +26,8 @@ const AGENT_VARS = ["CLAUDECODE", "CLAUDE_CODE", "AI_AGENT"];
 const DEFAULT_MINUTES = 20;
 const WAIT_FRESH_MS = 15_000;
 const KILL_WAIT_MS = 5000;
+/** The longest the batch search may take to count a rerun; no answer means no rerun. */
+const ADMIT_MS = 60_000;
 /** After a cancel: the time the command has to end before it is killed. */
 const CANCEL_GRACE_MS = 3000;
 /** How often the watchdog looks whether its parent is still there. */
@@ -293,6 +297,17 @@ function noteStopped(waitDir) {
   }
 }
 
+/**
+ * Asks the batch search whether the tests may run once more (#1867): `develop-batch.mjs ran` counts the run before it starts, so
+ * a rerun that is cut off still counts. Only a test of a batch search names its run folder; every other run may go on.
+ */
+function rerunAllowed(batchDir) {
+  if (!batchDir) return true;
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL("./develop-batch.mjs", import.meta.url)), "ran", batchDir], { encoding: "utf8", timeout: ADMIT_MS, killSignal: "SIGKILL" });
+  if (r.stdout?.trim()) say(r.stdout.trim());
+  return r.status === 0;
+}
+
 /** Runs the command under the watchdog and returns the exit code. */
 export async function silence(cmd, args) {
   const minutes = minutesSet();
@@ -307,6 +322,7 @@ export async function silence(cmd, args) {
   const env = { ...process.env, FACTORY_TEST_SLOT_WAIT_DIR: o.waitDir, FACTORY_TEST_SLOT_PGID_FILE: o.pgidFile };
   delete env.FACTORY_ENV_STOP_FILE; // only the step's own tools may end the run
   delete env.FACTORY_SELF_TEST_DIAGNOSE; // it is meant for this watchdog only
+  delete env.FACTORY_BATCH_RUN_DIR; // the same
   const onSignal = (sig) => {
     o.cancelled ??= sig;
     o.onCancel?.(sig);
@@ -340,6 +356,10 @@ export async function silence(cmd, args) {
       }
       if (attempt === 2) {
         say(`test-silence: stopped — no output for ${minutes} min, twice`);
+        return HUNG;
+      }
+      if (!rerunAllowed(process.env.FACTORY_BATCH_RUN_DIR)) {
+        say(`test-silence: stopped — no output for ${minutes} min, and the batch search allows no other test run`);
         return HUNG;
       }
       say(`test-silence: no output for ${minutes} min — the tests were stopped and run once more`);

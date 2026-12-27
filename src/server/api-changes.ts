@@ -28,6 +28,8 @@ import { readFileSync } from "node:fs";
 import { PICTURE_EXT, PICTURE_MIME, PictureError, picturePath, readPictures, type PictureFile } from "../refinement/pictures.js";
 import { CHANGES_BODY_MAX, HttpError, readJson, send } from "./http.js";
 import { asOwnedProject, stillOwnsProject } from "./repo-sign-in.js";
+import { askWhileOpen } from "./access-check.js";
+import { placesOfName } from "./access-scope.js";
 import { findScopedProject, sessionInScope, sessionPlatformRefusal } from "./workspace-scope.js";
 import type { ApiContext, Route } from "./server.js";
 
@@ -159,6 +161,8 @@ export const changeRoutes: Route = async (ctx, req, res, seg, method, user) => {
       }
     }
     const repo = body.repo;
+    // the repository is in the body, so the access decider (#1710) is asked here
+    if (!(await askWhileOpen(res, user, ["start-work"], placesOfName(repo, user.id)))) return true;
     const answer = await guardedAsync(ctx, async () => {
       // A project of the account that is outside its workspaces is refused like one that is not theirs (#817).
       if (!actor.admin) {

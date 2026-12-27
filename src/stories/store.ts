@@ -1,4 +1,5 @@
 import type { CheckRun } from "../delivery/handoff.js";
+import type { ThreadSignals } from "../review/acceptance.js";
 import type { Comment, Issue, RestIssue, UpsertOptions, UpsertResult } from "../github.js";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { GitHubStore } from "./github-store.js";
@@ -17,7 +18,7 @@ export interface ChangeForReview { number: number; state: string; title: string;
 /** A review of a pull request: its text, the commit it was made for and its author. */
 export interface ChangeReview { body: string; commitId: string; login: string; id?: number; mine?: boolean }
 /** A review thread of a pull request; only its first comment is read. `reviewId` is the id of the review that comment belongs to (0 when none). */
-export interface ReviewThread { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number; mine?: boolean }
+export interface ReviewThread extends ThreadSignals { id: string; path: string; line: number; comments: number; author: string; body: string; reviewId: number; mine?: boolean }
 /** One review to post: a line comment is on a line of the new file (`RIGHT`). */
 export interface ReviewToPost { commitId: string; body: string; comments: { path: string; line: number; side: "RIGHT"; body: string }[] }
 /** A commit status to set (the merge check of the pr-review flow). */
@@ -172,8 +173,8 @@ export interface StoryStore {
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number>;
   /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
-  /** The open pull requests for the pr-review watcher: up to `pages` pages of 100, oldest first, entries unchecked (the caller checks each one). `more`: the bound stopped the reading. `fromPage`: the first page (default 1), so the /fix sweep reads on past the pages the watcher reads. GitHub only. */
-  openChangesForReview?(pages: number, timeoutMs?: number, fromPage?: number): Promise<{ entries: unknown[]; more: boolean }>;
+  /** The open pull requests for the pr-review watcher: up to `pages` pages of 100, oldest first, entries unchecked (the caller checks each one). `more`: the bound stopped the reading. `firstPage` (default 1): the first page to read, so the watcher and the /fix sweep read a long list in windows. GitHub only. */
+  openChangesForReview?(pages: number, timeoutMs?: number, firstPage?: number): Promise<{ entries: unknown[]; more: boolean }>;
   /** The review threads of a pull request (up to 1000), malformed entries left out. GitHub only. The timeout is not optional. */
   reviewThreads?(pr: number, timeoutMs: number): Promise<ReviewThread[]>;
   /** The ids of the reviews of a pull request that the account gh acts as wrote (GitHub's viewerDidAuthor): for a GitHub App token, which has no login. GitHub only. */

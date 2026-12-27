@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Engine, Scope, StepResult } from "../src/engine/execute.js";
-import { applyRepoRequests, drainRepoRequests, grantFor, repoRequestsEnv, repoRequestsFile, type RepoRequestsContext } from "../src/engine/repo-requests.js";
+import { applyRepoRequests, drainRepoRequests, grantFor, repoEffectsMayHaveRun, repoRequestsEnv, repoRequestsFile, type RepoRequestsContext } from "../src/engine/repo-requests.js";
 import type { BrokerResult } from "../src/engine/repo-broker.js";
 import { parseFlow } from "../src/flow/load.js";
 import { stepRepoOps, type ClaudeStep } from "../src/flow/schema.js";
@@ -261,12 +261,33 @@ describe("applyRepoRequests", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("counts the requests handed to the broker in repoRequestsRun, and leaves it unset otherwise", async () => {
+    put('{"op":"commit","message":"m"}', '{"op":"status"}');
+    expect((await applyRepoRequests(rig([done(), done()]).ctx, OK)).repoRequestsRun).toBe(2);
+    put('{"op":"commit","message":"m"}', '{"op":"status"}');
+    expect((await applyRepoRequests(rig([{ outcome: "failed", output: "boom" }]).ctx, OK)).repoRequestsRun).toBe(1);
+    put('{"op":"push","branch":"b"}');
+    expect((await applyRepoRequests(rig([{ outcome: "refused", refusal: "not-in-profile", output: "no" }]).ctx, OK)).repoRequestsRun).toBe(1);
+    put('{"op":"status"}');
+    expect((await applyRepoRequests(rig([done()]).ctx, { ok: false, output: "", error: "bad" })).repoRequestsRun).toBeUndefined();
+    expect((await applyRepoRequests(rig([done()]).ctx, OK)).repoRequestsRun).toBeUndefined();
+  });
+
   it("returns the result as it is for a step without repo_ops", async () => {
     put('{"op":"status"}');
     const { ctx, calls } = rig([], step({ repo_ops: undefined, fail_if: "agent" }));
     expect(await applyRepoRequests(ctx, OK)).toBe(OK);
     expect(calls).toHaveLength(0);
     expect(existsSync(file())).toBe(true);
+  });
+});
+
+describe("repoEffectsMayHaveRun", () => {
+  it("is true when requests ran or the step has connectors, false for a crash with neither", () => {
+    expect(repoEffectsMayHaveRun(step(), { repoRequestsRun: 1 })).toBe(true);
+    expect(repoEffectsMayHaveRun(step({ connectors: ["example"] }), {})).toBe(true);
+    expect(repoEffectsMayHaveRun(step(), {})).toBe(false);
+    expect(repoEffectsMayHaveRun(step({ repo_ops: undefined }), { repoRequestsRun: 1 })).toBe(false);
   });
 });
 

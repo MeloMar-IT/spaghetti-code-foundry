@@ -48,7 +48,7 @@ export function codePlatformRefused(config: PlatformConfig, repo: string | undef
 /** The one log line of a run that uses a plugin platform; undefined otherwise. */
 export function codePlatformLine(config: PlatformConfig, repo: string | undefined, lookup?: Lookup): string | undefined {
   const p = projectPlatform(config, repo, lookup);
-  return p.kind === "plugin" ? `code platform "${p.name}" (plugin ${p.handle.plugin}): the server opens and merges pull requests through it for story pr-open and pr-merge of shell steps; the other pull request and CI commands of flow steps are refused` : undefined;
+  return p.kind === "plugin" ? `code platform "${p.name}" (plugin ${p.handle.plugin}): the server opens and merges pull requests, reads checks and reviews and posts comments through it for the story commands of shell steps; the CI run commands and the other pull request commands are refused` : undefined;
 }
 
 /** Repositories that name a platform no loaded plugin supplies, for the plugin problem lists. */

@@ -178,6 +178,58 @@ const toolEnv = (ws: string, cmd: string, env: Record<string, string> = {}) =>
 // changes CLAUDE.md and adds instruction files and .claude folders at several depths. The tool runs four times on it, in this order:
 // refused (a rule could not be read), no pr.json, normal, and with the team and repository rules. Each case asserts on what those runs
 // left behind. The formatting and the choice of files are unit tests in pr-review.test.ts.
+// What the clone step does with a repo/ that an earlier try left behind (#1894). A fake git notes whether repo is still there when
+// the clone starts, then fails, so the step ends there. The whole step with a real clone: the resume case in pr-review-flow.test.ts.
+describe("clone, when an earlier try left repo/ behind", () => {
+  let ws = "";
+  let tools = "";
+  const fake = (name: string, body: string) => {
+    writeFileSync(join(tools, name), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(tools, name), 0o755);
+  };
+  const clone = () =>
+    runShellStepAlone({
+      flow: flow(), stepId: "clone", workspace: ws, runDir: ws, fakeTools: tools,
+      vars: { ...VARS, github_repo: "local:app-0123abcd" }, env: { FACTORY_LOCAL_REPO_DIR: join(home, "source") },
+    });
+  const gitLog = () => (existsSync(join(home, "git.log")) ? readFileSync(join(home, "git.log"), "utf8").trim() : "git was not called");
+  beforeEach(() => {
+    ws = join(home, "ws");
+    tools = join(home, "tools");
+    mkdirSync(ws);
+    mkdirSync(tools);
+    fake("git", `if [ -e repo ] || [ -L repo ]; then s=there; else s=gone; fi; echo "$1: repo $s" >> "${join(home, "git.log")}"; exit 1`);
+  });
+
+  it("removes the folder before it clones", async () => {
+    mkdirSync(join(ws, "repo", ".git"), { recursive: true });
+    writeFileSync(join(ws, "repo", "leftover.txt"), "stray");
+    const r = await clone();
+    expect(gitLog()).toBe("clone: repo gone");
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("could not clone");
+  });
+
+  it("removes a link named repo and leaves what it points to alone", async () => {
+    const outside = join(home, "outside");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "keep.txt"), "keep me");
+    symlinkSync(outside, join(ws, "repo"));
+    await clone();
+    expect(gitLog()).toBe("clone: repo gone");
+    expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep me");
+  });
+
+  it("stops before it clones when the folder cannot be removed", async () => {
+    fake("rm", "exit 1");
+    mkdirSync(join(ws, "repo"));
+    const r = await clone();
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("could not remove repo/ left by an earlier try of this step");
+    expect(gitLog()).toBe("git was not called");
+  });
+});
+
 describe("rules", () => {
   type Run = { status: number | null; stdout: string; stderr: string; wroteRules: boolean; text?: string; present?: Record<string, boolean>; kept?: string; tmpLeft?: boolean };
   const PATHS = ["CLAUDE.md", "CLAUDE.local.md", "sub/AGENTS.md", "src/.claude", "src/.claude/rules/review.md", ".claude", "docs/CLAUDE.md", "vendor/AGENTS.md", "keep.txt"];
@@ -799,6 +851,46 @@ describe("with the fake gh", () => {
       process.env.FAKE_GH_FAIL_API = "status";
       expect((await step("read_pr", { vars: ON })).exitCode).toBe(1);
     });
+    it("a saved run of the older flow releases @pr-review when the final status of an already reviewed head cannot be set", async () => {
+      view();
+      gh.setPrReviews([counted(0, 1)]);
+      process.env.FAKE_GH_FAIL_API = "status";
+      const lockDir = mkdtempSync(join(tmpdir(), "pr-review-locks-"));
+      try {
+        // A running run: area-lock drops the locks of runs that are finished, so the test could not fail without this.
+        put("run.json", { status: "running" });
+        const old = structuredClone(flow());
+        (old.steps.find((x) => x.id === "read_pr")! as { run: string }).run = 'node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"';
+        const r = await step("read_pr", { vars: ON, flowDef: old, lockDir });
+        expect(r.exitCode).toBe(1);
+        expect(r.stderr).toContain("could not set the commit status of the earlier review");
+        const listed = execFileSync(resolve("tools/area-lock"), ["list"], { env: { ...process.env, FACTORY_LOCK_DIR: lockDir, FACTORY_VAR_GITHUB_REPO: "acme/app" }, encoding: "utf8" });
+        expect(listed).not.toContain("r-1");
+      } finally {
+        rmSync(lockDir, { recursive: true, force: true });
+      }
+    });
+    it("read_pr fails when the lock @pr-review cannot be released, also for an already reviewed head", async () => {
+      const tools = mkdtempSync(join(tmpdir(), "pr-review-tools-"));
+      try {
+        symlinkSync(resolve("tools/pr-review"), join(tools, "pr-review"));
+        const fake = join(tools, "area-lock");
+        writeFileSync(fake, '#!/bin/sh\ncase "$1" in acquire) echo "LOCKED: @pr-review"; exit 0 ;; *) echo "area-lock: cannot write" >&2; exit 2 ;; esac\n');
+        chmodSync(fake, 0o755);
+        view();
+        gh.setPrReviews([]);
+        const first = await step("read_pr", { vars: ON, env: { FACTORY_TOOLS: tools } });
+        expect(first.exitCode).toBe(1);
+        expect(first.output).toContain("could not release the lock @pr-review");
+        expect(statuses().map((s) => s.state)).toEqual(["pending"]);
+        gh.setPrReviews([counted(1, 0)]);
+        const second = await step("read_pr", { vars: ON, env: { FACTORY_TOOLS: tools } });
+        expect(second.exitCode).toBe(1);
+        expect(second.output).toContain("could not release the lock @pr-review");
+      } finally {
+        rmSync(tools, { recursive: true, force: true });
+      }
+    });
 
     it("post_review posts, then sets failure with the link of the review", async () => {
       plant();
@@ -1049,7 +1141,7 @@ describe("with the fake gh", () => {
         expect(posts()).toBe(1);
         expect(resolves()).toEqual(["T1"]);
         expect(gh.prThreads().map((t) => t.isResolved)).toEqual([true, false]);
-        expect(resolvedFile()).toEqual({ head: HEAD, threads: ["T1"] });
+        expect(resolvedFile()).toEqual({ head: HEAD, threads: ["T1"], outcomes: [] }); // the comment has no kind marker: no outcome
         expect(r.output).toContain("Resolved 1 fixed comments");
       });
       it("does not resolve a claim that only the review made", async () => {

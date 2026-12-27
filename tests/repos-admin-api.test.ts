@@ -266,6 +266,45 @@ describe("admin repositories API", () => {
     });
   });
 
+  describe("review acceptance (#1737)", () => {
+    const PATH = (id: string) => `/api/repos/${id}/review-acceptance`;
+    const audited = () =>
+      (existsSync(auditPath()) ? readFileSync(auditPath(), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, string>) : []).filter(
+        (e) => e.action === "repo-change" && (e.detail ?? "").startsWith("review comment kinds"),
+      );
+
+    it("shows one row per kind to the owner and an admin, and 404 to anyone else", async () => {
+      const repo = await addFor(ann, "acme/acceptance");
+      const mine = await call(ann, "GET", PATH(repo.id));
+      expect(mine.status).toBe(200);
+      const view = mine.json() as { repository: string; settings: unknown; protectedKinds: string[]; kinds: { kind: string; posted: number; rate: number | null; dropped: boolean; protected: boolean }[] };
+      expect(view.repository).toBe("acme/acceptance");
+      expect(view.settings).toEqual({ drop: true, minRate: 20, minComments: 20 });
+      expect(view.protectedKinds).toEqual(["security", "correctness", "error-handling", "data-loss"]);
+      expect(view.kinds).toHaveLength(9);
+      expect(view.kinds[0]).toMatchObject({ kind: "security", posted: 0, rate: null, dropped: false, protected: true });
+      expect((await call(admin, "GET", PATH(repo.id))).json()).toEqual(view);
+      const other = await call(bob, "GET", PATH(repo.id));
+      expect([other.status, other.error()]).toEqual([404, "no such repository"]);
+      expect((await call(bob, "PUT", PATH(repo.id), { drop: false })).status).toBe(404);
+      expect((await call(ann, "GET", PATH(UNKNOWN))).status).toBe(404);
+    });
+
+    it("turns dropping off for the owner, writes an audit line, and refuses a bad body with 400", async () => {
+      const repo = await addFor(ann, "acme/acceptance-put");
+      const off = await call(ann, "PUT", PATH(repo.id), { drop: false });
+      expect(off.status).toBe(200);
+      expect(off.json().settings).toEqual({ drop: false, minRate: 20, minComments: 20 });
+      expect(audited().at(-1)).toMatchObject({ target: repo.id, detail: "review comment kinds: dropping off" });
+      expect((await call(ann, "GET", PATH(repo.id))).json().settings.drop).toBe(false);
+      const on = await call(ann, "PUT", PATH(repo.id), { drop: true, minRate: 10, minComments: 50 });
+      expect(on.json().settings).toEqual({ drop: true, minRate: 10, minComments: 50 });
+      for (const bad of [{ drop: false, extra: 1 }, { drop: "no" }, { drop: true, minRate: 0 }, { drop: true, minComments: 4 }]) {
+        expect((await call(ann, "PUT", PATH(repo.id), bad)).status, JSON.stringify(bad)).toBe(400);
+      }
+    });
+  });
+
   describe("Definition of Ready", () => {
     const READY = (id: string) => `/api/admin/repos/${id}/ready`;
     const audited = () =>

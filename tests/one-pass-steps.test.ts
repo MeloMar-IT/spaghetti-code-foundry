@@ -33,7 +33,7 @@ async function run(stepId: string, outputs: Outputs, env: Record<string, string>
   return { ...r, goto, next: r.ok ? (goto ?? step.on_success) : undefined };
 }
 
-const FAILED = "result: FAILED (exit 1)";
+const FAILED = " FAIL  a.test.ts > one\nresult: FAILED (exit 1)";
 const first = (tests: string, review: string): Outputs => [["run_tests", tests], ["test_budget_1", "ok"], ["review_1", review]];
 const APPROVE = "fine\nVERDICT: APPROVE";
 const HIGH = "[high] src/a.ts:12 a crash on empty input\nVERDICT: CHANGES";
@@ -117,7 +117,18 @@ describe("findings_confirm", () => {
     expect(r.output).toContain("FINDINGS_LEFT: 1 (1 block)");
     expect(r.output).toContain("BLOCKS");
     expect(r.output).toContain("after the last fix round");
+    expect(r.output).toContain("no second fix pass");
+    expect(r.output).toMatch(/^FINDINGS_STOP: story — /m);
+    expect(r.output.trim().split("\n").at(-1)!.startsWith("FINDINGS_STOP: story — ")).toBe(true);
     expect(r.next).toBeUndefined();
+  });
+
+  it("a killed test run (a failed summary that names no test) stops the run as a check stop", async () => {
+    await collectFirst();
+    // after the last fix round (the history of `third`), so the step stops the run
+    const r = await run("findings_confirm", third("result: FAILED (exit 1)", APPROVE), { FACTORY_FAILED_RUN_TESTS_1: "1" });
+    expect(r.exitCode).toBe(1);
+    expect(r.output.trim().split("\n").at(-1)!.startsWith("FINDINGS_STOP: check — ")).toBe(true);
   });
 
   it("goes on to docs when only non-blocking findings are left (a [high] code-review point)", async () => {

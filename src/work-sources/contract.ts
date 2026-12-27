@@ -36,11 +36,19 @@ export interface WorkComment {
   createdAt: string;
   /** Written through this source by the Foundry. */
   mine: boolean;
+  /** The source's id of the author (e.g. a Jira account id), when it has one. */
+  authorId?: string;
 }
+/** The characters of an author id (1 to 128 letters, digits, `:`, `_` or `-`). */
+export const WORK_AUTHOR_ID_RE = /^[A-Za-z0-9:_-]{1,128}$/;
 /** What a plugin gives `api.workSource`. Every function may be synchronous or return a promise. */
 export interface WorkSource {
   readonly name: string;
-  listOpen(status: string, limit: number, signal: AbortSignal): Answer<WorkItem[]>;
+  /**
+   * `offset` (optional, #1967) skips that many items of the same list, in a fixed order; it is only given above 0. A source that ignores it
+   * answers its first items again: the watcher sees that and reads only those.
+   */
+  listOpen(status: string, limit: number, signal: AbortSignal, offset?: number): Answer<WorkItem[]>;
   read(id: number, signal: AbortSignal): Answer<{ item: WorkItem; comments: WorkComment[] } | null>;
   postComment(id: number, body: string, signal: AbortSignal): Answer<{ id: string }>;
   editComment(id: number, commentId: string, body: string, signal: AbortSignal): Answer<unknown>;
@@ -53,7 +61,7 @@ export interface WorkSource {
 export interface WorkSourceHandle {
   readonly name: string;
   readonly plugin: string;
-  listOpen(status: string, limit: number): Promise<WorkItem[]>;
+  listOpen(status: string, limit: number, offset?: number): Promise<WorkItem[]>;
   read(id: number): Promise<{ item: WorkItem; comments: WorkComment[] } | null>;
   /** Answers the id of the new comment. */
   postComment(id: number, body: string): Promise<string>;
@@ -137,6 +145,7 @@ const CommentSchema = z.object({
   body: text(MAX_TEXT),
   createdAt: date,
   mine: z.boolean(),
+  authorId: z.string().regex(WORK_AUTHOR_ID_RE).optional(),
 });
 const ReadSchema = z.object({ item: ItemSchema, comments: z.array(CommentSchema).max(MAX_COMMENTS) });
 const PostedSchema = z.object({ id: label(100) });
@@ -208,6 +217,10 @@ function checkBody(v: unknown): string {
 }
 function checkLimit(v: unknown): number {
   if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1 || v > MAX_LIST) throw new TypeError(`the limit must be a whole number from 1 to ${MAX_LIST}`);
+  return v;
+}
+function checkOffset(v: unknown): number {
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) throw new TypeError("the offset must be a whole number, 0 or more");
   return v;
 }
 
@@ -330,10 +343,11 @@ export function suppliedWorkSource(name: string, o?: { timeoutMs?: number }): Wo
   return Object.freeze({
     name: reg.name,
     plugin: reg.plugin,
-    async listOpen(status: string, limit: number): Promise<WorkItem[]> {
+    async listOpen(status: string, limit: number, offset = 0): Promise<WorkItem[]> {
       const s = checkLabel(status, "the status");
       const n = checkLimit(limit);
-      return call(reg, "listOpen", t, (sig) => f.listOpen(s, n, sig), (v) => {
+      const skip = checkOffset(offset);
+      return call(reg, "listOpen", t, (sig) => (skip > 0 ? f.listOpen(s, n, sig, skip) : f.listOpen(s, n, sig)), (v) => {
         if (!Array.isArray(v)) return undefined;
         const items: WorkItem[] = [];
         const seen = new Set<number>();
