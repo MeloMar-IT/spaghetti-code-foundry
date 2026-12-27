@@ -478,15 +478,15 @@ export class Scheduler {
     return new Map([...ids].map(([o, s]) => [o, s.size]));
   }
 
-  /** Saves an answer with a stopped run and queues its resume, in one synchronous step. The text goes to run.json only. */
-  answer(runId: string, text: string, by: string, meta: JobMeta = {}): void {
+  /** Saves an answer with a stopped run and queues its resume, in one synchronous step. The text goes to run.json only, as do the work item comments it came from. */
+  answer(runId: string, text: string, by: string, meta: JobMeta = {}, comments?: string[]): void {
     if (this.removedRun(runId)) throw new AnswerRefused("state", WORKSPACE_REMOVED);
     if (this.inRunsArchive(runId)) throw new AnswerRefused("state", RUN_IN_ARCHIVE);
     if (this.isActive(runId) || this.isQueued(runId)) throw new Error(`run ${runId} is already queued or running`);
     const save = () => {
       const holder = this.heldBy(runId);
       if (holder) throw new RunHeldError(holder);
-      const { undo } = saveAnswer(this.o.runsDir, runId, text, by);
+      const { undo } = saveAnswer(this.o.runsDir, runId, text, by, comments);
       try {
         this.put({ kind: "resume", runId }, meta);
       } catch (e) {

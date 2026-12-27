@@ -353,8 +353,14 @@ export interface RunSummary {
   healing?: RunHealing;
 }
 
-/** An answer a person gave on the run page to the questions a run stopped with. */
-export interface RunAnswer { at: string; text: string; by: string }
+/** An answer a person gave on the run page, or in comments on a work item, to the questions a run stopped with. */
+export interface RunAnswer {
+  at: string;
+  text: string;
+  by: string;
+  /** The comments a work-source watcher took the answer from (workCommentRef), so a restart does not save them again (#1967). Absent otherwise. */
+  comments?: string[];
+}
 
 export const ANSWER_MAX_CHARS = 4000;
 export const TASK_MAX_BYTES = 100_000;
@@ -1080,6 +1086,9 @@ export const isIssueLimitStop = (reason?: string): boolean => (reason ?? "").sta
 export const isProjectBudgetStop = (reason?: string): boolean => /^the project's daily limit is reached/.test(reason ?? "");
 /** A stop by a daily spending limit, the owner's or (#792) the project's; paused work that goes on by itself. */
 export const isUserBudgetStop = (reason?: string): boolean => /^your daily limit is reached/.test(reason ?? "") || isProjectBudgetStop(reason);
+
+/** A stop by the global daily budget (`daily_budget_usd`); the runner words it `daily budget of $N reached — resume tomorrow`. */
+export const isDailyBudgetStop = (reason?: string): boolean => /^daily budget of \$\S+ reached — resume tomorrow$/.test(reason ?? "");
 
 /** A project: a GitHub repository (`vars.github_repo`) or a local one (`vars.repo_id`). */
 export interface ProjectRef {

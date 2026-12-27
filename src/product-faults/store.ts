@@ -183,7 +183,8 @@ export function recentLoss(file: string, now: Date): { at?: string; unsure: bool
 /** Before a damaged file is written over: a broken one is moved to a new `.broken-…` name, a partly damaged one is copied to one. Throws when that fails. */
 export function keepDamaged(file: string, broken: boolean, partial: boolean, now: Date): void {
   if (broken) renameSync(file, backupName(file, now));
-  if (partial) {
+  else if (partial) {
+    // The flags are alternatives: a file that was just moved is already kept whole.
     const tmp = join(dirname(file), `.${basename(file)}.${randomBytes(6).toString("hex")}.tmp`);
     try {
       copyFileSync(file, tmp);

@@ -11,7 +11,7 @@ import {
   AlertInputError, FaultsFullError, MAX_FAULT_TEXT, faultDue, faultFingerprint, faultSummary, faultsToInvestigate, firstFrame, mergeAlert, parseAlert, signatureOk,
   type FaultAlert, type FaultInvestigation, type ProductFault,
 } from "../src/product-faults/model.js";
-import { RedactionUnavailableError, investigationsFile, readProductFaults, recentLoss, recordAlert, saveFaultInvestigation } from "../src/product-faults/store.js";
+import { RedactionUnavailableError, investigationsFile, keepDamaged, readProductFaults, recentLoss, recordAlert, saveFaultInvestigation } from "../src/product-faults/store.js";
 import { listProductFaults } from "../src/product-faults/story-files.js";
 import { SecretCache, WindowLimiter, readRawBody, recordUnder, type LockFn } from "../src/server/api-product-faults.js";
 import { HttpError } from "../src/server/http.js";
@@ -233,6 +233,16 @@ describe("the fault file", () => {
     writeFileSync(f, "x");
     expect(recentLoss(`${f}/x`, AT)).toEqual({ unsure: true }); // ENOTDIR, not ENOENT
     expect(recentLoss(f, AT)).toEqual({ unsure: false });
+  });
+
+  it("keepDamaged with both flags moves the file once and does not throw", () => {
+    const f = fresh();
+    writeFileSync(f, "not json");
+    expect(() => keepDamaged(f, true, true, AT)).not.toThrow();
+    expect(existsSync(f)).toBe(false);
+    const kept = readdirSync(dirname(f)).filter((n) => n.startsWith(`${basename(f).replace(/\.json$/, "")}.broken-`));
+    expect(kept).toHaveLength(1);
+    expect(readFileSync(join(dirname(f), kept[0]!), "utf8")).toBe("not json");
   });
 
   it("moves nothing when the mark cannot be written", () => {

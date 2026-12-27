@@ -10,7 +10,8 @@ import { CONTEXT_OMISSION_REASONS, type ContextBundle, type ContextOmissionReaso
 import type { RunContextCode } from "../engine/run-context.js";
 import type { RunSummary, StepRecord } from "../engine/state.js";
 import type { Step } from "../flow/schema.js";
-import { ACCEPT_RECORD_DIR, ACCEPTANCE_RECORD_RE, GATE_DIR } from "../merge-scan-gate.js";
+import { ACCEPT_RECORD_DIR, ACCEPTANCE_RECORD_RE, ACCEPTED_PATH, GATE_DIR, GATE_FILE_MAX, isCommittedEntryRecord, parseAcceptedFile, type GateAcceptance } from "../merge-scan-gate.js";
+import { ANSWER_DIR, ANSWER_RECORD_RE } from "../merge-approval.js";
 import type { RunAutonomy } from "../governance/autonomy.js";
 import {
   CommitSchema, GitIdentitySchema, isSafeRelativePath, modelIdentityOf, PullRequestIdentitySchema, RepositorySchema, StepIdSchema, ToolIdentitySchema,
@@ -20,7 +21,7 @@ import { StepReliabilitySchema, type Denial, type StepReliability } from "./sche
 import { HOME_REPORT_FILE } from "../test-home.js";
 import { emitTelemetry,telemetryEnabled } from "../telemetry/telemetry.js";
 import { telemetryFromEvidence } from "../telemetry/envelope.js";
-import { closeEvidenceStream, evidenceStream, hashPlainFile, type EvidenceEventBody, type EvidenceStream } from "./stream.js";
+import { closeEvidenceStream, evidenceStream, hashPlainFile, readPlainBytes, type EvidenceEventBody, type EvidenceStream } from "./stream.js";
 
 /** Written by tools/affected-tests.mjs. */
 const AFFECTED_TESTS_FILE = "affected-tests.json";
@@ -96,7 +97,17 @@ function pullRequestOf(vars: Record<string, string> | undefined): PullRequestIde
 function headCommit(run: Pick<RunSummary, "workdir" | "baseSha" | "containerStarts" | "runDir">): string | undefined {
   // a run in a run container: HEAD as the server recorded it during the run; no git on the host (#1473)
   if (ranInContainer(run)) return recordedHead(run.runDir);
-  if (!run.baseSha || !run.workdir || !existsSync(run.workdir)) return undefined;
+  if (!run.baseSha) return undefined;
+  return runHeadCommit(run);
+}
+
+/**
+ * The HEAD of the workspace now (#1722). Unlike `headCommit` it does not need `baseSha`, which is taken early and does not follow a moving
+ * HEAD. In a run container it is the HEAD the server recorded after the last step. Undefined when HEAD cannot be read.
+ */
+export function runHeadCommit(run: Pick<RunSummary, "workdir" | "containerStarts" | "runDir">): string | undefined {
+  if (ranInContainer(run)) return recordedHead(run.runDir);
+  if (!run.workdir || !existsSync(run.workdir)) return undefined;
   try {
     return execFileSync("git", ["rev-parse", "HEAD"], { cwd: run.workdir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
   } catch {
@@ -348,23 +359,47 @@ export class RunRecorder {
    * and never changed. A shell step names every one that no step has named yet, also one left by an attempt that stopped before it ended.
    */
   private acceptancesOf(rec: StepRecord): ArtifactRef[] {
-    if (rec.type !== "shell") return [];
-    const names = [GATE_DIR, ACCEPT_RECORD_DIR].flatMap((dir) => {
+    // the answers of an outside approval (#1722) are named by the approval step; the gate's records by a shell step
+    const lists = rec.type === "shell" ? [{ dir: GATE_DIR, re: ACCEPTANCE_RECORD_RE }, { dir: ACCEPT_RECORD_DIR, re: ACCEPTANCE_RECORD_RE }]
+      : rec.type === "approval" ? [{ dir: ANSWER_DIR, re: ANSWER_RECORD_RE }] : [];
+    const names = lists.flatMap(({ dir, re }) => {
       try {
-        return readdirSync(join(this.runDir, dir)).filter((n) => ACCEPTANCE_RECORD_RE.test(n)).map((n) => `${dir}/${n}`);
+        return readdirSync(join(this.runDir, dir)).filter((n) => re.test(n)).map((n) => `${dir}/${n}`);
       } catch {
         return [];
       }
     }).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const out: ArtifactRef[] = [];
+    let list: readonly GateAcceptance[] | undefined; // read once per call, only when a server record needs it
     for (const path of names) {
       if (this.named.has(path)) continue;
+      if (path.startsWith(`${ACCEPT_RECORD_DIR}/`)) {
+        // a server record counts only when the list holds the same acceptance (#1897): an accept that stopped between its two writes is never named
+        list ??= this.acceptedList();
+        let text: string | undefined;
+        try {
+          text = readPlainBytes(join(this.runDir, path), GATE_FILE_MAX)?.toString("utf8");
+        } catch {
+          text = undefined;
+        }
+        if (text === undefined || !isCommittedEntryRecord(text, list)) continue;
+      }
       const file = hashPlainFile(join(this.runDir, path));
       if (!file) continue;
       this.named.set(path, file.sha256);
       out.push({ kind: "other", path, ...file, required: true });
     }
     return out;
+  }
+
+  /** The acceptances the server stored; none when the list is missing or cannot be read. */
+  private acceptedList(): readonly GateAcceptance[] {
+    try {
+      const bytes = readPlainBytes(join(this.runDir, ACCEPTED_PATH), GATE_FILE_MAX);
+      return bytes === undefined ? [] : (parseAcceptedFile(bytes.toString("utf8")) ?? []);
+    } catch {
+      return [];
+    }
   }
 
   /** The log of a step as a reference: the transcript of an agent step, the output of a shell step. Named, never copied. */

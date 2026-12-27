@@ -1,9 +1,12 @@
 // GitHub Enterprise Server (#1729): the config list, the address helpers, host-aware repository lookups and the run gate.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ENTERPRISE_TOKEN_USER, RepoError, addRepo, checkNewRepo, findOwnedRepo, hasStoredSignIn, listRepos, ownerEnterpriseRecord, ownsRepo, readRepoSecret, repoIdsOf, reposPath, setRepoAuth } from "../src/auth/repos.js";
+import { ENTERPRISE_TOKEN_USER, RepoError, addRepo, checkNewRepo, findOwnedRepo, hasStoredSignIn, listRepos, markEnterpriseRepos, ownerEnterpriseRecord, ownsRepo, readRepoSecret, removeGithubRepo, removeRepo, repoIdsOf, reposPath, setRepoAuth } from "../src/auth/repos.js";
+import { enterpriseIdsPath } from "../src/auth/repo-enterprise.js";
+import { StoreError } from "../src/auth/store.js";
+import { listCredentials } from "../src/credentials/store.js";
 import { enterpriseHostOf, githubKey, githubKeyOn, githubRepoOf } from "../src/auth/repo-url.js";
 import { ConfigSchema } from "../src/config.js";
 import { ENTERPRISE_RUNS_LATER, githubHostRefused, stepRepoAccess } from "../src/engine/repo-access.js";
@@ -224,5 +227,194 @@ describe("githubHostRefused", () => {
     const step = { id: "clone", type: "shell", repo_access: true } as const;
     const access = stepRepoAccess(step, 0, "any", { source: undefined, owner: ANN }, { github_repo: "acme/app", github_host: HOST });
     expect(access).toEqual({ kind: "refused", reason: ENTERPRISE_RUNS_LATER });
+  });
+});
+
+// ---- the Enterprise marks (#1860) ---------------------------------------------------------------
+
+const marks = () => JSON.parse(readFileSync(enterpriseIdsPath(), "utf8")) as { ids: string[]; githubTokens: { id: string; credentialId: string }[] };
+const markedIds = () => marks().githubTokens.map((t) => t.id);
+const blockMarks = () => mkdirSync(`${enterpriseIdsPath()}.tmp`);
+const unblockMarks = () => rmSync(`${enterpriseIdsPath()}.tmp`, { recursive: true, force: true });
+const thrown = (fn: () => unknown): unknown => {
+  try {
+    fn();
+  } catch (e) {
+    return e;
+  }
+  return undefined;
+};
+const storedRow = (id: string) => (JSON.parse(readFileSync(reposPath(), "utf8")) as { repos: { id: string; method: string; username?: string }[] }).repos.find((r) => r.id === id);
+const byOrder = (a: string, b: string) => (a < b ? -1 : 1);
+
+describe("the Enterprise marks of repo-enterprise.json", () => {
+  const WITH = { ...OK, enterpriseHosts: HOSTS };
+  it("a record on another git host never counts as Enterprise", () => {
+    addRepo(ANN, { url: "https://gitlab.com/acme/app", method: "https-token", username: "bob", token: PAT }, OK);
+    addRepo(ANN, { url: "https://git.example.org/acme/other", method: "none" }, OK);
+    expect(ownerEnterpriseRecord(ANN, "acme/app")).toBe(false);
+    expect(ownerEnterpriseRecord(ANN, "acme/other")).toBe(false);
+    expect(githubHostRefused({ github_repo: "acme/app" }, ANN)).toBeUndefined();
+  });
+  it("an Enterprise record keeps its identity when the host leaves config.yaml", () => {
+    const r = addRepo(ANN, { url: ENT, method: "none" }, WITH);
+    const t = addRepo(ANN, { url: `https://${HOST}/acme/two`, method: "github-token", token: PAT }, WITH);
+    expect(ownerEnterpriseRecord(ANN, "acme/app")).toBe(true);
+    expect(marks().ids).toEqual([r.id, t.id].sort(byOrder));
+    expect(markedIds()).toEqual([t.id]);
+    expect(markEnterpriseRepos([])).toBe(0);
+    expect(ownerEnterpriseRecord(ANN, "acme/two")).toBe(true);
+    expect(findOwnedRepo(ANN, "acme/two", HOST)).toMatchObject({ method: "github-token" });
+  });
+  it("an https-token record with the marker user name keeps its method, wherever it is", () => {
+    const rows = [
+      addRepo(ANN, { url: "https://gitlab.com/acme/one", method: "https-token", username: ENTERPRISE_TOKEN_USER, token: PAT }, OK),
+      addRepo(ANN, { url: "https://ghe.other.example/acme/two", method: "https-token", username: ENTERPRISE_TOKEN_USER, token: PAT }, OK),
+      addRepo(ANN, { url: ENT, method: "https-token", username: ENTERPRISE_TOKEN_USER, token: PAT }, WITH),
+    ];
+    const check = () => {
+      for (const r of rows) {
+        expect(listRepos(ANN).find((x) => x.id === r.id)).toMatchObject({ method: "https-token", username: ENTERPRISE_TOKEN_USER });
+        expect(storedRow(r.id)).toMatchObject({ method: "https-token", username: ENTERPRISE_TOKEN_USER });
+      }
+    };
+    check();
+    expect(markEnterpriseRepos(HOSTS)).toBe(0);
+    check();
+    const next = `ghp_${"SAMPLE".repeat(6)}`;
+    for (const r of rows) setRepoAuth(ANN, r.id, { token: next }, WITH);
+    check();
+  });
+  it("setRepoAuth switches the marker with the method", () => {
+    const r = addRepo(ANN, { url: ENT, method: "https-token", username: ENTERPRISE_TOKEN_USER, token: PAT }, WITH);
+    setRepoAuth(ANN, r.id, { method: "github-token", token: PAT }, WITH);
+    expect(findOwnedRepo(ANN, "acme/app", HOST)).toMatchObject({ method: "github-token" });
+    expect(markedIds()).toEqual([r.id]);
+    setRepoAuth(ANN, r.id, { method: "https-token", username: ENTERPRISE_TOKEN_USER, token: PAT }, WITH);
+    expect(findOwnedRepo(ANN, "acme/app", HOST)).toMatchObject({ method: "https-token", username: ENTERPRISE_TOKEN_USER });
+    expect(markedIds()).toEqual([]);
+    expect(marks().ids).toEqual([r.id]);
+  });
+  it("a 0.11.0 file is marked once, and its marker records keep their form (ambiguous, #1860)", () => {
+    const r = addRepo(ANN, { url: ENT, method: "github-token", token: PAT }, WITH);
+    rmSync(enterpriseIdsPath());
+    expect(findOwnedRepo(ANN, "acme/app", HOST)).toMatchObject({ method: "https-token", username: ENTERPRISE_TOKEN_USER });
+    expect(markEnterpriseRepos(HOSTS)).toBe(1);
+    const back = findOwnedRepo(ANN, "acme/app", HOST)!;
+    expect(back).toMatchObject({ id: r.id, method: "https-token", username: ENTERPRISE_TOKEN_USER });
+    expect(readRepoSecret(back)).toBe(PAT);
+    expect(markEnterpriseRepos(HOSTS)).toBe(0);
+    expect(ownerEnterpriseRecord(ANN, "acme/app")).toBe(true);
+  });
+  it("a plain stored github-token on a listed host is marked github-token by the migration", () => {
+    const r = addRepo(ANN, { url: ENT, method: "github-token", token: PAT }, WITH);
+    const file = JSON.parse(readFileSync(reposPath(), "utf8")) as { repos: { id: string; method: string; username?: string }[] };
+    const row = file.repos.find((x) => x.id === r.id)!;
+    Object.assign(row, { method: "github-token" });
+    delete row.username;
+    writeFileSync(reposPath(), JSON.stringify(file));
+    rmSync(enterpriseIdsPath());
+    expect(markEnterpriseRepos(HOSTS)).toBe(1);
+    expect(findOwnedRepo(ANN, "acme/app", HOST)).toMatchObject({ id: r.id, method: "github-token" });
+  });
+  it("the ids of removed records leave the file", () => {
+    const r = addRepo(ANN, { url: ENT, method: "github-token", token: PAT }, WITH);
+    removeRepo(ANN, r.id);
+    expect(marks()).toEqual({ version: 1, ids: [], githubTokens: [] });
+    writeFileSync(enterpriseIdsPath(), JSON.stringify({ version: 1, ids: ["stale"], githubTokens: [{ id: "stale", credentialId: "stale" }] }));
+    expect(markEnterpriseRepos([])).toBe(0);
+    expect(marks()).toMatchObject({ ids: [], githubTokens: [] });
+  });
+  it("a record that an older version wrote on a listed host is marked the next start (old write, new read)", () => {
+    addRepo(ANN, { url: "acme/gh", method: "none" }, OK);
+    const r = addRepo(ANN, { url: ENT, method: "https-token", username: ENTERPRISE_TOKEN_USER, token: PAT }, WITH);
+    // the older version does not know repo-enterprise.json: its record is there, its id is not
+    writeFileSync(enterpriseIdsPath(), JSON.stringify({ version: 1, ids: [], githubTokens: [] }));
+    expect(ownerEnterpriseRecord(ANN, "acme/app")).toBe(false);
+    expect(markEnterpriseRepos(HOSTS)).toBe(1);
+    expect(ownerEnterpriseRecord(ANN, "acme/app")).toBe(true);
+    // the explicit identity of the record is kept: it is still an https-token with the user name
+    expect(findOwnedRepo(ANN, "acme/app", HOST)).toMatchObject({ id: r.id, method: "https-token", username: ENTERPRISE_TOKEN_USER });
+    expect(markEnterpriseRepos(HOSTS)).toBe(0);
+  });
+  it("without the marks file a namesake on another host closes the run gate, until the migration succeeds", () => {
+    addRepo(ANN, { url: "https://gitlab.com/acme/app", method: "none" }, OK);
+    rmSync(enterpriseIdsPath());
+    expect(ownerEnterpriseRecord(ANN, "acme/app")).toBe(true);
+    expect(githubHostRefused({ github_repo: "acme/app" }, ANN)).toBe(ENTERPRISE_RUNS_LATER);
+    expect(markEnterpriseRepos(HOSTS)).toBe(0);
+    expect(ownerEnterpriseRecord(ANN, "acme/app")).toBe(false);
+    expect(githubHostRefused({ github_repo: "acme/app" }, ANN)).toBeUndefined();
+  });
+  it("a failed start-up migration keeps the run gate closed, and the next check retries it", () => {
+    addRepo(ANN, { url: "https://gitlab.com/acme/app", method: "none" }, OK);
+    const r = addRepo(ANN, { url: ENT, method: "https-token", username: ENTERPRISE_TOKEN_USER, token: PAT }, WITH);
+    writeFileSync(enterpriseIdsPath(), JSON.stringify({ version: 1, ids: [], githubTokens: [] }));
+    blockMarks();
+    try {
+      expect(thrown(() => markEnterpriseRepos(HOSTS))).toBeInstanceOf(StoreError);
+      // the gate stays closed for the namesake while the marks cannot be written
+      expect(ownerEnterpriseRecord(ANN, "acme/app")).toBe(true);
+      expect(githubHostRefused({ github_repo: "acme/app" }, ANN)).toBe(ENTERPRISE_RUNS_LATER);
+    } finally {
+      unblockMarks();
+    }
+    // the next check retries the migration, which marks the Enterprise record and keeps the namesake refused
+    expect(ownerEnterpriseRecord(ANN, "acme/app")).toBe(true);
+    expect(marks().ids).toEqual([r.id]);
+    expect(findOwnedRepo(ANN, "acme/app", HOST)).toMatchObject({ id: r.id });
+  });
+  it("a broken file stops every change before a write; lists still read", () => {
+    addRepo(ANN, { url: "acme/gh", method: "github-token", token: FINE }, WITH);
+    const r = addRepo(ANN, { url: ENT, method: "github-token", token: PAT }, WITH);
+    writeFileSync(enterpriseIdsPath(), "{ not json");
+    const reposBefore = readFileSync(reposPath(), "utf8");
+    const credentialsBefore = listCredentials(ANN).length;
+    expect(listRepos(ANN)).toHaveLength(2);
+    expect(thrown(() => addRepo(ANN, { url: "acme/new", method: "github-token", token: FINE }, WITH))).toBeInstanceOf(StoreError);
+    expect(thrown(() => setRepoAuth(ANN, r.id, { token: PAT }, WITH))).toBeInstanceOf(StoreError);
+    expect(thrown(() => removeRepo(ANN, r.id))).toBeInstanceOf(StoreError);
+    expect(thrown(() => removeGithubRepo(ANN, "acme/gh"))).toBeInstanceOf(StoreError);
+    expect(readFileSync(reposPath(), "utf8")).toBe(reposBefore);
+    expect(readFileSync(enterpriseIdsPath(), "utf8")).toBe("{ not json");
+    expect(listCredentials(ANN)).toHaveLength(credentialsBefore);
+    expect(readRepoSecret(findOwnedRepo(ANN, "acme/gh")!)).toBe(FINE);
+    expect(githubHostRefused({ github_repo: "acme/app" }, ANN)).toBe(TOKEN_UNREADABLE);
+  });
+});
+
+describe("the sign-in mark is not flipped by an interrupted or failed write (#1860)", () => {
+  const WITH = { ...OK, enterpriseHosts: HOSTS };
+  const NEXT = `ghp_${"SAMPLE".repeat(6)}`;
+  it("github-token to https-token with the marker name: the mark cleanup fails, the record stays https-token", () => {
+    const r = addRepo(ANN, { url: ENT, method: "github-token", token: PAT }, WITH);
+    blockMarks();
+    try {
+      setRepoAuth(ANN, r.id, { method: "https-token", username: ENTERPRISE_TOKEN_USER, token: NEXT }, WITH);
+    } finally {
+      unblockMarks();
+    }
+    expect(findOwnedRepo(ANN, "acme/app", HOST)).toMatchObject({ method: "https-token", username: ENTERPRISE_TOKEN_USER });
+    // the stale mark stays in the file until the next save, and it names the old credential only
+    expect(markedIds()).toEqual([r.id]);
+    expect(ownerEnterpriseRecord(ANN, "acme/app")).toBe(true);
+    addRepo(ANN, { url: "acme/other", method: "none" }, OK);
+    expect(markedIds()).toEqual([]);
+    expect(findOwnedRepo(ANN, "acme/app", HOST)).toMatchObject({ method: "https-token", username: ENTERPRISE_TOKEN_USER });
+  });
+  it("https-token with the marker name to github-token: the record write fails after the mark, the record stays https-token", () => {
+    const r = addRepo(ANN, { url: ENT, method: "https-token", username: ENTERPRISE_TOKEN_USER, token: PAT }, WITH);
+    mkdirSync(`${reposPath()}.tmp`);
+    try {
+      expect(thrown(() => setRepoAuth(ANN, r.id, { method: "github-token", token: NEXT }, WITH))).toBeInstanceOf(StoreError);
+    } finally {
+      rmSync(`${reposPath()}.tmp`, { recursive: true, force: true });
+    }
+    expect(findOwnedRepo(ANN, "acme/app", HOST)).toMatchObject({ method: "https-token", username: ENTERPRISE_TOKEN_USER });
+    // the mark written before the failed record write names a credential the record never got
+    expect(markedIds()).toEqual([r.id]);
+    addRepo(ANN, { url: "acme/other", method: "none" }, OK);
+    expect(findOwnedRepo(ANN, "acme/app", HOST)).toMatchObject({ method: "https-token", username: ENTERPRISE_TOKEN_USER });
+    expect(markedIds()).toEqual([]);
   });
 });

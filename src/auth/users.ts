@@ -172,6 +172,15 @@ const UserSchema = z
     groupAccess: z.object({ workspaces: z.array(z.string().regex(WORKSPACE_ID_RE)).max(20) }).strict().optional(),
     /** Only with `groupAccess`: the grants an admin set by hand before the groups took over. Inactive while the groups decide; restored into `grants` when they stop. */
     handGrants: z.array(GrantSchema).max(20).optional(),
+    /**
+     * Only a provider account: the `grant-change` lines of its group changes that are not written yet (#1847). They are saved in the
+     * same write as the grants, so the change and its evidence cannot part; an entry is removed when its line is written. An older
+     * version rejects this field: `scf user downgrade` refuses while a line is owed. The list has no limit: a limit would drop
+     * evidence or refuse a change that takes access away. `logFile` and `logAt`: where in the log to look for the line (audit-tail.ts).
+     */
+    owedAudit: z
+      .array(z.object({ time: z.iso.datetime(), detail: z.string().min(1).max(2000), logFile: z.string().min(1).max(100), logAt: z.number().int().nonnegative() }).strict())
+      .optional(),
   })
   .strict();
 
@@ -221,7 +230,7 @@ const FileSchema = z
 
 export type User = z.infer<typeof UserSchema>;
 /** The account fields that only newer versions know (grants, group access, hand grants); see users-downgrade.ts. */
-export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true });
+export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true, owedAudit: true });
 /** Every key of an account record. */
 export const ACCOUNT_FIELDS: readonly string[] = Object.keys(UserSchema.shape);
 /** Why `file` is not a valid users.json, or undefined. */
@@ -229,7 +238,7 @@ export function usersFileProblem(file: unknown): string | undefined {
   const r = FileSchema.safeParse(file);
   return r.success ? undefined : (r.error.issues[0]?.message ?? "not valid");
 }
-export type PublicUser = Omit<User, "passwordHash" | "passwordLink" | "token">;
+export type PublicUser = Omit<User, "passwordHash" | "passwordLink" | "token" | "owedAudit">;
 export type UsersFile = z.infer<typeof FileSchema>;
 
 const read = (): UsersFile => readJsonFile(usersPath(), FileSchema, { version: 1, users: [] });
@@ -238,7 +247,7 @@ export const readUsersFile = read;
 export const usersDowngradePath = (): string => join(dataHome(), "users-downgrade.json");
 
 /** True for an account that holds a field the older version does not know (grants, group access, hand grants). */
-export const holdsNewerFields = (u: User): boolean => u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined;
+export const holdsNewerFields = (u: User): boolean => u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.owedAudit !== undefined;
 
 /**
  * Writes users.json. Only inside withAuthLock. While a downgrade is prepared, no account may hold a newer field: the older
@@ -274,7 +283,7 @@ export const isBreakGlass = (u: User): boolean =>
   u.breakGlass === true && u.source !== "provider" && u.role === "admin" && u.status === "active" && u.passwordHash !== undefined;
 
 export function publicUser(u: User): PublicUser {
-  const { passwordHash: _hash, passwordLink: _link, token: _token, ...rest } = u;
+  const { passwordHash: _hash, passwordLink: _link, token: _token, owedAudit: _owed, ...rest } = u;
   return rest;
 }
 

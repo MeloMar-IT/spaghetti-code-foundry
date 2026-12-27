@@ -6,7 +6,8 @@
 //       (blocking findings first). The last lines are `ROUND_CAUSE: tests|review` and `NEXT: fix` or `NEXT: none`.
 //   findings-list.mjs confirm <run-dir> [--second-round]
 //       After a fix pass and the pass of the checks that follows it: lists what is left. A blocking finding ends the output with
-//       `NEXT: fix` (exit 0) after the first fix round when --second-round is given, and exits 1 otherwise.
+//       `NEXT: fix` (exit 0) after the first fix round when --second-round is given. Otherwise it exits 1, and the last line is
+//       `FINDINGS_STOP: story — …` (the story's own findings) or `FINDINGS_STOP: check — …` (a check failed closed).
 //   findings-list.mjs verdict
 //       Reads FACTORY_OUT_RELIABILITY_REVIEW and prints `RELIABILITY_VERDICT: blocked|approved|unclear`.
 // All text comes from FACTORY_OUT_* variables and files of the run folder; it is untrusted: control characters go, lines are cut,
@@ -16,6 +17,7 @@
 import { readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fromLog } from "./failing-tests.mjs";
 import { dayOf, readAccepted } from "./standing-decisions.mjs";
 
 export const FILE = "findings.json";
@@ -128,14 +130,49 @@ export function securityFindings(text) {
   return [make(["security"], "medium", "the security review gave no clear verdict and listed no point", false)];
 }
 
-/** Failing tests and a failed static check: both block. */
+// A line the test tools print when the tests were stopped, had no slot or could not start: the tests did not give a verdict on the story.
+const infraLine = (l) =>
+  l.startsWith("test-silence: stopped") || l.startsWith("test-silence: cannot run") ||
+  (l.startsWith("test-slot: ") && (l.includes("— not running") || l.startsWith("test-slot: stopped after") || l.startsWith("test-slot: cannot run"))) ||
+  (l.startsWith("test lanes: ") && l.includes("could not start")) ||
+  /^Workflow "[^"]*" ended as (?:timed_out|cancelled|startup_failure|stale)\b/.test(l);
+// From here on the exit code says how the command ended, not what the tests said: 124 time limit, 125 silence, 126 and 127 could not
+// start, 128 and up a signal.
+const FIRST_STOP_CODE = 124;
+// The failed count (not 0) in the summary of vitest, jest, tools/test-summary, pytest, node:test, cargo and gradle.
+const FAILED_COUNT = [
+  /^\s*(?:Test Files|Tests)\s+[1-9]\d* failed\b/,
+  /^(?:Tests|Test Suites):\s+[1-9]\d* failed\b/,
+  /^tests: \d+ run, \d+ passed, [1-9]\d* failed\b/,
+  /^=+ [1-9]\d* (?:failed|errors?)\b/,
+  /^(?:#|ℹ) fail [1-9]/,
+  /^test result: FAILED\. \d+ passed; [1-9]\d* failed\b/,
+  /^\d+ tests? completed, [1-9]\d* failed\b/,
+];
+
+/**
+ * Whether the output of a failed test step proves that a test failed: it names one or counts one, and nothing says that the run was
+ * stopped or could not start. A bare `result: FAILED (exit 1)` proves nothing (tools/test-slot ends with 1 when the tests are killed).
+ * <run-dir>/failed-tests.txt is no proof either: a run that names no test leaves the list of an earlier run there.
+ */
+export function testsFailed(output) {
+  // colours go first, and a line is cut before a pattern reads it
+  const all = lines(output).map((l) => l.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").slice(0, 2000));
+  const code = /\(exit (\d{1,3})\)/.exec(all.filter((l) => l.startsWith("result:")).at(-1) ?? "");
+  if (all.some(infraLine) || (code && Number(code[1]) >= FIRST_STOP_CODE)) return false;
+  return all.some((l) => FAILED_COUNT.some((re) => re.test(l))) || fromLog(all.join("\n")).length > 0;
+}
+
+/** Failing tests and a failed static check: both block. A failed test step without proof of a failing test is a check finding. */
 export function testFindings(output, failedList = [], staticText = "", failed = true) {
   const out = [];
   if (staticText) out.push(make(["static"], "high", `static checks failed: ${clean(staticText, 400)}`, true));
   if (failed) {
     const result = lines(output).filter((l) => l.startsWith("result:")).at(-1) ?? "";
     const names = failedList.map((l) => clean(l, 120)).filter(Boolean).slice(0, LIST_LIMIT);
-    out.push(make(["tests"], "high", `the tests fail${result ? ` (${result.replace(/^result:\s*/, "")})` : ""}${names.length ? `: ${names.join("; ")}` : ""}`, true));
+    // the tests passed and the static check failed the step: that is the story's
+    const noVerdict = !(staticText && result.startsWith("result: PASSED")) && !testsFailed(output);
+    out.push(make(["tests"], "high", `the tests fail${result ? ` (${result.replace(/^result:\s*/, "")})` : ""}${names.length ? `: ${names.join("; ")}` : ""}`, true, noVerdict ? { check: true } : {}));
   }
   return out;
 }
@@ -176,6 +213,7 @@ const merged = (a, b) => ({
   // the two bodies are both kept when they differ
   text: a.text === b.text ? a.text : clean(`${a.text} | ${b.text}`, BODY_LIMIT),
   ...(a.ref === undefined && b.ref !== undefined ? { ref: b.ref } : {}),
+  ...(a.check === true || b.check === true ? { check: true } : {}),
 });
 
 const mergeKey = (f) => {
@@ -243,6 +281,7 @@ const validFinding = (f) =>
   isObject(f) && typeof f.id === "string" && Array.isArray(f.sources) && f.sources.every((s) => typeof s === "string") &&
   typeof f.severity === "string" && typeof f.text === "string" && typeof f.blocking === "boolean" &&
   (f.file === undefined || typeof f.file === "string") && (f.line === undefined || Number.isInteger(f.line)) && (f.ref === undefined || typeof f.ref === "string") &&
+  (f.check === undefined || typeof f.check === "boolean") &&
   (f.accepted === undefined || (Array.isArray(f.accepted) && f.accepted.length <= 50 && f.accepted.every((a) => isObject(a) && typeof a.rule === "string" && typeof a.until === "string")));
 const validPass = (p) => p === undefined || (isObject(p) && Array.isArray(p.findings) && p.findings.every(validFinding));
 
@@ -354,16 +393,19 @@ export function gather(env, runDir, pass) {
     lists.push(rel);
     const check = out("RISKY_CHECK");
     if (ranIn(env, "RISKY_CHECK", pass) && /^RISKY: missing\s*$/m.test(check)) {
-      const proof = lines(check).filter((l) => /^(?:FAILED|NOT RUN|NO SLOT|TIMEOUT|CANNOT CHECK)\b/.test(l)).slice(0, 5).map((l) => clean(l, 150));
-      lists.push([make(["chain"], "high", `a chain test of a risky area has no proof from this run${proof.length ? `: ${proof.join("; ")}` : ""}`, true)]);
+      const all = lines(check).filter((l) => /^(?:FAILED|NOT RUN|NO SLOT|TIMEOUT|CANNOT CHECK)\b/.test(l));
+      const proof = all.slice(0, 5).map((l) => clean(l, 150));
+      // only proof lines that are all FAILED are a verdict on the story; any check that could not finish (or no proof) is a check fault
+      const extra = all.length && all.every((l) => l.startsWith("FAILED")) ? {} : { check: true };
+      lists.push([make(["chain"], "high", `a chain test of a risky area has no proof from this run${proof.length ? `: ${proof.join("; ")}` : ""}`, true, extra)]);
     }
     // Fail closed: a blocked verdict with no blocking ledger entry, and a review without a clear verdict, still block.
     const verdict = reliabilityVerdict(out("RELIABILITY_REVIEW"));
     if (verdict === "blocked" && !rel.some((f) => f.blocking)) {
-      lists.push([make(["reliability"], "high", "the reliability review blocks, but the ledger has no blocking entry for it; read the review", true)]);
+      lists.push([make(["reliability"], "high", "the reliability review blocks, but the ledger has no blocking entry for it; read the review", true, { check: true })]);
     }
     if (verdict === "unclear" && !rel.some((f) => f.blocking)) {
-      lists.push([make(["reliability"], "high", "the reliability review gave no clear VERDICT: APPROVE and no tagged finding", true)]);
+      lists.push([make(["reliability"], "high", "the reliability review gave no clear VERDICT: APPROVE and no blocking [high] [changed] finding; read the review", true, { check: true })]);
     }
   }
   return merge(lists);
@@ -374,6 +416,22 @@ export function collectFindings(env, runDir) {
   const findings = gather(env, runDir, "collect");
   writeSnapshot(runDir, { version: 1, collect: { cause: roundCause(findings), findings } });
   return { findings, text: [render(findings), `ROUND_CAUSE: ${roundCause(findings)}`, `NEXT: ${findings.some((f) => !f.accepted) ? "fix" : "none"}`].join("\n"), ok: true };
+}
+
+export const STOP_PREFIX = "FINDINGS_STOP:";
+
+/**
+ * The last line of a stop: `FINDINGS_STOP: story — …` when the story's own blocking findings are left, `FINDINGS_STOP: check — …`
+ * when a check failed closed (any blocker made by the step itself). "" when nothing blocks. Only ids and source names are printed.
+ */
+export function stopLine(findings) {
+  const blockers = findings.filter((f) => f.blocking);
+  if (!blockers.length) return "";
+  const kind = blockers.some((f) => f.check === true) ? "check" : "story";
+  const sorted = [...blockers.filter((f) => f.check === true), ...blockers.filter((f) => f.check !== true)];
+  const named = sorted.slice(0, 5).map((f) => `${f.id} ${f.sources.join("+")}`).join(", ");
+  const more = sorted.length > 5 ? `, ${sorted.length - 5} more` : "";
+  return `${STOP_PREFIX} ${kind} — the confirm pass failed: ${blockers.length} blocking finding(s) left after the last fix round (${named}${more}); there is no second fix pass. The whole list is in ${FILE}.`;
 }
 
 /** The confirm pass: adds what is left to findings.json. ok is false when a blocking finding is left. Throws on an invalid file. */
@@ -387,7 +445,7 @@ export function confirmFindings(env, runDir, secondRound = false) {
   // Only a step that asks for it (`--second-round`) has a route for it: a run saved with older steps must fail here, as before.
   const again = secondRound && left > 0 && num(env.FACTORY_RAN_FINDINGS_CONFIRM) <= num(env.FACTORY_RAN_FINDINGS_LIST);
   if (again) text.push(`${left} blocking finding(s) are left after the first fix round; there is one more.`, "NEXT: fix");
-  else if (left) text.push(`stopped: ${left} blocking finding(s) are left after the last fix round. The whole list is in ${FILE}.`);
+  else if (left) text.push(`stopped: ${left} blocking finding(s) are left after the last fix round. The whole list is in ${FILE}.`, stopLine(findings));
   return { findings, text: text.join("\n"), ok: left === 0 || again, again };
 }
 

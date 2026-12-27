@@ -2,6 +2,9 @@
 // The git and file work of the security rules learned from repeated scanner findings (#1719). The decisions are in dist/security-learn.js.
 // A host tool: it reads and writes the store <data folder>/security-rules.json, which a container does not have. No remote access:
 // the flow's shell steps fetch, push and open the pull request.
+// A sandboxed run (a team's, or a user's under the OS sandbox) cannot open the runs folders or the store (#1987). There the engine gives
+// the step a request folder (FACTORY_SECURITY_LEARN_REQUESTS): every store operation is one request file, and the engine does the work on
+// its own workspace's store and writes the answer. The request names no path and no run. Without the variable the tool works on the files.
 // Usage, in the checkout:  security-learn ingest <run-dir>                      (counts the findings files of the finished runs)
 //                          security-learn choose <run-dir>                      (claims the due rules; data for Claude, then for Codex)
 //                          security-learn list <run-dir>                        (the branches of rules that are claimed or pushed)
@@ -12,8 +15,8 @@
 // repo-access: none
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 const env = process.env;
 const [command, dirArg, a1, a2, a3] = process.argv.slice(2);
@@ -44,6 +47,8 @@ const ok = (...args) => {
     return false;
   }
 };
+// the engine's request folder, only for a security-learning step of a sandboxed run
+const channel = isAbsolute(env.FACTORY_SECURITY_LEARN_REQUESTS ?? "") ? env.FACTORY_SECURITY_LEARN_REQUESTS : undefined;
 const num = (name) => Number.parseInt(env[name] ?? "", 10) || 0;
 const read = (file) => {
   try {
@@ -65,7 +70,7 @@ function refusal() {
   if (sec.learnThreshold(env.FACTORY_VAR_SECURITY_LEARN_STORIES) === 0) return "security_learn_stories is 0";
   if (env.FACTORY_NO_PUSH) return "pushing is off at this autonomy level";
   if ((env.FACTORY_VAR_GITHUB_REPO ?? "").startsWith("local:")) return "a local project has no pull request";
-  if (!isHost()) return "host steps needed";
+  if (!channel && !isHost()) return "host steps needed";
   if (sec.securityBranch(runId) === undefined) return "the run id cannot be a branch name";
   return undefined;
 }
@@ -74,7 +79,7 @@ const skipped = () => {
   if (why) learnSay(`skip — ${why}`);
   return why !== undefined;
 };
-const storeProblem = (why) => learnSay(`nothing — the store of the counted rules ${why === "locked" ? "is in use" : why === "broken" ? "cannot be read; it is left alone" : "cannot be written"}`);
+const storeProblem = (why) => learnSay(`nothing — the store of the counted rules ${why === "locked" || why === "timeout" ? "is in use" : why === "broken" ? "cannot be read; it is left alone" : "cannot be written"}`);
 
 function runStatus(folder) {
   try {
@@ -84,8 +89,11 @@ function runStatus(folder) {
   }
 }
 
-/** Every run of the runs folder, in name order (the names begin with the time), except the ones ingested and this run. No run is left out. */
-function* runEntries(ingested) {
+/**
+ * Every run of the runs folder, in name order (the names begin with the time), except this run. No run is left out, also the ones that
+ * were counted: a resumed run has a new findings text, and `ingestEntries` decides from the revision of the text.
+ */
+function* runEntries() {
   const runsDir = dirname(runDir);
   let names = [];
   try {
@@ -94,7 +102,7 @@ function* runEntries(ingested) {
     return;
   }
   for (const name of names) {
-    if (name === basename(runDir) || ingested.has(name)) continue;
+    if (name === basename(runDir)) continue;
     const folder = join(runsDir, name);
     const status = runStatus(folder);
     // the findings of a run that is still going are read by a later release
@@ -104,17 +112,112 @@ function* runEntries(ingested) {
 
 /** The runs to count, read before the store lock is taken: the lock is held only while the store is written. */
 function collectEntries() {
-  const s = sec.readStoreFile(storeFile());
-  return [...runEntries(new Set(s === "broken" ? [] : s.ingested))];
+  return [...runEntries()];
 }
+
+const ASK_MS = 120_000;
+const ASK_POLL_MS = 100;
+const wait = (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const isStrings = (v) => Array.isArray(v) && v.every((x) => typeof x === "string");
+const isDue = (v) => Array.isArray(v) && v.every((x) => x && typeof x.key === "string" && typeof x.stories === "number" && isStrings(x.samples));
+const isSettled = (v) => ["done", "open-pr", "release", "keep"].includes(v?.action) && isStrings(v?.keys);
+
+/** One request to the engine: a request file, written whole and renamed into place, and the answer file, polled for at most ASK_MS. */
+function ask(request, valid) {
+  const id = randomBytes(8).toString("hex");
+  const tmp = join(channel, `.${id}.tmp`);
+  writeFileSync(tmp, JSON.stringify(request), { flag: "wx", mode: 0o600 });
+  renameSync(tmp, join(channel, `${id}.req.json`));
+  const res = join(channel, `${id}.res.json`);
+  const deadline = Date.now() + ASK_MS;
+  while (Date.now() < deadline) {
+    const text = read(res);
+    if (text !== "") {
+      rmSync(res, { force: true });
+      let answer;
+      try {
+        answer = JSON.parse(text);
+      } catch {
+        throw new Error("the engine's answer cannot be read");
+      }
+      if (answer?.outcome !== "done" || typeof answer.output !== "string") throw new Error(`the engine refused the request: ${String(answer?.output ?? "no reason").slice(0, 120)}`);
+      let store;
+      try {
+        store = JSON.parse(answer.output);
+      } catch {
+        throw new Error("the engine's answer cannot be read");
+      }
+      if (store?.ok === false && typeof store.why === "string") return { ok: false, why: store.why };
+      if (store?.ok === true && valid(store.result)) return { ok: true, result: store.result };
+      throw new Error("the engine's answer is not what was asked");
+    }
+    wait(ASK_POLL_MS);
+  }
+  throw new Error("the engine did not answer in time");
+}
+
+// ── the store work: on the files (a host run), or through the engine (a sandboxed run, #1987) ──
+const update = (change) => sec.updateStoreFile(storeFile(), (s) => ({ store: change(s), result: undefined }));
+const readOnly = (get) => {
+  const s = sec.readStoreFile(storeFile());
+  return s === "broken" ? { ok: false, why: "broken" } : { ok: true, result: get(s) };
+};
+const hostTx = {
+  ingest() {
+    const entries = collectEntries();
+    return sec.updateStoreFile(storeFile(), (s) => {
+      const x = sec.ingestEntries(s, entries, now());
+      return { store: x.store, result: x.counted };
+    });
+  },
+  /** Counts the finished runs and claims the due rules in one store change. */
+  claim(sectionKeys, threshold) {
+    const entries = collectEntries();
+    return sec.updateStoreFile(storeFile(), (s) => {
+      const c = sec.claimDue(sec.ingestEntries(s, entries, now()).store, repo(), threshold, sectionKeys, runId, now());
+      return { store: c.store, result: c.claimed };
+    });
+  },
+  release: () => update((s) => sec.releaseClaims(s, repo(), runId)),
+  tries: (keys) => update((s) => sec.recordTries(s, repo(), runId, keys)),
+  /** The one checked store change that settles the claims; its result is the committed keys that were lost. */
+  finish: (o) =>
+    sec.updateStoreFile(storeFile(), (s) => {
+      const x = sec.finishClaims(s, repo(), runId, o);
+      return { store: x.store, result: x.lost };
+    }),
+  ownClaims: () => readOnly((s) => sec.ownClaims(s, repo(), runId)),
+  pending: () => readOnly((s) => sec.pendingBranches(s, repo())),
+  settle: (branch, exists, url) =>
+    sec.updateStoreFile(storeFile(), (s) => {
+      const x = sec.reconcileBranch(s, repo(), branch, { branchExists: exists, prUrl: url }, Date.now());
+      return { store: x.store, result: { action: x.action, keys: x.action === "open-pr" ? sec.branchKeys(x.store, repo(), branch) : [] } };
+    }),
+  pushed: () => update((s) => sec.setPushed(s, repo(), runId)),
+  done: (url) => update((s) => sec.setDone(s, repo(), sec.securityBranch(runId), url)),
+};
+const channelTx = {
+  ingest() {
+    const r = ask({ op: "ingest" }, (v) => typeof v?.counted === "number");
+    return r.ok ? { ok: true, result: r.result.counted } : r;
+  },
+  // only the keys of the right form can name a rule of the store, so the others are left out of the request
+  claim: (sectionKeys) => ask({ op: "claim", section: [...sectionKeys].filter((k) => sec.isSecurityKey(k)) }, isDue),
+  release: () => ask({ op: "release" }, () => true),
+  tries: (keys) => ask({ op: "tries", keys }, () => true),
+  finish: (o) => ask({ op: "finish", dropped: [...o.dropped], refused: [...o.refused], refusedCounts: o.refusedCounts, committed: [...o.committed] }, isStrings),
+  ownClaims: () => ask({ op: "own-claims" }, isStrings),
+  pending: () => ask({ op: "list" }, isStrings),
+  // the engine answers "keep" for any branch but this run's own: a foreign branch is settled by a host run only (#1987)
+  settle: (branch, exists, url) => ask({ op: "settle", branch, exists, ...(url ? { pr: url } : {}) }, isSettled),
+  pushed: () => ask({ op: "pushed" }, () => true),
+  done: (url) => ask({ op: "done", pr: url }, () => true),
+};
+const tx = channel ? channelTx : hostTx;
 
 function ingest() {
   if (skipped()) return;
-  const entries = collectEntries();
-  const r = sec.updateStoreFile(storeFile(), (s) => {
-    const x = sec.ingestEntries(s, entries, now());
-    return { store: x.store, result: x.counted };
-  });
+  const r = tx.ingest();
   if (!r.ok) return storeProblem(r.why);
   learnSay(`counted — ${r.result} new rule counts`);
 }
@@ -164,8 +267,21 @@ function approved(items) {
   return { fresh, ...learn.approvedLines(items, { fresh, text: env.FACTORY_OUT_SECURITY_LEARN_CHECK ?? "" }) };
 }
 
-const update = (change) => sec.updateStoreFile(storeFile(), (s) => ({ store: change(s), result: undefined }));
+const WHY = { locked: "in use", broken: "cannot be read", write: "cannot be written" };
+/** A line that no route of the step matches: the problem is told, the release goes on. */
+const updateNote = (why) => `SECURITY LEARN: note — the store of the counted rules could not be updated (${WHY[why] ?? "unknown"}); the claims are settled later`;
 
+/** What happened to the claims of this `commit` visit (see `finishClaims`). */
+const outcome = (w, a, committed) => ({ dropped: w.fresh ? w.dropped : [], refused: a.refused.map((x) => x.rule.key), refusedCounts: a.fresh, committed });
+/** The one checked store change that settles the claims; its result is the committed keys that were lost. */
+const finish = (w, a, committed) => tx.finish(outcome(w, a, committed));
+/** The end of a visit without any surviving line: the tries of the dropped lines and the release of the run's claims, in one checked change. */
+const finishDropped = (w) => tx.finish({ dropped: w.dropped, refused: [], refusedCounts: false, committed: [] });
+/** Gives up the claims of this run, best effort; the note is `undefined` when it worked. */
+const releaseAll = () => {
+  const r = tx.release();
+  return r.ok ? undefined : updateNote(r.why);
+};
 function handOver(head, notes, data) {
   const lines = [head, ...notes, ...data];
   if (lines.join("\n").length <= learn.OUTPUT_MAX) return lines.forEach((l) => say(l));
@@ -180,11 +296,22 @@ function choose() {
   if (rules === undefined) return learnSay("nothing — the rules of this run are not known");
   const w = written(rules);
   if (!w.fresh) {
-    update((s) => sec.releaseClaims(s, repo(), runId));
-    return learnSay("nothing — there is no answer of Claude");
+    const r = tx.release();
+    learnSay("nothing — there is no answer of Claude");
+    if (!r.ok) say(updateNote(r.why));
+    return;
   }
-  if (w.dropped.length > 0) update((s) => sec.recordTries(s, repo(), runId, w.dropped));
-  if (w.items.length === 0) return say(`SECURITY LEARN: nothing — no line passed the checks\n${w.notes.join("\n")}`.trimEnd());
+  if (w.items.length === 0) {
+    // this is the last step of the visit: its one checked store change records the tries and settles every claim of the run
+    const r = finishDropped(w);
+    if (!r.ok) w.notes.push(updateNote(r.why));
+    return say(`SECURITY LEARN: nothing — no line passed the checks\n${w.notes.join("\n")}`.trimEnd());
+  }
+  if (w.dropped.length > 0) {
+    const r = tx.tries(w.dropped);
+    // the final store change of `commit` records the tries again, so a failed save is only told here
+    if (!r.ok) w.notes.push(updateNote(r.why));
+  }
   handOver(`SECURITY LEARN: check — ${w.items.length} lines`, w.notes, sec.checkData(w.items));
 }
 
@@ -195,11 +322,7 @@ function firstVisit() {
   const section = sectionOf(file.content);
   if (section.why) return learnSay(`nothing — ${section.why}`);
   const threshold = sec.learnThreshold(env.FACTORY_VAR_SECURITY_LEARN_STORIES);
-  const entries = collectEntries();
-  const r = sec.updateStoreFile(storeFile(), (s) => {
-    const c = sec.claimDue(sec.ingestEntries(s, entries, now()).store, repo(), threshold, section.keys, runId, now());
-    return { store: c.store, result: c.claimed };
-  });
+  const r = tx.claim(section.keys, threshold);
   if (!r.ok) return storeProblem(r.why);
   if (r.result.length === 0) return learnSay(`nothing — no rule was seen in ${threshold} stories yet`);
   mkdirSync(workDir, { recursive: true });
@@ -209,37 +332,38 @@ function firstVisit() {
 
 function list() {
   if (skipped()) return;
-  const s = sec.readStoreFile(storeFile());
-  if (s === "broken") return storeProblem("broken");
-  const branches = sec.pendingBranches(s, repo());
+  const p = tx.pending();
+  if (!p.ok) return storeProblem(p.why);
+  const branches = p.result;
   if (branches.length === 0) return learnSay("nothing — no proposal waits");
-  const keys = Object.entries(s.repos[repo()]?.rules ?? {}).filter(([, r]) => r.branch !== undefined && (r.state === "claimed" || r.state === "pushed")).map(([k]) => k);
-  mkdirSync(workDir, { recursive: true });
-  writeFileSync(join(workDir, "pr.md"), `${sec.prText(keys, runId)}\n`, { mode: 0o600 });
+  // the text of each pull request is written by `settle`, from the keys of its own branch
   for (const b of branches) say(`SECURITY BRANCH: ${b}`);
 }
 
 function settle() {
   if (skipped()) return;
   if (!BRANCH_FORM.test(a1 ?? "") || (a2 !== "0" && a2 !== "1")) throw new Error("the branch or the answer of the remote is not plain");
-  const url = /^https:\/\/[\w./#?=&%-]{1,280}$/.test(a3 ?? "") ? a3 : undefined;
-  const r = sec.updateStoreFile(storeFile(), (s) => {
-    const x = sec.reconcileBranch(s, repo(), a1, { branchExists: a2 === "1", prUrl: url }, Date.now());
-    return { store: x.store, result: x.action };
-  });
+  const url = sec.PR_URL_FORM.test(a3 ?? "") ? a3 : undefined;
+  const r = tx.settle(a1, a2 === "1", url);
   if (!r.ok) return storeProblem(r.why);
-  learnSay(`${r.result} — ${a1}${url ? ` ${url}` : ""}`);
+  const { action, keys } = r.result;
+  if (action === "open-pr") {
+    // this branch's own pull request text: the run id is the part of the branch name after the slash (BRANCH_FORM was checked)
+    try {
+      mkdirSync(workDir, { recursive: true });
+      rmSync(join(workDir, "pr.md"), { force: true });
+      writeFileSync(join(workDir, "pr.md"), `${sec.prText(keys, a1.slice(a1.indexOf("/") + 1))}\n`, { mode: 0o600 });
+    } catch {
+      return learnSay(`${a1} — the text of the pull request could not be written; the next daily run tries again`);
+    }
+  }
+  learnSay(`${action} — ${a1}${url ? ` ${url}` : ""}`);
 }
 
 function mark() {
   if (skipped()) return;
   const branch = sec.securityBranch(runId);
-  const r =
-    a1 === "pushed"
-      ? update((s) => sec.setPushed(s, repo(), runId))
-      : a1 === "done" && /^https:\/\/[\w./#?=&%-]{1,280}$/.test(a2 ?? "")
-        ? update((s) => sec.setDone(s, repo(), branch, a2))
-        : undefined;
+  const r = a1 === "pushed" ? tx.pushed() : a1 === "done" && sec.PR_URL_FORM.test(a2 ?? "") ? tx.done(a2) : undefined;
   if (!r) throw new Error("mark: pushed, or done with an address");
   if (!r.ok) return storeProblem(r.why);
   learnSay(`${a1} — ${branch}`);
@@ -277,47 +401,52 @@ function commit() {
   const a = approved(w.items);
   const refusedKeys = a.refused.map((x) => x.rule.key);
   const notes = [...w.notes, ...refusedKeys.map((k) => `not proposed ${k}: ${a.fresh ? "Codex did not approve the line" : "Codex did not check the line (the step failed, was signed out or was not Codex)"}`)];
-  const give = (keys) => update((s) => (a.fresh ? sec.recordTries(s, repo(), runId, keys) : sec.releaseClaims(s, repo(), runId, keys)));
-  if (refusedKeys.length > 0) give(refusedKeys);
-  if (!w.fresh || a.accepted.length === 0) {
-    update((s) => sec.releaseClaims(s, repo(), runId));
-    learnSay("nothing — no line was approved");
-    return notes.forEach((l) => say(l));
-  }
+  // every way out settles the claims with one checked store change; nothing is committed on these ways
+  const stop = (why, withNotes) => {
+    const r = finish(w, a, []);
+    learnSay(`nothing — ${why}`);
+    if (withNotes) notes.forEach((l) => say(l));
+    if (!r.ok) say(updateNote(r.why));
+  };
+  if (!w.fresh || a.accepted.length === 0) return stop("no line was approved", true);
   const base = git("rev-parse", a1);
   const file = instructionsAt(base);
   const section = file.why ? file : sectionOf(file.content);
-  if (section.why) {
-    update((s) => sec.releaseClaims(s, repo(), runId));
-    return learnSay(`nothing — ${section.why}`);
+  if (section.why) return stop(section.why, false);
+  // the lines that are still this run's claims and not in the section on the fresh base (read without the lock; the final change checks it)
+  const snap = tx.ownClaims();
+  if (!snap.ok) {
+    finish(w, a, []);
+    return storeProblem(snap.why);
   }
-  // the lines that are still this run's claims and not in the section on the fresh base
-  let still = [];
-  const r = sec.updateStoreFile(storeFile(), (s) => {
-    const mine = new Set(Object.entries(s.repos[repo()]?.rules ?? {}).filter(([, x]) => x.state === "claimed" && x.run === runId).map(([k]) => k));
-    still = a.accepted.filter((x) => mine.has(x.rule.key) && !section.keys.has(x.rule.key));
-    return { store: sec.releaseClaims(s, repo(), runId, a.accepted.filter((x) => !still.includes(x)).map((x) => x.rule.key)), result: undefined };
-  });
-  if (!r.ok) return storeProblem(r.why);
+  const mine = new Set(snap.result);
+  const still = a.accepted.filter((x) => mine.has(x.rule.key) && !section.keys.has(x.rule.key));
   const lines = still.map((x) => ({ key: x.rule.key, text: x.line, stories: x.rule.stories }));
   const doc = sec.withSecurityRules(file.content, lines);
-  if (doc.doc === undefined || doc.added.length === 0) {
-    update((s) => sec.releaseClaims(s, repo(), runId));
-    return learnSay("nothing — no line could be added to the section");
-  }
+  if (doc.doc === undefined || doc.added.length === 0) return stop("no line could be added to the section", false);
+  const keys = doc.added;
+  let sha;
   try {
-    const sha = commitFile(base, file.name, file.mode, doc.doc);
-    const keys = doc.added;
-    update((s) => sec.releaseClaims(s, repo(), runId, still.map((x) => x.rule.key).filter((k) => !keys.includes(k))));
+    sha = commitFile(base, file.name, file.mode, doc.doc);
     mkdirSync(workDir, { recursive: true });
     writeFileSync(join(workDir, "pr.md"), `${sec.prText(keys, runId)}\n`, { mode: 0o600 });
-    say(`SECURITY COMMIT: ${sha} ${branch}`);
-    learnSay(`ready — ${keys.length} lines`);
-    notes.forEach((l) => say(l));
   } catch (e) {
-    update((s) => sec.releaseClaims(s, repo(), runId));
+    const note = releaseAll();
+    if (note) say(note);
     throw e;
   }
+  // the commit is made: now the one final store change. SECURITY COMMIT is told only when it worked and every committed key is still ours.
+  const r = finish(w, a, keys);
+  if (!r.ok) {
+    const note = releaseAll();
+    storeProblem(r.why);
+    if (note) say(note);
+    return;
+  }
+  if (r.result.length > 0) return learnSay(`nothing — ${r.result.length} rules were no longer claimed by this run; nothing is pushed`);
+  say(`SECURITY COMMIT: ${sha} ${branch}`);
+  learnSay(`ready — ${keys.length} lines`);
+  notes.forEach((l) => say(l));
 }
 
 const commands = { ingest, choose, list, settle, commit, mark };

@@ -16,6 +16,9 @@
 // repo-access: remote for run (verdict only reads the file, so a test step needs no sign-in).
 // The engine runs `run` before a test step that has `github_tests: true` (see the engine's githubTestsBefore). The test step itself
 // runs the repository's own code and never gets the token; it reads only the file this tool wrote.
+// A batch search (<run-dir>/batch.json) is checked before every try, also the second one: over a limit (tools/batch-limits.mjs)
+// nothing is sent, no result is written, and the flag batch-github-helper is. Each try is written to
+// <run-dir>/batch-github-tries.jsonl before the push, so every full run counts towards the limits.
 // Whenever GitHub cannot answer (not a GitHub repository, no workflow that starts on a ci/ branch, no sign-in, a network error,
 // a dirty tree, github_tests: no) the file says so and the tests run here, as before. One network error is not that: every call
 // is tried again.
@@ -31,6 +34,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameS
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { batchStop, noteGithubTry, writeHelperFlag } from "./batch-limits.mjs";
 import { fromLog } from "./failing-tests.mjs";
 
 export const RESULT_FILE = "github-tests.json";
@@ -480,9 +484,30 @@ export async function cleanLeftBranches(o, dir) {
   return removed;
 }
 
+/** The batch search is over a limit: no new test run may start (checked before every try, also the second one). */
+export class BatchStop extends Error {}
+
+/** Throws BatchStop when a batch search of this run is over a limit. Nothing is sent after that. */
+function checkBatch(o) {
+  if (!o.dir) return;
+  const why = batchStop(o.dir, o.now());
+  if (why) throw new BatchStop(why);
+}
+
+/** Writes the try to the ledger of the batch search (before the push, so a try that gets no answer still counts). */
+function noteBatchTry(o, sha) {
+  if (!o.dir || !existsSync(join(o.dir, "batch.json"))) return;
+  try {
+    noteGithubTry(o.dir, sha, o.now());
+  } catch (e) {
+    throw new NoAnswer(`the GitHub try could not be written down: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
 /** One try on GitHub for the commit: the runs, or a NoAnswer. The branch is removed at the end (also when the push failed: it may have arrived). */
 async function tryOnce(o, sha, wanted) {
   const branch = `ci/scf-${sha.slice(0, 12)}-${o.now()}`;
+  noteBatchTry(o, sha);
   remember(o, branch);
   try {
     await again(o, () => callBefore(o, "git", ["push", "--quiet", "origin", `${sha}:refs/heads/${branch}`]));
@@ -517,11 +542,13 @@ export async function ask(o) {
     throw e;
   }
   try {
+    checkBatch(o);
     let runs = await tryOnce(o, sha, wanted);
     // One failed answer is asked again: a test can fail by chance on a busy machine.
     if (runs.some((r) => !GOOD.has(r.conclusion))) {
       // The second try needs time to start: the whole check must end inside the budget.
       if (o.end !== undefined && o.end - o.now() < num(env.GITHUB_TESTS_START_SEC, 300) * 1000) return none("no time left to send the commit to GitHub a second time");
+      checkBatch(o);
       say("a run failed: sending the commit once more (a test can fail by chance)");
       runs = await tryOnce(o, sha, wanted);
     }
@@ -567,6 +594,17 @@ export async function runCommand(input, dir) {
   try {
     result = await ask(o);
   } catch (e) {
+    if (e instanceof BatchStop) {
+      // No result file: the commit is still unanswered, and test_develop ends the batch before it tests anything else.
+      // The flag only tells the flow that GitHub is in use for this batch (it is not an answer).
+      try {
+        writeHelperFlag(dir);
+      } catch {
+        // the flow then tests here; it never marks code as tested by this
+      }
+      say(`not sent to GitHub — the batch search must stop before another test run (${e.message}); test_develop ends the batch`);
+      return { status: "skipped", reason: e.message };
+    }
     result = { status: "none", reason: `GitHub could not be asked: ${e instanceof Error ? e.message : String(e)}` };
   }
   result = { ...result, sha, at: new Date(o.now()).toISOString() };

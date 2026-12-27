@@ -14,7 +14,7 @@ import { fileJournal } from "../src/product-faults/pending.js";
 import { probeCheck, probeOnce } from "../src/product-faults/probe.js";
 import { listProductFaults, productHealthFile, readProductFaults, recordAlert, recordHealthFailure, recordHealthPass } from "../src/product-faults/store.js";
 import { dataHome, StoreError } from "../src/auth/store.js";
-import { committedInStore, lockedRecorder, runHealthChecks, startHealthSweep, type HealthRecorder, type HealthSweepDeps } from "../src/server/health-sweep.js";
+import { committedInStore, HealthWriteHeldError, lockedRecorder, runHealthChecks, startHealthSweep, type HealthRecorder, type HealthSweepDeps } from "../src/server/health-sweep.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { matchItem } from "../src/data/catalogue.js";
 
@@ -123,6 +123,10 @@ describe("nextTrack, isDue and repoChecksPaused", () => {
     expect(repoChecksPaused("acme/shop", [w({ enabled: false, source: "monitor" })], [])).toBe(false);
     expect(repoChecksPaused("acme/shop", [w({ enabled: false })], [w({})])).toBe(false);
     expect(repoChecksPaused("acme/other", [w({ enabled: false })], [])).toBe(false);
+    expect(repoChecksPaused("acme/shop", [], [w({ enabled: false })])).toBe(true);
+    expect(repoChecksPaused("acme/shop", [w({ enabled: true })], [w({ enabled: false })])).toBe(false);
+    expect(repoChecksPaused("acme/shop", [w({ enabled: false })], [w({ enabled: false })])).toBe(true);
+    expect(repoChecksPaused("acme/shop", [], [w({ enabled: false, source: "monitor" })])).toBe(false);
   });
   it("lists the checks by repository name", () => {
     const c = check();
@@ -943,6 +947,98 @@ describe("recording under a held lock", () => {
       await expect(lockedRecorder(() => {}, () => true).failure(fault, AT)).rejects.toThrow("off");
     } finally {
       release();
+    }
+  });
+  it("writes nothing when the repository is paused, also when the pause starts inside the lock", async () => {
+    try {
+      await expect(lockedRecorder(() => {}, () => false, () => true).failure(fault, AT)).rejects.toBeInstanceOf(HealthWriteHeldError);
+      let n = 0;
+      const lateFailure = lockedRecorder(() => {}, () => false, () => ++n >= 2).failure(fault, AT);
+      await expect(lateFailure).rejects.toBeInstanceOf(HealthWriteHeldError);
+      expect(n).toBe(2);
+      let m = 0;
+      await expect(lockedRecorder(() => {}, () => false, () => ++m >= 2).pass(fault.repo, fault.url, AT)).rejects.toBeInstanceOf(HealthWriteHeldError);
+      expect(m).toBe(2);
+      expect(existsSync(productHealthFile())).toBe(false);
+    } finally {
+      rmSync(productHealthFile(), { force: true });
+    }
+  });
+
+  /** Runs the sweep with the default recorder. `stage` tells what a run does while a write waits for the lock. */
+  const rig = () => {
+    const url = check().url;
+    const logs: string[] = [];
+    const tracks = new Map<string, CheckTrack>();
+    const st = { clock: 1_000_000, paused: false, status: 503, calls: 0, counting: false };
+    const deps: HealthSweepDeps = {
+      checks: () => [{ repo: "acme/shop", index: 0, check: check() }],
+      paused: () => {
+        if (st.counting) st.calls++;
+        return st.paused;
+      },
+      probe: async () => ({ kind: "status", status: st.status }),
+      log: (m) => logs.push(m),
+      now: () => st.clock,
+    };
+    const run = async () => {
+      st.clock += 61_000;
+      return runHealthChecks(deps, tracks);
+    };
+    /** Starts a run that writes under a held lock, waits until its write has tried the lock again, pauses, releases and awaits it. */
+    const pausedDuringWait = async () => {
+      const release = holdLock();
+      try {
+        st.counting = true;
+        st.calls = 0;
+        const p = run();
+        // the probe check, the guard before the first lock try and the guard before a retry: the write waited for the lock at least once
+        const deadline = Date.now() + 5_000;
+        while (st.calls < 3 && Date.now() < deadline) await new Promise<void>((r) => setImmediate(r));
+        expect(st.calls).toBeGreaterThanOrEqual(3);
+        st.paused = true;
+        release();
+        await p;
+      } finally {
+        st.counting = false;
+        release();
+      }
+    };
+    return { url, logs, tracks, st, run, pausedDuringWait };
+  };
+
+  it("keeps an outage owed when the repository pauses during the lock wait, and writes it after the pause", async () => {
+    const t = rig();
+    try {
+      await t.run(); // first failure
+      await t.pausedDuringWait(); // second failure: opens the outage, its write waits
+      expect(existsSync(productHealthFile())).toBe(false);
+      expect(t.logs.some((l) => l.includes("could not be recorded"))).toBe(false);
+      expect([...t.tracks.values()][0]?.pending).toBeDefined();
+      t.st.paused = false;
+      await t.run();
+      expect(readProductFaults(productHealthFile()).file.faults).toHaveLength(1);
+      expect([...t.tracks.values()][0]?.pending).toBeUndefined();
+    } finally {
+      rmSync(productHealthFile(), { force: true });
+    }
+  });
+
+  it("keeps a fault open when the repository pauses while its recovery waits, and recovers it after the pause", async () => {
+    const t = rig();
+    try {
+      await t.run();
+      await t.run(); // the outage is written
+      expect(readProductFaults(productHealthFile()).file.faults[0]?.state).toBe("open");
+      t.st.status = 200;
+      await t.pausedDuringWait(); // the recovery waits and is dropped
+      expect(readProductFaults(productHealthFile()).file.faults[0]?.state).toBe("open");
+      expect(t.logs.some((l) => l.includes("could not be recorded"))).toBe(false);
+      t.st.paused = false;
+      await t.run();
+      expect(readProductFaults(productHealthFile()).file.faults[0]?.state).toBe("recovered");
+    } finally {
+      rmSync(productHealthFile(), { force: true });
     }
   });
 });

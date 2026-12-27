@@ -843,4 +843,25 @@ describe("stepKeepComment", () => {
   });
 });
 
+describe("openChangesForReview firstPage", () => {
+  const pulls = Array.from({ length: 150 }, (_, i) => ({ number: i + 1 }));
+
+  it("starts at the given page and reads only from there", async () => {
+    await withEnv({ FAKE_GH_PULLS: JSON.stringify({ [R]: pulls }) }, async () => {
+      let got: { entries: unknown[]; more: boolean } | undefined;
+      const calls = await callsOf(async () => {
+        got = await store.openChangesForReview!(1, undefined, 2);
+      });
+      expect(got!.entries).toHaveLength(50);
+      expect(got!.more).toBe(false);
+      expect(calls.some((c) => c.includes("&page=2"))).toBe(true);
+      expect(calls.some((c) => c.includes("&page=1"))).toBe(false);
+    });
+  });
+
+  it("rejects a first page that is not a whole number in range", async () => {
+    for (const p of [0, 1.5, 100_001]) await expect(store.openChangesForReview!(1, undefined, p)).rejects.toThrow("not a page number");
+  });
+});
+
 // The store contract runs against the fake gh in tests/github-store-contract.test.ts.

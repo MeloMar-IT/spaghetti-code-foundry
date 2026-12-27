@@ -1,11 +1,15 @@
 import { githubKey, RepoError } from "../auth/repo-url.js";
 import { isLocalRepoName } from "../auth/local-name.js";
-import { getRepo, listRepos } from "../auth/repos.js";
+import type { ServerResponse } from "node:http";
+import { getRepo, listAllRepos, listRepos } from "../auth/repos.js";
 import { StoreError } from "../auth/store.js";
 import { getUser, type User } from "../auth/users.js";
 import { platformAllows, preparePlatformAccess, type Need, type PlatformTarget } from "./platform-access.js";
 import { stepProgress } from "../board.js";
+import { storyRunsOf } from "../campaigns/control.js";
 import { fileDryRun, type FilingDeps } from "../campaigns/filing.js";
+import { flowRetired } from "../run-gate.js";
+import { storeFor } from "../stories/store.js";
 import { reportNoteOf } from "../campaigns/notes.js";
 import { campaignNext, campaignSpend, storyKey, type CampaignSweepDeps, type SweepProgress } from "../campaigns/sweep.js";
 import { existsSync } from "node:fs";
@@ -39,10 +43,12 @@ import { GH_TIMEOUT_MS } from "./api-refinement-import.js";
 import { boardSources } from "./board.js";
 import { HttpError, readJson, send } from "./http.js";
 import { ownRecord } from "./next.js";
+import { ACCESS_DENIED, askWhileOpen, needsAccessAnswer, placesOfCampaign, seesCampaign } from "./access-check.js";
+import { allowedAt } from "./access-scope.js";
 import { asOwnedProject, stillOwnsProject } from "./repo-sign-in.js";
 import type { ApiContext, Route } from "./server.js";
 import { userRecord } from "./user-view.js";
-import { callerWorkspaces, findScopedProject, inWorkspaces, runInScope, scopedRepos, userWorkspaces } from "./workspace-scope.js";
+import { callerWorkspaces, findScopedProject, inWorkspaces, ownScopedRepos, runInScope, scopedRepos, userWorkspaces } from "./workspace-scope.js";
 
 /** Campaigns (#1761, #1762): GET and POST campaigns, GET, PATCH and DELETE campaigns/:id, POST campaigns/:id/start. The request logic is in the functions below. */
 
@@ -100,7 +106,38 @@ export function canSeeCampaign(user: Who, c: Campaign, need: Need = "read"): boo
 /** Makes the repository lookup of a body. The store runs it inside its lock. The GitHub login of the owner needs write access. */
 function pickResolver(owner: Who, pick: Pick_): () => CampaignRepo[] {
   if ("repos" in pick) return () => selectByNames(pick.repos, (name) => findScopedProject(owner, name, "write"));
-  return () => selectBySearch(pick.search, scopedRepos(owner, listRepos(owner.id)).filter((r) => platformAllows(owner, { rec: r }, "write")));
+  return () => selectBySearch(pick.search, ownScopedRepos(owner, listRepos(owner.id)).filter((r) => platformAllows(owner, { rec: r }, "write")));
+}
+
+/** The check of every change of a campaign, made again under the store's lock: the caller's own scope, and the kept answers of the access decider (#1710). */
+export const mayWriteCampaign = (user: Who) => (c: Campaign): boolean => canSeeCampaign(user, c, "write") && allowedAt(user, "start-work", () => placesOfCampaign(c));
+
+/** `pickResolver` for a change by `user`: under the lock a repository that the access decider did not allow is refused. */
+function pickFor(user: Who, owner: Who, pick: Pick_, workspace: string | undefined): () => CampaignRepo[] {
+  const resolve = pickResolver(owner, pick);
+  return () => {
+    const repos = resolve();
+    if (!allowedAt(user, "start-work", () => placesOfCampaign({ owner: owner.id, workspace, repos }))) throw new HttpError(403, ACCESS_DENIED);
+    return repos;
+  };
+}
+
+/**
+ * Asks the access decider (#1710) before a campaign is changed or started: in its workspace and at every repository it holds. 404 first
+ * for a campaign the caller does not see. False when the caller disconnected: nothing may change then.
+ */
+export async function askCampaign(res: ServerResponse, user: User, id: string): Promise<boolean> {
+  return !needsAccessAnswer() || askWhileOpen(res, user, ["start-work"], placesOfCampaign(visibleCampaign(user, id)));
+}
+
+/** The same for the workspace and the repositories that a body names. */
+async function askPick(res: ServerResponse, user: User, owner: Who, body: Record<string, unknown>, mode: "create" | "edit"): Promise<boolean> {
+  if (!needsAccessAnswer()) return true;
+  const input = parseCampaignBody(body, mode);
+  const workspace = mode === "create" ? workspaceFor(user, input.workspace) : undefined;
+  if (mode === "edit" && !input.pick) return true;
+  const repos = input.pick ? pickResolver(owner, input.pick)() : [];
+  return askWhileOpen(res, user, ["start-work"], mode === "create" ? placesOfCampaign({ owner: owner.id, workspace, repos }) : repos.flatMap((r) => placesOfCampaign({ owner: owner.id, repos: [r] }).slice(1)));
 }
 
 export const unlockLogger = (log: Log) => (e: StoreError) => log?.(`campaigns: unlock ${e.kind}`);
@@ -147,9 +184,12 @@ export function idempotencyKeyOf(v: string | string[] | undefined): string | und
 export type CampaignAnswer = CampaignView & { spentUsd?: number; hiddenRepos?: number };
 export type CampaignListItem = CampaignSummary & { hiddenRepos?: number };
 
-/** undefined: an admin, no filter. A user: the ids of their own repository records that are in their workspaces. Read once per request. */
+/**
+ * undefined: an admin, no filter. A user: the ids of their own repository records that are in their workspaces. With an access decider
+ * (#1710) only the records it allows, for an admin too. Read once per request.
+ */
 export function visibleRepoIds(user: Who): ReadonlySet<string> | undefined {
-  if (user.role === "admin") return undefined;
+  if (user.role === "admin") return needsAccessAnswer() ? new Set(scopedRepos(user, listAllRepos()).map((r) => r.id)) : undefined;
   return new Set(scopedRepos(user, listRepos(user.id)).map((r) => r.id));
 }
 
@@ -197,7 +237,7 @@ export function listFor(user: Who, log?: Log): { campaigns: CampaignListItem[]; 
   const found = admin ? scanCampaigns() : scanCampaigns({ owner: user.id });
   for (const f of found.damaged) reportDamage(log, f);
   return {
-    campaigns: found.campaigns.filter((c) => canSeeCampaign(user, c)).map((c) => {
+    campaigns: found.campaigns.filter((c) => canSeeCampaign(user, c) && seesCampaign(user, c)).map((c) => {
       const { rows, hidden } = rowsFor(ids, c.repos);
       return { ...summaryOf({ ...c, repos: rows }), ...(hidden > 0 ? { hiddenRepos: hidden } : {}) };
     }),
@@ -207,6 +247,7 @@ export function listFor(user: Who, log?: Log): { campaigns: CampaignListItem[]; 
 
 export function getFor(user: Who, id: string, progress?: ProgressOf, stillOwned?: FilingDeps["stillOwned"], spend?: (c: Campaign) => number | undefined, log?: Log): CampaignAnswer {
   const c = visibleCampaign(user, id, "read", log);
+  if (!seesCampaign(user, c)) throw new HttpError(404, NO_CAMPAIGN);
   return answerFor(user, c, progress && c.repos.some((r) => r.filing === "filed") ? progress(c) : undefined, spend?.(c), stillOwned);
 }
 
@@ -230,7 +271,7 @@ export function createFor(user: Who, body: Record<string, unknown>, log?: Log, k
   const input = parseCampaignBody(body, "create");
   const workspace = workspaceFor(user, input.workspace);
   const request = requestFingerprint({ title: input.title, text: input.text, pick: input.pick, workspace: input.workspace ?? null });
-  const made = createCampaign({ title: input.title!, text: input.text!, owner: user.id, workspace }, pickResolver(user, input.pick!), {
+  const made = createCampaign({ title: input.title!, text: input.text!, owner: user.id, workspace }, pickFor(user, user, input.pick!, workspace), {
     onUnlockFailed: unlockLogger(log),
     ...(key !== undefined ? { key: { key, request } } : {}),
   });
@@ -239,25 +280,27 @@ export function createFor(user: Who, body: Record<string, unknown>, log?: Log, k
     throw new HttpError(409, `you have ${MAX_CAMPAIGNS_PER_OWNER} campaigns; delete one first`);
   }
   // a repeat the caller can no longer see (a workspace change) is an unknown campaign
-  if (made.replayed && !canSeeCampaign(user, made.campaign)) throw new HttpError(404, NO_CAMPAIGN);
+  if (made.replayed && !(canSeeCampaign(user, made.campaign) && seesCampaign(user, made.campaign))) throw new HttpError(404, NO_CAMPAIGN);
   return answerFor(user, made.campaign);
 }
+
+const ownerOfCampaign = (user: Who, c: Campaign): Who => (c.owner === user.id ? user : { id: c.owner, role: "user" });
 
 export function editFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignAnswer {
   visibleCampaign(user, id, "write", log);
   const input = parseCampaignBody(body, "edit");
   const pick = input.pick;
   // The repositories are checked against the owner, so a campaign only ever holds repositories its owner owns.
-  const resolve = pick ? (c: Campaign) => pickResolver(c.owner === user.id ? user : { id: c.owner, role: "user" }, pick)() : undefined;
+  const resolve = pick ? (c: Campaign) => pickFor(user, ownerOfCampaign(user, c), pick, c.workspace)() : undefined;
   const change = { ...(input.title !== undefined ? { title: input.title } : {}), ...(input.text !== undefined ? { text: input.text } : {}) };
-  const done = updateCampaign(id, change, resolve, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
+  const done = updateCampaign(id, change, resolve, mayWriteCampaign(user), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw refusal(done.why, "changed");
   return answerFor(user, done.campaign);
 }
 
 export function deleteFor(user: Who, id: string, log?: Log): { deleted: string } {
   visibleCampaign(user, id, "write", log);
-  const done = deleteCampaign(id, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
+  const done = deleteCampaign(id, mayWriteCampaign(user), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw refusal(done.why, "deleted");
   return { deleted: id };
 }
@@ -271,7 +314,7 @@ export async function startFor(user: Who, id: string, body: Record<string, unkno
   const input = parseStartBody(body);
   // A marker in the text could be taken for the Foundry's own, in the story and in the lookup.
   if (isBot({ body: first.text })) throw new HttpError(400, "the text of the campaign holds a Foundry marker; remove it before starting");
-  const claim = beginDryRun(id, input.dryRun, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
+  const claim = beginDryRun(id, input.dryRun, mayWriteCampaign(user), { onUnlockFailed: unlockLogger(log) });
   if (!claim.ok) throw claim.why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, "this campaign was started already");
   const c = claim.campaign;
   // A failed save is not caught: the answer is 500 and the campaign stays `dry_run` with the repositories not filed.
@@ -286,14 +329,14 @@ export async function startFor(user: Who, id: string, body: Record<string, unkno
 export function approveFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignAnswer {
   visibleCampaign(user, id, "write", log);
   const input = parseApproveBody(body);
-  const done = approveCampaign(id, input, user.id, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
+  const done = approveCampaign(id, input, user.id, mayWriteCampaign(user), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw done.why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, "only a campaign that waits for approval, runs or reached its cap can be approved");
   return answerFor(user, done.campaign);
 }
 
 /**
  * Does the watcher still restart the failed run `runId` by itself (the network failed, it failed before the work, or it hit a usage limit,
- * with tries left, and its workspace is there)? Then the story is not over. A run that cannot be read counts as still restarting: the slot
+ * with tries left, its flow is not retired, and its workspace is there)? Then the story is not over. A run that cannot be read counts as still restarting: the slot
  * is kept rather than freed on a guess.
  */
 function restartPending(runsDir: string, story: string, runId: string, watchers: readonly WatcherConfig[], now: number): boolean {
@@ -307,6 +350,8 @@ function restartPending(runsDir: string, story: string, runId: string, watchers:
     // environment-restart flag says. Open until that one retry has been made (dependencyRetriedAt).
     if (dependencyRetryDue(run)) return true;
     if (!tracking.some((w) => w.restart_on_environment_failure)) return false;
+    // The watcher refuses to restart a run whose flow is retired (its envPlan), so the story is over (#1848).
+    if (flowRetired(run)) return false;
     const plan = envRestart(run, now);
     if (plan.kind !== "wait" && plan.kind !== "due") return false;
     return restartCause(run) === "setup" || (!!run.workdir && existsSync(run.workdir));
@@ -352,7 +397,26 @@ export function campaignSweepDeps(ctx: ApiContext, off: () => boolean, log: (m: 
     log,
     off,
     ready: () => ctx.scheduler.whenIndexReady(),
+    // the live state of a filed story's issue, read with the owner's sign-in (#1848)
+    issueState: (c, r, issue) => {
+      const f = startDeps(ctx, false);
+      return f.asOwner(c.owner, r.name, () => storeFor(r.name).state(issue, { timeoutMs: f.timeoutMs }));
+    },
+    storyHasRuns: (name, issue) => storyHasRunsIn(ctx.scheduler, name, issue),
   };
+}
+
+/** Does the scheduler know a run or a queued job of the story? True also when its run index is not complete (no verdict). */
+function storyHasRunsIn(sch: ApiContext["scheduler"], name: string, issue: number): boolean {
+  if (!sch.runIndexComplete()) return true;
+  const text = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+  const s = storyRunsOf(name, issue, {
+    briefs: sch.briefs().map((b) => ({ runId: b.runId, status: String(b.status), githubRepo: b.githubRepo, issue: b.issue })),
+    pending: sch.queue().pending.map((p) => ({ runId: p.runId, githubRepo: text(p.githubRepo), issue: text(p.issue) })),
+    active: (id) => sch.isActive(id),
+    prLink: () => undefined,
+  });
+  return s.started || s.cancel.length > 0 || s.running.length > 0;
 }
 
 /** The role of an account; "user" when it cannot be read (the narrower one). */
@@ -446,6 +510,7 @@ export const campaignRoutes: Route = async (ctx, req, res, seg, method, user) =>
   const log = ctx.diagLog;
   if (seg.length === 3) {
     const body = await readJson(req);
+    if (!(await guardedCampaignsAsync(log, () => askCampaign(res, user, seg[1]!)))) return true;
     if (seg[2] === "approve") return send(res, 200, guardedCampaigns(log, () => approveFor(user, seg[1]!, body, log))), true;
     await prepareOwner(user, seg[1]!);
     return send(res, 200, await guardedCampaignsAsync(log, () => startFor(user, seg[1]!, body, startDeps(ctx), log))), true;
@@ -454,6 +519,7 @@ export const campaignRoutes: Route = async (ctx, req, res, seg, method, user) =>
     if (method === "GET") return send(res, 200, guardedCampaigns(log, () => listFor(user, log))), true;
     if (method !== "POST") return false;
     const body = await readJson(req);
+    if (!(await guardedCampaignsAsync(log, () => askPick(res, user, user, body, "create")))) return true;
     return send(res, 201, guardedCampaigns(log, () => createFor(user, body, log, idempotencyKeyOf(req.headers["idempotency-key"])))), true;
   }
   const id = seg[1]!;
@@ -461,9 +527,11 @@ export const campaignRoutes: Route = async (ctx, req, res, seg, method, user) =>
     await ctx.scheduler.whenIndexReady();
     return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c), startDeps(ctx, false).stillOwned, (c) => spendFor(ctx.opts.runsDir, c), log))), true;
   }
+  if ((method === "DELETE" || method === "PATCH") && !(await guardedCampaignsAsync(log, () => askCampaign(res, user, id)))) return true;
   if (method === "DELETE") return send(res, 200, guardedCampaigns(log, () => deleteFor(user, id, log))), true;
   if (method !== "PATCH") return false;
   const body = await readJson(req);
   await prepareOwner(user, id);
+  if (!(await guardedCampaignsAsync(log, () => askPick(res, user, ownerOfCampaign(user, visibleCampaign(user, id)), body, "edit")))) return true;
   return send(res, 200, guardedCampaigns(log, () => editFor(user, id, body, log))), true;
 };

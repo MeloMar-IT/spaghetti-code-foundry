@@ -12,6 +12,8 @@ export interface FaultStory {
   issue?: number;
   url?: string;
   pending?: { at: string };
+  /** When the last try to make its story started; faults are taken in turn, the one tried longest ago first (#1852). */
+  tried?: string;
   /** Why there is no story now (one short fixed line). */
   problem?: string;
   /** An urgent fault (#1805): `by` is `alert` or the account that marked it; `normal` is why it is built as a normal bug. */
@@ -89,7 +91,7 @@ export interface Intake {
 /** A stored story entry (the story fields), or undefined when its basic parts are malformed. */
 function tidyStory(v: unknown): FaultStory | undefined {
   if (!isObject(v)) return undefined;
-  const { at, issue, url, pending, problem } = v;
+  const { at, issue, url, pending, problem, tried } = v;
   if (!isTime(at)) return undefined;
   if (issue !== undefined && !(typeof issue === "number" && Number.isSafeInteger(issue) && issue >= 1)) return undefined;
   if (url !== undefined && !(typeof url === "string" && url.startsWith("https://github.com/") && url.length <= 300)) return undefined;
@@ -99,7 +101,7 @@ function tidyStory(v: unknown): FaultStory | undefined {
     if (!isObject(pending) || !isTime(pending.at)) return undefined;
     pend = { at: pending.at };
   }
-  return { at, ...(issue !== undefined ? { issue } : {}), ...(url !== undefined ? { url } : {}), ...(pend ? { pending: pend } : {}), ...(problem !== undefined ? { problem } : {}) };
+  return { at, ...(issue !== undefined ? { issue } : {}), ...(url !== undefined ? { url } : {}), ...(pend ? { pending: pend } : {}), ...(problem !== undefined ? { problem } : {}), ...(isTime(tried) ? { tried } : {}) };
 }
 
 /** A stored hotfix entry: its time and whatever of the urgent fields is well formed (`ok` is false when one was left out). */
@@ -130,9 +132,9 @@ export function readHotfixFile(file: string = productFaultsFile()): { map: Map<s
   try {
     j = JSON.parse(text);
   } catch {
-    return { map, intake, broken: true, partial: true };
+    return { map, intake, broken: true, partial: false };
   }
-  if (!isObject(j) || j.version !== 1 || !isObject(j.hotfix) || !isObject(j.intake)) return { map, intake, broken: true, partial: true };
+  if (!isObject(j) || j.version !== 1 || !isObject(j.hotfix) || !isObject(j.intake)) return { map, intake, broken: true, partial: false };
   let partial = false;
   for (const [id, v] of Object.entries(j.hotfix)) {
     const t = /^[0-9a-f]{64}$/.test(id) ? tidyHotEntry(v) : undefined;
@@ -187,14 +189,15 @@ export function readFaultStories(file: string = productFaultsFile()): { map: Map
     const at = st?.at ?? hot?.at;
     if (at !== undefined) map.set(id, { ...(hot ?? {}), ...(st ?? {}), at });
   }
-  return { map, broken: s.broken, partial: s.partial || h.partial };
+  // A damaged hotfix file is reported as `partial` for the readers; the writers keep it by its own flags.
+  return { map, broken: s.broken, partial: s.partial || h.partial || h.broken };
 }
 
 /** The story fields of an entry, or undefined when it has none (then the stories file has no entry for the fault). */
 function storyPart(e: FaultStory): FaultStory | undefined {
-  const { issue, url, pending, problem } = e;
-  if (issue === undefined && url === undefined && pending === undefined && problem === undefined) return undefined;
-  return { at: e.at, ...(issue !== undefined ? { issue } : {}), ...(url !== undefined ? { url } : {}), ...(pending !== undefined ? { pending } : {}), ...(problem !== undefined ? { problem } : {}) };
+  const { issue, url, pending, problem, tried } = e;
+  if (issue === undefined && url === undefined && pending === undefined && problem === undefined && tried === undefined) return undefined;
+  return { at: e.at, ...(issue !== undefined ? { issue } : {}), ...(url !== undefined ? { url } : {}), ...(pending !== undefined ? { pending } : {}), ...(problem !== undefined ? { problem } : {}), ...(tried !== undefined ? { tried } : {}) };
 }
 
 /** The urgent fields of an entry, or undefined when it has none. */
@@ -321,7 +324,7 @@ export const LABELS_LATER = "The labels are added at the next check of the monit
 function listItem(f: ProductFault, story: FaultStory | undefined, check?: FaultCheck): FaultListItem {
   const verdict = f.investigation && f.investigation.verdict !== "template" ? f.investigation.verdict : undefined;
   const stage = hotfixStage(story);
-  const note = story?.urgent?.normal ?? (story?.hotfix && story.issue !== undefined && story.labelled === undefined ? LABELS_LATER : undefined);
+  const note = story?.urgent?.normal ?? (story?.hotfix && story.issue !== undefined && story.labelled === undefined ? (story.problem ?? LABELS_LATER) : undefined);
   return {
     ...(story?.urgent ? { urgent: { by: story.urgent.by === "alert" ? ("alert" as const) : ("person" as const) } } : {}),
     ...(stage !== "none" ? { hotfix: stage } : {}),

@@ -6,8 +6,9 @@ import { HttpError, NAME_RE } from "./http.js";
 import type { ApiContext } from "./server.js";
 import { CLASS_KEYS, GRANTABLE_CLASSES, INBOX_FAMILIES, type DataClass, type GrantableClass } from "./data-classes.js";
 import { checkPlatformScope, checkScope } from "./workspace-scope.js";
-import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type Permission } from "../auth/roles.js";
+import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type GrantTarget, type Permission } from "../auth/roles.js";
 import { checkGrants, permissionOf } from "./role-check.js";
+import { askAccess, asksInHandler, checkAccessVerdict, keptAccess, needsAccessAnswer } from "./access-check.js";
 
 export type { DataClass };
 
@@ -269,7 +270,7 @@ export const RULES: Rule[] = [
   r("POST", "repos/:id/preview", "yes", "start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202"),
   r("GET", "repos/:id/environments", "yes", "the environments of your repository (an admin: any repository) with the commit GitHub's deployments say is live in each, when and its address; read with the repository's own sign-in, never the server's login; cached 5 minutes (60 seconds after a failed read); `unknown` with a reason when it cannot be told; with `?issues=1,2` (at most 50 numbers, 400 otherwise) also `stories`: per issue the commit of its newest merged run and whether each environment has it, `unknown` when the checks take longer than 20 seconds"),
   r("POST", "repos/:id/environments/:env/deploy", "yes", "deploy `{ ref }` to one environment of your repository (an admin: any repository), by starting the environment's `workflow` on GitHub with the stored deploy token: `ref` is develop, main (the configured names) or a 40-character commit that is on one of them, any other ref gets 409 with the reason; with `dryRun: true` only the checks run and the commit is answered; 202 with the deploy (`queued`); 409 with a plain sentence and nothing sent when there is no stored deploy token, no `workflow` setting, no such environment, or a deploy of it is still running; 502 when GitHub refuses, or does not clearly answer (the owner then checks the Actions page); another user gets 404; no service account can be given this call; each request writes one `deploy-start` audit line"),
-  r("GET", "repos/:id/deploys", "yes", "the newest deploy of each environment of your repository (an admin: any repository), as the Foundry stored it: state (`starting`, `queued`, `running`, `succeeded`, `failed` or `unknown`), ref, commit, link to the run on GitHub and a fixed reason; no call to GitHub is made"),
+  r("GET", "repos/:id/deploys", "yes", "the newest deploy of each environment of your repository (an admin: any repository), as the Foundry stored it: state (`starting`, `queued`, `running`, `succeeded`, `failed` or `unknown`), ref, commit, link to the run on GitHub and a fixed reason; no call to GitHub is made; 503 with a plain sentence when the stored deploys cannot be read (a missing file is an empty list)"),
   r("GET", "repos/:id/preview", "yes","the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository)"),
   r("DELETE", "repos/:id/preview", "yes", "stop the preview of your repository and remove its folder"),
   r("DELETE", "repos/:id", "yes", "remove your repository and its stored token or key"),
@@ -475,8 +476,31 @@ export function findRule(method: string, seg: string[]): Rule | undefined {
  * queue entry), never from the request. Then the rule's scope is checked (see workspace-scope.ts): an object of the user's that is outside their
  * workspaces answers 404, the same as an unknown one. Last, the roles granted to the account for the workspace or repository of the
  * call are checked (role-check.ts, #1702); they can only take a right away, never give one.
+ * The access decider of a plugin (#1710) comes last: with one set, a deny or no answer gives 403, also for an admin. This
+ * synchronous form cannot ask it. It uses the answers the request already has (`settleAccess` in access-scope.ts gets them first)
+ * and fails closed (403) without one. `at` names the places when the caller knows them better than the rule does.
  */
-export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
+export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[], at?: () => readonly GrantTarget[]): void {
+  ownChecks(ctx, user, rule, seg);
+  if (needsAccessAnswer()) checkAccessVerdict(true, keptAccess(ctx, user, rule, seg, at));
+}
+
+/**
+ * Like `authorize()`, then asks the access decider (#1710) when one is set and the own checks passed. Whether an answer is
+ * required is fixed before the call is awaited, so a decider that is disposed meanwhile cannot waive a pending deny.
+ * `signal` is the request's disconnect signal; it aborts the decider's call.
+ */
+export async function authorizeAsking(ctx: ApiContext, user: User, rule: Rule, seg: string[], signal?: AbortSignal): Promise<void> {
+  ownChecks(ctx, user, rule, seg);
+  // POST runs is asked by its handler at the repository the run works on (askPermissionsAt), not at the route's workspace
+  if (asksInHandler(rule)) return;
+  const required = needsAccessAnswer();
+  const verdict = required ? await askAccess(ctx, user, rule, seg, signal ? { signal } : {}) : undefined;
+  checkAccessVerdict(required, verdict);
+}
+
+/** The Foundry's own checks of `authorize()`: role, ownership, workspace, platform access and grants. */
+function ownChecks(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
   if (user.kind === "service") {
     // A service account (#866) passes only a rule listed in its scope, and never one that can not be granted (also not when the file was edited by hand).
     if (!serviceAllows(user, rule)) throw new HttpError(403, "outside the scope of this service account");

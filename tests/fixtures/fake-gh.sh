@@ -46,6 +46,10 @@ if [ -n "$FAKE_GH_NO_USER" ] && [ "$1 $2" = "api user" ]; then echo "HTTP 403: R
 # $FAKE_GH_EXPECT_TOKEN (set, also when empty): a call whose GH_TOKEN differs fails like GitHub does for a bad token.
 if [ -n "${FAKE_GH_EXPECT_TOKEN+x}" ] && [ "$GH_TOKEN" != "$FAKE_GH_EXPECT_TOKEN" ]; then echo "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2; exit 1; fi
 if [ -n "$FAKE_GH_SLEEP" ]; then sleep "$FAKE_GH_SLEEP"; fi
+# $FAKE_GH_PIDFILE=<file>: the call writes its process id there first (a test checks that the process is gone).
+[ -n "$FAKE_GH_PIDFILE" ] && echo $$ > "$FAKE_GH_PIDFILE"
+# $FAKE_GH_CHILD_PIDFILE=<file>: the call starts a long-lived child (sleep 300) and writes its process id there (a test checks that the children die too).
+if [ -n "$FAKE_GH_CHILD_PIDFILE" ]; then sleep 300 > /dev/null 2>&1 & echo $! > "$FAKE_GH_CHILD_PIDFILE"; fi
 # $FAKE_GH_HOLD=<file>: the call waits while that file exists; $FAKE_GH_HOLD_ON=<text>: only a call with this text waits (empty: every call).
 if [ -n "$FAKE_GH_HOLD" ]; then case "$*" in *"$FAKE_GH_HOLD_ON"*) while [ -e "$FAKE_GH_HOLD" ]; do sleep 0.05; done ;; esac; fi
 # $FAKE_GH_HOLD2=<file> and $FAKE_GH_HOLD2_ON=<text>: the same, a second hold, so a test can release one call and keep another.
@@ -306,6 +310,7 @@ case "$all" in
 esac
 # REST calls for bug stories. State: $FAKE_GH_LOG.issues.json (issues made by the POST). $FAKE_GH_FAIL_API=list|read|create|update|ci makes that call fail.
 # "api repos/…/issues/<n> -X PATCH --input -" sets the title and body of that issue and logs "--- updated issue <n> (api):" with the JSON from stdin.
+# $FAKE_GH_LOSE_RESPONSE=create keeps the issue and loses the answer; $FAKE_GH_AFTER_CREATE_BLOCK=<path> puts a folder at <path> after a kept create (see below).
 # $FAKE_GH_FAIL_CREATE_AT=<n>: the nth create call (the count is kept in $FAKE_GH_LOG.creates) fails with $FAKE_GH_FAIL_TEXT (default "boom").
 api_fail() { [ "$FAKE_GH_FAIL_API" = "$1" ] && { printf '%s\n' "${FAKE_GH_FAIL_TEXT:-boom}" >&2; exit 1; }; }
 # "api repos/R/actions/runs?branch=…" (story ci-last) answers $FAKE_GH_CI_RUNS (the JSON of the runs list), or no runs when it is unset;
@@ -329,7 +334,15 @@ case "$all" in
       if [ "$cn" = "$FAKE_GH_FAIL_CREATE_AT" ]; then printf '%s\n' "${FAKE_GH_FAIL_TEXT:-boom}" >&2; exit 1; fi
     fi
     repo=${all#api repos/}; repo=${repo%%/issues*}
-    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const f=process.argv[1],fs=require("fs");const l=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const b=JSON.parse(s);const n=Math.max(100,...l.map(x=>x.number))+1;const i={number:n,state:"open",state_reason:null,title:b.title,body:b.body,labels:(b.labels||[]).map(name=>({name})),html_url:"https://github.com/"+process.argv[2]+"/issues/"+n,created_at:new Date().toISOString(),updated_at:new Date().toISOString(),closed_at:null};l.push(i);fs.writeFileSync(f,JSON.stringify(l));fs.appendFileSync(process.env.FAKE_GH_LOG,"--- created issue (api):\n"+s+"\n--- end issue\n");console.log(JSON.stringify(i))})' "$FAKE_GH_LOG.issues.json" "$repo"
+    created=$(node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const f=process.argv[1],fs=require("fs");const l=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const b=JSON.parse(s);const n=Math.max(100,...l.map(x=>x.number))+1;const i={number:n,state:"open",state_reason:null,title:b.title,body:b.body,labels:(b.labels||[]).map(name=>({name})),html_url:"https://github.com/"+process.argv[2]+"/issues/"+n,created_at:new Date().toISOString(),updated_at:new Date().toISOString(),closed_at:null};l.push(i);fs.writeFileSync(f,JSON.stringify(l));fs.appendFileSync(process.env.FAKE_GH_LOG,"--- created issue (api):\n"+s+"\n--- end issue\n");console.log(JSON.stringify(i))})' "$FAKE_GH_LOG.issues.json" "$repo")
+    # $FAKE_GH_LOSE_RESPONSE=create: the issue is kept but the answer is lost (the call fails like a dropped connection).
+    if [ "$FAKE_GH_LOSE_RESPONSE" = "create" ]; then printf 'connection lost\n' >&2; exit 1; fi
+    # $FAKE_GH_AFTER_CREATE_BLOCK=<path>: after a kept create that path moves to <path>.aside and a folder takes its place (a local save that fails).
+    if [ -n "$FAKE_GH_AFTER_CREATE_BLOCK" ] && [ ! -d "$FAKE_GH_AFTER_CREATE_BLOCK" ]; then
+      [ -e "$FAKE_GH_AFTER_CREATE_BLOCK" ] && mv "$FAKE_GH_AFTER_CREATE_BLOCK" "$FAKE_GH_AFTER_CREATE_BLOCK.aside"
+      mkdir "$FAKE_GH_AFTER_CREATE_BLOCK"
+    fi
+    printf '%s\n' "$created"
     exit 0 ;;
   "api repos/"*"/issues?"*)
     api_fail list

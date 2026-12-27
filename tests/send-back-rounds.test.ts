@@ -237,3 +237,102 @@ describe("outcomeFactsOf", () => {
     expect("rounds" in outcomeFactsOf(run(["implement"]), evs, { ...EV, incomplete: true })).toBe(false);
   });
 });
+
+describe("records matched to their own start (#1956)", () => {
+  const T0 = Date.UTC(2026, 2, 10);
+  const iso = (ms: number): string => new Date(T0 + ms).toISOString();
+  const at = (ms: number, type: string, rest: object = {}) => ev(type, { time: iso(ms), ...rest });
+  const startAt = (ms: number, id: string, visit = 1, parent?: string) => at(ms, "step.started", { step: { id, visit, type: "shell", ...(parent ? { parent } : {}) } });
+  const endAt = (ms: number, id: string) => at(ms, "step.completed", { step: { id, visit: 1, type: "claude" }, durationMs: 1, artifacts: [] });
+  const TESTS = "ROUND_CAUSE: tests\nNEXT: fix";
+  const REVIEW = "ROUND_CAUSE: review\nNEXT: fix";
+  /** A history record that started 5 ms before the event `e` and ran `durationMs`. */
+  const rec = (id: string, e: EvidenceEvent, durationMs: number, output = "", visit = 1) =>
+    ({ id, type: "shell", visit, ok: true, output, startedAt: new Date(Date.parse(e.time) - 5).toISOString(), durationMs });
+  const h = (id: string, ms: number, durationMs: number, output = "", visit = 1) => ({ id, type: "shell", visit, ok: true, output, startedAt: iso(ms), durationMs });
+  const withHistory = (history: object[]): RunSummary => ({ ...run([]), history }) as unknown as RunSummary;
+  const plain = { id: "implement", type: "shell", visit: 1, ok: true, output: "" };
+
+  it("matches an interrupted tests fix before a recorded review fix", () => {
+    const [l1, f1, l2, f2] = [startAt(100, "findings_list"), startAt(200, "fix_findings"), startAt(400, "findings_list"), startAt(500, "fix_findings")];
+    const events = [startAt(0, "implement"), endAt(10, "implement"), l1, endAt(150, "findings_list"), f1, resumed("findings_list"), l2, endAt(450, "findings_list"), f2, resumed("findings_confirm")];
+    const history = [plain, rec("findings_list", l1, 50, TESTS), rec("findings_list", l2, 50, REVIEW), rec("fix_findings", f2, 100)];
+    expect(sendBackRounds(withHistory(history), events)).toEqual({ review: 1, tests: 1, replan: 0, baseline: 0, other: 2 });
+  });
+
+  it("takes the cause from time order when an end event was lost", () => {
+    const [l1, f1, l2] = [startAt(100, "findings_list"), startAt(300, "fix_findings"), startAt(500, "findings_list")];
+    const events = [startAt(0, "implement"), endAt(10, "implement"), l1, resumed("fix_findings"), f1, resumed("findings_list"), l2, endAt(550, "findings_list")];
+    const history = [plain, rec("findings_list", l1, 50, TESTS), rec("findings_list", l2, 50, REVIEW)];
+    expect(sendBackRounds(withHistory(history), events)).toEqual({ review: 0, tests: 1, replan: 0, baseline: 0, other: 2 });
+  });
+
+  it("gives a lost record of a later finished attempt the cause of its own attempt", () => {
+    const [l1, f1, l2, f2] = [startAt(100, "findings_list"), startAt(200, "fix_findings"), startAt(400, "findings_list"), startAt(500, "fix_findings")];
+    const events = [startAt(0, "implement"), endAt(10, "implement"), l1, endAt(150, "findings_list"), f1, endAt(250, "fix_findings"), l2, endAt(450, "findings_list"), f2, endAt(550, "fix_findings")];
+    const history = [plain, rec("findings_list", l1, 50, TESTS), rec("fix_findings", f1, 50), rec("findings_list", l2, 50, REVIEW)];
+    expect(sendBackRounds(withHistory(history), events)).toMatchObject({ review: 1, tests: 1, other: 0 });
+  });
+
+  it("does not let a skew match steal the start a record fits exactly (slow save before the start event)", () => {
+    const events = [
+      startAt(0, "implement"), endAt(10, "implement"), startAt(100, "findings_list"), endAt(200, "findings_list"),
+      startAt(1000, "fix_findings"), resumed("findings_list"), startAt(1090, "findings_list"), endAt(1099, "findings_list"),
+      startAt(1600, "fix_findings"), resumed("findings_confirm"),
+    ];
+    const history = [plain, h("findings_list", 100, 100, TESTS), h("findings_list", 1090, 10, REVIEW), h("fix_findings", 1100, 1000)];
+    expect(sendBackRounds(withHistory(history), events)).toMatchObject({ review: 1, tests: 1 });
+  });
+
+  it("keeps a cause record that shares its millisecond with the fix", () => {
+    const events = [startAt(0, "implement"), endAt(10, "implement"), startAt(100, "findings_list"), endAt(110, "findings_list"), startAt(200, "fix_findings"), resumed("findings_confirm")];
+    expect(sendBackRounds(withHistory([plain, h("findings_list", 200, 10, TESTS)]), events)).toMatchObject({ tests: 1, review: 0 });
+  });
+
+  it("a later list with the same millisecond as the interrupted fix does not give it its cause", () => {
+    const events = [startAt(0, "implement"), endAt(10, "implement"), startAt(100, "findings_list"), endAt(150, "findings_list"), startAt(200, "fix_findings"), resumed("findings_list"), startAt(200, "findings_list"), endAt(210, "findings_list")];
+    const history = [plain, h("findings_list", 100, 50, TESTS), h("findings_list", 200, 10, REVIEW)];
+    expect(sendBackRounds(withHistory(history), events)).toEqual({ review: 0, tests: 1, replan: 0, baseline: 0, other: 1 });
+  });
+
+  it("a list whose clock stepped back after the interrupted fix does not give it its cause", () => {
+    const events = [startAt(0, "implement"), endAt(10, "implement"), startAt(100, "findings_list"), endAt(150, "findings_list"), startAt(200, "fix_findings"), resumed("findings_list"), startAt(150, "findings_list"), endAt(160, "findings_list")];
+    const history = [plain, h("findings_list", 100, 50, TESTS), h("findings_list", 150, 10, REVIEW)];
+    expect(sendBackRounds(withHistory(history), events)).toEqual({ review: 0, tests: 1, replan: 0, baseline: 0, other: 1 });
+  });
+
+  it("a record outside every window does not hide an attempt", () => {
+    const s = startAt(100, "fix_tests");
+    const far = { ...rec("fix_tests", s, 50), startedAt: iso(100 + 3_600_000) };
+    expect(sendBackRounds(withHistory([plain, far]), [startAt(0, "implement"), s, endAt(150, "fix_tests")])).toMatchObject({ tests: 2 });
+    expect(sendBackRounds(withHistory([plain, rec("fix_tests", s, 100)]), [startAt(0, "implement"), s, endAt(150, "fix_tests")])).toMatchObject({ tests: 1 });
+  });
+
+  it("matches by the full step id of a sub-flow", () => {
+    const sub = startAt(100, "fix_tests_2", 1, "build");
+    expect(sendBackRounds(withHistory([plain, rec("build/fix_tests_2", sub, 50)]), [startAt(0, "implement"), sub])).toMatchObject({ tests: 1 });
+    // a top-level start of the same name is another step: it does not match the record, so it is counted too
+    const top = startAt(100, "fix_tests_2");
+    expect(sendBackRounds(withHistory([plain, rec("build/fix_tests_2", top, 50)]), [startAt(0, "implement"), top])).toMatchObject({ tests: 2 });
+  });
+
+  it("uses the visit to tell two starts in one window apart", () => {
+    const [l1, a, l2, b] = [startAt(100, "findings_list"), startAt(200, "fix_findings", 1), startAt(300, "findings_list"), startAt(400, "fix_findings", 2)];
+    const history = [plain, h("findings_list", 100, 50, TESTS), h("findings_list", 300, 50, REVIEW), h("fix_findings", 195, 300, "", 2)];
+    // the record is the second visit: the first start is the one the history lacks, and its cause is tests
+    expect(sendBackRounds(withHistory(history), [startAt(0, "implement"), l1, a, l2, b])).toMatchObject({ tests: 1, review: 1 });
+  });
+
+  it("falls back to the count rule for a start without a usable time", () => {
+    const s = startAt(100, "fix_tests");
+    const bad = { ...s, time: "not a time" } as EvidenceEvent;
+    expect(sendBackRounds(withHistory([plain, rec("fix_tests", s, 100)]), [startAt(0, "implement"), bad])).toMatchObject({ tests: 1 });
+  });
+
+  it("does not throw on odd history entries", () => {
+    const odd = [plain, null, { id: "fix_tests", startedAt: 5, durationMs: -1 }, { id: "fix_tests", startedAt: "x", durationMs: "y" }, 7];
+    const r = sendBackRounds(withHistory(odd as object[]), [startAt(0, "implement"), startAt(100, "fix_tests")]);
+    expect(r).toBeDefined();
+    expect(r!.tests).toBeGreaterThanOrEqual(2);
+  });
+});

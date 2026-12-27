@@ -8,7 +8,7 @@ import type { RunSummary, StepRecord } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import {
-  JIRA_LIST_LIMIT, JIRA_POST_LOG_RUNS, JIRA_TASK_MAX_BYTES, JiraPostLog, checkJira, jiraLockKey, jiraMarker, jiraRunSource, jiraRuns, jiraTrigger,
+  JIRA_LIST_LIMIT, JIRA_LIST_MAX, JIRA_POST_LOG_RUNS, JIRA_TASK_MAX_BYTES, JiraPostLog, checkJira, jiraLockKey, jiraMarker, jiraRunSource, jiraRuns, jiraTrigger,
   postsWanted, ticketKeyOf, ticketText, type JiraCheckDeps, type JiraRunRef,
 } from "../src/queue/jira-watch.js";
 import { interruptedLockKey } from "../src/queue/interrupted-runs.js";
@@ -406,6 +406,99 @@ describe("recovery and fairness", () => {
     for (let i = 1; i <= 100; i++) w.state.runs.push(ref({ runId: `old-${i}`, ticketId: i, status: "succeeded", watcherId: "other", updatedAt: "u" }));
     await checkJira(w.deps({ maxPerTick: 1 }));
     expect(w.state.started.map((s) => s.ticketId)).toEqual([101]);
+  });
+
+  const full = (n: number) => Array.from({ length: n }, (_, i) => issue(i + 1));
+  const done = (w: ReturnType<typeof world>, to: number) => { for (let i = 1; i <= to; i++) w.state.runs.push(ref({ runId: `old-${i}`, ticketId: i, status: "succeeded", watcherId: "other", updatedAt: "u" })); };
+
+  it("looks beyond a ticket that cannot be read", async () => {
+    let reads = 0;
+    const w = world({ issues: full(150), wrap: (h) => ({ ...h, read: async (id) => { if (id === 100) { reads++; throw new Error("Jira did not answer"); } return h.read(id); } }) });
+    done(w, 99);
+    await expect(checkJira(w.deps({ maxPerTick: 1 }))).rejects.toThrow("1 Jira ticket could not be read");
+    expect(w.state.started.map((s) => s.ticketId)).toEqual([101]);
+    expect(reads).toBe(1);
+  });
+
+  it("looks beyond a ticket whose label is gone at the fresh read, and reads it once", async () => {
+    let reads = 0;
+    const w = world({ issues: full(150), wrap: (h) => ({ ...h, read: async (id) => { const r = await h.read(id); if (id !== 100 || !r) return r; reads++; return { ...r, item: { ...r.item, statuses: r.item.statuses.filter((x) => x !== "factory") } }; } }) });
+    done(w, 99);
+    await checkJira(w.deps({ maxPerTick: 1 }));
+    expect(w.state.started.map((s) => s.ticketId)).toEqual([101]);
+    expect(reads).toBe(1);
+  });
+
+  it("fills max_per_tick across a longer list", async () => {
+    const w = world({ issues: full(102) });
+    for (let i = 1; i <= 100; i++) if (i !== 50) w.state.runs.push(ref({ runId: `old-${i}`, ticketId: i, status: "succeeded", watcherId: "other", updatedAt: "u" }));
+    await checkJira(w.deps({ maxPerTick: 3 }));
+    expect(w.state.started.map((s) => s.ticketId)).toEqual([50, 101, 102]);
+  });
+
+  it("says once that later tickets wait when the deepest list has nothing to start", async () => {
+    const w = world({ issues: full(JIRA_LIST_MAX) });
+    done(w, JIRA_LIST_MAX);
+    await checkJira(w.deps());
+    expect(w.state.started).toEqual([]);
+    expect(w.acts.filter((a) => a.includes("later tickets wait"))).toHaveLength(1);
+  });
+
+  it("gives a healthy run the posting allowance before runs that failed", async () => {
+    let failing = 0;
+    const w = world({ issues: full(22), wrap: (h) => ({ ...h, postComment: async (id, body) => { if (id <= 21) { failing++; throw new Error("Jira did not answer"); } return h.postComment(id, body); } }) });
+    const d = w.deps();
+    for (let i = 1; i <= 21; i++) {
+      w.state.runs.push(ref({ runId: `f-${i}`, ticketId: i, status: "queued", startedAt: `2026-01-01T00:00:${String(i).padStart(2, "0")}Z` }));
+      d.retry.set(`f-${i}`, { n: 1, until: 0 });
+    }
+    w.state.runs.push(ref({ runId: "h", ticketId: 22, status: "queued", startedAt: "2026-02-01T00:00:00Z" }));
+    await checkJira(d);
+    expect(w.comments(21).some((c) => c.body.includes("post=started"))).toBe(true);
+    expect(failing).toBeLessThanOrEqual(19);
+  });
+
+  it("records no move when the ticket cannot be read after a status change, and recovers without a second comment", async () => {
+    for (const stage of ["add", "remove"] as const) {
+      let flag = false;
+      const w = world({ wrap: (h) => ({
+        ...h,
+        addStatus: async (id, s) => { await h.addStatus(id, s); if (stage === "add") flag = true; },
+        removeStatus: async (id, s) => { await h.removeStatus(id, s); flag = true; },
+        read: async (id) => (flag ? null : h.read(id)),
+      }) });
+      w.state.runs.push(ref({ status: "queued" }));
+      const d = w.deps({ transitions: { started: "wip-label" }, posts: new JiraPostLog(join(dir, `posts-${stage}.json`)) }); // not a workflow status: it becomes a label, and is taken away again to tell the two apart
+      await checkJira(d);
+      expect(w.acts.join(" | "), stage).toMatch(/could not be delivered.*cannot be read/);
+      expect(w.acts.some((a) => a.includes("did not move")), stage).toBe(false);
+      expect(d.posts.has("r1", "started:transition"), stage).toBe(false);
+      expect(d.posts.has("r1", "started"), stage).toBe(true);
+      flag = false;
+      d.retry.clear();
+      await checkJira(d);
+      expect(w.comments()).toHaveLength(1);
+    }
+  });
+
+  it("does not take a label left by an interrupted move for a workflow status, and reports the configuration", async () => {
+    let added = false;
+    let broken = true;
+    const w = world({ wrap: (h) => ({
+      ...h,
+      addStatus: async (id, s) => { await h.addStatus(id, s); added = true; },
+      read: async (id) => (added && broken ? null : h.read(id)),
+    }) });
+    w.state.runs.push(ref({ status: "queued" }));
+    const d = w.deps({ transitions: { started: "wip-label" } });
+    await checkJira(d);
+    expect(w.acts.join(" | ")).toMatch(/could not be delivered.*cannot be read/);
+    broken = false;
+    d.retry.clear();
+    await checkJira(d);
+    expect(w.acts.some((a) => a.includes("did not move")), "label only").toBe(true);
+    expect(d.posts.has("r1", "started:transition"), "label only").toBe(false);
+    expect(w.comments()).toHaveLength(1);
   });
 
   it("starts the healthy tickets when one cannot be read, and reports the failure", async () => {
