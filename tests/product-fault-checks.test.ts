@@ -272,6 +272,62 @@ describe("a check after the release", () => {
     expect(check()?.done).toBe(true);
   });
 
+  it("takes the claim from the time under the lock, not the start of the check", async () => {
+    await run(at(1));
+    const late = at(25).getTime() + 10 * 60_000;
+    let reached!: () => void;
+    const inCall = new Promise<void>((r) => { reached = r; });
+    let letGo!: () => void;
+    const gate = new Promise<void>((r) => { letGo = r; });
+    let until = 0;
+    left = 12;
+    const a = checkFaultFixes(at(25), deps({ clock: () => new Date(late), claimId: () => "one", store: fakeStore({ comments: async () => { until = Date.parse(check()?.claim?.until ?? ""); reached(); await gate; return []; } }) }));
+    await inCall;
+    expect(until).toBe(late + CLAIM_MS);
+    left = 12;
+    await checkFaultFixes(at(25), deps({ clock: () => new Date(late + 60_000), claimId: () => "two" }));
+    expect(ours("gone")).toBe(0);
+    expect(check()?.claim?.id).toBe("one");
+    letGo();
+    await a;
+    expect(ours("gone")).toBe(1);
+    expect(check()?.done).toBe(true);
+  });
+
+  it("renews the claim before each write, so a slow call does not let another process in", async () => {
+    await run(at(1));
+    let t = at(25).getTime();
+    let until = 0;
+    left = 12;
+    await checkFaultFixes(at(25), deps({
+      clock: () => new Date(t),
+      claimId: () => "one",
+      store: fakeStore({
+        get: async () => { t += CLAIM_MS + 60_000; return undefined; },
+        comment: async () => {
+          until = Date.parse(check()?.claim?.until ?? "");
+          left = 12;
+          await checkFaultFixes(at(25), deps({ clock: () => new Date(t), claimId: () => "two", store: fakeStore() }));
+        },
+      }),
+    }));
+    expect(until).toBe(t + CLAIM_MS);
+    expect(ours("gone")).toBe(1);
+    expect(check()?.done).toBe(true);
+  });
+
+  it("cancels before a write when its claim was taken over meanwhile", async () => {
+    await run(at(1));
+    const far = new Date(at(25).getTime() + 3_600_000).toISOString();
+    await run(at(25), {
+      store: fakeStore({ comments: async () => { saveFaultCheck(FAULT.id, (c) => (c ? { ...c, claim: { id: "other", until: far } } : undefined), at(25), file); return []; } }),
+    });
+    expect(calls).not.toContain("comment");
+    expect(calls).not.toContain("close");
+    expect(ours("gone")).toBe(0);
+    expect(check()?.claim?.id).toBe("other");
+  });
+
   it("dates a snapshot when its counts are read, not when the monitor's check began: an alert of the release is not hidden", async () => {
     // The monitor's check began before the release; slow work before this step let an alert come in after it. The release record
     // is not visible yet, so this pass only takes the snapshot.

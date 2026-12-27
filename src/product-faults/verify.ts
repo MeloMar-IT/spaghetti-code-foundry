@@ -201,7 +201,7 @@ function plan(now: Date, d: VerifyDeps, hours: ReadonlyMap<string, number>, file
       const stories = readFaultStories(file).map;
       // The time the counts are read, under the lock: not the start of the monitor's check, which earlier work (investigations,
       // stories) may have made long ago. A snapshot dated before a release that it was read after would hide an alert of the release.
-      const t = (d.clock ?? (() => now))();
+      const t = timeOf(d, now);
       let changed = false;
       for (const f of faults) {
         const window = hours.get(f.repo.toLowerCase());
@@ -293,13 +293,34 @@ async function run(now: Date, d: VerifyDeps, out: { started: number; decided: nu
   }
 }
 
-/** The inputs of a fault's check right now, read under the lock (so no alert write comes in between). */
-function current(d: VerifyDeps, file: string, id: string): { fault: ProductFault; health: FaultHealth | undefined; check: FaultCheck | undefined } | undefined {
+/** The current time, read when it is needed: the clock when there is one, else the time of the check. */
+const timeOf = (d: VerifyDeps, now: Date): Date => (d.clock ?? (() => now))();
+
+/**
+ * Is everything as it was decided and the claim still ours? If so, the claim is renewed (ends CLAIM_MS after now), all in one lock.
+ * Asked before each write to GitHub and before the save, so the claim always outlasts the next bounded call. False writes nothing.
+ */
+function renewClaim(d: VerifyDeps, file: string, repo: string, id: string, decided: FaultCheck, me: string, now: Date): boolean {
   return lockOf(d)(() => {
     const fault = readProductFaults(file).file.faults.find((f) => f.id === id);
-    if (!fault) return undefined;
-    const v = readFaultVerify(file).data;
-    return { fault, health: v.health.get(fault.repo.toLowerCase()), check: v.checks.get(id) };
+    if (!fault) return false;
+    const health = readFaultVerify(file).data.health.get(fault.repo.toLowerCase());
+    // The release records are read too: a newer release that arrived during a call cancels this outcome.
+    const storyAt = readFaultStories(file).map.get(id)?.at;
+    if (storyAt === undefined) return false;
+    const newest = releaseFor(decided.issue, storyAt, (d.releases ?? releasesClosing)(repo));
+    if (newest?.sha !== decided.sha || newest.rec.madeAt !== decided.madeAt) return false;
+    const t = timeOf(d, now);
+    return saveFaultCheck(
+      id,
+      (c) => {
+        if (!c || c.done === true || c.claim?.id !== me) return undefined;
+        if (c.fp !== decided.fp || fingerprint(fault, health, c) !== decided.fp) return undefined;
+        return { ...c, claim: { id: me, until: new Date(t.getTime() + CLAIM_MS).toISOString() } };
+      },
+      t,
+      file,
+    );
   }, LOCK_WAIT_MS);
 }
 
@@ -321,16 +342,7 @@ async function finish(now: Date, d: VerifyDeps, file: string, repo: string, id: 
   if (!claim(d, file, id, decided, me, now)) return "cancelled";
 
   /** Is everything as it was decided, and is the claim still ours? Asked before each write to GitHub and before the save. */
-  const same = (): boolean => {
-    const cur = current(d, file, id);
-    if (!cur?.check || cur.check.done === true || cur.check.claim?.id !== me) return false;
-    if (cur.check.fp !== decided.fp || fingerprint(cur.fault, cur.health, cur.check) !== decided.fp) return false;
-    // The release records are read again too: a newer release that arrived during a call cancels this outcome.
-    const storyAt = readFaultStories(file).map.get(id)?.at;
-    if (storyAt === undefined) return false;
-    const newest = releaseFor(decided.issue, storyAt, (d.releases ?? releasesClosing)(repo));
-    return newest?.sha === decided.sha && newest.rec.madeAt === decided.madeAt;
-  };
+  const same = (): boolean => renewClaim(d, file, repo, id, decided, me, now);
   const release = (text?: string): void => {
     try {
       lockOf(d)(() => saveFaultCheck(id, (c) => (c && c.claim?.id === me ? withoutClaim(c, text, now) : undefined), now, file), LOCK_WAIT_MS);
@@ -394,8 +406,10 @@ function claim(d: VerifyDeps, file: string, id: string, decided: FaultCheck, me:
           id,
           (c) => {
             if (!c || c.done === true || c.fp !== decided.fp || c.state !== decided.state) return undefined;
-            if (c.claim && c.claim.id !== me && Date.parse(c.claim.until) > now.getTime()) return undefined;
-            return { ...c, claim: { id: me, until: new Date(now.getTime() + CLAIM_MS).toISOString() } };
+            // The time is read here, under the lock, not taken from the start of the check.
+            const t = timeOf(d, now).getTime();
+            if (c.claim && c.claim.id !== me && Date.parse(c.claim.until) > t) return undefined;
+            return { ...c, claim: { id: me, until: new Date(t + CLAIM_MS).toISOString() } };
           },
           now,
           file,
