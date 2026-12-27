@@ -1718,6 +1718,7 @@ When the Foundry writes a story file in a local project, it also makes one git c
 A story run commits only the files that belong to the story. The steps that commit (the story's commit, the fix commits, the merges of `main` and `develop`, and the skill steps) do not add every file in the workspace:
 
 - A temporary folder at the top of the workspace, such as `tmp/`, `.scf-tmp/` or `temp-1/`, is left out of the commit. The Foundry adds it to `.git/info/exclude` for that workspace only; your `.gitignore` is not changed. A folder that git already tracks is not left out. A temporary folder that was staged before the run (with `git add`) is left out too, and the Foundry removes it from the index, not from the disk. Tests and tools should write temporary files to `$TMPDIR`, not to a folder inside the project.
+- A nested git repository (a folder with its own `.git`) inside a folder that a `.gitignore` rule ignores, such as `/.test-reports/*`, does not stop a commit, because the commit never adds it.
 - A commit stops, and nothing is committed or pushed, when the change would add a nested git repository (a folder with its own `.git`), a login or key file such as `auth.json`, `credentials.json`, `.netrc` or `id_rsa`, or a temporary folder that a `.gitignore` rule keeps visible. The run log names the file and says what to do. Delete the file, or commit it by hand if it belongs to the project, then run again.
 - New story files are committed as before.
 

@@ -21,6 +21,11 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
   - Tests: `tests/test-counts.test.ts` (the `over` record and the marker), `tests/test-budget-tool.test.ts` (`recordOver`, `markPending`, `guarded`), `tests/estimate.test.ts` (an `over` visit is not judged or used as usual), `tests/monitor-work-detectors.test.ts` (the evidence case: three 150 s visits with `alone: 2` give a finding, and with `over: 2` none; files that got slower without `over` still report), `tests/test-budget-step.test.ts` and `tests/test-budget-chain.test.ts` (the step at a 20 s budget gives `{ alone: 3, over: 3 }`, at 60 s `{ alone: 3 }`).
   - Not checked here: `tests/test-budget-step.test.ts` and `tests/test-budget-chain.test.ts` did not run in the sandbox (their temporary git repository fails there), so their new assertions are unverified until the gate runs them. `npm run build`, the full `npm test` and `npm run website` were not run here.
   - Docs: `docs/USER_GUIDE.md` ("Test rules and time budget for coding steps" and the slow-step rules).
+- Fixed (#2022), the commit guard stopped a run on a nested git repository inside a folder that `.gitignore` already ignores (for example `/.test-reports/*`), although that folder is never committed. Code: `src/commit-guard.ts` (`ignoredFolder`, new, runs `git check-ignore --no-index`; `untracked` passes `--no-empty-directory`; the nested-repository check skips a candidate only when it is ignored and HEAD and the index have no paths under it). Any other `check-ignore` status throws before `git add -A`, so nothing is staged.
+  - A nested repository that would really be added still stops the commit, as before.
+  - Tests: `tests/commit-guard.test.ts` (four cases: an ignored nested repository, one next to a visible one, an ignored one that HEAD tracks, `check-ignore` failing) and `tests/commit-guard-git.test.ts` (the `/.test-reports/*` form, `vendor/lib` still refused, `out/cache/*` next to a visible `out/a.txt`).
+  - Not checked here: the real-git cases in `tests/commit-guard-git.test.ts` did not run in the sandbox (`git-gate: the folder is outside the workspace`), and the full `npm test` and `npm run website` were not run.
+  - Docs: `docs/USER_GUIDE.md` (what a run commits).
 
 ## 0.14.0 — 2026-12-27
 

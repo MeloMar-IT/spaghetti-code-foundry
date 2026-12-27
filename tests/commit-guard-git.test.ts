@@ -107,6 +107,45 @@ describe("the commit guard tool with real git", () => {
     expect(staged(d)).toEqual([]);
   });
 
+  const ignoring = (rules: string): string => {
+    const d = repo();
+    put(d, ".gitignore", rules);
+    git(d, "add", ".gitignore");
+    git(d, "commit", "-q", "-m", "ignore");
+    return d;
+  };
+
+  it("does not stop on nested repositories inside a folder .gitignore ignores (dir/* form)", () => {
+    const d = ignoring("/.test-reports/*\n");
+    nested(d, ".test-reports/run-1/a/seed", true);
+    nested(d, ".test-reports/run-2/seed", false);
+    put(d, "src/new.ts");
+    const r = guard(d);
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).not.toContain("nested git repository");
+    expect(staged(d)).toEqual(["src/new.ts"]);
+  });
+
+  it("still refuses a nested repository that is not ignored", () => {
+    const d = ignoring("/.test-reports/*\n");
+    nested(d, ".test-reports/run-1/seed", true);
+    nested(d, "vendor/lib", true);
+    const r = guard(d);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("vendor/lib is a nested git repository");
+    expect(r.out).not.toContain(".test-reports");
+    expect(staged(d)).toEqual([]);
+  });
+
+  it("stages a visible file next to an ignored nested repository in the same folder", () => {
+    const d = ignoring("out/cache/*\n");
+    put(d, "out/a.txt");
+    nested(d, "out/cache/seed", true);
+    const r = guard(d);
+    expect(r.code, r.out).toBe(0);
+    expect(staged(d)).toEqual(["out/a.txt"]);
+  });
+
   it("keeps what was staged before when it refuses a login file", () => {
     const d = repo();
     put(d, "docs/x.md");
