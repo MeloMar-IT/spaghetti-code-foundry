@@ -2011,15 +2011,23 @@ steps:
       if [ "$code" -ne 0 ]; then printf '%s\n' "$out"; echo "reliability question: the question could not be recorded — the run stops here"; exit 1; fi
       if ! printf '%s\n' "$out" | grep -q '^QUESTION: ask '; then printf '%s\n' "$out"; echo "NEXT: risky_round"; exit 0; fi
       first="$FACTORY_FIRST_QUESTIONS"; if printf '%s\n' "$out" | grep -q '^QUESTION_FOR: person$'; then first="$FACTORY_FIRST_QUESTIONS_PERSON"; fi
-      view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }
-      printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" posted "{{run.dir}}"; pc=$?
       body=$( { echo "$first"; echo
         node "$FACTORY_TOOLS/risky-findings.mjs" comment "{{run.dir}}"; } ) || { echo "reliability question: the comment could not be made"; exit 1; }
-      case "$pc" in
-        0) ;; # already on the issue: not posted again
-        1) printf '%s\n' "$body" | node "$FACTORY_TOOLS/story" comment >/dev/null || { echo "reliability question: the comment could not be posted"; exit 1; } ;;
-        *) echo "reliability question: it could not be checked whether the question is on the issue — nothing was posted"; exit 1 ;;
-      esac
+      set -- ${FACTORY_GH_POST_WAITS:-20 60}; perr="{{run.dir}}/reliability-post.err"
+      while :; do
+        view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }
+        printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" posted "{{run.dir}}"; pc=$?
+        case "$pc" in
+          0) break ;; # already on the issue: not posted again
+          1) ;;
+          *) echo "reliability question: it could not be checked whether the question is on the issue — nothing was posted"; exit 1 ;;
+        esac
+        if printf '%s\n' "$body" | node "$FACTORY_TOOLS/story" comment >/dev/null 2>"$perr"; then break; fi
+        tail -n 3 "$perr" >&2
+        if grep -Eiq "HTTP (40[134]|422)|rate limit" "$perr" || ! grep -Eiq "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF" "$perr"; then echo "reliability question: the comment could not be posted (not a short GitHub failure, so not tried again)"; exit 1; fi
+        if [ "$#" -eq 0 ]; then echo "reliability question: GitHub is failing — the comment could not be posted, even after waiting and trying again. Resume the run from reliability_question when GitHub works again; the question is never posted twice."; exit 1; fi
+        echo "reliability question: GitHub failed for a moment — looking again in $1 s whether the question is on the issue, then posting it"; sleep "$1"; shift
+      done
       node "$FACTORY_TOOLS/risky-findings.mjs" asked "{{run.dir}}" || { echo "reliability question: the question was posted but could not be recorded — the run stops here, a retry does not post it again"; exit 1; }
       printf '%s\n' "$body"
     routes:

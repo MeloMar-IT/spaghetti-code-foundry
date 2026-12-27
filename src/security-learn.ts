@@ -4,7 +4,7 @@
 // Pure logic, plus the locked store file. tools/security-learn.mjs does the git and the file work.
 // Everything from outside (scanner rule ids and messages, the store file, agent answers) is data: it is read strictly and quoted.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { githubKey } from "./auth/repo-url.js";
 import { hideTokens } from "./fast-scan.js";
@@ -238,34 +238,60 @@ export function countFindings(s: SecurityStore, repo: string, story: string, rul
   return { store, counted };
 }
 
-/** A finished run's findings, once: the run id is recorded, so a second ingest of the same run adds nothing. */
-export function ingestRun(s: SecurityStore, runId: string, file: FindingsFile, now: string): { store: SecurityStore; counted: number } {
-  if (s.ingested.includes(runId)) return { store: s, counted: 0 };
+const REVISION_RUN_CHARS = 83;
+const REVISION_HASH_CHARS = 16;
+
+/**
+ * The entry of the ingested list for one run and one text of its findings: `<run id cut to 83>#<first 16 hex of SHA-256 of the text>`,
+ * at most 100 characters (what older readers accept). A run that is resumed writes a new text, so it gets a new entry.
+ */
+export const findingsRevision = (runId: string, findings: string): string =>
+  `${runId.slice(0, REVISION_RUN_CHARS)}#${createHash("sha256").update(findings).digest("hex").slice(0, REVISION_HASH_CHARS)}`;
+
+/** Whether the entry belongs to the run: an old entry is the plain run id, a new one is `<run id cut>#<16 hex>`. */
+function isEntryOf(entry: string, runId: string): boolean {
+  if (entry === runId) return true;
+  const cut = runId.slice(0, REVISION_RUN_CHARS);
+  return entry.length === cut.length + 1 + REVISION_HASH_CHARS && entry.startsWith(`${cut}#`);
+}
+
+/** The list with one entry for the run: the earlier entries of the run are dropped, the new one is last. */
+const withEntry = (ingested: readonly string[], runId: string, revision: string): string[] => [...ingested.filter((e) => !isEntryOf(e, runId)), revision].slice(-INGESTED_MAX);
+
+/**
+ * A finished run's findings, once per text: the revision is recorded, so a second ingest of the same text adds nothing. A run that wrote
+ * a new text (it was resumed) is read again; its stories that are counted already add nothing.
+ */
+export function ingestRun(s: SecurityStore, runId: string, file: FindingsFile, now: string, revision: string = findingsRevision(runId, findingsContent(file))): { store: SecurityStore; counted: number } {
+  if (s.ingested.includes(revision)) return { store: s, counted: 0 };
   const r = countFindings(s, file.repo, file.story, file.rules, now);
-  r.store.ingested = [...r.store.ingested, runId].slice(-INGESTED_MAX);
+  r.store.ingested = withEntry(r.store.ingested, runId, revision);
   return r;
 }
 
 /**
- * Counts the findings of the finished runs that are not counted yet. The caller gives every run, in one order; a run that was ingested
- * adds nothing, and a run that is still going is left for a later release. The ingested list is kept short, so an older run may be
- * read again: its stories are then counted already and add nothing.
+ * Counts the findings of the finished runs whose text was not counted yet. The caller gives every run, in one order; a run whose
+ * revision is recorded adds nothing, and a run that is still going is left for a later release. An entry of an older version (the plain
+ * run id) means "revision unknown": the run is read once more and the entry is replaced. The ingested list is kept short, so an older
+ * run may be read again: its stories are then counted already and add nothing.
  */
 export function ingestEntries(s: SecurityStore, entries: Iterable<RunEntry>, now: string): { store: SecurityStore; counted: number } {
   let store = s;
   let counted = 0;
   for (const e of entries) {
-    if (store.ingested.includes(e.runId) || !isFinishedStatus(e.status) || e.findings === "") continue;
+    if (!isFinishedStatus(e.status) || e.findings === "") continue;
+    const rev = findingsRevision(e.runId, e.findings);
+    if (store.ingested.includes(rev)) continue;
     const file = parseFindings(e.findings);
-    const r = file ? ingestRun(store, e.runId, file, now) : { store: markIngested(store, e.runId), counted: 0 };
+    const r = file ? ingestRun(store, e.runId, file, now, rev) : { store: markIngested(store, e.runId, rev), counted: 0 };
     store = r.store;
     counted += r.counted;
   }
   return { store, counted };
 }
 
-/** The ids of the runs that were ingested, as a set. */
-export const markIngested = (s: SecurityStore, runId: string): SecurityStore => (s.ingested.includes(runId) ? s : { ...s, ingested: [...s.ingested, runId].slice(-INGESTED_MAX) });
+/** Records a revision of a run whose findings file cannot be read, so an unchanged broken file is not read again. */
+export const markIngested = (s: SecurityStore, runId: string, revision: string): SecurityStore => (s.ingested.includes(revision) ? s : { ...s, ingested: withEntry(s.ingested, runId, revision) });
 
 export interface DueRule {
   key: string;
@@ -337,7 +363,48 @@ export const setDone = (s: SecurityStore, repo: string, branch: string, pr: stri
 export const pendingBranches = (s: SecurityStore, repo: string): string[] =>
   [...new Set(Object.values(s.repos[repo]?.rules ?? {}).flatMap((r) => (r.branch !== undefined && (r.state === "claimed" || r.state === "pushed") ? [r.branch] : [])))].sort(plain);
 
-export type Settled = "done" | "open-pr" | "release" | "keep";
+/** The keys that are claimed by this run, sorted. */
+export const ownClaims = (s: SecurityStore, repo: string, run: string): string[] =>
+  Object.entries(s.repos[repo]?.rules ?? {})
+    .filter(([, r]) => ownClaim(r, run))
+    .map(([key]) => key)
+    .sort(plain);
+
+/** The keys of the rules that are claimed or pushed on one branch, sorted. */
+export const branchKeys = (s: SecurityStore, repo: string, branch: string): string[] =>
+  Object.entries(s.repos[repo]?.rules ?? {})
+    .filter(([, r]) => (r.state === "claimed" || r.state === "pushed") && r.branch === branch)
+    .map(([key]) => key)
+    .sort(plain);
+
+/** What happened to the claims of one `commit` visit. */
+export interface ClaimOutcome {
+  /** Lines that Claude wrote badly or not at all: a try each. */
+  dropped: readonly string[];
+  /** Lines that Codex did not approve. */
+  refused: readonly string[];
+  /** True when Codex's answer was fresh: a refused line is a try. Otherwise the claim is only released. */
+  refusedCounts: boolean;
+  /** The keys that went into the commit. */
+  committed: readonly string[];
+}
+
+/**
+ * The one final store change of a `commit` visit: tries for the dropped lines (and the refused ones when Codex answered), then every
+ * other claim of this run that is not committed is released. `lost` are committed keys that are no longer this run's claim; then
+ * nothing is committed, so all claims of the run are released. Only the claims of this run are touched, so a repeat is harmless.
+ */
+export function finishClaims(s: SecurityStore, repo: string, run: string, o: ClaimOutcome): { store: SecurityStore; lost: string[] } {
+  const own = new Set(ownClaims(s, repo, run));
+  const lost = o.committed.filter((k) => !own.has(k));
+  let store = recordTries(s, repo, run, o.dropped);
+  store = o.refusedCounts ? recordTries(store, repo, run, o.refused) : releaseClaims(store, repo, run, o.refused);
+  const keep = lost.length > 0 ? [] : o.committed;
+  const release = ownClaims(store, repo, run).filter((k) => !keep.includes(k));
+  return { store: releaseClaims(store, repo, run, release), lost };
+}
+
+export type Settled ="done" | "open-pr" | "release" | "keep";
 
 /**
  * What to do with the rules of one branch, from the facts of the remote. A pull request: done. A claim that is young is kept (its run
@@ -531,34 +598,114 @@ export interface DeadLock {
  * A lock is dead only when its owner is confirmed dead (its process does not exist). A live owner keeps its lock, however old it is: a
  * writer that was stopped for a while is never overwritten. A lock is published with its owner file in one rename (see `acquireLock`),
  * so a lock without a readable owner file is not one of ours and is never taken over by code. The cost: an owner id that another process
- * took over keeps the lock until a person removes the folder; the store is then "locked", never overwritten.
+ * took over keeps the lock until a person removes the folder; the store is then "locked", never overwritten. The token is a plain
+ * word (`[\w-]{1,64}`), because it becomes a part of a path.
  */
 export function confirmDeadLock(lock: string): DeadLock | undefined {
   const info = lockInfo(lock);
-  return info !== undefined && !processAlive(info.pid) ? { key: `owner-${info.token}` } : undefined;
+  // the token becomes a part of a path (the marker of the recovery), so only plain tokens are accepted; ours are 24 hex characters
+  return info !== undefined && TOKEN_FORM.test(info.token) && !processAlive(info.pid) ? { key: `owner-${info.token}` } : undefined;
+}
+
+const TOKEN_FORM = /^[\w-]{1,64}$/;
+const MARKER_KEY_FORM = /^owner-[\w-]{1,64}$/;
+const rmAll = (path: string): void => rmSync(path, { recursive: true, force: true });
+
+const GEN_FORM = /^gen-(\d{1,9})$/;
+
+/** The generation numbers of one key's recovery folder, as numbers; a folder that is not a generation is not one. */
+function generations(dir: string): number[] {
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names.flatMap((n) => {
+    const m = GEN_FORM.exec(n);
+    return m?.[1] === undefined ? [] : [Number.parseInt(m[1], 10)];
+  });
 }
 
 /**
- * Takes a dead lock away. Each dead lock is recovered once: the taker first makes a marker folder named by the key of that lock, and only
- * the first one can (the others get EEXIST). A contender that confirmed a dead lock and was stopped for a while therefore finds the
- * marker when it goes on, and does not move the lock that a live writer holds by then (the key belongs to the old lock). The marker stays:
- * if the taker itself died between the marker and the rename, the store stays "locked" until a person removes the folder, never overwritten.
+ * Publishes generation `n` of a key: the folder is made and filled with its owner file under a private name, then renamed to
+ * `gen-<n>`. A rename onto a generation that exists fails, so one contender gets each number.
  */
-export function takeOverDeadLock(lock: string, dead: DeadLock, token: string): boolean {
-  const recovered = `${lock}.recovered`;
+function publishGeneration(dir: string, n: number, token: string): boolean {
+  const mine = join(dir, `.new-${token}`);
   try {
-    mkdirSync(recovered, { recursive: true });
-    mkdirSync(join(recovered, dead.key));
+    mkdirSync(mine);
+    writeFileSync(join(mine, OWNER_FILE), JSON.stringify({ token, pid: process.pid }));
+    renameSync(mine, join(dir, `gen-${n}`));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmAll(mine);
+  }
+}
+
+/**
+ * Makes this contender the one that recovers the lock with this key. Each recovery of a key is a new generation `<recovered>/<key>/gen-<n>`
+ * with its owner file. A contender may act only when the newest generation has no live owner: a live newest generation is another
+ * contender at work, and nothing is removed or moved in the recovery folder, so no contender can take a live marker away from its owner.
+ * A recovery that was cut off (its owner died) is continued by the next contender, with the next number.
+ */
+function claimRecovery(recovered: string, key: string, token: string): boolean {
+  const dir = join(recovered, key);
+  try {
+    mkdirSync(dir, { recursive: true });
   } catch {
     return false;
   }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const gens = generations(dir);
+    const last = Math.max(0, ...gens);
+    if (last > 0) {
+      const newest = lockInfo(join(dir, `gen-${last}`));
+      if (newest !== undefined && processAlive(newest.pid)) return false;
+    }
+    if (publishGeneration(dir, last + 1, token)) return true;
+  }
+  return false;
+}
+
+/**
+ * Takes a dead lock away. Each dead lock is recovered by one contender: it first publishes a marker `<lock>.recovered/<key>` (the key
+ * belongs to that one lock) that holds its own owner file. A marker of a live contender stops the others; a marker whose owner died, or
+ * an old empty one, is replaced, so a recovery that was cut off never leaves the store locked. While it holds the marker, the contender
+ * moves the lock only if it is still the lock with this key, and checks the moved folder again: a live writer's new lock is given back.
+ * A contender that was stopped for a while therefore never takes the lock that a live writer holds by then. The marker stays.
+ */
+export function takeOverDeadLock(lock: string, dead: DeadLock, token: string, beforeMove?: () => void): boolean {
+  if (!MARKER_KEY_FORM.test(dead.key) || !TOKEN_FORM.test(token)) return false;
+  const recovered = `${lock}.recovered`;
+  try {
+    mkdirSync(recovered, { recursive: true });
+  } catch {
+    return false;
+  }
+  if (!claimRecovery(recovered, dead.key, token)) return false;
+  if (confirmDeadLock(lock)?.key !== dead.key) return false;
+  // a test seam: the moment between the check and the move, where a live writer may take the lock
+  beforeMove?.();
   const moved = `${lock}.stale-${token}`;
   try {
     renameSync(lock, moved);
   } catch {
     return false;
   }
-  rmSync(moved, { recursive: true, force: true });
+  if (confirmDeadLock(moved)?.key !== dead.key) {
+    try {
+      renameSync(moved, lock);
+    } catch {
+      // the place is taken again; the moved folder is removed only when no live owner is in it
+      const info = lockInfo(moved);
+      if (info === undefined || !processAlive(info.pid)) rmAll(moved);
+    }
+    return false;
+  }
+  rmAll(moved);
   return true;
 }
 
@@ -619,7 +766,7 @@ function releaseLock(lock: string, token: string): void {
 
 /**
  * Changes the store under its lock folder (200 tries of 25 ms), written atomically with mode 0600. The lock has an owner token. A stale
- * lock (over 30 s) is taken over by a rename. A writer whose lock was taken over writes nothing ("locked") and removes nothing.
+ * lock whose owner process is dead is taken over by a rename (see `takeOverDeadLock`). A writer whose lock was taken over writes nothing ("locked") and removes nothing.
  */
 export function updateStoreFile<T>(file: string, change: (s: SecurityStore) => { store: SecurityStore; result: T }): { ok: true; result: T } | { ok: false; why: "broken" | "locked" | "write" } {
   const lock = `${file}.lock`;
@@ -632,7 +779,8 @@ export function updateStoreFile<T>(file: string, change: (s: SecurityStore) => {
     if (s === "broken") return { ok: false, why: "broken" };
     const { store, result } = change(s);
     const text = storeContent(store);
-    if (text.length > STORE_BYTES_MAX) return { ok: false, why: "write" };
+    // the limit is in bytes of the file (UTF-8), the size that readStoreFile checks, not in characters
+    if (Buffer.byteLength(text, "utf8") > STORE_BYTES_MAX) return { ok: false, why: "write" };
     writeFileSync(tmp, text, { mode: 0o600 });
     if (lockOwner(lock) !== token) return { ok: false, why: "locked" };
     renameSync(tmp, file);

@@ -109,6 +109,54 @@ describe("tools/story create", () => {
     expect(ghLog()).not.toContain("--label");
   });
 
+  it("takes --timeout-sec and still creates the story", () => {
+    const r = run(["create", "--title", "T", "--timeout-sec", "30"], { input: "x" });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe("https://github.com/owner/repo/issues/101\n");
+  });
+
+  it("stops gh at --timeout-sec: exit 1, the timeout text, and the gh process is gone", async () => {
+    const hold = join(tmp, "hold");
+    const pidFile = join(tmp, "gh.pid");
+    writeFileSync(hold, "");
+    let pid = 0;
+    const alive = (p: number) => {
+      try {
+        process.kill(p, 0);
+        return true;
+      } catch (e) {
+        return (e as NodeJS.ErrnoException).code !== "ESRCH";
+      }
+    };
+    try {
+      // the outer deadline of spawnSync is the test's own: a broken time limit fails the test instead of hanging the worker
+      const r = spawnSync(process.execPath, [TOOL, "create", "--title", "T", "--timeout-sec", "1"], {
+        input: "x", cwd: tmp, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL",
+        env: { PATH: process.env.PATH, FACTORY_GH_BIN: FAKE_GH, FAKE_GH_LOG: log, FACTORY_VAR_GITHUB_REPO: "o/r", FAKE_GH_HOLD: hold, FAKE_GH_HOLD_ON: "issue create", FAKE_GH_PIDFILE: pidFile } as NodeJS.ProcessEnv,
+      });
+      expect(r.error).toBeUndefined();
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("timeout");
+      pid = Number(readFileSync(pidFile, "utf8"));
+      expect(pid).toBeGreaterThan(0);
+      // the recorded process must end: polled with a bound, not a fixed wait
+      const until = Date.now() + 10_000;
+      while (alive(pid) && Date.now() < until) await new Promise((done) => setTimeout(done, 50));
+      expect(alive(pid)).toBe(false);
+    } finally {
+      rmSync(hold, { force: true });
+      if (pid > 0 && alive(pid)) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          /* it ended on its own */
+        }
+      }
+    }
+    // gh was stopped while it waited, so nothing is created once the hold is gone
+    expect(ghLog()).not.toContain("--- created issue");
+  });
+
   it("fails when gh cannot set a label", () => {
     const r = run(["create", "--title", "T", "--label", "nope"], { input: "x", env: { FAKE_GH_FAIL: "issue create", FAKE_GH_FAIL_TEXT: "could not add label" } });
     expect(r.status).toBe(1);
@@ -138,6 +186,9 @@ describe("tools/story refuses bad input before gh runs", () => {
     [["create", "--title", ""], {}],
     [["create", "--title", "T", "--unknown", "x"], {}],
     [["create", "--title", "T", "stray"], {}],
+    [["create", "--title", "T", "--timeout-sec", "0"], {}],
+    [["create", "--title", "T", "--timeout-sec", "3601"], {}],
+    [["create", "--title", "T", "--timeout-sec", "x"], {}],
   ] as [string[], Record<string, string>][])("%j %j", (args, env) => {
     const r = run(args, { input: "x", env });
     expect(r.status).toBe(1);

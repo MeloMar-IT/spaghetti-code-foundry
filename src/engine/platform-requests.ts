@@ -9,13 +9,15 @@ import type { Engine, Scope } from "./execute.js";
 import { heldWorkspace } from "./isolation.js";
 import { ownDir, PLATFORM_REQUESTS_DIR } from "./os-sandbox.js";
 import { repositoryFact } from "./policy-hooks.js";
+import { isPlatformQuery, pause, servePlatformQuery } from "./platform-queries.js";
 import { brokerRequest, type RepoGrant } from "./repo-broker.js";
 import { repoToolOf } from "./repo-request.js";
 
 /**
  * The live channel of a shell step on a plugin code platform (#1876). `story pr-open` and `story pr-merge` write one request file
  * into the step's own folder and wait for the answer file; the engine reads the request, passes it to the repository broker and
- * writes the answer. No HTTP route and no token: the plugin's credential stays in the server.
+ * writes the answer. No HTTP route and no token: the plugin's credential stays in the server. Since #1968 the channel also carries
+ * the queries `checks`, `reviews`, `comment` and `ci-last`, which `platform-queries.ts` serves beside the broker.
  */
 
 export { PLATFORM_REQUESTS_DIR };
@@ -101,6 +103,8 @@ export interface PlatformChannelContext {
   own: string;
   /** Tests only. */
   broker?: typeof brokerRequest;
+  /** Tests only: serves the query operations (checks, reviews, comment, ci-last). */
+  query?: typeof servePlatformQuery;
   pollMs?: number;
   stopMs?: number;
 }
@@ -153,24 +157,11 @@ function readRequest(file: string): Read {
   }
 }
 
-/** A pause that ends early when the signal aborts. */
-function pause(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve) => {
-    if (signal.aborted) return resolve();
-    const done = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener("abort", done, { once: true });
-  });
-}
-
 /** Starts the loop of one step's channel. Never throws. */
 export function startPlatformChannel(c: PlatformChannelContext): PlatformChannel {
   const { engine, own } = c;
   const broker = c.broker ?? brokerRequest;
+  const query = c.query ?? servePlatformQuery;
   const pollMs = c.pollMs ?? PLATFORM_POLL_MS;
   const stopMs = c.stopMs ?? PLATFORM_STOP_MS;
   const ac = new AbortController();
@@ -233,15 +224,25 @@ export function startPlatformChannel(c: PlatformChannelContext): PlatformChannel
     if ("refused" in read) return answer(id, "refused", read.refused);
     if (stopped || ac.signal.aborted) return;
     const op = (read.request as { op?: unknown } | null)?.op;
-    const target = repositoryFact(c.scope.ctx.vars);
-    const grant = target !== undefined && (op === "pull-request" || op === "merge") ? shellPlatformGrant(engine, op, target) : undefined;
-    let r: Awaited<ReturnType<typeof brokerRequest>>;
-    try {
-      r = await broker({ engine, scope: c.scope, step: c.identity, logFile: c.logFile, signal: ac.signal }, read.request, grant);
-    } catch {
-      r = { outcome: "failed", output: "the operation could not run" };
+    const firstLine = (t: string): string => (t.split("\n").find((l) => l.trim()) ?? "").trim().slice(0, 120);
+    let r: { outcome: "done" | "failed" | "refused"; refusal?: string; output: string };
+    if (isPlatformQuery(read.request)) {
+      // checks, reviews, comments and the CI state: served beside the broker (#1968)
+      try {
+        r = await query({ engine, scope: c.scope, identity: c.identity, signal: ac.signal }, read.request);
+      } catch {
+        r = { outcome: "failed", output: "the operation could not run" };
+      }
+    } else {
+      const target = repositoryFact(c.scope.ctx.vars);
+      const grant = target !== undefined && (op === "pull-request" || op === "merge") ? shellPlatformGrant(engine, op, target) : undefined;
+      try {
+        r = await broker({ engine, scope: c.scope, step: c.identity, logFile: c.logFile, signal: ac.signal }, read.request, grant);
+      } catch {
+        r = { outcome: "failed", output: "the operation could not run" };
+      }
     }
-    const why = r.outcome === "refused" ? (r.refusal ?? "") : r.outcome === "failed" ? (r.output.split("\n").find((l) => l.trim()) ?? "").trim().slice(0, 120) : "";
+    const why = r.outcome === "refused" ? (r.refusal ?? firstLine(r.output)) : r.outcome === "failed" ? firstLine(r.output) : "";
     engine.log(`    · platform ${typeof op === "string" ? op.slice(0, 20) : "unknown"}: ${r.outcome}${why ? ` (${why})` : ""}`);
     if (stopped || ac.signal.aborted) return;
     answer(id, r.outcome, r.output);

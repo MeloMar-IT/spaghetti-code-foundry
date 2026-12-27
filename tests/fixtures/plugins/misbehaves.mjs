@@ -1,7 +1,7 @@
 // A plugin that prints when it is imported and does what `options.mode` says in register(api).
 // "block" waits on a lock nobody releases: it stops the event loop and uses no CPU.
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { closeSync, openSync, writeFileSync } from "node:fs";
 
 console.log("misbehaves: imported");
 
@@ -29,6 +29,14 @@ export function register(api) {
     case "quiet": {
       // a subprocess that does not use the output pipes at all
       const held = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+      writeFileSync(api.options.pidFile, String(held.pid));
+      break;
+    }
+    case "redirect": {
+      // a subprocess whose output goes to a file, not to the pipes of the check
+      const fd = openSync(api.options.logFile, "a");
+      const held = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: ["ignore", fd, fd] });
+      closeSync(fd);
       writeFileSync(api.options.pidFile, String(held.pid));
       break;
     }

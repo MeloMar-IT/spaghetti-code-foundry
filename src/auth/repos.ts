@@ -46,6 +46,8 @@ import {
   writeSigningLocked,
   writeSigningPendingLocked,
 } from "./signing-settings.js";
+import { type TokenRef, enterpriseIdsExist, enterpriseIdsPath, readEnterpriseIds, tokenKeys, tokenRefKey, tryReadEnterpriseIds, writeEnterpriseIdsLocked } from "./repo-enterprise.js";
+import { type PendingAdd, clearRepoAddPendingLocked, readRepoAddPending, repoAddPendingPath, writeRepoAddPendingLocked } from "./repo-add-pending.js";
 import { checkLocalPath, isLocalRepoName, localPathProblem, localRepoName } from "./local-repo.js";
 import { GITHUB_HOST, type ParsedRepoUrl, RepoError, type RepoErrorCode, githubKey, githubKeyOn, githubRepoOf, parseRepoUrl, tryParseRepoUrl, validGithubName } from "./repo-url.js";
 import { DEFAULT_WORKSPACE, WORKSPACE_ID_RE, validWorkspaceId } from "../workspaces/list.js";
@@ -61,7 +63,7 @@ export type { RepoErrorCode };
 /** The record was saved, but its token could not be saved and the record could not be taken back. Change the token again to repair it. */
 export class RepoHalfSaved extends Error {
   constructor() {
-    super("the repository was saved without its token; set the token again");
+    super("the repository was saved without its token; it is taken back at the next read, then add it again");
     this.name = "RepoHalfSaved";
   }
 }
@@ -194,7 +196,7 @@ function stampOf(path: string): string {
 }
 
 /** How the files the read uses look now. */
-const stampOfFiles = (): string => [reposPath(), sonarHoldPath(), sonarHoldPendingPath(), sonarOffPath(), signingPath(), signingPendingPath()].map(stampOf).join("|");
+const stampOfFiles = (): string => [reposPath(), sonarHoldPath(), sonarHoldPendingPath(), sonarOffPath(), signingPath(), signingPendingPath(), enterpriseIdsPath(), repoAddPendingPath()].map(stampOf).join("|");
 
 const READ_TRIES = 3;
 
@@ -220,9 +222,10 @@ function read(): RepoFile {
   if (authLockHeld()) {
     tryRecoverHoldLocked();
     tryRecoverSigningLocked();
+    tryRecoverAddLocked();
     return readFiles();
   }
-  if (!existsSync(sonarHoldPendingPath()) && !existsSync(signingPendingPath())) {
+  if (!existsSync(sonarHoldPendingPath()) && !existsSync(signingPendingPath()) && !existsSync(repoAddPendingPath())) {
     const stable = stableRead();
     if (stable) return stable;
   }
@@ -230,6 +233,7 @@ function read(): RepoFile {
     return withAuthLock(() => {
       tryRecoverHoldLocked();
       tryRecoverSigningLocked();
+      tryRecoverAddLocked();
       return readFiles();
     });
   } catch (e) {
@@ -408,13 +412,119 @@ export function recoverRepoSigning(): SigningRecovery {
   return withAuthLock(recoverSigningLocked);
 }
 
+export type AddRecovery = "none" | "kept" | "undone";
+
+/** The id of the add this process is making now: its pending record is not left-over, so no read in between takes it back. */
+let addingId: string | undefined;
+
+/**
+ * Settles the record of an add that was cut off (#1860). The token is there: the record stays. The record names the
+ * credential, but the credential is missing: the record is taken back. Anything else: the pending record is just removed.
+ * Safe to repeat. Throws a StoreError when the record cannot be taken back (the pending record then stays).
+ */
+function recoverAddLocked(): AddRecovery {
+  if (!existsSync(repoAddPendingPath())) return "none";
+  let pending: PendingAdd | undefined;
+  try {
+    pending = readRepoAddPending();
+  } catch (e) {
+    if (!(e instanceof StoreError) || e.kind === "unreadable") throw e;
+    console.error("repos: repo-add.pending.json was broken and is removed");
+    clearRepoAddPendingLocked();
+    return "none";
+  }
+  if (!pending) return "none";
+  const p: PendingAdd = pending;
+  if (p.repoId === addingId) return "none";
+  const file = readFiles();
+  const rec = file.repos.find((r) => r.id === p.repoId && r.owner === p.owner);
+  if (rec?.credentialId !== p.credentialId) {
+    clearRepoAddPendingLocked();
+    return "none";
+  }
+  if (listCredentials(rec.owner).some((c) => c.id === p.credentialId)) {
+    clearRepoAddPendingLocked();
+    return "kept";
+  }
+  save(file.repos.filter((r) => r !== rec));
+  clearRepoAddPendingLocked();
+  console.error("repos: a repository whose add was cut off before its token was saved was taken back");
+  return "undone";
+}
+
+/** For a read: a recovery that cannot be written now is tried again later. */
+function tryRecoverAddLocked(): void {
+  try {
+    recoverAddLocked();
+  } catch (e) {
+    console.error(`repos: the unfinished add of a repository could not be put right yet (${causeOf(e)})`);
+  }
+}
+
+/** The hosts of a start-up mark that failed (#1860): the run gate retries it, and stays closed until it succeeds. */
+let pendingMarkHosts: readonly string[] | undefined;
+
+/**
+ * At start-up (#1860), and again whenever a run gate finds the last one failed: marks every stored record on a listed
+ * Enterprise host as Enterprise, whatever its method, since an older version may have written it without the file. A stored
+ * "github-token" (which only this version or an older reader's plain form writes) is marked as github-token. An
+ * "https-token" with the marker user name is ambiguous, so it stays as it is written (#1860). Drops the marks of removed
+ * records. Idempotent. Returns the number of ids added. Throws a StoreError when the file cannot be written.
+ */
+export function markEnterpriseRepos(hosts: readonly string[]): number {
+  try {
+    const added = withAuthLock(() => reconcileEnterpriseLocked(hosts));
+    pendingMarkHosts = undefined;
+    return added;
+  } catch (e) {
+    pendingMarkHosts = [...hosts];
+    throw e;
+  }
+}
+
+function reconcileEnterpriseLocked(hosts: readonly string[]): number {
+  const f = readJsonFile(reposPath(), z.union([FileV2, FileV1]), { version: 2, repos: [] } as z.infer<typeof FileV2> | z.infer<typeof FileV1>);
+  // a version 1 file has no Enterprise records: they are all github.com
+  const stored = f.version === 2 ? f.repos : [];
+  const present = new Set(stored.map((r) => r.id));
+  const now = readEnterpriseIds();
+  const ids = new Set([...now.ids].filter((id) => present.has(id)));
+  const tokens: TokenRef[] = now.githubTokens.filter((t) => present.has(t.id));
+  let added = 0;
+  for (const r of stored) {
+    const g = r.method === "local" ? undefined : githubRepoOf(r.url, hosts);
+    if (!g || g.host === GITHUB_HOST) continue;
+    if (!ids.has(r.id)) added++;
+    ids.add(r.id);
+    if (r.method === "github-token" && r.credentialId !== undefined) tokens.push({ id: r.id, credentialId: r.credentialId });
+  }
+  writeEnterpriseIdsLocked({ ids, githubTokens: tokens });
+  return added;
+}
+
+/**
+ * True while the marks cannot be trusted yet: the last start-up mark failed (it is retried here, unless this process holds
+ * the auth lock), or there is no marks file at all. Then a namesake on another host counts as Enterprise (fail closed, #1860).
+ */
+function marksUnsettled(): boolean {
+  if (pendingMarkHosts === undefined) return !enterpriseIdsExist();
+  if (authLockHeld()) return true;
+  try {
+    markEnterpriseRepos(pendingMarkHosts);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** Before an export or a backup of the data folder `home`, so the copy holds no half change. A failure does not stop it. */
 export function settleSonarHoldForCopy(home: string): void {
   try {
-    if ((existsSync(sonarHoldPendingPath()) || existsSync(signingPendingPath())) && realpathSync(home) === realpathSync(dataHome())) {
+    if ((existsSync(sonarHoldPendingPath()) || existsSync(signingPendingPath()) || existsSync(repoAddPendingPath())) && realpathSync(home) === realpathSync(dataHome())) {
       withAuthLock(() => {
         recoverHoldLocked();
         recoverSigningLocked();
+        tryRecoverAddLocked();
       });
     }
   } catch (e) {
@@ -426,20 +536,28 @@ export function settleSonarHoldForCopy(home: string): void {
 /**
  * The user name under which `repos.json` holds a GitHub Enterprise Server "github-token" record (#1729). An older version
  * rejects that method on any host but github.com, and with it the whole file. So the file holds the record as an
- * "https-token" with this user name, which every version reads (git access with the same token); this version reads it back.
+ * "https-token" with this user name, which every version reads (git access with the same token); this version reads it back
+ * only for a record whose id and credential are marked in `repo-enterprise.json` (#1860): an explicit "https-token" record
+ * keeps its method, and a record that a 0.11.0 file holds only in this form is read as it is written (ambiguous, #1860).
  */
 export const ENTERPRISE_TOKEN_USER = "scf-ghe-token";
 
-/** The record as `repos.json` holds it for an older version: an Enterprise "github-token" is an "https-token" with the marker user name. */
-function onDisk(r: RepoRecord): RepoRecord {
-  if (r.method !== "github-token") return r;
+/** An Enterprise "github-token" record: the method in memory, on a host other than github.com. */
+function enterpriseToken(r: RepoRecord): boolean {
+  if (r.method !== "github-token") return false;
   const host = tryParseRepoUrl(r.url)?.host;
-  return host === undefined || host === GITHUB_HOST ? r : { ...r, method: "https-token", username: ENTERPRISE_TOKEN_USER };
+  return host !== undefined && host !== GITHUB_HOST;
 }
 
-/** The record as this version uses it: the marker form of `onDisk` is an Enterprise "github-token" again. */
-function inMemory(r: RepoRecord): RepoRecord {
-  if (r.method !== "https-token" || r.username !== ENTERPRISE_TOKEN_USER) return r;
+/** The record as `repos.json` holds it for an older version: an Enterprise "github-token" is an "https-token" with the marker user name. */
+function onDisk(r: RepoRecord): RepoRecord {
+  return enterpriseToken(r) ? { ...r, method: "https-token", username: ENTERPRISE_TOKEN_USER } : r;
+}
+
+/** The record as this version uses it: the marker form of `onDisk` is an Enterprise "github-token" again, for the ids `tokenIds` marks. */
+function inMemory(r: RepoRecord, marks: ReadonlySet<string>): RepoRecord {
+  if (r.method !== "https-token" || r.username !== ENTERPRISE_TOKEN_USER || r.credentialId === undefined) return r;
+  if (!marks.has(tokenRefKey(r.id, r.credentialId))) return r;
   const host = tryParseRepoUrl(r.url)?.host;
   if (host === undefined || host === GITHUB_HOST || githubRepoOf(r.url, [host]) === undefined) return r;
   const { username: _marker, ...rest } = r;
@@ -460,7 +578,10 @@ function storedRecord(given: RepoRecord): RepoRecord {
 /** Reads `repos.json`. Version 1 (a list of names per account) becomes records with the method "none". */
 function readStored(): RepoFile {
   const f = readJsonFile(reposPath(), z.union([FileV2, FileV1]), { version: 2, repos: [] } as z.infer<typeof FileV2> | z.infer<typeof FileV1>);
-  if (f.version === 2) return { ...f, repos: f.repos.map(inMemory) };
+  if (f.version === 2) {
+    const marked = f.repos.some((r) => r.method === "https-token" && r.username === ENTERPRISE_TOKEN_USER) ? tokenKeys(tryReadEnterpriseIds().githubTokens) : new Set<string>();
+    return { ...f, repos: f.repos.map((r) => inMemory(r, marked)) };
+  }
   let added = new Date(0).toISOString();
   try {
     added = statSync(reposPath()).mtime.toISOString();
@@ -492,13 +613,19 @@ export const ReposFileV1Schema = FileV1;
  * are written, so after a stop the hold is finished or undone. When only the hold changes, `repos.json` is not written: the
  * one atomic write of the hold file is the whole change.
  */
-function save(repos: RepoRecord[]): void {
+function save(repos: RepoRecord[], enterprise: readonly string[] = []): void {
+  // a broken file of the Enterprise marks stops the save before any write
+  const marks = readEnterpriseIds();
   recoverHoldLocked();
   recoverSigningLocked();
   // a broken signing file stops the save before any write
   const signingBefore = readSigning();
   const signingAfter = signingOf(repos);
   const signingChanged = !sameSigning(signingBefore, signingAfter);
+  // the marks grow before the records are written and shrink after, so a stop never leaves a record without its mark
+  const tokenRefs: TokenRef[] = repos.filter(enterpriseToken).flatMap((r) => (r.credentialId ? [{ id: r.id, credentialId: r.credentialId }] : []));
+  const enterpriseIds = [...marks.ids, ...enterprise, ...tokenRefs.map((t) => t.id)];
+  writeEnterpriseIdsLocked({ ids: enterpriseIds, githubTokens: [...marks.githubTokens, ...tokenRefs] });
   const off = repos.filter((r) => r.settings?.sonar === "off").map((r) => r.id);
   const before = readSonarOff();
   writeSonarOffLocked([...before, ...off]);
@@ -592,6 +719,13 @@ function save(repos: RepoRecord[]): void {
     }
     console.error("sonar: sonar-hold.json not cleaned up");
   }
+  try {
+    const present = new Set(repos.map((r) => r.id));
+    writeEnterpriseIdsLocked({ ids: enterpriseIds.filter((id) => present.has(id)), githubTokens: tokenRefs });
+  } catch {
+    // a mark left behind matches only its own credential, so it changes nothing until the next save removes it
+    console.error("repos: repo-enterprise.json not cleaned up");
+  }
   dropJournal();
 }
 
@@ -628,6 +762,7 @@ export function backfillSonarSwitch(): boolean {
     // before repos.json is rewritten: a left-over record is judged by the text of that file
     recoverHoldLocked();
     recoverSigningLocked();
+    tryRecoverAddLocked();
     const stored = readStored();
     const off = readSonarOff();
     const needs = (r: RepoRecord) => off.has(r.id) && r.settings?.sonar !== "off";
@@ -677,17 +812,21 @@ export function findOwnedRepo(userId: string, name: string, host: string = GITHU
 }
 
 /**
- * True when the account has a stored record of "owner/name" on a host other than github.com (#1729). It reads the stored records,
- * not the configured hosts, so removing a host from config.yaml does not hide the record. Throws like read().
+ * True when the account has a record of "owner/name" that the Foundry marked as Enterprise (#1860, `repo-enterprise.json`);
+ * a record on another git host never counts. It reads the marks, not the configured hosts, so removing a host from
+ * config.yaml does not hide the record. Throws like read(), and a StoreError when the marks cannot be read.
  */
 export function ownerEnterpriseRecord(userId: string, name: string): boolean {
   if (!validGithubName(name)) return false;
   const suffix = `/${githubKeyOn(GITHUB_HOST, name).slice(GITHUB_HOST.length + 1)}`;
-  return read().repos.some((r) => {
+  const repos = read().repos;
+  const unsettled = marksUnsettled();
+  const ids = unsettled ? new Set<string>() : readEnterpriseIds().ids;
+  return repos.some((r) => {
     if (r.owner !== userId || r.method === "local") return false;
     const p = tryParseRepoUrl(r.url);
     if (!p || p.github !== undefined || !p.key.endsWith(suffix)) return false;
-    return githubRepoOf(r.url, [p.host]) !== undefined;
+    return unsettled || ids.has(r.id);
   });
 }
 
@@ -904,6 +1043,13 @@ function addPlan(input: NewRepo, hosts: readonly string[] = []): { url: string; 
 /** The checks that need the file (inside the lock): the account, a duplicate, another account's repository and the limit. Returns the file. */
 function addChecks(userId: string, key: string, opts: { ownerOk?: (userId: string) => boolean }): RepoFile {
   ownerExists(opts, userId);
+  // an add that was cut off is settled before a new one starts; the new add never runs over an unsettled one
+  try {
+    recoverAddLocked();
+  } catch (e) {
+    if (!(e instanceof StoreError)) throw e;
+    throw new RepoError("unfinished", "an earlier add was cut off and could not be taken back yet; try again once the disk is writable");
+  }
   const file = read();
   if (file.repos.some((r) => r.owner === userId && keyOfRecord(r) === key)) throw new RepoError("duplicate", "you have that repository already");
   if (file.repos.some((r) => keyOfRecord(r) === key)) throw new RepoError("taken", "that repository belongs to another account");
@@ -954,21 +1100,44 @@ export function addRepo(userId: string, given: NewRepo | string, opts: { ownerOk
       added: new Date().toISOString(),
     };
     opts.beforeSave?.(id); // under the lock, before anything is saved: a throw saves nothing
-    save([...file.repos, record]);
-    if (credentialId && secret) {
-      try {
-        addCredentialLocked({ id: credentialId, userId, type: secret.type, name: secretName(record), secret: secret.value });
-      } catch (e) {
+    // the Enterprise mark grows with the record (#1860): a record on a listed host that is not github.com
+    const ghe = auth.method === "local" ? undefined : githubRepoOf(url, opts.enterpriseHosts ?? []);
+    const mark = ghe !== undefined && ghe.host !== GITHUB_HOST ? [id] : [];
+    readEnterpriseIds(); // a broken file stops the add before anything is written
+    // the record of the add goes first, so a stop between the two writes is settled at the next read
+    if (credentialId && secret) writeRepoAddPendingLocked({ version: 1, repoId: id, owner: userId, credentialId });
+    addingId = id;
+    try {
+      save([...file.repos, record], mark);
+      if (credentialId && secret) {
         try {
-          save(file.repos);
-        } catch {
-          throw new RepoHalfSaved();
+          addCredentialLocked({ id: credentialId, userId, type: secret.type, name: secretName(record), secret: secret.value });
+        } catch (e) {
+          try {
+            save(file.repos);
+          } catch {
+            // the pending record stays: the next read takes the record back
+            throw new RepoHalfSaved();
+          }
+          dropAddPending();
+          throw e;
         }
-        throw e;
+        dropAddPending();
       }
+    } finally {
+      addingId = undefined;
     }
     return strip(record);
   });
+}
+
+/** Removes the record of a finished add. A failure is only logged: the next read finds the token and drops it. */
+function dropAddPending(): void {
+  try {
+    clearRepoAddPendingLocked();
+  } catch {
+    console.error("repos: repo-add.pending.json not removed");
+  }
 }
 
 export interface AuthChange {
@@ -1057,13 +1226,17 @@ export function setRepoAuth(userId: string, id: string, input: AuthChange, opts:
     opts.authorize?.(); // asked again under the lock: what was allowed before the lookup may be taken back since
     const file = read();
     const { rec, next, auth, deploy, app, secret, credentialId } = authPlan(file, userId, id, input, opts, true);
+    readEnterpriseIds(); // a broken file stops the change before any token is wiped (#1860)
+    // the record is on an Enterprise host when its host is a listed one now
+    const ghe = auth.method === "local" ? undefined : githubRepoOf(next.url, opts.enterpriseHosts ?? []);
+    const mark = ghe !== undefined && ghe.host !== GITHUB_HOST ? [rec.id] : [];
     let oldKeysLeft = 0;
     // a change to none or to the app also on a record that is so already: a retry cleans an old key left by the first try
     if (secret || auth.method === "none" || app) oldKeysLeft = wipeToken(rec);
     // a repeat for a deploy key that is fine already still cleans old Keychain keys left by an earlier try
     else if (deploy) oldKeysLeft = cleanKeys(userId);
     const differs = JSON.stringify(next) !== JSON.stringify(rec) || Boolean(secret);
-    if (differs) save(file.repos.map((r) => (r === rec ? next : r)));
+    if (differs) save(file.repos.map((r) => (r === rec ? next : r)), mark);
     if (secret) {
       addCredentialLocked({ id: credentialId!, userId, type: secret.type, name: secretName(rec), secret: secret.value });
       // saving retries old keys too, so the count from the wipe may be out of date
@@ -1087,6 +1260,7 @@ function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | 
       if (left) return { oldKeysLeft: left };
       throw new RepoError("not-found", "no such repository");
     }
+    readEnterpriseIds(); // a broken file stops the removal before any token is wiped (#1860)
     before?.(rec);
     // the watchers go first; a failed later write puts them back
     const watchers = removeWatchersOfReposLocked([rec.id]);

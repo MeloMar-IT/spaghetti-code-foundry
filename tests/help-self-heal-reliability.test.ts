@@ -2,8 +2,8 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { appendAuditLocked, auditPath, snapshotAudit, tailAuditLocked, writeAudit, MONITOR_ACTOR, type AuditRecord } from "../src/auth/audit.js";
-import { withAuthLock } from "../src/auth/store.js";
+import { appendAuditLocked, auditPath, snapshotAudit, tailAuditLocked, writeAudit, MONITOR_ACTOR, SnapshotIncomplete, type AuditRecord } from "../src/auth/audit.js";
+import { StoreError, withAuthLock } from "../src/auth/store.js";
 import type { RunSummary } from "../src/engine/state.js";
 import "../src/help/store.js"; // loads before the guard: the store, the guard and the credentials import each other
 import { parseFlow } from "../src/flow/load.js";
@@ -204,6 +204,59 @@ describe("the audit line is written once", () => {
       stop = true;
     }
     expect(ticks).toBeGreaterThan(1);
+  });
+
+  describe("limits", () => {
+    const many = (): void => {
+      writeFileSync(auditPath(), Array.from({ length: 60 }, (_, i) => `${recordX.replace("run x", `run x${i}`)}\n`).join(""));
+    };
+    const reasonOf = async (p: Promise<unknown>): Promise<unknown> => {
+      const e = await p.then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(e).toBeInstanceOf(SnapshotIncomplete);
+      return (e as SnapshotIncomplete).reason;
+    };
+
+    it("an aborted signal stops the look before it reads, also of a missing log", async () => {
+      expect(await reasonOf(snapshotAudit(() => true, 256, { signal: AbortSignal.abort() }))).toBe("deadline");
+      many();
+      expect(await reasonOf(snapshotAudit(() => true, 256, { signal: AbortSignal.abort() }))).toBe("deadline");
+    });
+
+    it("an abort during the read, also before the first answer of the file system, stops it", async () => {
+      many();
+      const c = new AbortController();
+      let seen = 0;
+      const keep = () => {
+        if (++seen === 1) c.abort();
+        return true;
+      };
+      expect(await reasonOf(snapshotAudit(keep, 256, { signal: c.signal }))).toBe("deadline");
+      expect(seen).toBeLessThan(60);
+      const early = new AbortController();
+      const p = snapshotAudit(() => true, 256, { signal: early.signal });
+      early.abort(); // the metadata call is still pending
+      expect(await reasonOf(p)).toBe("deadline");
+    });
+
+    it("a read past maxBytes is incomplete (bytes); a hit before it still resolves", async () => {
+      many();
+      expect(await reasonOf(snapshotAudit(() => true, 256, { maxBytes: 1024 }))).toBe("bytes");
+      writeFileSync(auditPath(), `${recordX}\n${"z\n".repeat(2000)}`);
+      expect((await snapshotAudit(keepX, 256, { maxBytes: 1024, done: () => true })).records).toHaveLength(1);
+    });
+
+    it("a log that cannot be read (a dangling link) is unreadable, not incomplete", async () => {
+      symlinkSync(join(home, "nowhere", "file"), auditPath());
+      const e = await snapshotAudit(() => true, 256, { signal: new AbortController().signal }).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(e).toBeInstanceOf(StoreError);
+      expect(e).not.toBeInstanceOf(SnapshotIncomplete);
+    });
   });
 });
 

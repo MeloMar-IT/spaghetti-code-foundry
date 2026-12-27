@@ -46,6 +46,10 @@ if [ -n "$FAKE_GH_NO_USER" ] && [ "$1 $2" = "api user" ]; then echo "HTTP 403: R
 # $FAKE_GH_EXPECT_TOKEN (set, also when empty): a call whose GH_TOKEN differs fails like GitHub does for a bad token.
 if [ -n "${FAKE_GH_EXPECT_TOKEN+x}" ] && [ "$GH_TOKEN" != "$FAKE_GH_EXPECT_TOKEN" ]; then echo "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2; exit 1; fi
 if [ -n "$FAKE_GH_SLEEP" ]; then sleep "$FAKE_GH_SLEEP"; fi
+# $FAKE_GH_PIDFILE=<file>: the call writes its process id there first (a test checks that the process is gone).
+[ -n "$FAKE_GH_PIDFILE" ] && echo $$ > "$FAKE_GH_PIDFILE"
+# $FAKE_GH_CHILD_PIDFILE=<file>: the call starts a long-lived child (sleep 300) and writes its process id there (a test checks that the children die too).
+if [ -n "$FAKE_GH_CHILD_PIDFILE" ]; then sleep 300 > /dev/null 2>&1 & echo $! > "$FAKE_GH_CHILD_PIDFILE"; fi
 # $FAKE_GH_HOLD=<file>: the call waits while that file exists; $FAKE_GH_HOLD_ON=<text>: only a call with this text waits (empty: every call).
 if [ -n "$FAKE_GH_HOLD" ]; then case "$*" in *"$FAKE_GH_HOLD_ON"*) while [ -e "$FAKE_GH_HOLD" ]; do sleep 0.05; done ;; esac; fi
 # $FAKE_GH_HOLD2=<file> and $FAKE_GH_HOLD2_ON=<text>: the same, a second hold, so a test can release one call and keep another.

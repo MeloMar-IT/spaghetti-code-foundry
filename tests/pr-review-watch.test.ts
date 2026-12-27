@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import { RepoWatcherSchema, WatcherSchema } from "../src/config.js";
 import { localWatcherProblem } from "../src/repos/watchers.js";
 import { DEFAULT_FLOWS, loadWatcherFlow } from "../src/queue/watcher.js";
+import { PROJECT_BUDGET_REASON, USER_BUDGET_REASON, isDailyBudgetStop } from "../src/engine/state.js";
 import {
-  failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, reviewCandidate, reviewLimitReason, reviewSource, reviewsToday, shouldReview,
-  type ReviewCandidate, type ReviewHistoryEntry,
+  MAX_REVIEW_PAGE, budgetStoppedReview, failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, nextReviewPage, parseReviewSource, resumeKey, reviewCandidate, reviewLimitReason,
+  reviewListComplete, reviewSource, reviewsToResume, reviewsToday, shouldReview,
+  type ReviewCandidate, type ReviewHistoryEntry, type StoppedReview, type StoppedRunFacts,
 } from "../src/queue/pr-review-watch.js";
 import { SHARE_SOURCES } from "../src/metrics-share/report.js";
 import { WATCHER_SOURCES } from "../src/telemetry/envelope.js";
@@ -129,6 +131,105 @@ describe("headNeedsRun and reviewsToday", () => {
       run({ runId: "chore", source: "watcher rv schedule" }),
     ];
     expect(reviewsToday(history, "rv", now)).toBe(2);
+  });
+
+  it("counts a queued review of an earlier day, but not a queued resume of a run that started earlier", () => {
+    const queuedOld = run({ runId: "q", status: "queued", startedAt: "2026-03-09T23:00:00", source: reviewSource("rv", 8, OTHER) });
+    expect(reviewsToday([queuedOld], "rv", now)).toBe(1);
+    const stopped = run({ runId: "s", status: "stopped", startedAt: "2026-03-09T22:00:00" });
+    const resume = run({ runId: "s", status: "queued", startedAt: "2026-03-10T00:30:00" });
+    expect(reviewsToday([stopped, resume], "rv", now)).toBe(0);
+  });
+
+  it("drains a backlog across midnight: never more than the cap start on one day", () => {
+    const cap = 3;
+    const day1 = new Date("2026-03-10T23:00:00");
+    const day2 = new Date("2026-03-11T00:10:00");
+    const history: ReviewHistoryEntry[] = [];
+    let n = 0;
+    const queueUntilCapped = (at: Date) => {
+      while (!reviewLimitReason({ cap, today: reviewsToday(history, "rv", at), repoLeft: true, ownerLeft: true, budgetLeft: true })) {
+        history.push({ runId: `r${++n}`, source: reviewSource("rv", n, HEAD), startedAt: at.toISOString(), status: "queued" });
+      }
+    };
+    queueUntilCapped(day1);
+    expect(history).toHaveLength(cap);
+    // one starts before midnight, two after it
+    history[0] = { ...history[0]!, status: "running", startedAt: "2026-03-10T23:30:00" };
+    for (const i of [1, 2]) history[i] = { ...history[i]!, status: "running", startedAt: "2026-03-11T00:05:00" };
+    expect(reviewsToday(history, "rv", day2)).toBe(2);
+    queueUntilCapped(day2);
+    expect(history.filter((h) => new Date(h.startedAt).toDateString() === day2.toDateString() || h.status === "queued")).toHaveLength(cap);
+  });
+});
+
+describe("budget-stopped reviews", () => {
+  const WID = "rv";
+  const stopped = (o: Partial<StoppedRunFacts> = {}): StoppedRunFacts => ({
+    status: "stopped", reason: "daily budget of $5 reached — resume tomorrow", source: reviewSource(WID, 7, HEAD),
+    vars: { github_repo: "acme/app", pr: "7", pr_head: HEAD }, ...o,
+  });
+
+  it("isDailyBudgetStop matches the runner's reason only, and is fast on long input", () => {
+    expect(isDailyBudgetStop("daily budget of $5 reached — resume tomorrow")).toBe(true);
+    expect(isDailyBudgetStop("daily budget of $0.01 reached — resume tomorrow")).toBe(true);
+    for (const r of [USER_BUDGET_REASON, PROJECT_BUDGET_REASON, undefined, "daily budget of $5 reached — resume tomorrow!"]) expect(isDailyBudgetStop(r)).toBe(false);
+    const t = Date.now();
+    expect(isDailyBudgetStop(`daily budget of $${"9".repeat(100_000)}`)).toBe(false);
+    expect(Date.now() - t).toBeLessThan(1000);
+  });
+
+  it("parseReviewSource round-trips reviewSource and refuses anything else", () => {
+    expect(parseReviewSource(reviewSource(WID, 7, HEAD), WID)).toEqual({ pr: 7, head: HEAD });
+    for (const s of [reviewSource("other", 7, HEAD), `watcher rv pr #7 ${"a".repeat(39)}`, `watcher rv pr #0 ${HEAD}`, `${reviewSource(WID, 7, HEAD)} x`, undefined]) {
+      expect(parseReviewSource(s, WID)).toBeUndefined();
+    }
+  });
+
+  it("budgetStoppedReview takes a global or owner stop, never a project stop or another run", () => {
+    expect(budgetStoppedReview(stopped(), WID, "acme/app")).toEqual({ pr: 7, head: HEAD });
+    expect(budgetStoppedReview(stopped({ reason: USER_BUDGET_REASON }), WID, "acme/app")).toEqual({ pr: 7, head: HEAD });
+    expect(budgetStoppedReview(stopped({ reason: PROJECT_BUDGET_REASON }), WID, "acme/app")).toBeUndefined();
+    expect(budgetStoppedReview(stopped({ status: "failed" }), WID, "acme/app")).toBeUndefined();
+    expect(budgetStoppedReview(stopped({ archivedAt: "2026-03-10T00:00:00Z" }), WID, "acme/app")).toBeUndefined();
+    expect(budgetStoppedReview(stopped(), WID, "acme/other")).toBeUndefined();
+    expect(budgetStoppedReview(stopped({ source: reviewSource("other", 7, HEAD) }), WID, "acme/app")).toBeUndefined();
+    expect(budgetStoppedReview(stopped({ vars: { github_repo: "acme/app", pr: "8", pr_head: HEAD } }), WID, "acme/app")).toBeUndefined();
+    expect(budgetStoppedReview(stopped({ vars: { github_repo: "acme/app", pr: "7", pr_head: OTHER } }), WID, "acme/app")).toBeUndefined();
+  });
+
+  const s = (o: Partial<StoppedReview> = {}): StoppedReview => ({ runId: "r1", finishedAt: "t1", source: reviewSource(WID, 7, HEAD), pr: 7, head: HEAD, ...o });
+  const base = { listed: [{ number: 7, headRefOid: HEAD }, { number: 8, headRefOid: HEAD }], done: new Set<string>(), room: 5, repo: "acme/app", isLocked: () => false, budgetsLeft: () => true };
+
+  it("reviewsToResume resumes a listed same-head run and skips the rest", () => {
+    expect(reviewsToResume({ ...base, stopped: [s()] })).toEqual([s()]);
+    expect(reviewsToResume({ ...base, stopped: [s({ head: OTHER })] })).toEqual([]); // the head moved
+    expect(reviewsToResume({ ...base, stopped: [s({ pr: 9 })] })).toEqual([]); // not listed
+    expect(reviewsToResume({ ...base, stopped: [s()], isLocked: (k) => k === "acme/app#7" })).toEqual([]);
+    expect(reviewsToResume({ ...base, stopped: [s()], room: 0 })).toEqual([]);
+  });
+
+  it("reviewsToResume queues one stop once; a new stop of the same run is resumed again", () => {
+    const done = new Set([resumeKey("r1", "t1")]);
+    expect(reviewsToResume({ ...base, stopped: [s()], done })).toEqual([]);
+    expect(reviewsToResume({ ...base, stopped: [s({ finishedAt: "t2" })], done })).toHaveLength(1);
+  });
+
+  it("reviewsToResume asks the budget of each owner, takes one run per pull request and stops at the room", () => {
+    const two = [s({ runId: "a", owner: "full" }), s({ runId: "b", pr: 8, source: reviewSource(WID, 8, HEAD), owner: "free" })];
+    expect(reviewsToResume({ ...base, stopped: two, budgetsLeft: (o) => o === "free" }).map((r) => r.runId)).toEqual(["b"]);
+    expect(reviewsToResume({ ...base, stopped: [s({ runId: "a" }), s({ runId: "c" })] }).map((r) => r.runId)).toEqual(["a"]);
+    expect(reviewsToResume({ ...base, stopped: two, room: 1 }).map((r) => r.runId)).toEqual(["a"]);
+  });
+
+  it("nextReviewPage moves to the next window after a cut-off list, else back to page 1", () => {
+    expect(nextReviewPage(1, 10, true)).toBe(11);
+    expect(nextReviewPage(11, 10, false)).toBe(1);
+    expect(nextReviewPage(1, 10, false)).toBe(1);
+    expect(nextReviewPage(MAX_REVIEW_PAGE - 5, 10, true)).toBe(1);
+    expect(reviewListComplete(1, false)).toBe(true);
+    expect(reviewListComplete(11, false)).toBe(false);
+    expect(reviewListComplete(1, true)).toBe(false);
   });
 });
 

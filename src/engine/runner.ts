@@ -5,6 +5,7 @@ import { basename, delimiter, dirname, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
 import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryLine, stepRetryAction } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
+import { repoEffectsMayHaveRun } from "./repo-requests.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
 import { listAllRepos } from "../auth/repos.js";
@@ -1468,7 +1469,8 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     // only the top level keeps a resume position, so only there a crashed agent step can be tried again safely
     const agentRetries = top ? agentFailureRetries() : 0;
     const ownFailurePath = step.on_failure !== undefined || (step.type === "claude" && step.on_no_result !== undefined);
-    const externalEffects = step.type === "claude" && stepRepoOps(step) !== undefined;
+    // a repo_ops step whose requests did not run and that has no connectors has no effect to repeat (requests run only after success)
+    const externalEffects = step.type === "claude" && repoEffectsMayHaveRun(step, res);
     const shellRetryBefore = summary.shellRetry;
     const notRun = !res.ok && ownTestRunNotStarted(res.output, logFile);
     // set before the record is saved: the failed record and the retry used are written together

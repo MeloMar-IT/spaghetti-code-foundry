@@ -1,16 +1,18 @@
 // The preview setting and the stored previews (#1791): checks, the two files and their audit lines. Unit tests.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { auditPath } from "../src/auth/audit.js";
 import { RepoError } from "../src/auth/repo-url.js";
 import { withAuthLock } from "../src/auth/store.js";
+import { setRepoEnvironments } from "../src/environments/config.js";
 import {
   checkPreviewEnvironment, MAX_PREVIEWS_PER_ISSUE, previewDeploysPath, previewEnvironmentOf, previewEnvironmentsPath, previewOf, previewRecordOf,
-  readPreviews, replayPreviewAudits, replayPreviewEnvironmentPending, saveRecordLocked, setPreviewEnvironment, type PreviewRecord,
-  verifyPreview,
+  readPreviews, recordPreviewIntent, replayPreviewAudits, replayPreviewEnvironmentPending, saveRecordLocked, setPreviewEnvironment, settlePreviewIntent,
+  type PreviewRecord, verifyPreview,
 } from "../src/environments/preview-store.js";
 
 const BY = randomUUID();
@@ -94,6 +96,158 @@ describe("the setting", () => {
   it("reads a broken file as no setting", () => {
     writeFileSync(previewEnvironmentsPath(), "not json");
     expect(previewEnvironmentOf({ id: "r1", url: `https://github.com/${REPO}` })).toBeUndefined();
+  });
+});
+
+describe("the intent of a save of the list with a preview environment (#1914)", () => {
+  const envs = [{ name: "preview", github_environment: "preview", workflow: "preview.yml" }];
+  const A = { id: "ra", all: ["ra"] };
+  const B = { id: "rb", all: ["rb"] };
+  const settings = () => JSON.parse(readFileSync(previewEnvironmentsPath(), "utf8")) as { repos: Record<string, string>; intents?: Record<string, unknown>; pending?: unknown };
+  const nameOf = (id: string) => previewEnvironmentOf({ id, url: `https://github.com/${id}/x` });
+
+  it("applies the setting once the list is saved, removes the intent in the same write and writes one audit line", async () => {
+    const intent = recordPreviewIntent(A, envs, "preview", BY);
+    expect(settings().intents).toHaveProperty("ra");
+    await setRepoEnvironments(A, envs, BY);
+    expect(settlePreviewIntent("ra", intent.op, true)).toEqual({ applied: true });
+    expect(nameOf("ra")).toBe("preview");
+    expect(settings()).not.toHaveProperty("intents");
+    expect(settings()).not.toHaveProperty("pending");
+    const lines = auditLines("repo-change").filter((l) => l.detail.startsWith("preview environment: preview, op "));
+    expect(lines).toHaveLength(1);
+  });
+
+  it("keeps the intent of one repository when another repository saves, and settles each on its own", async () => {
+    const a = recordPreviewIntent(A, envs, "preview", BY);
+    const b = recordPreviewIntent(B, envs, "preview", BY);
+    expect(Object.keys(settings().intents ?? {}).sort()).toEqual(["ra", "rb"]);
+    await setRepoEnvironments(B, envs, BY);
+    expect(settlePreviewIntent("rb", b.op, true)).toEqual({ applied: true });
+    expect(Object.keys(settings().intents ?? {})).toEqual(["ra"]);
+    await setRepoEnvironments(A, envs, BY);
+    expect(settlePreviewIntent("ra", a.op, true)).toEqual({ applied: true });
+    expect([nameOf("ra"), nameOf("rb")]).toEqual(["preview", "preview"]);
+  });
+
+  it("finishes a cut-off save at the replay when the list was saved, and drops the intent when it was not", async () => {
+    recordPreviewIntent(A, envs, "preview", BY);
+    await setRepoEnvironments(A, envs, BY);
+    recordPreviewIntent(B, envs, "preview", BY); // cut off before its list was saved
+    replayPreviewEnvironmentPending(Date.now());
+    expect(nameOf("ra")).toBe("preview");
+    expect(nameOf("rb")).toBeUndefined();
+    expect(settings()).not.toHaveProperty("intents");
+    expect(auditLines("repo-change").filter((l) => l.detail.startsWith("preview environment: "))).toHaveLength(1);
+  });
+
+  it("never touches an intent written after the cutoff", async () => {
+    recordPreviewIntent(A, envs, "preview", BY);
+    await setRepoEnvironments(A, envs, BY);
+    const before = readFileSync(previewEnvironmentsPath(), "utf8");
+    replayPreviewEnvironmentPending(Date.now() - 60_000);
+    expect(readFileSync(previewEnvironmentsPath(), "utf8")).toBe(before);
+  });
+
+  it("changes nothing for an unknown op, and drops the intent without applying when asked", async () => {
+    const intent = recordPreviewIntent(A, envs, "preview", BY);
+    await setRepoEnvironments(A, envs, BY);
+    const before = readFileSync(previewEnvironmentsPath(), "utf8");
+    expect(settlePreviewIntent("ra", randomUUID(), true)).toEqual({ applied: false });
+    expect(readFileSync(previewEnvironmentsPath(), "utf8")).toBe(before);
+    expect(settlePreviewIntent("ra", intent.op, false)).toEqual({ applied: false });
+    expect(nameOf("ra")).toBeUndefined();
+    expect(settings()).not.toHaveProperty("intents");
+  });
+
+  it("clears the setting for an intent with no list and no name", () => {
+    setPreviewEnvironment(A, "preview", BY);
+    const intent = recordPreviewIntent(A, null, null, BY);
+    expect(settlePreviewIntent("ra", intent.op, true)).toEqual({ applied: true });
+    expect(nameOf("ra")).toBeUndefined();
+  });
+
+  it("does not throw with a broken environments.json, and the intent stays", () => {
+    recordPreviewIntent(A, envs, "preview", BY);
+    writeFileSync(join(home, "environments.json"), "not json");
+    expect(() => replayPreviewEnvironmentPending(Date.now())).not.toThrow();
+    expect(settings().intents).toHaveProperty("ra");
+    expect(nameOf("ra")).toBeUndefined();
+  });
+
+  it("keeps an entry this version cannot read through every write, and never applies it", async () => {
+    writeFileSync(previewEnvironmentsPath(), JSON.stringify({ version: 1, repos: {}, intents: { rz: { from: "another version" } } }));
+    setPreviewEnvironment(A, "preview", BY);
+    expect(settings().intents).toEqual({ rz: { from: "another version" } });
+    const a = recordPreviewIntent(B, envs, "preview", BY);
+    await setRepoEnvironments(B, envs, BY);
+    replayPreviewEnvironmentPending(Date.now() + 1000);
+    expect(settings().intents).toEqual({ rz: { from: "another version" } });
+    expect(settlePreviewIntent("rz", a.op, true)).toEqual({ applied: false });
+    expect(nameOf("rb")).toBe("preview");
+    expect(settings().intents).toEqual({ rz: { from: "another version" } });
+  });
+
+  it("stops the recovery when an owed audit line cannot be written, and no settlement overwrites it (C1)", async () => {
+    const C = { id: "rc", all: ["rc"] };
+    recordPreviewIntent(A, envs, "preview", BY);
+    await setRepoEnvironments(A, envs, BY);
+    recordPreviewIntent(C, envs, "preview", BY);
+    await setRepoEnvironments(C, envs, BY);
+    // the audit log cannot be written: the first settlement's line is owed
+    chmodSync(auditPath(), 0o444);
+    try {
+      expect(() => replayPreviewEnvironmentPending(Date.now())).not.toThrow();
+      const owed = settings().pending as { id: string; detail: string } | undefined;
+      expect(owed?.id).toBe("ra");
+      expect(owed?.detail).toContain("preview environment: preview, op ");
+      // the second intent is not settled over the owed line
+      expect(settings().intents).toHaveProperty("rc");
+    } finally {
+      chmodSync(auditPath(), 0o644);
+    }
+    replayPreviewEnvironmentPending(Date.now());
+    expect(settings()).not.toHaveProperty("pending");
+    expect(settings()).not.toHaveProperty("intents");
+    expect([nameOf("ra"), nameOf("rc")]).toEqual(["preview", "preview"]);
+    expect(auditLines("repo-change").filter((l) => l.detail.startsWith("preview environment: preview, op "))).toHaveLength(2);
+  });
+
+  it("settles an unsettled intent of the same repository before it is replaced (C2)", async () => {
+    const first = recordPreviewIntent(A, envs, "preview", BY);
+    await setRepoEnvironments(A, envs, BY); // the list is saved, the setting is not settled yet
+    const second = recordPreviewIntent(A, [], null, BY); // replaces it: the first is applied, its list is stored
+    expect(first.op).not.toBe(second.op);
+    expect(nameOf("ra")).toBe("preview");
+    expect(Object.keys(settings().intents ?? {})).toEqual(["ra"]);
+    expect(settlePreviewIntent("ra", second.op, false)).toEqual({ applied: false });
+    expect(nameOf("ra")).toBe("preview");
+  });
+
+  it("drops an earlier intent whose list was never saved, and records nothing when an owed audit line blocks the settlement (C2)", async () => {
+    recordPreviewIntent(A, envs, "preview", BY); // its list is never saved
+    recordPreviewIntent(A, envs, "preview", BY); // replaces it: dropped, the stored list does not match
+    expect(nameOf("ra")).toBeUndefined();
+    await setRepoEnvironments(A, envs, BY); // the list of the second intent is saved; its setting is not settled yet
+    // the audit log cannot be written: settling the second intent fails, and a new intent is not recorded over it
+    chmodSync(auditPath(), 0o444);
+    try {
+      expect(() => recordPreviewIntent(A, [], null, BY)).toThrow();
+      expect(settings().intents).toBeUndefined();
+      expect(settings().pending).toBeDefined();
+    } finally {
+      chmodSync(auditPath(), 0o644);
+    }
+    replayPreviewEnvironmentPending(Date.now());
+    expect(settings()).not.toHaveProperty("pending");
+    expect(nameOf("ra")).toBe("preview");
+    expect(auditLines("repo-change").filter((l) => l.detail.startsWith("preview environment: preview, op "))).toHaveLength(1);
+  });
+
+  it("is read by the schema of an older version, which knows no intents", () => {
+    recordPreviewIntent(A, envs, "preview", BY);
+    const OlderSchema = z.object({ version: z.literal(1), repos: z.record(z.string().min(1).max(100), z.unknown()), pending: z.unknown().optional() });
+    expect(OlderSchema.safeParse(JSON.parse(readFileSync(previewEnvironmentsPath(), "utf8"))).success).toBe(true);
   });
 });
 

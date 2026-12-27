@@ -29,14 +29,19 @@ function ownRepo(ctx: ApiContext, id: string, userId: string, admin: boolean): R
 /**
  * `POST /api/repos/:id/environments/:env/deploy` (#1790): deploy `{ ref }` (develop, main or a commit on one of them) to an environment;
  *   with `dryRun: true` only the checks run and the commit is answered. The owner and admins; a service account never.
- * `GET /api/repos/:id/deploys`: the newest deploy of each environment, as stored (no call to GitHub).
+ * `GET /api/repos/:id/deploys`: the newest deploy of each environment, as stored (no call to GitHub). 503 when the stored deploys cannot be read.
  */
 export const deployRoutes: Route = async (ctx, req, res, seg, method, user) => {
   const admin = user.role === "admin";
   if (seg.length === 3 && seg[0] === "repos" && seg[2] === "deploys" && method === "GET") {
     const rec = ownRepo(ctx, seg[1] ?? "", user.id, admin);
     const name = rec.method === "local" ? undefined : githubNameOf(rec.url);
-    send(res, 200, { deploys: name ? deploysOf(ctx).list(name) : [] });
+    try {
+      send(res, 200, { deploys: name ? deploysOf(ctx).list(name) : [] });
+    } catch (e) {
+      if (e instanceof DeployRefused) throw new HttpError(e.status, e.message);
+      throw e;
+    }
     return true;
   }
   if (!(seg.length === 5 && seg[0] === "repos" && seg[2] === "environments" && seg[4] === "deploy" && method === "POST")) return false;

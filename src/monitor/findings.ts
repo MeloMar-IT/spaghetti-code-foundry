@@ -55,6 +55,8 @@ export interface FindingInput {
   about: "foundry" | "project";
   /** The repository (owner/repo) the problem concerns, when there is one. */
   repo?: string;
+  /** ISO; when the fault became one this detector reports: its condition passed the detector's limit, the N-th event happened, or the later event that makes it a fault happened. Never stored. */
+  reportableAt?: string;
 }
 
 /** What a bug story tried (#1360): its published title and, for a buildable story, its cleaned cause. */
@@ -164,6 +166,8 @@ export interface Finding extends FindingInput {
   firstSeen: string;
   /** The earliest time of evidence the first check saw (ISO); the reliability target "fault found in time" (#1031) measures `firstSeen` against it. */
   evidenceAt?: string;
+  /** When the fault could first be found, worked out at its first check (#1989); the target `fault_found` measures `firstSeen` against it. */
+  detectableAt?: string;
   lastSeen: string;
   /** In how many checks it was seen (since it was first seen or reopened). */
   count: number;
@@ -258,6 +262,17 @@ function firstEvidence(e: Evidence | undefined, now: number): string | undefined
   return times.length ? new Date(Math.min(...times)).toISOString() : undefined;
 }
 
+/**
+ * When a fault could first be found (#1989): the time its detector gave (`reportableAt`, capped at now). A detector that gives
+ * none keeps the earliest evidence time that is not in the future: that never makes a fault look found sooner than it was
+ * (the newest evidence did, for grouped and threshold detectors). Not every detector gives a time yet (follow-up).
+ */
+export function detectableTime(input: Pick<FindingInput, "evidence" | "reportableAt">, now: number): string | undefined {
+  const due = typeof input.reportableAt === "string" ? Date.parse(input.reportableAt) : Number.NaN;
+  if (Number.isFinite(due)) return new Date(Math.min(due, now)).toISOString();
+  return firstEvidence(input.evidence, now);
+}
+
 /** Pure. Joins what a check found with what is stored. */
 /** `resolved`: fingerprints known to be fixed (e.g. the server freed the lock); an open one that is not found now is gone at once, not after GONE_AFTER_MS. */
 /** `unjudged`: fingerprints this check could not judge; an open one that is not found stays open, however old it is. */
@@ -269,9 +284,10 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
   const fresh: Finding[] = [];
   const gone: Finding[] = [];
   const out: Finding[] = [];
-  for (const input of found) {
-    if (seen.has(input.fingerprint)) continue;
-    seen.add(input.fingerprint);
+  for (const given of found) {
+    if (seen.has(given.fingerprint)) continue;
+    seen.add(given.fingerprint);
+    const { reportableAt, ...input } = given;
     const have = old.get(input.fingerprint);
     // A verdict holds only while the finding is seen with the same episode; a person's item goes with its verdict (#1358).
     const kept = have && !have.gone && have.investigation?.episode === episodeOf(input) ? have.investigation : undefined;
@@ -279,10 +295,11 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
     const carry = have ? { ...(have.report ? { report: have.report } : {}), ...(have.due ? { due: have.due } : {}), ...(have.missedAt ? { missedAt: have.missedAt } : {}), ...(have.skipped ? { skipped: have.skipped } : {}), ...(have.fixFailed ? { fixFailed: have.fixFailed } : {}), ...(have.earlier ? { earlier: have.earlier } : {}), ...(have.tries !== undefined ? { tries: have.tries } : {}), ...(have.needsYou && !personStale ? { needsYou: have.needsYou } : {}), ...(kept ? { investigation: kept } : {}) } : {};
     const days = [...new Set([...(have?.days ?? []), dayOf(now)])].slice(-3);
     if (have && !have.gone) {
-      out.push({ ...input, firstSeen: have.firstSeen, ...(have.evidenceAt ? { evidenceAt: have.evidenceAt } : {}), lastSeen: at, count: have.count + 1, gone: false, streak: (have.streak ?? have.count) + 1, days, ...(have.quietStart ? { quietStart: true } : {}), ...(have.autoDemote ? { autoDemote: have.autoDemote } : {}), ...carry });
+      out.push({ ...input, firstSeen: have.firstSeen, ...(have.evidenceAt ? { evidenceAt: have.evidenceAt } : {}), ...(have.detectableAt ? { detectableAt: have.detectableAt } : {}), lastSeen: at, count: have.count + 1, gone: false, streak: (have.streak ?? have.count) + 1, days, ...(have.quietStart ? { quietStart: true } : {}), ...(have.autoDemote ? { autoDemote: have.autoDemote } : {}), ...carry });
     } else {
       const evidenceAt = firstEvidence(input.evidence, t);
-      const f: Finding = { ...input, firstSeen: at, ...(evidenceAt ? { evidenceAt } : {}), lastSeen: at, count: 1, gone: false, streak: 1, days, ...carry };
+      const detectableAt = detectableTime({ evidence: input.evidence, reportableAt }, t);
+      const f: Finding = { ...input, firstSeen: at, ...(evidenceAt ? { evidenceAt } : {}), ...(detectableAt ? { detectableAt } : {}), lastSeen: at, count: 1, gone: false, streak: 1, days, ...carry };
       fresh.push(f);
       out.push(f);
     }
@@ -443,7 +460,7 @@ function tidyFixFailed({ count, at, from, runs }: NonNullable<Finding["fixFailed
 
 /** The optional fields of a stored finding: a malformed one is dropped, the finding stays. */
 function tidy(f: Finding): Finding {
-  const { evidenceAt, days, due, report, missedAt, streak, skipped, fixFailed, quietStart, earlier, tries, needsYou, autoDemote, investigation, ...rest } = f;
+  const { evidenceAt, detectableAt, days, due, report, missedAt, streak, skipped, fixFailed, quietStart, earlier, tries, needsYou, autoDemote, investigation, ...rest } = f;
   const checked = tidyInvestigation(investigation);
   // A person's item belongs to its verdict. A stored verdict that cannot be read (for example one from before `episode`) is
   // dropped, so its item goes with it: otherwise nothing can see that the item is stale and it stays out of the reports (#1358).
@@ -452,6 +469,7 @@ function tidy(f: Finding): Finding {
     ...rest,
     ...(checked ? { investigation: checked } : {}),
     ...(isTime(evidenceAt) ? { evidenceAt } : {}),
+    ...(isTime(detectableAt) ? { detectableAt } : {}),
     ...(Number.isInteger(streak) && streak! >= 0 ? { streak } : {}),
     ...(Array.isArray(days) && days.every((d) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)) ? { days: days.slice(-3) } : {}),
     ...(isTime(due) ? { due } : {}),

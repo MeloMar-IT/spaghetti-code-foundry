@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { writeLog } from "../src/monitor/guard.js";
-import { addEntries, addToLedger, countMade, readLedger, readMade, recordStoryMade, storyMadeId, type LedgerEntry } from "../src/monitor/story-ledger.js";
+import { addEntries, addToLedger, countMade, ledgerKey, placesTaken, readLedger, readMade, recordStoryMade, storyMadeId, type LedgerEntry } from "../src/monitor/story-ledger.js";
 
 // The count file of the bug stories (#1852): unit tests with temporary files, no server and no process.
 
@@ -154,5 +154,115 @@ describe("recordStoryMade", () => {
     expect(rec({ event: "story-made", detector: "monitor", repo, issue: 9 })).toBe(true);
     expect(entries()[0]?.repo).toBe(repo);
     expect(storyMadeId(repo, 9).length).toBeLessThanOrEqual(40);
+  });
+});
+
+// The Reporter's stories saved with its findings, and one key for duplicates (#1985).
+const FINDINGS = () => join(dir, "monitor-findings.json");
+const finding = (report?: { repo: string; issue: number; at: string }) => ({
+  detector: "monitor", fingerprint: "fp", severity: "minor", summary: "s", firstSeen: "2026-01-10T00:00:00.000Z", lastSeen: "2026-01-10T00:00:00.000Z",
+  count: 1, gone: false, evidence: {}, ...(report ? { report: { ...report, url: "https://example.invalid/1", seen: 1 } } : {}),
+});
+const writeFindingsFile = (...list: unknown[]) => writeFileSync(FINDINGS(), JSON.stringify({ version: 1, findings: list }));
+const made = () => ({ file, logFiles: [log], findingsFile: FINDINGS(), now: NOW });
+
+describe("stories saved with the findings", () => {
+  it("counts a story of the findings file that is not in the count file, moves it there, and keeps it when the findings go", () => {
+    writeFindingsFile(finding({ repo: "acme/shop", issue: 7, at: "2026-01-10T03:00:00.000Z" }), finding());
+    expect(countMade(DAY, made())).toBe(1);
+    expect(entries().map((e) => e.id)).toEqual([storyMadeId("acme/shop", 7)]);
+    rmSync(FINDINGS());
+    expect(countMade(DAY, made())).toBe(1);
+  });
+
+  it("counts a story once when it is in the findings, the log and the count file", () => {
+    writeFindingsFile(finding({ repo: "acme/shop", issue: 7, at: "2026-01-10T03:00:00.000Z" }));
+    recordStoryMade({ event: "story-made", detector: "monitor", repo: "acme/shop", issue: 7 }, { at: new Date("2026-01-10T03:00:00.000Z"), now: NOW, file, logFile: log });
+    expect(countMade(DAY, made())).toBe(1);
+    expect(entries()).toHaveLength(1);
+  });
+
+  it("does not count a report older than 7 days", () => {
+    writeFindingsFile(finding({ repo: "acme/shop", issue: 7, at: "2026-01-02T11:00:00.000Z" }));
+    expect(countMade(new Date("2025-12-01T00:00:00.000Z"), made())).toBe(0);
+  });
+
+  it("cannot tell the count when the findings file is broken, and changes neither file", () => {
+    writeFileSync(FINDINGS(), "{ broken");
+    writeFileSync(file, JSON.stringify({ version: 1, entries: [] }));
+    const before = readFileSync(file, "utf8");
+    expect(countMade(DAY, made())).toBeUndefined();
+    expect(readFileSync(file, "utf8")).toBe(before);
+    expect(readFileSync(FINDINGS(), "utf8")).toBe("{ broken");
+    expect(existsSync(`${FINDINGS()}.broken`)).toBe(false);
+  });
+});
+
+describe("the accounting of a report the findings reader would drop (#1985 review)", () => {
+  it("counts a report with a malformed optional field, which the findings reader drops", () => {
+    writeFindingsFile({ ...finding({ repo: "acme/shop", issue: 7, at: "2026-01-10T03:00:00.000Z" }), report: { repo: "acme/shop", issue: 7, at: "2026-01-10T03:00:00.000Z", url: "https://example.invalid/7", seen: 1, lookedAt: "not a time" } });
+    expect(countMade(DAY, made())).toBe(1);
+  });
+
+  it("makes the count unknown when the accounting fields of a report are malformed", () => {
+    writeFindingsFile({ ...finding(), report: { repo: "acme/shop", issue: "7", at: "2026-01-10T03:00:00.000Z" } });
+    expect(countMade(DAY, made())).toBeUndefined();
+    expect(existsSync(FINDINGS())).toBe(true);
+  });
+});
+
+describe("one key for duplicates", () => {
+  it("makes the key of the repository and issue, else the id, else nothing", () => {
+    expect(ledgerKey({ repo: "acme/shop", issue: 7 })).toBe(storyMadeId("acme/shop", 7));
+    expect(ledgerKey({ repo: "Acme/Shop.git", issue: 7, id: "pf-7" })).toBe(storyMadeId("acme/shop", 7));
+    expect(ledgerKey({ id: "x" })).toBe("x");
+    expect(ledgerKey({})).toBeUndefined();
+  });
+
+  it("adds nothing for the sm- form of a story that has an old id, and counts #101 of another repository apart", () => {
+    const old = { ...entry("pf-101"), repo: "acme/shop", issue: 101 };
+    writeFileSync(file, JSON.stringify({ version: 1, entries: [old] }));
+    expect(addToLedger({ ...entry(storyMadeId("acme/shop", 101)), repo: "acme/shop", issue: 101 }, { file, now: NOW })).toBe(false);
+    expect(addToLedger({ ...old, repo: "acme/other" }, { file, now: NOW })).toBe(true);
+    expect(countMade(DAY, made())).toBe(2);
+  });
+
+  it("reads two entries of one story as one", () => {
+    const a = { ...entry("pf-101"), repo: "acme/shop", issue: 101 };
+    const b = { ...entry(storyMadeId("acme/shop", 101)), repo: "acme/shop", issue: 101 };
+    writeFileSync(file, JSON.stringify({ version: 1, entries: [a, b] }));
+    expect(readMade(DAY, made())).toHaveLength(1);
+  });
+});
+
+describe("placesTaken (#1990)", () => {
+  const T = NOW.toISOString();
+  const ref = (repo: string, issue: number, at = T) => ({ repo, issue, at });
+  const entry = (over: Partial<LedgerEntry> = {}): LedgerEntry => ({ at: T, detector: "d", ...over });
+
+  it("counts a reference once when the ledger has its id", () => {
+    expect(placesTaken(DAY, [entry({ id: storyMadeId("acme/app", 7) })], [ref("acme/app", 7)], 0)).toBe(1);
+  });
+  it("a ledger entry with repository and issue but no id still covers the reference", () => {
+    expect(placesTaken(DAY, [entry({ repo: "acme/app", issue: 7 })], [ref("acme/app", 7)], 0)).toBe(1);
+  });
+  it("does not count a reference from before the start", () => {
+    expect(placesTaken(DAY, [], [ref("acme/app", 7, "2026-01-09T12:00:00.000Z")], 0)).toBe(0);
+  });
+  it("counts the same story once, ignoring the case of the repository", () => {
+    expect(placesTaken(DAY, [], [ref("Acme/App", 7), ref("acme/app", 7)], 0)).toBe(1);
+  });
+  it("counts the same issue number of another repository", () => {
+    expect(placesTaken(DAY, [entry({ id: storyMadeId("acme/app", 7) })], [ref("acme/other", 7)], 0)).toBe(2);
+  });
+  it("adds the pending creates", () => {
+    expect(placesTaken(DAY, [entry()], [ref("acme/app", 7)], 2)).toBe(4);
+  });
+  it("counts a reference whose time cannot be read", () => {
+    expect(placesTaken(DAY, [], [ref("acme/app", 7, "nonsense")], 0)).toBe(1);
+  });
+  it("is undefined when the entries or the pending count cannot be read", () => {
+    expect(placesTaken(DAY, undefined, [], 0)).toBeUndefined();
+    expect(placesTaken(DAY, [], [], undefined)).toBeUndefined();
   });
 });

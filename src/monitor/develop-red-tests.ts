@@ -143,9 +143,9 @@ export interface StoryTests {
 
 /**
  * The stories that may share one cause, in two parts: the ones with tests that could not be named, and the most stories
- * that share one failing test (or that all failed their static checks).
+ * that share one failing test (`shared`), and the stories whose static checks failed (`statics`, a group of its own).
  */
-export function alikeParts(stories: ReadonlyMap<string, StoryTests>): { unknown: number; shared: number } {
+export function alikeParts(stories: ReadonlyMap<string, StoryTests>): { unknown: number; shared: number; statics: number } {
   let unknown = 0;
   let most = 0;
   let statics = 0;
@@ -162,11 +162,11 @@ export function alikeParts(stories: ReadonlyMap<string, StoryTests>): { unknown:
       most = Math.max(most, count);
     }
   }
-  return { unknown, shared: Math.max(most, statics) };
+  return { unknown, shared: most, statics };
 }
 
-/** Stories that may share one cause: the unknown ones plus the most known stories that list one same key. */
+/** Stories that may share one cause: the unknown ones plus the larger of the stories that list one same key and the stories that failed static checks. */
 export function storiesAlike(stories: ReadonlyMap<string, StoryTests>): number {
   const p = alikeParts(stories);
-  return p.unknown + p.shared;
+  return p.unknown + Math.max(p.shared, p.statics);
 }

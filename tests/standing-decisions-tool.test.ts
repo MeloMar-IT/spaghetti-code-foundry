@@ -279,6 +279,149 @@ describe("fileFollowUps", () => {
     expect(readFileSync(join(`${T.queueFile(QUEUE(dir), "")}.lock`, "1"), "utf8")).toBe("released");
   });
 
+  const doneFile = () => `${T.queueFile(QUEUE(dir), "")}.done`;
+  const records = () => JSON.parse(readFileSync(doneFile(), "utf8")).done as Array<Record<string, unknown>>;
+
+  it("remembers a filed story with its number: a later run neither searches nor creates", () => {
+    let created = 0;
+    let listed = 0;
+    expect(run({ openStories: () => "[]", create: () => { created++; return "https://github.com/acme/app/issues/12"; } })[0]).toContain("#12");
+    expect(records()).toMatchObject([{ rule: "eslint:semi", at: AT, outcome: "filed", number: 12 }]);
+    const lines = run({ openStories: () => { listed++; return "[]"; }, create: () => { created++; return ""; } });
+    expect(lines).toEqual(["standing decision eslint:semi: follow-up story #12 exists"]);
+    expect([created, listed]).toEqual([1, 0]);
+  });
+
+  it("remembers a story found by its marker", () => {
+    let listed = 0;
+    const found = [{ number: 7, body: marker }];
+    run({ openStories: () => { listed++; return JSON.stringify(found); }, create: () => "" });
+    run({ openStories: () => { listed++; return "[]"; }, create: () => "" });
+    expect(listed).toBe(1);
+    expect(records()).toMatchObject([{ outcome: "filed", number: 7 }]);
+  });
+
+  it("remembers that it gave up: the same decision is not started again, a new one is", () => {
+    let created = 0;
+    const fail = { openStories: () => "[]", create: () => { created++; throw Object.assign(new Error("x"), { status: 1 }); } };
+    for (let i = 0; i < 4; i++) run(fail);
+    expect(records()).toMatchObject([{ outcome: "gave-up", attempts: 3 }]);
+    expect(created).toBe(3);
+    const again = run(fail);
+    expect(again[0]).toContain("gave up after 3 attempts");
+    expect(created).toBe(3);
+    expect(existsSync(T.queueFile(QUEUE(dir), ""))).toBe(false);
+    // the renewal of the decision (a later `until`, the same `at`) does not restart either
+    const renewed = T.fileFollowUps({ rules: [{ ...rules[0], until: "2099-01-01T00:00:00.000Z" }], places, env: {}, runDir: dir, queueDir: QUEUE(dir) }, fail);
+    expect(renewed[0]).toContain("gave up");
+    expect(records()[0]!.until).toBe("2099-01-01T00:00:00.000Z");
+    expect(created).toBe(3);
+  });
+
+  it("applies the limit to a lookup that fails, too", () => {
+    mkdirSync(QUEUE(dir), { recursive: true });
+    const entry = { rule: "eslint:semi", at: AT, until: UNTIL, attempts: 3, places: [], runId: "", issue: "" };
+    writeFileSync(T.queueFile(QUEUE(dir), ""), JSON.stringify({ version: 1, pending: [entry] }));
+    let created = 0;
+    const lines = T.fileFollowUps({ rules: [], env: {}, runDir: dir, queueDir: QUEUE(dir) }, { openStories: () => { throw new Error("x"); }, create: () => { created++; return ""; } });
+    expect(lines[0]).toContain("gave up");
+    expect(created).toBe(0);
+    expect(records()).toMatchObject([{ outcome: "gave-up", attempts: 3 }]);
+  });
+
+  it("saves the attempt before the call, so a crash during the call cannot give a fourth try", () => {
+    let seen = -1;
+    run({ openStories: () => "[]", create: () => { seen = queued()[0]!.attempts as number; throw new Error("x"); } });
+    expect(seen).toBe(1);
+  });
+
+  it("keeps an entry queued when the created story has no number in its address", () => {
+    expect(run({ openStories: () => "[]", create: () => "created" })[0]).toBe("standing decision eslint:semi: follow-up story filed");
+    expect(queued()).toMatchObject([{ attempts: 1 }]);
+    expect(existsSync(doneFile())).toBe(false);
+  });
+
+  it("lets a failed save after a created story throw; the attempt stays queued and nothing is marked done", () => {
+    const file = T.queueFile(QUEUE(dir), "");
+    // the temporary file of the completion record is a folder: the save after the creation fails
+    expect(() => run({ openStories: () => "[]", create: () => { mkdirSync(`${file}.done.tmp`); return "https://github.com/acme/app/issues/12"; } })).toThrow();
+    expect(queued()).toMatchObject([{ rule: "eslint:semi", attempts: 1 }]);
+    expect(existsSync(`${file}.done`)).toBe(false);
+    rmSync(`${file}.done.tmp`, { recursive: true, force: true });
+  });
+
+  it("keeps every record that gave up, however many there are", () => {
+    const now = Date.parse("2027-03-01T00:00:00Z");
+    const gaveUp = Array.from({ length: 1100 }, (_, i) => ({ rule: `eslint:g${i}`, at: AT, until: UNTIL, outcome: "gave-up", attempts: 3 }));
+    expect(T.pruneDone(gaveUp as never, now)).toHaveLength(1100);
+  });
+
+  it("reads the number of the local store's address", () => {
+    expect(T.numberOf("/tmp/stories#12\n")).toBe(12);
+    expect(T.numberOf("https://github.com/acme/app/issues/9\n")).toBe(9);
+    expect(T.numberOf("nothing")).toBe(0);
+    expect(T.numberOf("https://github.com/acme/app/issues/0")).toBe(0);
+  });
+
+  it("files a queued entry for a run without accepted rules, and writes no report", () => {
+    mkdirSync(QUEUE(dir), { recursive: true });
+    const entry = { rule: "eslint:semi", at: AT, until: UNTIL, attempts: 1, places: [], runId: "", issue: "" };
+    writeFileSync(T.queueFile(QUEUE(dir), ""), JSON.stringify({ version: 1, pending: [entry] }));
+    const lines = T.fileFollowUps({ rules: [], env: {}, runDir: dir, queueDir: QUEUE(dir) }, { openStories: () => "[]", create: () => "https://github.com/acme/app/issues/5" });
+    expect(lines).toEqual(["standing decision eslint:semi: follow-up story #5"]);
+    expect(records()).toMatchObject([{ outcome: "filed", number: 5 }]);
+    expect(existsSync(join(dir, "standing-accepted.md"))).toBe(false);
+  });
+
+  it("drops a queued copy of a decision that is done (an older writer put it back)", () => {
+    run({ openStories: () => "[]", create: () => "https://github.com/acme/app/issues/12" });
+    const entry = { rule: "eslint:semi", at: AT, until: UNTIL, attempts: 0, places: [], runId: "", issue: "" };
+    writeFileSync(T.queueFile(QUEUE(dir), ""), JSON.stringify({ version: 1, pending: [entry] }));
+    let calls = 0;
+    const lines = T.fileFollowUps({ rules: [], env: {}, runDir: dir, queueDir: QUEUE(dir) }, { openStories: () => { calls++; return "[]"; }, create: () => { calls++; return ""; } });
+    expect(lines[0]).toContain("#12 exists");
+    expect(calls).toBe(0);
+    expect(existsSync(T.queueFile(QUEUE(dir), ""))).toBe(false);
+  });
+
+  it("keeps the queue file in the old shape and the records in a file an older writer does not touch", () => {
+    run({ openStories: () => "[]", create: () => { throw new Error("x"); } });
+    const data = JSON.parse(readFileSync(T.queueFile(QUEUE(dir), ""), "utf8"));
+    expect(Object.keys(data).sort()).toEqual(["pending", "version"]);
+    expect(data.version).toBe(1);
+    // an older writer rewrites or deletes the queue only: the records survive
+    run({ openStories: () => "[]", create: () => "https://github.com/acme/app/issues/12" });
+    rmSync(T.queueFile(QUEUE(dir), ""), { force: true });
+    expect(records()).toMatchObject([{ outcome: "filed", number: 12 }]);
+  });
+
+  it("throws and calls nothing when the records are broken", () => {
+    mkdirSync(QUEUE(dir), { recursive: true });
+    writeFileSync(doneFile(), JSON.stringify({ version: 1, done: [{ rule: "eslint:semi", at: AT, until: UNTIL, outcome: "x", attempts: 0 }] }));
+    let calls = 0;
+    expect(() => run({ openStories: () => { calls++; return "[]"; }, create: () => { calls++; return ""; } })).toThrow();
+    expect(calls).toBe(0);
+  });
+
+  it("prunes filed records 30 days after the decision ended (at most 200), and keeps those that gave up", () => {
+    const day = 86_400_000;
+    const now = Date.parse("2027-03-01T00:00:00Z");
+    const rec = (n: number, outcome: string, ago: number) => ({ rule: `eslint:r${n}`, at: AT, until: new Date(now - ago * day).toISOString(), outcome, attempts: 1 });
+    const kept = T.pruneDone([rec(1, "filed", 31), rec(2, "filed", 29), rec(3, "gave-up", 400)] as never, now) as Array<{ rule: string }>;
+    expect(kept.map((d) => d.rule).sort()).toEqual(["eslint:r2", "eslint:r3"]);
+    const many = Array.from({ length: 205 }, (_, i) => rec(i, "filed", 1 + i / 100));
+    expect(T.pruneDone(many as never, now)).toHaveLength(200);
+  });
+
+  it("creates with a time limit and lists every story without a page limit", () => {
+    expect(T.createArgs("T", "Factory_go")).toEqual(["create", "--title", "T", "--label", "Factory_go", "--timeout-sec", "60"]);
+    expect(T.createArgs("T", undefined)).toEqual(["create", "--title", "T", "--timeout-sec", "60"]);
+    const list = T.listArgs();
+    expect(list).toContain("--state");
+    expect(list).toContain("all");
+    expect(list).not.toContain("--limit");
+  });
+
   it("holds the repository's lock from the lookup to the last write, and frees it afterwards", () => {
     let other = "";
     run({
@@ -341,5 +484,63 @@ describe("the follow-up chain with story and the fake gh", () => {
     const again = execFileSync(process.execPath, [TOOL, "followups", second], { env: { ...base, FACTORY_RUN_ID: "r-2" }, encoding: "utf8" });
     expect(again).toContain("follow-up story #101");
     expect(existsSync(T.queueFile(QUEUE(dir), "acme/app"))).toBe(false);
+  });
+
+  const chainEnv = (extra: Record<string, string> = {}) => {
+    const gh = resolve("tests/fixtures/fake-gh.sh");
+    const log = join(dir, "gh.log");
+    return { PATH: process.env.PATH ?? "", FACTORY_GH_BIN: gh, FAKE_GH_LOG: log, FAKE_GH_CLI_ISSUES: "1", FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_STANDING_QUEUE: QUEUE(dir), FACTORY_RUN_ID: "r-1", ...extra };
+  };
+  const plainRun = (name: string, e: Record<string, string>) => {
+    const d = join(dir, name);
+    mkdirSync(d);
+    return { d, out: execFileSync(process.execPath, [TOOL, "followups", d], { env: e, encoding: "utf8" }) };
+  };
+
+  it("a run without accepted rules files the entry an earlier run left, and a third run does not file it again", () => {
+    const first = join(dir, "run1");
+    mkdirSync(first);
+    writeFileSync(join(first, "static-accepted.json"), JSON.stringify({ version: 1, rules: [{ rule: "eslint:semi", count: 1, until: UNTIL, at: AT }], places: [] }));
+    execFileSync(process.execPath, [TOOL, "followups", first], { env: chainEnv({ FAKE_GH_FAIL: "issue create" }), encoding: "utf8" });
+    const second = plainRun("run2", chainEnv());
+    expect(second.out).toContain("follow-up story #101");
+    expect(existsSync(join(second.d, "standing-accepted.md"))).toBe(false);
+    const queue = T.queueFile(QUEUE(dir), "acme/app");
+    expect(existsSync(queue)).toBe(false);
+    expect(JSON.parse(readFileSync(`${queue}.done`, "utf8")).done).toMatchObject([{ rule: "eslint:semi", outcome: "filed", number: 101 }]);
+    // the story is gone from the list (outside any window): the record still stops a second filing
+    writeFileSync(`${join(dir, "gh.log")}.cli-issues.json`, "[]");
+    const third = plainRun("run3", chainEnv());
+    expect(third.out).toBe("");
+    const again = join(dir, "run4");
+    mkdirSync(again);
+    writeFileSync(join(again, "static-accepted.json"), JSON.stringify({ version: 1, rules: [{ rule: "eslint:semi", count: 1, until: UNTIL, at: AT }], places: [] }));
+    expect(execFileSync(process.execPath, [TOOL, "followups", again], { env: chainEnv(), encoding: "utf8" })).toContain("#101 exists");
+    expect(JSON.parse(readFileSync(`${join(dir, "gh.log")}.cli-issues.json`, "utf8"))).toHaveLength(0);
+  });
+
+  it("a run without rules and without a queue calls nothing and takes no lock", () => {
+    const r = plainRun("run1", chainEnv());
+    expect(r.out).toBe("");
+    expect(existsSync(join(dir, "gh.log"))).toBe(false);
+    expect(existsSync(QUEUE(dir))).toBe(false);
+  });
+
+  it("a run without rules whose queue is broken says so and exits 0", () => {
+    mkdirSync(QUEUE(dir), { recursive: true });
+    writeFileSync(T.queueFile(QUEUE(dir), "acme/app"), "{broken");
+    const r = plainRun("run1", chainEnv());
+    expect(r.out).toContain("was not looked at");
+    expect(readFileSync(T.queueFile(QUEUE(dir), "acme/app"), "utf8")).toBe("{broken");
+  });
+
+  it("finds the marker on a later page of the full list", () => {
+    const issues = Array.from({ length: 120 }, (_, i) => ({ number: i + 1, title: "x", body: i + 1 === 110 ? `<!-- claude-factory standing-decision rule=eslint:semi decision=${AT} -->` : "", state: "closed" }));
+    const d = join(dir, "run1");
+    mkdirSync(d);
+    writeFileSync(join(d, "static-accepted.json"), JSON.stringify({ version: 1, rules: [{ rule: "eslint:semi", count: 1, until: UNTIL, at: AT }], places: [] }));
+    const out = execFileSync(process.execPath, [TOOL, "followups", d], { env: chainEnv({ FAKE_GH_ISSUES: JSON.stringify(issues) }), encoding: "utf8" });
+    expect(out).toContain("#110 exists");
+    expect(existsSync(`${join(dir, "gh.log")}.cli-issues.json`)).toBe(false);
   });
 });
