@@ -3658,7 +3658,8 @@ export class Watcher {
       started++;
       fresh++;
     }
-    await this.tickFixCommands(token, prs, reviewListComplete(first, listed.more));
+    // the sweep reads on past the window only when the window began at page 1: later windows are read by the review check itself
+    await this.tickFixCommands(token, prs, reviewListComplete(first, listed.more), first === 1 ? REVIEW_PAGES : 0);
   }
 
   /** Replies `/fix` to the Foundry's line comments (see pr-fix-watch.ts). A problem here never stops the reviews. */
@@ -3666,7 +3667,7 @@ export class Watcher {
   private fixReported = new Set<string>();
   private fixBacklogFile?: FixBacklogFile;
   private fixBacklog?: FixBacklog;
-  private async tickFixCommands(token: number, prs: Parameters<typeof checkFixCommands>[0]["openPrs"], complete: boolean) {
+  private async tickFixCommands(token: number, prs: Parameters<typeof checkFixCommands>[0]["openPrs"], complete: boolean, listPages: number) {
     const { recentReviewComments, reviewComment, changeReviewById, replyToReviewComment, stepLogin, changeReviewComments, changeForFix, openChangesForReview } = this.store;
     if (!recentReviewComments || !reviewComment || !changeReviewById || !replyToReviewComment || !stepLogin || !changeReviewComments || !changeForFix || !openChangesForReview) return;
     const store = this.store;
@@ -3682,7 +3683,7 @@ export class Watcher {
     const backlog = this.fixBacklog;
     try {
       await checkFixCommands({
-        repo: this.repo, maxPerTick: this.cfg.max_per_tick, now: Date.now(), openPrs: prs, openPrsComplete: complete, openPrsPages: REVIEW_PAGES, backlog,
+        repo: this.repo, maxPerTick: this.cfg.max_per_tick, now: Date.now(), openPrs: prs, openPrsComplete: complete, openPrsPages: listPages, backlog,
         saveBacklog: () => {
           file.save(backlog);
           if (file.problem) once(file.problem);

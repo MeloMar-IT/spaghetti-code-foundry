@@ -38,7 +38,7 @@ export interface FixCheckDeps {
   openPrs: readonly ReviewCandidate[];
   /** False when the list of open pull requests was cut off by its limit: a pull request missing from it may still be open. */
   openPrsComplete: boolean;
-  /** The pages of 100 that `openPrs` covers: when it was cut off, the sweep goes on with the next page of the listing. */
+  /** The pages of 100 that `openPrs` covers from page 1: when it was cut off, the sweep goes on with the next page of the listing. 0: `openPrs` is a later window, the sweep does not read on. */
   openPrsPages: number;
   /** Kept by the caller between checks, changed in place by the check, and saved at its end. */
   backlog: FixBacklog;
@@ -231,7 +231,7 @@ async function run(d: FixCheckDeps, call: Call, readCall: Call, readTime: () => 
   const nextPr = async (): Promise<Next> => {
     const inList = open.find((x) => x >= b.cursor);
     if (inList !== undefined) return { n: inList };
-    if (d.openPrsComplete) return { end: true };
+    if (d.openPrsComplete || d.openPrsPages === 0) return { end: true };
     for (;;) {
       // a page stays the current one until every pull request on it is swept
       const c = candidates.find((x) => x >= b.cursor);
