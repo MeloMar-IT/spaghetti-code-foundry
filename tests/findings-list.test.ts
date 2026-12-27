@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   budgetFindings, collectFindings, confirmFindings, locate, merge, readLedger, readSnapshot, reliabilityFindings, reliabilityVerdict, render,
-  reviewFindings, roundCause, securityFindings, tagged, testFindings, words, writeSnapshot,
+  reviewFindings, roundCause, securityFindings, stopLine, tagged, testFindings, testsFailed, words, writeSnapshot,
 } from "../tools/findings-list.mjs";
 
 // The one list of findings of issue-gitflow (#1755): pure functions and the two passes, on a temporary run folder.
@@ -367,6 +367,126 @@ describe("the confirm pass", () => {
     expect(r.ok).toBe(false);
     expect(r.text).toContain("after the last fix round");
     expect(r.text).not.toContain("NEXT: fix");
+  });
+
+  it("failing tests after the fix stop the run, with the list", () => {
+    const r = confirmFindings(ENV({ FACTORY_FAILED_RUN_TESTS_1: "1", FACTORY_OUT_RUN_TESTS_1: "      Tests  1 failed | 3 passed (4)\nresult: FAILED (exit 1)" }), dir);
+    expect(r.ok).toBe(false);
+    expect(r.text).toContain("FINDINGS_LEFT: 1 (1 block)");
+    expect(r.text).toContain("no second fix pass");
+    const last = r.text.split("\n").at(-1)!;
+    expect(last.startsWith("FINDINGS_STOP: story — the confirm pass failed: 1 blocking finding(s)")).toBe(true);
+    expect(last).toContain("T1 tests");
+  });
+
+  it("a blocker of the reliability ledger is a story stop; with nothing blocking there is no stop line", () => {
+    writeLedger([{ ...ROUND, review: 10 }]);
+    const r = confirmFindings(ENV(reliability(BLOCKED_REVIEW, 10)), dir);
+    const last = r.text.split("\n").at(-1)!;
+    expect(last.startsWith("FINDINGS_STOP: story — ")).toBe(true);
+    expect(last).toContain("F1 reliability");
+    expect(confirmFindings(ENV(), dir).text).not.toContain("FINDINGS_STOP");
+  });
+
+  it("a review with no clear verdict is a check stop, and its finding has check: true", () => {
+    writeLedger([{ review: 10, findings: [entry("F1", "medium", "[medium] [changed] src/q.ts:4 a retry has no limit", false)] }]);
+    const r = confirmFindings(ENV(reliability("[medium] [changed] src/q.ts:4 a retry\nVERDICT: CHANGES", 10)), dir);
+    expect(r.text.split("\n").at(-1)!.startsWith("FINDINGS_STOP: check — ")).toBe(true);
+    const f = found(r.findings).find((x) => x.blocking) as Finding & { check?: boolean };
+    expect(f.check).toBe(true);
+    expect(f.text).toContain("no blocking [high] [changed] finding; read the review");
+  });
+
+  it("a chain test with a FAILED proof is a story stop; NO SLOT, TIMEOUT or no proof is a check stop", () => {
+    writeLedger([{ review: 10, findings: [] }]);
+    const chain = (out: string) => confirmFindings(ENV({ ...reliability(APPROVED_REVIEW, 10), FACTORY_RAN_RISKY_CHECK: "9", FACTORY_OUT_RISKY_CHECK: out }), dir).text.split("\n").at(-1)!;
+    expect(chain("FAILED  tests/core.test.js — exit 1\nRISKY: missing").startsWith("FINDINGS_STOP: story")).toBe(true);
+    expect(chain("NO SLOT  tests/core.test.js\nTIMEOUT  tests/b.test.js\nRISKY: missing").startsWith("FINDINGS_STOP: check")).toBe(true);
+    expect(chain("RISKY: missing").startsWith("FINDINGS_STOP: check")).toBe(true);
+  });
+
+  it("a mixed chain result (FAILED next to TIMEOUT, NO SLOT or CANNOT CHECK) is a check stop", () => {
+    writeLedger([{ review: 10, findings: [] }]);
+    const chain = (out: string) => confirmFindings(ENV({ ...reliability(APPROVED_REVIEW, 10), FACTORY_RAN_RISKY_CHECK: "9", FACTORY_OUT_RISKY_CHECK: out }), dir).text.split("\n").at(-1)!;
+    for (const other of ["TIMEOUT  tests/b.test.js", "NO SLOT  tests/b.test.js", "CANNOT CHECK  tests/b.test.js"]) {
+      expect(chain(`FAILED  tests/a.test.js — exit 1\n${other}\nRISKY: missing`).startsWith("FINDINGS_STOP: check")).toBe(true);
+      expect(chain(`${other}\nFAILED  tests/a.test.js — exit 1\nRISKY: missing`).startsWith("FINDINGS_STOP: check")).toBe(true);
+    }
+  });
+
+  it("tests that never gave a verdict (stopped, no slot, could not start, no result) are a check stop; a real failure is a story stop", () => {
+    const stop = (out: string, failedNames = "") => {
+      writeFileSync(join(dir, "failed-tests.txt"), failedNames);
+      return confirmFindings(ENV({ FACTORY_FAILED_RUN_TESTS_1: "1", FACTORY_OUT_RUN_TESTS_1: out }), dir).text.split("\n").at(-1)!;
+    };
+    expect(stop("test-slot: no free workspace slot after 60 s — not running\nresult: FAILED (exit 1)").startsWith("FINDINGS_STOP: check")).toBe(true);
+    expect(stop("test-slot: stopped after 900 s — the time limit is 900 s\nresult: FAILED (exit 124)").startsWith("FINDINGS_STOP: check")).toBe(true);
+    expect(stop("test-silence: stopped — no output for 20 min, twice\nresult: FAILED (exit 125)").startsWith("FINDINGS_STOP: check")).toBe(true);
+    expect(stop("test lanes: the large lane could not start (ENOENT) — part of the suite did not run").startsWith("FINDINGS_STOP: check")).toBe(true);
+    expect(stop("npm: command not found").startsWith("FINDINGS_STOP: check")).toBe(true);
+    // the complete output of the wrapper when the command cannot start, with the runner's own summary
+    expect(stop("test-slot: cannot run npm test: spawn npm ENOENT\nresult: FAILED (exit 127)").startsWith("FINDINGS_STOP: check")).toBe(true);
+    expect(stop("npm: command not found\nresult: FAILED (exit 127)").startsWith("FINDINGS_STOP: check")).toBe(true);
+    // killed (tools/test-slot ends with 1), a missing npm script, a signal: a failed summary alone is no proof that a test failed
+    expect(stop("result: FAILED (exit 1)").startsWith("FINDINGS_STOP: check")).toBe(true);
+    expect(stop("tests: no JUnit XML reports found (see the output above)\nresult: FAILED (exit 1)").startsWith("FINDINGS_STOP: check")).toBe(true);
+    expect(stop('npm error Missing script: "test"\nresult: FAILED (exit 1)').startsWith("FINDINGS_STOP: check")).toBe(true);
+    expect(stop(" FAIL  a.test.ts > one\nresult: FAILED (exit 137)").startsWith("FINDINGS_STOP: check")).toBe(true);
+    // the list of an earlier run is still in the folder when this run named no test
+    expect(stop("result: FAILED (exit 1)", "a.test.ts\tone\n").startsWith("FINDINGS_STOP: check")).toBe(true);
+    expect(stop(" FAIL  a.test.ts > one\nresult: FAILED (exit 1)", "a.test.ts\tone\n").startsWith("FINDINGS_STOP: story")).toBe(true);
+  });
+
+  it("testsFailed: a named or counted failure of each runner is proof, a count of 0 is not", () => {
+    for (const proof of [
+      " FAIL  a.test.ts > one", "\u001b[31m      Tests  2 failed\u001b[39m | 3 passed (5)", " Test Files  1 failed (1)", "Tests:       1 failed, 2 passed, 3 total",
+      "tests: 5 run, 4 passed, 1 failed, 0 skipped (1 report files)", "FAILED tests/a.py::test_x - assert 0", "===== 1 failed, 2 passed in 0.1s =====",
+      "--- FAIL: TestX (0.00s)", "# fail 1", "test result: FAILED. 3 passed; 1 failed; 0 ignored", "12 tests completed, 3 failed",
+    ]) expect(testsFailed(`${proof}\nresult: FAILED (exit 1)`), proof).toBe(true);
+    for (const none of ["", "      Tests  3 passed (3)", "tests: 5 run, 5 passed, 0 failed, 0 skipped (1 report files)", "# fail 0", "Killed: 9"]) {
+      expect(testsFailed(`${none}\nresult: FAILED (exit 1)`), none).toBe(false);
+    }
+    // GitHub: a red answer needs a named test, and a job that was stopped is no verdict
+    const github = (end: string) => `github tests: failed on GitHub for 12345678 (the tests ran there twice)\nWorkflow "Tests" ended as ${end}: https://example.invalid/1`;
+    expect(testsFailed(`${github("failure")}\ntests named on GitHub:\n  FAIL  a.test.ts > one\nresult: FAILED (on GitHub)`)).toBe(true);
+    expect(testsFailed(`${github("failure")}\nresult: FAILED (on GitHub)`)).toBe(false);
+    expect(testsFailed(`${github("timed_out")}\n  FAIL  a.test.ts > one\nresult: FAILED (on GitHub)`)).toBe(false);
+  });
+
+  it("a failed static check is the story's when the tests passed, and a check stop when the tests gave no verdict", () => {
+    writeFileSync(join(dir, "static-failed"), "exit 2\nsrc/a.ts(3): error TS1");
+    const stop = (out: string) => confirmFindings(ENV({ FACTORY_FAILED_RUN_TESTS_1: "1", FACTORY_OUT_RUN_TESTS_1: out }), dir).text.split("\n").at(-1)!;
+    expect(stop("result: PASSED").startsWith("FINDINGS_STOP: story")).toBe(true);
+    expect(stop("result: FAILED (exit 1)").startsWith("FINDINGS_STOP: check")).toBe(true);
+  });
+
+  it("a check blocker makes the stop a check stop and is named first", () => {
+    writeLedger([{ review: 10, findings: [] }]);
+    const r = confirmFindings(ENV({ ...reliability("I looked.", 10), FACTORY_FAILED_RUN_TESTS_1: "1", FACTORY_OUT_RUN_TESTS_1: " FAIL  a.test.ts > one\nresult: FAILED (exit 1)" }), dir);
+    const last = r.text.split("\n").at(-1)!;
+    expect(last.startsWith("FINDINGS_STOP: check — ")).toBe(true);
+    expect(last.indexOf("reliability")).toBeLessThan(last.indexOf("tests"));
+  });
+
+  it("stopLine names at most 5 blockers, and nothing for an empty list", () => {
+    const list = Array.from({ length: 7 }, (_, i) => ({ id: `T${i + 1}`, sources: ["tests"], severity: "high", text: "x", blocking: true }));
+    const line = stopLine(list);
+    expect(line).toContain("T5 tests");
+    expect(line).not.toContain("T6 tests");
+    expect(line).toContain("2 more");
+    expect(stopLine([])).toBe("");
+  });
+
+  it("merging keeps check: true in both orders, and the snapshot reads the key", () => {
+    const a = { sources: ["chain"], severity: "high", file: "src/q.ts", text: "a retry has no limit", blocking: true, check: true };
+    const b = { sources: ["review"], severity: "high", file: "src/q.ts", text: "a retry has no limit", blocking: true };
+    expect((merge([[a], [b]]) as Array<{ check?: boolean }>)[0]!.check).toBe(true);
+    expect((merge([[b], [a]]) as Array<{ check?: boolean }>)[0]!.check).toBe(true);
+    const snap = (check: unknown) => writeSnapshot(dir, { version: 1, collect: { cause: "tests", findings: [{ id: "T1", ...a, check }] } });
+    snap(true);
+    expect(readSnapshot(dir).collect!.findings).toHaveLength(1);
+    snap("x");
+    expect(() => readSnapshot(dir)).toThrow();
   });
 
   it("only non-blocking points left: ok, and they are listed", () => {

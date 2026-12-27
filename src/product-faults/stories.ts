@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { githubKey } from "../auth/repo-url.js";
 import { withAuthLock } from "../auth/store.js";
 import { breakDeps } from "../ci-watch.js";
@@ -9,7 +10,8 @@ import { scrub, type GuardOptions } from "../help/guard.js";
 import { cleanValues, LEFTOVER, type CleanDeps, type Names } from "../monitor/clean.js";
 import type { GapPolicy } from "../monitor/gap-stories.js";
 import type { LogEntry, Verdict } from "../monitor/guard.js";
-import { countMade, storyMadeId } from "../monitor/story-ledger.js";
+import { findingsFile } from "../monitor/findings.js";
+import { countMade, placesTaken, readMade, storyMadeId, type HeldRef } from "../monitor/story-ledger.js";
 import { withStoryLock } from "../monitor/story-lock.js";
 import { storeFor, type StoryStore } from "../stories/store.js";
 import { decisionFits, storyLabels } from "./hotfix.js";
@@ -43,7 +45,9 @@ export const FAULT_PROBLEM_TEXT = "The text of the story could not be checked no
  */
 export function pendingFaultStories(file: string = productFaultsFile()): number | undefined {
   try {
-    return [...readFaultStories(file).map.values()].filter((s) => s.pending !== undefined && s.issue === undefined).length;
+    const r = readFaultStories(file);
+    if (r.broken || r.partial) return undefined; // a damaged file may hide a pending mark (#1990)
+    return [...r.map.values()].filter((s) => s.pending !== undefined && s.issue === undefined).length;
   } catch {
     return undefined;
   }
@@ -227,7 +231,43 @@ export interface FaultStoryDeps {
   /** Stories made today by every writer, and since `from` (default: the count file). Undefined: cannot be read, so no story is made. */
   madeToday?: (now: Date) => number | undefined;
   madeSince?: (from: Date) => number | undefined;
+  /**
+   * The stories the Reporter refers to from its findings (#1990): they may not be in the count file yet. Undefined: cannot be read, so no
+   * story is made. Default: the monitor findings file, read without changing it.
+   */
+  reported?: () => readonly HeldRef[] | undefined;
   timeoutMs?: number;
+}
+
+/**
+ * The `report` references of the monitor findings file (never changed). A file or a reference that cannot be read gives undefined: a
+ * dropped reference could hide a story that counts against the day limit (#1990).
+ */
+function defaultReported(): HeldRef[] | undefined {
+  try {
+    const file = findingsFile();
+    let text: string;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === "ENOENT" ? [] : undefined;
+    }
+    const data = JSON.parse(text) as { findings?: unknown } | null;
+    if (!data || !Array.isArray(data.findings)) return undefined;
+    const refs: HeldRef[] = [];
+    for (const f of data.findings as unknown[]) {
+      if (!f || typeof f !== "object") return undefined;
+      const r = (f as { report?: unknown }).report;
+      if (r === undefined || r === null) continue;
+      if (typeof r !== "object") return undefined;
+      const { repo, issue, at } = r as Record<string, unknown>;
+      if (typeof repo !== "string" || typeof issue !== "number" || !Number.isSafeInteger(issue) || issue < 1 || typeof at !== "string" || Number.isNaN(Date.parse(at))) return undefined;
+      refs.push({ repo, issue, at });
+    }
+    return refs;
+  } catch {
+    return undefined;
+  }
 }
 
 const prefixed = (m: string): string => `product fault stories: ${m.slice(0, 200)}`;
@@ -289,7 +329,14 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
   const { per_day, per_check } = config.monitor.report_limits;
   const counts = { file: d.ledgerFile, logFiles: d.logFiles, findingsFile: d.findingsFile, now };
   const since = (d.madeSince ?? ((from: Date) => countMade(from, counts)))(now);
-  const today = (d.madeToday ?? ((n: Date) => countMade(startOfDay(n), counts)))(now);
+  // The places of the day: the count file plus the Reporter's stories that only a finding refers to (#1990). Pending marks of faults are
+  // counted live by `reservedOf`, so they are not added here.
+  const todayOf = (n: Date): number | undefined => {
+    const from = startOfDay(n);
+    const refs = (d.reported ?? defaultReported)();
+    return refs === undefined ? undefined : placesTaken(from, readMade(from, counts), refs, 0);
+  };
+  const today = (d.madeToday ?? todayOf)(now);
   // Counts that cannot be read: nothing is made (fail closed); a story that may exist is still looked for.
   const unreadable = since === undefined || today === undefined;
   const allowed = unreadable ? 0 : Math.max(0, Math.min(per_check - since, per_day - today));

@@ -112,7 +112,7 @@ export interface PlatformChannelContext {
 type Read = { request: unknown } | { refused: string };
 
 /** One request file, read the careful way: no link followed, only a plain file, a size cap; removed only when the path still names it. */
-function readRequest(file: string): Read {
+function readRequest(file: string, maxBytes: number): Read {
   let fd: number | undefined;
   try {
     try {
@@ -128,7 +128,7 @@ function readRequest(file: string): Read {
     }
     const st = fstatSync(fd);
     if (!st.isFile()) return { refused: "the request is not a plain file" };
-    if (st.size > MAX_PLATFORM_REQUEST_BYTES) return { refused: "the request is larger than 256 KiB" };
+    if (st.size > maxBytes) return { refused: `the request is larger than ${maxBytes / 1024} KiB` };
     const buf = Buffer.alloc(st.size);
     let got = 0;
     while (got < buf.length) {
@@ -157,13 +157,61 @@ function readRequest(file: string): Read {
   }
 }
 
+export interface RequestResult {
+  outcome: "done" | "failed" | "refused";
+  refusal?: string;
+  output: string;
+}
+
+/** The generic loop of a request folder (#1876, #1987): who answers, what it is called, and its limits. */
+export interface RequestChannelOptions {
+  engine: Pick<Engine, "signal" | "log">;
+  /** The step's own folder. */
+  own: string;
+  /** The word of the log lines: "platform", "security". */
+  name: string;
+  maxRequests: number;
+  maxBytes: number;
+  /** Answers one parsed request (`null` when the file was not JSON). Never needs to catch: a throw becomes "failed". */
+  serve: (request: unknown, signal: AbortSignal) => Promise<RequestResult>;
+  /** The operation of a request, for the log line. */
+  opOf: (request: unknown) => unknown;
+  pollMs?: number;
+  stopMs?: number;
+}
+
 /** Starts the loop of one step's channel. Never throws. */
 export function startPlatformChannel(c: PlatformChannelContext): PlatformChannel {
-  const { engine, own } = c;
+  const { engine } = c;
   const broker = c.broker ?? brokerRequest;
   const query = c.query ?? servePlatformQuery;
-  const pollMs = c.pollMs ?? PLATFORM_POLL_MS;
-  const stopMs = c.stopMs ?? PLATFORM_STOP_MS;
+  return startRequestChannel({
+    engine,
+    own: c.own,
+    name: "platform",
+    maxRequests: MAX_PLATFORM_REQUESTS,
+    maxBytes: MAX_PLATFORM_REQUEST_BYTES,
+    pollMs: c.pollMs,
+    stopMs: c.stopMs,
+    opOf: (request) => (request as { op?: unknown } | null)?.op,
+    serve: async (request, signal) => {
+      const op = (request as { op?: unknown } | null)?.op;
+      if (isPlatformQuery(request)) {
+        // checks, reviews, comments and the CI state: served beside the broker (#1968)
+        return query({ engine, scope: c.scope, identity: c.identity, signal }, request);
+      }
+      const target = repositoryFact(c.scope.ctx.vars);
+      const grant = target !== undefined && (op === "pull-request" || op === "merge") ? shellPlatformGrant(engine, op, target) : undefined;
+      return broker({ engine, scope: c.scope, step: c.identity, logFile: c.logFile, signal }, request, grant);
+    },
+  });
+}
+
+/** The loop of one step's request folder: reads requests the careful way, serves them one by one, answers atomically, stops in time. Never throws. */
+export function startRequestChannel(o: RequestChannelOptions): PlatformChannel {
+  const { engine, own } = o;
+  const pollMs = o.pollMs ?? PLATFORM_POLL_MS;
+  const stopMs = o.stopMs ?? PLATFORM_STOP_MS;
   const ac = new AbortController();
   const onEngineAbort = () => ac.abort();
   if (engine.signal?.aborted) ac.abort();
@@ -181,7 +229,7 @@ export function startPlatformChannel(c: PlatformChannelContext): PlatformChannel
     // reported below
   }
   const fail = (text: string) => {
-    if (problem === undefined) engine.log(`    ! platform requests: ${text}`);
+    if (problem === undefined) engine.log(`    ! ${o.name} requests: ${text}`);
     problem ??= text;
     stopped = true;
     ac.abort();
@@ -214,36 +262,25 @@ export function startPlatformChannel(c: PlatformChannelContext): PlatformChannel
   const serve = async (name: string, id: string): Promise<void> => {
     const file = join(own, name);
     served++;
-    if (served > MAX_PLATFORM_REQUESTS) {
+    if (served > o.maxRequests) {
       rmSync(file, { force: true });
-      answer(id, "refused", `more than ${MAX_PLATFORM_REQUESTS} requests in one step: too many`);
+      answer(id, "refused", `more than ${o.maxRequests} requests in one step: too many`);
       // the channel ends here: a step that goes on cannot make the server keep more state, and the step fails with this problem
-      return fail(`the step sent more than ${MAX_PLATFORM_REQUESTS} requests; the request channel was stopped`);
+      return fail(`the step sent more than ${o.maxRequests} requests; the request channel was stopped`);
     }
-    const read = readRequest(file);
+    const read = readRequest(file, o.maxBytes);
     if ("refused" in read) return answer(id, "refused", read.refused);
     if (stopped || ac.signal.aborted) return;
-    const op = (read.request as { op?: unknown } | null)?.op;
+    const op = o.opOf(read.request);
     const firstLine = (t: string): string => (t.split("\n").find((l) => l.trim()) ?? "").trim().slice(0, 120);
-    let r: { outcome: "done" | "failed" | "refused"; refusal?: string; output: string };
-    if (isPlatformQuery(read.request)) {
-      // checks, reviews, comments and the CI state: served beside the broker (#1968)
-      try {
-        r = await query({ engine, scope: c.scope, identity: c.identity, signal: ac.signal }, read.request);
-      } catch {
-        r = { outcome: "failed", output: "the operation could not run" };
-      }
-    } else {
-      const target = repositoryFact(c.scope.ctx.vars);
-      const grant = target !== undefined && (op === "pull-request" || op === "merge") ? shellPlatformGrant(engine, op, target) : undefined;
-      try {
-        r = await broker({ engine, scope: c.scope, step: c.identity, logFile: c.logFile, signal: ac.signal }, read.request, grant);
-      } catch {
-        r = { outcome: "failed", output: "the operation could not run" };
-      }
+    let r: RequestResult;
+    try {
+      r = await o.serve(read.request, ac.signal);
+    } catch {
+      r = { outcome: "failed", output: "the operation could not run" };
     }
     const why = r.outcome === "refused" ? (r.refusal ?? firstLine(r.output)) : r.outcome === "failed" ? firstLine(r.output) : "";
-    engine.log(`    · platform ${typeof op === "string" ? op.slice(0, 20) : "unknown"}: ${r.outcome}${why ? ` (${why})` : ""}`);
+    engine.log(`    · ${o.name} ${typeof op === "string" ? op.slice(0, 20) : "unknown"}: ${r.outcome}${why ? ` (${why})` : ""}`);
     if (stopped || ac.signal.aborted) return;
     answer(id, r.outcome, r.output);
   };

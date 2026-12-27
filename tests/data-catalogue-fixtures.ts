@@ -14,6 +14,8 @@ const wrongKind: Record<string, string[]> = {
   "break-glass": ["audit.jsonl"],
   "controller-rollback": ["audit.jsonl"],
   "copilot-token-pending": ["audit.jsonl", "copilot-token-pending.json.tmp"],
+  // a folder in the place of the audit log, so the line of an async change cannot be written (#1779)
+  "copilot-token-async": ["audit.jsonl"],
   "deploy-token": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "deploy-token-recovery": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "environments-config": ["audit.jsonl"],
@@ -94,6 +96,7 @@ const scratch: Record<string, string[]> = {
   "starter-create": ["inside"],
   "watcher-move": ["cfg"],
   "workspace-sandbox-run": ["repo", "users-copy.json"],
+  "security-learn-sandbox-run": ["repo"],
   workspaces: ["repo", "queue-frozen.json", "queue-frozen.json.story-start", "repo-frozen", "repo-ro", "repo-ro2", "queue-of.json", "queue-of.json.story-start", "repo-of"],
   // FACTORY_HOME is also the fake home folder of a test here.
   "home-process": [".claude-factory"],

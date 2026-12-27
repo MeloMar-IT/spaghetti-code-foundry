@@ -81,7 +81,7 @@ function identityOf(r: Extract<Resolution, { kind: "user" }>, groupRoles: () => 
   };
 }
 
-export type SessionCheck = { kind: "ok"; user: User } | { kind: "revoked" } | { kind: "refused" } | { kind: "error" };
+export type SessionCheck = { kind: "ok"; user: User; auditFailed?: true } | { kind: "revoked" } | { kind: "refused" } | { kind: "error" };
 
 /**
  * Asks the provider again for a live provider session. A null answer or another id revokes the session, and so does an answer
@@ -112,7 +112,8 @@ function afterAnswer(r: Resolution, cur: { token: string; user: User }, groupRol
     return { kind: "revoked" };
   }
   const refreshed = refreshProviderSession(key, who.identity);
-  return refreshed.kind === "ok" ? { kind: "ok", user: refreshed.user } : { kind: "refused" };
+  if (refreshed.kind !== "ok") return { kind: "refused" };
+  return refreshed.auditFailed ? { kind: "ok", user: refreshed.user, auditFailed: true } : { kind: "ok", user: refreshed.user };
 }
 
 export const DIRECTORY_RECHECK_MS = 5 * 60_000;

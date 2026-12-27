@@ -765,7 +765,7 @@ steps:
       if [ -n "$FACTORY_VAR_REVIEW_PLAN_LABEL" ] && node "$FACTORY_TOOLS/story" labels 2>/dev/null | grep -qx "$FACTORY_VAR_REVIEW_PLAN_LABEL"; then
         gate=yes; why="${why:+$why, and }the issue has the \`$FACTORY_VAR_REVIEW_PLAN_LABEL\` label"
       fi
-      size_note=$(printf '%s\n' "$FACTORY_OUT_SIZE_GATE" | grep '^over the size limit, but mechanical' | tail -1)
+      size_note=$(printf '%s\n' "$FACTORY_OUT_SIZE_GATE" | grep '^over the size limit, but ' | tail -1)
       if printf '%s\n' "$FACTORY_OUT_SIZE_GATE" | grep -q "^the owner's exception does not count"; then gate=yes; why="${why:+$why, and }the plan is over the size limit and the owner's exception did not count"; fi
       plan=$(printf '%s\n' "$out" | sed '/^PLAN_STATUS:/d; /^RISK_SCORE:/d; /^RISK_REASON:/d; /^MECHANICAL:/d')
       reviewed=""; [ -n "$FACTORY_OUT_PLAN_REVIEW" ] && reviewed=" (checked against the code by $rn)"

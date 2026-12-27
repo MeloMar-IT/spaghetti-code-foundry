@@ -1,4 +1,4 @@
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { MONITOR_ACTOR, type AuditRecord, type EventAction } from "./audit.js";
@@ -13,9 +13,14 @@ export const copilotTokenPendingPath = () => join(dataHome(), "copilot-token-pen
 
 export type CopilotTokenAction = Extract<EventAction, "copilot-token-set" | "copilot-token-clear">;
 
+/**
+ * Version 1 is a change that holds `auth.lock` from start to end. Version 2 (#1779) is a change that releases the lock
+ * while the secret store works. The fields are the same: the number is there for older versions, which do not know the
+ * marker below. They read only version 1, so they refuse to settle this record or to change the token beside it.
+ */
 const PendingSchema = z
   .object({
-    version: z.literal(1),
+    version: z.union([z.literal(1), z.literal(2)]),
     id: z.uuid(),
     action: z.enum(["copilot-token-set", "copilot-token-clear"]),
     by: z.union([z.literal("cli"), z.literal("anonymous"), z.literal(MONITOR_ACTOR), z.uuid()]),
@@ -66,6 +71,69 @@ export function savePendingCopilotLocked(p: PendingCopilotChange): void {
   const checked = PendingSchema.safeParse(p);
   if (!checked.success) throw new StoreError("wrong-format", copilotTokenPendingPath(), "cannot hold this change");
   writeJsonFile(copilotTokenPendingPath(), checked.data);
+}
+
+/** Best effort, and only the record with this id: a change that was settled meanwhile must not take the record of a newer one. */
+export function clearPendingCopilotIfLocked(id: string): void {
+  try {
+    if (readPendingCopilotLocked()?.id === id) clearPendingCopilotLocked();
+  } catch {
+    // a record that stays is settled by the next change
+  }
+}
+
+/**
+ * The marker of a change that is running now (#1779): its id, the process that runs it and the time. It lives in its own
+ * file beside the record. The record of a change is "in progress", not abandoned, while the marker names the same id and
+ * its process is alive.
+ */
+export const copilotBusyPath = () => join(dataHome(), "copilot-token-busy.json");
+
+const BusySchema = z
+  .object({
+    version: z.literal(1),
+    id: z.uuid(),
+    pid: z.number().int().positive(),
+    time: z.iso.datetime(),
+  })
+  .strict();
+
+export type CopilotBusyMarker = z.infer<typeof BusySchema>;
+
+/** The marker, if any. A file that cannot be read or is not valid is a StoreError. Only inside withAuthLock. */
+export function readBusyLocked(): CopilotBusyMarker | undefined {
+  if (!authLockHeld()) throw new Error("readBusyLocked must run inside withAuthLock");
+  return readJsonFile(copilotBusyPath(), BusySchema.optional(), undefined);
+}
+
+export function saveBusyLocked(m: CopilotBusyMarker): void {
+  if (!authLockHeld()) throw new Error("saveBusyLocked must run inside withAuthLock");
+  const checked = BusySchema.safeParse(m);
+  if (!checked.success) throw new StoreError("wrong-format", copilotBusyPath(), "cannot hold this marker");
+  writeJsonFile(copilotBusyPath(), checked.data);
+}
+
+/** Removes the marker when it names `id`. Best effort, never throws. Only inside withAuthLock. */
+export function clearBusyIfLocked(id: string): void {
+  try {
+    if (readBusyLocked()?.id === id) rmSync(copilotBusyPath(), { force: true });
+  } catch {
+    // a marker of a dead process is ignored by the next change
+  }
+}
+
+/**
+ * Removes the marker when it names `id`, without `auth.lock`. Best effort, never throws. Only for a change of this
+ * process whose last step could not get the lock: while its marker stays, no other change can save a marker, so
+ * nobody writes this file meanwhile.
+ */
+export function clearBusyIfUnlocked(id: string): void {
+  try {
+    const m = BusySchema.safeParse(JSON.parse(readFileSync(copilotBusyPath(), "utf8")));
+    if (m.success && m.data.id === id) rmSync(copilotBusyPath(), { force: true });
+  } catch {
+    // no marker, or one that is not ours
+  }
 }
 
 /** Best effort: a record that stays is looked at again, and its line is then found. */

@@ -95,6 +95,37 @@ export function giveGateApproval(c: { readonly runDir: string; readonly requests
   }
 }
 
+/** The variable that names the server's copy of the approved commit (#1722); set by the server for every step of a run container. */
+export const MERGE_APPROVAL_ENV = "FACTORY_MERGE_APPROVAL_FILE";
+const APPROVAL_NAME = "merge-approval-commit";
+export const MERGE_APPROVAL_IN_CONTAINER = posix.join(MOUNTS.requests.target, IN_REQUESTS, APPROVAL_NAME);
+
+/**
+ * Makes the commit an outside gate approved (#1722) readable in the run container, as the server holds it now. The server's file is not in
+ * the list of exchanged files, so a step cannot write it; a step that writes `files/merge-approval-commit` changes nothing the push steps read.
+ * No approval, or one that cannot be read, removes the copy (fail closed). Never throws.
+ */
+export function giveMergeApproval(c: { readonly runDir: string; readonly requestsDir: string }): void {
+  const dir = join(c.requestsDir, IN_REQUESTS);
+  const to = join(dir, APPROVAL_NAME);
+  try {
+    const there = lstatSync(dir, { throwIfNoEntry: false });
+    if (there && !there.isDirectory()) rmSync(dir, { force: true });
+    if (lstatSync(join(c.runDir, APPROVAL_NAME), { throwIfNoEntry: false }) === undefined) {
+      rmSync(to, { force: true });
+      return;
+    }
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!copyOne(join(c.runDir, APPROVAL_NAME), to)) rmSync(to, { force: true });
+  } catch {
+    try {
+      rmSync(to, { force: true });
+    } catch {
+      // nothing more can be done: a copy that cannot be removed is compared with the branch tip by the push step
+    }
+  }
+}
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** The text of a plain file of at most `max` bytes, without following a link; undefined otherwise. */

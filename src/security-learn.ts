@@ -38,6 +38,12 @@ export const COMMIT_SUBJECT = "Security: learned rules from the fast scanners";
 const KEY_FORM = /^[\w.-]{1,60}-[0-9a-f]{16}$/;
 export const isSecurityKey = (v: unknown): v is string => typeof v === "string" && KEY_FORM.test(v);
 const BRANCH_FORM = /^security-rules\/[\w.-]{1,60}$/;
+/** A pull request address as the tool and the channel accept it. */
+export const PR_URL_FORM = /^https:\/\/[\w./#?=&%-]{1,280}$/;
+/** The largest request the security channel reads (#1987). */
+export const SECURITY_REQUEST_BYTES_MAX = 16 * 1024;
+/** The runs counted in one locked store change of a request. */
+export const INGEST_BATCH = 20;
 const plain = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 /** `security_learn_stories`: 0 to 50; 3 for anything else. 0 turns the proposals off. */
@@ -720,28 +726,87 @@ function breakStale(lock: string, token: string): void {
  * tries of 25 ms.
  */
 function acquireLock(lock: string): string | undefined {
+  const c = makeContender(lock);
+  if (c === undefined) return undefined;
+  for (let i = 0; i < LOCK_TRIES; i++) {
+    const r = takeLock(lock, c);
+    if (r === "taken") return c.token;
+    if (r === "failed") break;
+    sleep(LOCK_WAIT_MS);
+  }
+  rmSync(c.mine, { recursive: true, force: true });
+  return undefined;
+}
+
+const LOCK_TRIES = 200;
+const LOCK_WAIT_MS = 25;
+
+/** The contender folder of one try to take a lock: made and filled under a private name. Undefined when it cannot be made. */
+function makeContender(lock: string): { token: string; mine: string } | undefined {
   const token = randomBytes(12).toString("hex");
   const mine = `${lock}.new-${token}`;
   try {
     mkdirSync(mine);
     writeFileSync(join(mine, OWNER_FILE), JSON.stringify({ token, pid: process.pid }));
+    return { token, mine };
   } catch {
     rmSync(mine, { recursive: true, force: true });
     return undefined;
   }
-  for (let i = 0; i < 200; i++) {
-    try {
-      renameSync(mine, lock);
-      return token;
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST" && code !== "ENOTEMPTY") break;
-    }
-    breakStale(lock, token);
-    sleep(25);
+}
+
+/** One try: the rename that publishes the lock. "busy" after a held lock (a dead one is taken over first); "failed" for any other error. */
+function takeLock(lock: string, c: { token: string; mine: string }): "taken" | "busy" | "failed" {
+  try {
+    renameSync(c.mine, lock);
+    return "taken";
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== "EEXIST" && code !== "ENOTEMPTY") return "failed";
   }
-  rmSync(mine, { recursive: true, force: true });
-  return undefined;
+  breakStale(lock, c.token);
+  return "busy";
+}
+
+/** A wait that ends early when the signal aborts; its listener and timer are removed on both ways out. */
+function waitOrAbort(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) return resolve();
+    const done = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+export interface AsyncLockOptions {
+  /** An extra stop: an abort during a wait gives "locked" at once. The deadline of the tries stays. */
+  signal?: AbortSignal;
+  attempts?: number;
+  waitMs?: number;
+}
+
+/** The same lock as `acquireLock`, with the wait between tries a timer that the server's event loop can run beside. */
+async function acquireLockAsync(lock: string, o: AsyncLockOptions): Promise<string | undefined> {
+  if (o.signal?.aborted) return undefined;
+  const c = makeContender(lock);
+  if (c === undefined) return undefined;
+  try {
+    for (let i = 0; i < (o.attempts ?? LOCK_TRIES); i++) {
+      if (o.signal?.aborted) return undefined;
+      const r = takeLock(lock, c);
+      if (r === "taken") return c.token;
+      if (r === "failed") return undefined;
+      await waitOrAbort(o.waitMs ?? LOCK_WAIT_MS, o.signal);
+    }
+    return undefined;
+  } finally {
+    // after a rename that worked the contender folder is the lock itself and is gone from this name
+    rmSync(c.mine, { recursive: true, force: true });
+  }
 }
 
 /** Removes the lock folder only when it is still ours: the folder is moved to a private name first, so a new owner's lock is never removed. */
@@ -768,11 +833,35 @@ function releaseLock(lock: string, token: string): void {
  * Changes the store under its lock folder (200 tries of 25 ms), written atomically with mode 0600. The lock has an owner token. A stale
  * lock whose owner process is dead is taken over by a rename (see `takeOverDeadLock`). A writer whose lock was taken over writes nothing ("locked") and removes nothing.
  */
-export function updateStoreFile<T>(file: string, change: (s: SecurityStore) => { store: SecurityStore; result: T }): { ok: true; result: T } | { ok: false; why: "broken" | "locked" | "write" } {
+export type StoreUpdate<T> = { ok: true; result: T } | { ok: false; why: "broken" | "locked" | "write" };
+
+export function updateStoreFile<T>(file: string, change: (s: SecurityStore) => { store: SecurityStore; result: T }): StoreUpdate<T> {
   const lock = `${file}.lock`;
   mkdirSync(dirname(file), { recursive: true });
   const token = acquireLock(lock);
   if (token === undefined) return { ok: false, why: "locked" };
+  return changeLocked(file, lock, token, change);
+}
+
+/**
+ * The same change for the server (#1987): the wait for the lock is a timer between tries (the same deadline: 200 tries of 25 ms by
+ * default), so the event loop runs beside it. The signal is an extra stop, never a replacement of the deadline: it gives "locked" at
+ * once during a wait, and it is checked again right before the rename, so an abort never leaves a half-done change.
+ */
+export async function updateStoreFileAsync<T>(file: string, change: (s: SecurityStore) => { store: SecurityStore; result: T }, o: AsyncLockOptions = {}): Promise<StoreUpdate<T>> {
+  const lock = `${file}.lock`;
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+  } catch {
+    return { ok: false, why: "write" };
+  }
+  const token = await acquireLockAsync(lock, o);
+  if (token === undefined) return { ok: false, why: "locked" };
+  return changeLocked(file, lock, token, change, o.signal);
+}
+
+/** The read, change, write and release of one locked store change; the lock is released only after the rename. */
+function changeLocked<T>(file: string, lock: string, token: string, change: (s: SecurityStore) => { store: SecurityStore; result: T }, signal?: AbortSignal): StoreUpdate<T> {
   const tmp = `${file}.${process.pid}.tmp`;
   try {
     const s = readStoreFile(file);
@@ -781,6 +870,7 @@ export function updateStoreFile<T>(file: string, change: (s: SecurityStore) => {
     const text = storeContent(store);
     // the limit is in bytes of the file (UTF-8), the size that readStoreFile checks, not in characters
     if (Buffer.byteLength(text, "utf8") > STORE_BYTES_MAX) return { ok: false, why: "write" };
+    if (signal?.aborted) return { ok: false, why: "locked" };
     writeFileSync(tmp, text, { mode: 0o600 });
     if (lockOwner(lock) !== token) return { ok: false, why: "locked" };
     renameSync(tmp, file);
@@ -790,5 +880,218 @@ export function updateStoreFile<T>(file: string, change: (s: SecurityStore) => {
   } finally {
     rmSync(tmp, { force: true });
     releaseLock(lock, token);
+  }
+}
+
+// ── the requests of a sandboxed step (#1987) ──
+// A step in the OS sandbox cannot open the runs folders or the store. It writes small requests; the engine does the store work for the
+// step's own workspace. The request names no path, workspace, repository or run: the engine takes those from the run itself.
+
+/** One request of a sandboxed security step. */
+export type SecurityRequest =
+  | { op: "ingest" }
+  | { op: "claim"; section: string[] }
+  | { op: "release" }
+  | { op: "tries"; keys: string[] }
+  | { op: "finish"; dropped: string[]; refused: string[]; refusedCounts: boolean; committed: string[] }
+  | { op: "own-claims" }
+  | { op: "list" }
+  | { op: "settle"; branch: string; exists: boolean; pr?: string }
+  | { op: "pushed" }
+  | { op: "done"; pr: string };
+
+const FIELDS: Record<SecurityRequest["op"], readonly string[]> = {
+  ingest: [],
+  claim: ["section"],
+  release: [],
+  tries: ["keys"],
+  finish: ["dropped", "refused", "refusedCounts", "committed"],
+  "own-claims": [],
+  list: [],
+  settle: ["branch", "exists", "pr"],
+  pushed: [],
+  done: ["pr"],
+};
+
+/** A list of rule keys: at most `max`, each a rule key, no duplicate. */
+function keyList(v: unknown, max: number): string[] | undefined {
+  if (!Array.isArray(v) || v.length > max) return undefined;
+  const out: string[] = [];
+  for (const k of v as unknown[]) {
+    if (!isSecurityKey(k) || out.includes(k)) return undefined;
+    out.push(k);
+  }
+  return out;
+}
+
+const goodBranch = (v: unknown): v is string => typeof v === "string" && BRANCH_FORM.test(v) && !v.includes("..") && !/\/[.-]/.test(v);
+const goodUrl = (v: unknown): v is string => typeof v === "string" && PR_URL_FORM.test(v);
+
+/** A request as the engine reads it: exact fields, checked values; anything else is refused with a reason. Never throws. */
+export function parseSecurityRequest(raw: unknown): SecurityRequest | { invalid: string } {
+  if (!isObj(raw)) return { invalid: "the request is not an object" };
+  const op = raw.op;
+  if (typeof op !== "string" || !Object.hasOwn(FIELDS, op)) return { invalid: "the request names an operation that is not known" };
+  const known = op as SecurityRequest["op"];
+  const allowed = new Set(["op", ...FIELDS[known]]);
+  if (Object.keys(raw).some((k) => !allowed.has(k))) return { invalid: "the request has a field that is not allowed" };
+  const bad = (what: string): { invalid: string } => ({ invalid: `the request has ${what} that is not valid` });
+  switch (known) {
+    case "ingest":
+    case "release":
+    case "own-claims":
+    case "list":
+    case "pushed":
+      return { op: known };
+    case "claim": {
+      const section = keyList(raw.section, SECTION_MAX);
+      return section ? { op: "claim", section } : bad("a section");
+    }
+    case "tries": {
+      const keys = keyList(raw.keys, CANDIDATES_MAX);
+      return keys ? { op: "tries", keys } : bad("keys");
+    }
+    case "finish": {
+      const dropped = keyList(raw.dropped, CANDIDATES_MAX);
+      const refused = keyList(raw.refused, CANDIDATES_MAX);
+      const committed = keyList(raw.committed, CANDIDATES_MAX);
+      if (!dropped || !refused || !committed || typeof raw.refusedCounts !== "boolean") return bad("a list or a flag");
+      return { op: "finish", dropped, refused, refusedCounts: raw.refusedCounts, committed };
+    }
+    case "settle": {
+      if (!goodBranch(raw.branch) || typeof raw.exists !== "boolean") return bad("a branch or a flag");
+      if (raw.pr === undefined) return { op: "settle", branch: raw.branch, exists: raw.exists };
+      return goodUrl(raw.pr) ? { op: "settle", branch: raw.branch, exists: raw.exists, pr: raw.pr } : bad("an address");
+    }
+    case "done":
+      return goodUrl(raw.pr) ? { op: "done", pr: raw.pr } : bad("an address");
+    default:
+      return known satisfies never;
+  }
+}
+
+/** What the engine knows about the run of the request; nothing in it comes from the request. */
+export interface SecurityRequestContext {
+  storeFile: string;
+  repo: string;
+  runId: string;
+  threshold: number;
+  /** The names of the other runs of the workspace, in order. */
+  names: () => readonly string[];
+  /** One batch of runs, read the careful way. */
+  runEntries: (names: readonly string[]) => Promise<RunEntry[]>;
+  now: () => string;
+  nowMs: () => number;
+  signal?: AbortSignal;
+  /** Tests only: the lock deadline. */
+  lock?: AsyncLockOptions;
+}
+
+export type StoreAnswer = { ok: true; result: unknown } | { ok: false; why: "broken" | "locked" | "write" | "timeout" };
+
+/** The entry of one run from its files: `read` gives a file of the runs folder by its relative path, "" when it cannot be read. */
+export function runEntryOf(runId: string, read: (rel: string) => string): RunEntry {
+  let status = "";
+  try {
+    const doc: unknown = JSON.parse(read(`${runId}/run.json`));
+    status = isObj(doc) ? String(doc.status ?? "") : "";
+  } catch {
+    status = "";
+  }
+  // the findings of a run that is still going are read by a later release
+  return { runId, status, findings: isFinishedStatus(status) ? read(`${runId}/security-learn/${FINDINGS_FILE}`) : "" };
+}
+
+const nextTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+/** Counts the runs in batches: one locked store change for each, and a turn of the event loop between them. */
+async function ingestBatched(c: SecurityRequestContext): Promise<StoreAnswer> {
+  const names = c.names();
+  let counted = 0;
+  for (let i = 0; i < names.length; i += INGEST_BATCH) {
+    if (c.signal?.aborted) return { ok: false, why: "timeout" };
+    const entries = await c.runEntries(names.slice(i, i + INGEST_BATCH));
+    const r = await updateStoreFileAsync(
+      c.storeFile,
+      (s) => {
+        const x = ingestEntries(s, entries, c.now());
+        return { store: x.store, result: x.counted };
+      },
+      { signal: c.signal, ...c.lock },
+    );
+    if (!r.ok) return c.signal?.aborted ? { ok: false, why: "timeout" } : r;
+    counted += r.result;
+    await nextTurn();
+  }
+  return { ok: true, result: counted };
+}
+
+const dueOf = (s: SecurityStore, repo: string, keys: readonly string[]): DueRule[] =>
+  keys
+    .map((key) => ({ key, stories: s.repos[repo]?.rules[key]?.stories.length ?? 0, samples: s.repos[repo]?.rules[key]?.samples ?? [] }))
+    .sort((a, b) => b.stories - a.stories || plain(a.key, b.key));
+
+/** Does the work of one request on the store of the step's own workspace. Never throws. */
+export async function serveSecurityRequest(r: SecurityRequest, c: SecurityRequestContext): Promise<StoreAnswer> {
+  const lock = { signal: c.signal, ...c.lock };
+  const run = c.runId;
+  const own = securityBranch(run);
+  const update = async <T>(change: (s: SecurityStore) => { store: SecurityStore; result: T }): Promise<StoreAnswer> => {
+    const x = await updateStoreFileAsync(c.storeFile, change, lock);
+    if (x.ok) return { ok: true, result: x.result };
+    return c.signal?.aborted ? { ok: false, why: "timeout" } : x;
+  };
+  try {
+    if (r.op === "list" || r.op === "own-claims") {
+      const s = readStoreFile(c.storeFile);
+      if (s === "broken") return { ok: false, why: "broken" };
+      return { ok: true, result: r.op === "list" ? pendingBranches(s, c.repo) : ownClaims(s, c.repo, run) };
+    }
+    // a run id that cannot be a branch name changes nothing
+    if (own === undefined) return { ok: false, why: "write" };
+    switch (r.op) {
+      case "ingest": {
+        const x = await ingestBatched(c);
+        return x.ok ? { ok: true, result: { counted: x.result } } : x;
+      }
+      case "claim": {
+        const x = await ingestBatched(c);
+        if (!x.ok) return x;
+        const section = new Set(r.section);
+        // a claim is replay-safe: a run that holds claims gets the same rules and claims nothing more
+        return update((s) => {
+          const mine = ownClaims(s, c.repo, run);
+          if (mine.length > 0) return { store: s, result: dueOf(s, c.repo, mine) };
+          const x2 = claimDue(s, c.repo, c.threshold, section, run, c.now());
+          return { store: x2.store, result: x2.claimed };
+        });
+      }
+      case "release":
+        return update((s) => ({ store: releaseClaims(s, c.repo, run), result: null }));
+      case "tries":
+        return update((s) => ({ store: recordTries(s, c.repo, run, r.keys), result: null }));
+      case "finish":
+        return update((s) => {
+          const x = finishClaims(s, c.repo, run, { dropped: r.dropped, refused: r.refused, refusedCounts: r.refusedCounts, committed: r.committed });
+          return { store: x.store, result: x.lost };
+        });
+      case "settle":
+        return update((s) => {
+          const keep = { store: s, result: { action: "keep" as Settled, keys: [] as string[] } };
+          // only this run's own branch: the engine cannot verify another run's remote state, so facts about a foreign branch are never trusted (#1987)
+          if (r.branch !== own) return keep;
+          if (!pendingBranches(s, c.repo).includes(r.branch)) return keep;
+          const x = reconcileBranch(s, c.repo, r.branch, { branchExists: r.exists, prUrl: r.pr }, c.nowMs());
+          return { store: x.store, result: { action: x.action, keys: x.action === "open-pr" ? branchKeys(x.store, c.repo, r.branch) : [] } };
+        });
+      case "pushed":
+        return update((s) => ({ store: setPushed(s, c.repo, run), result: null }));
+      case "done":
+        return update((s) => ({ store: setDone(s, c.repo, own, r.pr), result: null }));
+      default:
+        return r satisfies never;
+    }
+  } catch {
+    return { ok: false, why: "write" };
   }
 }

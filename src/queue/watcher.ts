@@ -28,7 +28,7 @@ import { asksQuestions, countQuestions, firstLine, releaseAtFor, runClosedIssue,
 import { flowRetired } from "../run-gate.js";
 import { LABEL_WORDS } from "../words.js";
 import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } from "../release/auto-build.js";
-import { effectiveVars } from "../engine/runner.js";
+import { AnswerRefused, effectiveVars } from "../engine/runner.js";
 import { closedDependencies, DEPS_MARK, dependencies, droppedBlockers, foundryDependsOn, openDependencies, splitDeps, type DoneRule } from "./deps.js";
 import { buildLabelFor } from "../monitor/build-label.js";
 import { parseInterval } from "./interval.js";
@@ -67,8 +67,9 @@ import { checkFixCommands } from "./pr-fix-watch.js";
 import { FixBacklogFile, prFixBacklogFile, type FixBacklog } from "./pr-fix-backlog.js";
 import { JIRA_SOURCE_NAME, JiraPostLog, checkJira, jiraLockKey, jiraPostsFile, jiraRunSource, jiraRuns, jiraTrigger } from "./jira-watch.js";
 import { suppliedWorkSource } from "../work-sources/contract.js";
+import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
 import { fixSource } from "../review/pr-fix.js";
-import { budgetStoppedReview, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
+import { MAX_ATTEMPTS_PER_HEAD, POST_STEP, budgetStoppedReview, failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
 import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
@@ -116,6 +117,7 @@ export const DEFAULT_FLOWS: Partial<Record<WatcherConfig["source"], string>> = {
   schedule: "release-daily",
   "pr-review": "pr-review",
   jira: "jira-story",
+  "work-source": "jira-story", // its steps take the task from $FACTORY_TASK, so they fit any work source (#1967)
   // pr-feedback and ci-failures have no shipped flow any more: such a watcher names its own.
 };
 
@@ -641,6 +643,7 @@ export class Watcher {
     else if (this.cfg.source === "ci-failures") await this.tickCi();
     else if (this.cfg.source === "pr-review") await this.tickPrReviews(token);
     else if (this.cfg.source === "jira") await this.tickJira(token);
+    else if (this.cfg.source === "work-source") await this.tickWorkSource(token);
     else await this.tickSchedule(token);
   }
 
@@ -3527,6 +3530,33 @@ export class Watcher {
     return [...stored, ...queued];
   }
 
+  /**
+   * Resumes this process queued at a posting step, per run id. A resume that never starts leaves no record, so it is
+   * counted here (not persisted: a restart gives the run new tries).
+   */
+  private postResumeTries = new Map<string, number>();
+
+  /**
+   * For the newest failed run of this head: `resume` when it goes on at its posting step now, and `hold` when it reached
+   * that step at all. A held head gets no fresh run: a fresh run would stop at ALREADY_REVIEWED and record success
+   * while the fixed comments stay open.
+   */
+  private postRecoveryFor(history: ReviewHistoryEntry[], pr: { number: number; headRefOid: string }): { resume?: RunSummary; hold: boolean } {
+    try {
+      const sch = this.d.scheduler;
+      const id = failedRunsForHead(history, this.cfg.id, pr.number, pr.headRefOid)[0];
+      if (!id) return { hold: false };
+      const run = sch.get(id);
+      if (!run || run.archivedAt || flowRetired(run) || run.vars?.github_repo !== this.repo) return { hold: false };
+      if (sch.isActive(id) || sch.isQueued(id) || postAttempts(run) === 0) return { hold: false };
+      if (resumeAtPost(run) && (this.postResumeTries.get(id) ?? 0) < MAX_ATTEMPTS_PER_HEAD) return { resume: run, hold: true };
+      return { hold: true };
+    } catch (e) {
+      this.d.log(`[${this.cfg.id}] ! could not look at a failed review run of PR #${pr.number}: ${errorLine((e as Error).message)}`);
+      return { hold: true }; // unknown state: no fresh run
+    }
+  }
+
   /** One review run per open pull request a person opened, once per head commit (see pr-review-watch.ts). */
   // (The list is read in pages of 100, at most REVIEW_PAGES of them, every check: a check costs that many calls at most.
   // A longer list is read in windows: the next check starts where this one stopped, and after the end at page 1.)
@@ -3583,30 +3613,50 @@ export class Watcher {
     }
     const history = this.runHistory(`watcher ${this.cfg.id} pr #`);
     const today = reviewsToday(history, this.cfg.id);
-    let started = 0;
+    let started = 0; // all runs and resumes queued by this check (max_per_tick)
+    let fresh = 0; // new reviews only (max_reviews_per_day); a resume is not a new review
+    let freshStopped = false;
     for (const pr of prs) {
       if (resumed + started >= this.cfg.max_per_tick) break;
-      const verdict = shouldReview(pr, { excludeLabels: this.cfg.exclude_labels, headNeedsRun: headNeedsRun(history, this.cfg.id, pr.number, pr.headRefOid) });
+      const recovery = this.postRecoveryFor(history, pr);
+      const resume = recovery.resume;
+      const verdict = shouldReview(pr, { excludeLabels: this.cfg.exclude_labels, headNeedsRun: !!resume || (!recovery.hold && headNeedsRun(history, this.cfg.id, pr.number, pr.headRefOid)) });
       if (!verdict.review) continue;
+      if (freshStopped && !resume) continue;
       const lockKey = `${this.repo}#${pr.number}`;
       if (this.d.scheduler.isLocked(lockKey)) continue;
       const why = reviewLimitReason({
-        cap: this.cfg.max_reviews_per_day, today: today + started,
+        cap: resume ? undefined : this.cfg.max_reviews_per_day, today: today + fresh,
         repoLeft: this.projectLeftNow(), ownerLeft: this.ownerBudgetLeft(), budgetLeft: this.budgetLeft(),
       });
       if (why) {
         const msg = `no new reviews: ${why}`;
         if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
-        break;
+        freshStopped = true; // a later pull request may still need a resume, which the cap does not stop
+        continue;
       }
       const { flow } = loadFlow(this.flowName(), this.d.repo);
       if (refusalFor(this.refusals(), this.repo, flow.name)) continue; // it would be refused again (#922)
+      if (resume) {
+        try {
+          this.queue({ kind: "resume", runId: resume.runId, from: POST_STEP }, { lockKey, source: reviewSource(this.cfg.id, pr.number, pr.headRefOid) });
+        } catch (e) {
+          const msg = `PR #${pr.number}: review run ${resume.runId} could not be resumed at ${POST_STEP}: ${errorLine((e as Error).message)}`;
+          if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+          continue;
+        }
+        this.postResumeTries.set(resume.runId, (this.postResumeTries.get(resume.runId) ?? 0) + 1);
+        this.act(`PR #${pr.number} head ${pr.headRefOid.slice(0, 12)} → review run ${resume.runId} goes on at ${POST_STEP} (its posting step failed)`);
+        started++;
+        continue;
+      }
       const runId = this.queue({
         kind: "run", flow, task: "", repo: this.d.repo,
         vars: { ...this.cfg.vars, github_repo: this.repo, pr: String(pr.number), pr_head: pr.headRefOid },
       }, { lockKey, source: reviewSource(this.cfg.id, pr.number, pr.headRefOid) });
       this.act(`PR #${pr.number}${pr.fork ? " (from a fork)" : ""} head ${pr.headRefOid.slice(0, 12)} → review run ${runId}`);
       started++;
+      fresh++;
     }
     await this.tickFixCommands(token, prs, reviewListComplete(first, listed.more));
   }
@@ -3706,6 +3756,65 @@ export class Watcher {
       runLink: (id) => appLink(this.d.publicUrl?.(), `#/runs/${id}`),
       alive: () => token === this.tickToken && !this.retired,
       now: () => Date.now(),
+    });
+  }
+
+  /** What this process knows about the status labels of this watcher's runs (see work-source-watch.ts). */
+  private workLabels = new Map<string, string>();
+  private workPosts?: JiraPostLog;
+  private workCursor = { value: 0 };
+  private workListAt: WorkListPosition = { offset: 0, first: new Set() };
+  private workFailures = new Map<string, WorkFailure>();
+
+  /** One check of a work-source watcher (#1967): the labels, questions and answers of its runs, then new `jira-story` runs for the items with the build label. */
+  private async tickWorkSource(token: number) {
+    const name = this.cfg.work_source ?? "";
+    const source = suppliedWorkSource(name);
+    if (!source) throw new Error(`no plugin supplies the work source "${name}": load the plugin that supplies it (see the user guide, "Plugin work source watcher")`);
+    const posts = (this.workPosts ??= openWorkPostLog(workPostsFile(this.cfg.id)));
+    const sch = this.d.scheduler;
+    const once = (msg: string) => {
+      if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+    };
+    await checkWorkSource({
+      source, watcherId: this.cfg.id, repo: this.repo, label: this.cfg.label, labels: this.L, excludeLabels: this.cfg.exclude_labels,
+      removeOnDone: this.cfg.remove_on_done, maxPerTick: this.cfg.max_per_tick,
+      runs: () => workRuns(sch),
+      getRun: (id) => sch.get(id),
+      job: (id) => (sch.isActive(id) ? "active" : sch.isQueued(id) ? "queued" : undefined),
+      isLocked: (key) => sch.isLocked(key),
+      holdReason: () => {
+        const { flow } = loadFlow(this.flowName(), this.d.repo);
+        return reviewLimitReason({ today: 0, repoLeft: this.projectLeftNow(), ownerLeft: this.ownerBudgetLeft(), budgetLeft: this.budgetLeft() })
+          ?? (refusalFor(this.refusals(), this.repo, flow.name) ? "a run of this flow would be refused (see Your turn)" : undefined);
+      },
+      start: ({ itemId, task }) => {
+        const { flow } = loadFlow(this.flowName(), this.d.repo);
+        return this.queue({
+          kind: "run", flow, repo: this.d.repo, task,
+          vars: { ...this.cfg.vars, github_repo: this.repo, work_source: name, work_item: String(itemId) },
+        }, { lockKey: workLockKey(this.repo, name, itemId), source: workRunSource(this.cfg.id, name, itemId) });
+      },
+      answer: ({ runId, itemId, text, by, comments }) => {
+        if (this.retired) throw new Error("this watcher was stopped");
+        try {
+          sch.answer(runId, text, by, { lockKey: workLockKey(this.repo, name, itemId), source: workRunSource(this.cfg.id, name, itemId) }, comments);
+        } catch (e) {
+          if (e instanceof AnswerRefused && e.kind === "size") return "too long";
+          throw e;
+        }
+        return "saved";
+      },
+      replay: (runId) => {
+        const run = sch.get(runId);
+        const itemId = Number.parseInt(run?.vars?.work_item ?? "", 10);
+        if (!run || !Number.isSafeInteger(itemId)) throw new Error(`run ${runId} has no work item`);
+        this.queue({ kind: "resume", runId }, { lockKey: workLockKey(this.repo, name, itemId), source: workRunSource(this.cfg.id, name, itemId) });
+      },
+      posts, labelSet: this.workLabels, cursor: this.workCursor, listAt: this.workListAt, failures: this.workFailures,
+      act: (m) => this.act(m), actOnce: once,
+      runLink: (id) => appLink(this.d.publicUrl?.(), `#/runs/${id}`),
+      alive: () => token === this.tickToken && !this.retired,
     });
   }
 

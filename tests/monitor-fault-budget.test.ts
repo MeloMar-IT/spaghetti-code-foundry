@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
@@ -22,7 +22,7 @@ const input = (id: string): Finding => ({ detector: "restart-loop", fingerprint:
 // The real Reporter and the real investigateOpenFaults share the limit of three investigations per check (#1965).
 describe("a check's investigations: the Reporter's and the product faults' together (#1965)", () => {
   let gh: ReturnType<typeof fakeGithub>;
-  // One fake GitHub for the file (the Reporter looks stories up through the fake gh); each case uses its own files.
+  // One fake GitHub for the file (the Reporter looks stories up through the fake gh); each `mixed()` call uses its own new folder, so a retried case starts clean (#1999).
   beforeAll(() => {
     gh = fakeGithub();
   });
@@ -33,9 +33,10 @@ describe("a check's investigations: the Reporter's and the product faults' toget
     const asked: string[] = [];
     let checkouts = 0;
     const tried = new Map<string, number>();
-    const file = join(gh.tmp, `${tag}-findings.json`);
-    const faultFile = join(gh.tmp, `${tag}-faults.json`);
-    const runsDir = join(gh.tmp, `${tag}-runs`);
+    const dir = mkdtempSync(join(gh.tmp, `${tag}-`));
+    const file = join(dir, "findings.json");
+    const faultFile = join(dir, "faults.json");
+    const runsDir = join(dir, "runs");
     const rep = new Reporter({
       config, buildLabel: () => "go", names: () => NAMES, builtinSteps: () => ({}), log: () => {},
       investigate: async (f, t, at) => { asked.push(f.fingerprint); return { verdict: "one-off", at: at.toISOString(), for: t }; },
@@ -59,7 +60,7 @@ describe("a check's investigations: the Reporter's and the product faults' toget
     writeFileSync(faultFile, JSON.stringify({ version: 1, faults }));
     clock = new Date(T0.getTime() + 3_600_000);
     await m.tick(true);
-    return { asked, checkouts: () => checkouts, tried, stored: () => readProductFaults(faultFile).file.faults, now: () => clock };
+    return { dir, asked, checkouts: () => checkouts, tried, stored: () => readProductFaults(faultFile).file.faults, now: () => clock };
   };
 
   it("one check makes at most three investigations, the Reporter's and the product faults' together, failed ones included (#1965)", async () => {
@@ -80,5 +81,15 @@ describe("a check's investigations: the Reporter's and the product faults' toget
     expect(r.checkouts()).toBe(0);
     expect(r.tried.size).toBe(0);
     expect(r.stored().every((f) => f.investigation === undefined)).toBe(true);
+  });
+
+  it("a retried case starts from clean files: the same tag twice gives the same counts (#1999)", async () => {
+    const first = await mixed("again", ["a", "b"]);
+    const second = await mixed("again", ["a", "b"]);
+    expect(second.dir).not.toBe(first.dir);
+    expect(first.asked).toHaveLength(2);
+    expect(second.asked).toHaveLength(2);
+    expect(first.checkouts()).toBe(1);
+    expect(second.checkouts()).toBe(1);
   });
 });

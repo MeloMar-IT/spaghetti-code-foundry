@@ -6,7 +6,7 @@ import { autonomyRefuses } from "../governance/autonomy-rules.js";
 import type { AutonomyLevel } from "../governance/autonomy.js";
 import type { RestIssue } from "../github.js";
 import { storeFor } from "../stories/store.js";
-import { actingLogin, ownMarked } from "./own-issues.js";
+import { ownMarked, requiredLogin } from "./own-issues.js";
 import { gapHash, gapLines, gapsOf, gapStory, withGaps } from "./gaps.js";
 import type { GapRef, GapScan, Incident, PostmortemRef } from "./incidents.js";
 import { isPostmortemFileName } from "./postmortem.js";
@@ -166,20 +166,17 @@ async function storiesFor(c: GapContext, i: Incident, ref: PostmortemRef): Promi
   delete ref.gapScan;
   let labelsMade = false;
   let by: string | undefined;
-  let byRead = false;
   for (const g of left) {
     const labels = gapStoryLabels(policy.buildLabel, policy.allowed);
     const story = gapStory(i, g.kind, { postmortem: `#${ref.issue}`, ...(policy.allowed && c.epic !== undefined ? { epic: c.epic } : {}) });
+    // A product fault: the login is required before the first write call (a label counts). Without a readable one this throws and
+    // no story is made; the gaps stay pending (#2004).
+    if (product && by === undefined) by = await requiredLogin(c.target, c.timeoutMs);
     if (!labelsMade) {
       for (const l of labels) await store.createLabelIfMissing(l.name, l.color, l.description, c.timeoutMs);
       labelsMade = true;
     }
     // Saved before the call: a lost answer or save is found by the next search, so nothing is made twice.
-    if (product && !byRead) {
-      // Best effort: without a login the story is still made, as before.
-      by = await actingLogin(c.target, c.timeoutMs).catch(() => undefined);
-      byRead = true;
-    }
     g.attempt = true;
     if (product && by) g.by = by;
     else delete g.by;

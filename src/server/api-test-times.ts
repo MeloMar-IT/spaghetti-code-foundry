@@ -6,6 +6,7 @@ import { TEST_TIMES_DAYS, TEST_TIME_LOCAL_KEY, aggregateTestTimes, collectTestTi
 import { guardedRepos } from "./api-repos.js";
 import { send } from "./http.js";
 import type { Route } from "./server.js";
+import { seesRun } from "./access-scope.js";
 import { callerWorkspaces, inWorkspaces, scopedRepos } from "./workspace-scope.js";
 
 // GET /api/test-times: the slowest test files of the last 7 days per repository, only for what the caller may see.
@@ -42,7 +43,7 @@ export const testTimeRoutes: Route = async (ctx, _req, res, seg, method, user) =
   const ids = new Set(mine.map((r) => r.id));
   await ctx.scheduler.whenIndexReady();
   const all = await ctx.scheduler.briefsAsync();
-  const visible = admin ? all : visibleTestTimeBriefs(all, user.id, { names, ids, workspaces: callerWorkspaces(user) });
+  const visible = (admin ? all : visibleTestTimeBriefs(all, user.id, { names, ids, workspaces: callerWorkspaces(user) })).filter((b) => seesRun(user, b));
   const now = new Date();
   const { samples, reports, unreadable } = await collectTestTimes(visible, now, {
     read: async (b) => {

@@ -3,6 +3,8 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rm
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { Engine, Scope } from "../src/engine/execute.js";
+import { securityStepEnv, startSecurityChannel } from "../src/engine/security-requests.js";
 import { loadFlow } from "../src/flow/load.js";
 import type { Flow } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
@@ -411,6 +413,26 @@ describe("failures and the next run's reconcile", () => {
     expect(old.output).toContain("SECURITY LEARN: release — security-rules/r1");
     expect(rule()?.state).toBeUndefined();
     expect((await step("security_learn", {}, {}, { run: "r3" })).output).toMatch(/^SECURITY LEARN: write — 1 rules/);
+  });
+
+  it("a step with the request folder of the engine claims the due rule in the store of its workspace, and needs no host folder (#1987)", async () => {
+    stories(3);
+    // the step's own run folder is not in the runs folder: the host way would refuse it; the engine's run is `r1` of the data folder
+    const engine = { summary: { runDir: join(data, "runs", "r1"), runId: "r1" }, signal: undefined, log: () => undefined } as unknown as Engine;
+    const scope = { ctx: { vars: { github_repo: "acme/app", security_learn_stories: "3" } } } as unknown as Scope;
+    const { env, own } = securityStepEnv(engine);
+    const channel = startSecurityChannel({ engine, scope, own, pollMs: 5, stopMs: 5000 });
+    try {
+      const r = await step("security_learn", env, {}, { inRuns: false });
+      expect(r.output).toMatch(/^SECURITY LEARN: write — 1 rules/);
+      expect(rule()).toMatchObject({ state: "claimed", run: "r1", branch: "security-rules/r1" });
+      expect(existsSync(join(tmp, "elsewhere", "security-learn", "candidates.json"))).toBe(true);
+      // a repeat after a lost answer gets the same rules
+      const again = await step("security_learn", env, {}, { inRuns: false });
+      expect(again.output).toMatch(/^SECURITY LEARN: write — 1 rules/);
+    } finally {
+      expect(await channel.stop()).toBeUndefined();
+    }
   });
 
   it("the reconcile step says nothing waits when there is nothing to settle", async () => {

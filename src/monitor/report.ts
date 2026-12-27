@@ -4,16 +4,15 @@ import { ghLogin, type RateReading, type RestIssue } from "../github.js";
 import { safeTestFile } from "../self-update-tests.js";
 import { storeFor } from "../stories/store.js";
 import { LABEL_WORDS } from "../words.js";
-import { storyKey } from "./breaker.js";
 import { attemptsOf } from "./attempts.js";
 import { causeOf, fixNoteFor, joinStory, openSiblings, recoveredCause, storyMarkerKey, storyMates } from "./cause.js";
 import { cleanLines, cleanTestNames, type CleanDeps, type Names } from "./clean.js";
-import { dayOf, episodeOf, type Finding, type FindingInvestigation, type Severity, type StoryAttempt, type StoryRef } from "./findings.js";
+import { episodeOf, type Finding, type FindingInvestigation, type Severity, type StoryAttempt, type StoryRef } from "./findings.js";
 import { cleanAnswer, heldOneOff, MAX_INVESTIGATIONS_PER_CHECK } from "./investigate.js";
 import { buildableParts, checkStoryText, handedToPerson, type BuildableParts } from "./story-shape.js";
 import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, mayFollow, triesOf } from "./fix.js";
 import type { LogEntry, Mute, Verdict } from "./guard.js";
-import { readMade, storyMadeId } from "./story-ledger.js";
+import { placesTaken, readMade } from "./story-ledger.js";
 import { muteFor } from "./mutes.js";
 import { bugStoryMade, recordRepair } from "./repair-log.js";
 import { buildStory, explicitlyOwn, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment, type BuiltinSteps } from "./story.js";
@@ -494,12 +493,12 @@ export class Reporter {
     // Every story made today (the Reporter's and the product faults', #1804) is counted in monitor-stories.json (#1852). A story of a finding
     // that the count does not have yet (made in this check) is added by its report reference. The count also takes the stories saved in
     // monitor-findings.json that are not in it yet (#1985). A count that cannot be read uses up the day.
-    const ledgerMade = readMade(new Date(now.getFullYear(), now.getMonth(), now.getDate()), { now });
-    const counted = new Set((ledgerMade ?? []).flatMap((e) => [...(e.id ? [e.id] : []), ...(e.repo !== undefined && e.issue !== undefined ? [storyMadeId(e.repo, e.issue)] : [])]));
+    const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const ledgerMade = readMade(dayStart, { now });
     // The pending bug stories of product faults may already exist uncounted (a create whose answer got lost): they hold their places too (#1852).
-    // A fault file that cannot be read uses up the day.
-    const pendingFaults = this.d.pendingFaults ? (this.d.pendingFaults() ?? per_day) : 0;
-    const madeToday = () => (ledgerMade ? ledgerMade.length : per_day) + pendingFaults + new Set(findings.flatMap((f) => (f.report && dayOf(new Date(f.report.at)) === dayOf(now) && !counted.has(storyMadeId(f.report.repo, f.report.issue)) ? [storyKey(f.report.repo, f.report.issue)] : []))).size;
+    // A fault file that cannot be read gives undefined, and `placesTaken` then uses up the day (#1990).
+    const pendingFaults = this.d.pendingFaults ? this.d.pendingFaults() : 0;
+    const madeToday = () => placesTaken(dayStart, ledgerMade, findings.flatMap((f) => (f.report ? [{ repo: f.report.repo, issue: f.report.issue, at: f.report.at }] : [])), pendingFaults) ?? per_day;
     const siblings = (f: Finding) => openSiblings(f, findings, target);
     const allowedNow = () => Math.max(0, Math.min(per_check, per_day - madeToday()));
     let queue = queueOf();

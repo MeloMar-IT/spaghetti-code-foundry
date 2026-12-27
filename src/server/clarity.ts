@@ -5,6 +5,8 @@ import { factoryHome } from "../home.js";
 import { trackingWatcher } from "../next-step.js";
 import { hiddenRuns } from "../release/superseded.js";
 import { runOrigin } from "../your-turn.js";
+import type { User } from "../auth/users.js";
+import { seesName } from "./access-scope.js";
 import { boardFor } from "./board.js";
 import { send } from "./http.js";
 import { indexReady, knownRuns, nextFor, watcherProblem } from "./next.js";
@@ -112,17 +114,23 @@ export interface ClarityAnswer extends ClaritySummary {
 }
 
 /** GET /api/clarity. */
-export function clarityFor(ctx: ApiContext, now = new Date()): ClarityAnswer {
+export function clarityFor(ctx: ApiContext, now = new Date(), viewer?: Pick<User, "id" | "role">): ClarityAnswer {
   const state = readState() ?? emptyClarity();
-  const turn = turnFor(ctx, now).data;
+  const turn = turnFor(ctx, now, viewer).data;
   const since = turn.groups.flatMap((g) => g.items.map((i) => i.since)).filter((s): s is string => !!s && !Number.isNaN(Date.parse(s))).sort(compareCodeUnits);
-  return { ...summarize(state, now), waitingNow: turn.count, ...(since[0] ? { oldestSince: since[0] } : {}), sampled: !!state.updatedAt };
+  const summary = summarize(state, now);
+  // the id of a miss starts with the repository name when it is about one (#1710)
+  const sees = (id: string): boolean => {
+    const name = /^([\w.-]+\/[\w.-]+)#/.exec(id)?.[1];
+    return !viewer || name === undefined || seesName(viewer, name);
+  };
+  return { ...summary, misses: summary.misses.filter((m) => sees(m.id)), waitingNow: turn.count, ...(since[0] ? { oldestSince: since[0] } : {}), sampled: !!state.updatedAt };
 }
 
-export const clarityRoutes: Route = async (ctx, _req, res, seg, method) => {
+export const clarityRoutes: Route = async (ctx, _req, res, seg, method, user) => {
   if (seg[0] !== "clarity" || seg[1] || method !== "GET") return false;
   if (!(await indexReady(ctx, res))) return true;
-  return send(res, 200, clarityFor(ctx)), true;
+  return send(res, 200, clarityFor(ctx, new Date(), user)), true;
 };
 
 /** Takes a sample every minute while the server runs. */
