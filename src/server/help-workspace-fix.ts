@@ -18,6 +18,7 @@ import { checkResume, readRun, startResume } from "./api-runs.js";
 import { ActionRefused, ConfirmBody, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, defOf, refusalOf, replyAction, stateVersion, stepsOf, watchRun, READ_BACK_MS, WHO, type ActionDeps, type Preview } from "./help-actions.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
+import { settleAccess } from "./access-scope.js";
 import type { ApiContext } from "./server.js";
 
 /**
@@ -184,7 +185,8 @@ export async function prepareWorkspaceFix(ctx: ApiContext, user: User, conversat
       ctx.diagLog?.("help: a dry check did not end cleanly");
       throw new ActionRefused("error", 500, "the dry check could not be made; the workspace of the run was not touched");
     }
-    // again: the check took a while
+    // again: the check took a while, so the access decider (#1710) is asked again too
+    await settleAccess(() => runFor(ctx, checkSwitches(ctx, asAsker(user), deps), run.runId, deps), { fresh: true });
     const now = checkSwitches(ctx, asAsker(user), deps);
     checkRole(def, now);
     const after = runFor(ctx, now, run.runId, deps);
@@ -334,6 +336,8 @@ export async function confirmWorkspaceFix(ctx: ApiContext, user: User, conversat
     if (!commandsOk) result = "not-done";
     else if (!asShown) result = "partly";
     else {
+      // the commands took a while: the access decider (#1710) is asked again before the run goes on
+      await settleAccess(() => runFor(ctx, checkSwitches(ctx, asAsker(user), deps), runId, deps), { fresh: true });
       const now = checkSwitches(ctx, asAsker(user), deps);
       const current = runFor(ctx, now, runId, deps);
       const resumed = () => (readRun(ctx.scheduler, runId)?.resumes ?? 0) > before;

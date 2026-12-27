@@ -1,14 +1,17 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { basename, dirname, join, resolve } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "../src/engine/template.js";
 import { loadFlow } from "../src/flow/load.js";
-import type { ClaudeStep } from "../src/flow/schema.js";
+import { runCommand } from "../tools/risky-findings.mjs";
+import type { ClaudeStep, ShellStep } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { cleanupStory, story } from "./helpers/risky-story.js";
 
+// test-budget: about 21-25 s alone (one more real step case for #1960, about 2 s):the real shell steps (the story tool with fake gh, in fresh git repositories, 1-2 s each) are what prove the chain
+// through the story tool; the settle failure cases (#1830) call runCommand in-process, and one of them runs the entry point once.
 // The reliability review settles (#1327): round 1 lists every finding, later rounds only verify, and only a [high] finding of the
 // changed behaviour blocks; the rest goes to one follow-up story. The steps run alone (risky_round, risky_approve) with the fake gh.
 const flow = loadFlow("issue-gitflow", process.cwd()).flow;
@@ -46,9 +49,11 @@ afterAll(() => {
 });
 
 type Story = ReturnType<typeof story>;
+// One run id per story: the fake issue store is shared, and the follow-up story is found again by its run's marker (#1898).
+const runIdOf = (st: Story) => `r1-${basename(dirname(dirname(st.runDir)))}`;
 const step = (id: string, st: Story, outputs: Array<[string, string]>, extra: Record<string, string> = {}) =>
   runShellStepAlone({
-    flow, stepId: id, workspace: st.dir, runDir: st.runDir, runId: "r1", fakeTools: bin, outputs,
+    flow, stepId: id, workspace: st.dir, runDir: st.runDir, runId: runIdOf(st), fakeTools: bin, outputs,
     vars: { develop_branch: "develop", main_branch: "main", feature_prefix: "feature/", github_repo: "o/r", issue: "6", test_slots: "0", ...extra },
   });
 const issueFile = () => `${process.env.FAKE_GH_LOG}.cli-issues.json`;
@@ -112,6 +117,7 @@ describe("a loop that settles", () => {
     expect(made.body).toContain("a second run repeats the send");
     expect(made.body).toContain("the old helper has no timeout");
     expect(made.body).not.toContain("a crash loses the queue");
+    expect(made.body.trim().split("\n").at(-1)).toBe(`<!-- claude-factory run=${runIdOf(st)} reliability-followup-story -->`);
     const record = JSON.parse(readFileSync(st.file("reliability-findings.json"), "utf8"));
     expect(record.rounds).toHaveLength(2);
     expect(record.followup).toMatch(/issues\//);
@@ -132,6 +138,77 @@ describe("a loop that settles", () => {
     const again = await step("risky_approve", st, outputs);
     expect(issues()).toHaveLength(count);
     expect(again.output).toMatch(/^FOLLOW_UP_STORY: /m);
+  });
+
+  describe("a story that was made before a crash (#1898)", () => {
+    afterEach(() => vi.unstubAllEnvs());
+    const outputs: Array<[string, string]> = [["reliability_review", UNRELATED_MEDIUM]];
+    const ledger = (st: Story) => JSON.parse(readFileSync(st.file("reliability-findings.json"), "utf8")) as Record<string, unknown>;
+    /** The crash: the story exists, but its address was not recorded and the pending text is back. */
+    const crash = (st: Story) => {
+      const j = ledger(st);
+      delete j.followup;
+      writeFileSync(st.file("reliability-findings.json"), JSON.stringify(j, null, 2) + "\n");
+      writeFileSync(st.file("reliability-followup.md"), "Follow-up: findings of the reliability review of #6\n\n- a point\n");
+    };
+
+    it("is found again by its marker, not made twice", async () => {
+      const st = story();
+      const first = await step("risky_approve", st, outputs);
+      const url = /^FOLLOW_UP_STORY: (\S+)$/m.exec(first.output)![1]!;
+      const count = issues().length;
+      crash(st);
+      const again = await step("risky_approve", st, outputs);
+      expect(again.ok, again.output).toBe(true);
+      expect(issues()).toHaveLength(count);
+      expect(again.output).toContain(`FOLLOW_UP_STORY: ${url}`);
+      expect(ledger(st).followup).toBe(url);
+      expect(existsSync(st.file("reliability-followup.md"))).toBe(false);
+    });
+
+    it("a ledger that cannot be written keeps the pending text; the next try records the same story", async () => {
+      const st = story();
+      const first = await step("risky_approve", st, outputs);
+      const url = /^FOLLOW_UP_STORY: (\S+)$/m.exec(first.output)![1]!;
+      const count = issues().length;
+      crash(st);
+      const before = readFileSync(st.file("reliability-findings.json"), "utf8");
+      mkdirSync(st.file("reliability-findings.json.new")); // the save of the ledger fails
+      const failed = await step("risky_approve", st, outputs);
+      expect(failed.ok, failed.output).toBe(true);
+      expect(failed.output).toContain("the follow-up story could not be made");
+      expect(existsSync(st.file("reliability-followup.md"))).toBe(true);
+      expect(readFileSync(st.file("reliability-findings.json"), "utf8")).toBe(before);
+      rmSync(st.file("reliability-findings.json.new"), { recursive: true });
+      const fresh = await step("risky_approve", st, outputs);
+      expect(fresh.output).toContain(`FOLLOW_UP_STORY: ${url}`);
+      expect(issues()).toHaveLength(count);
+      expect(ledger(st).followup).toBe(url);
+    });
+
+    it("an issue list that cannot be read makes no story, and the step goes on", async () => {
+      const st = story();
+      const count = issues().length;
+      vi.stubEnv("FAKE_GH_FAIL_ON", "issues?state=all");
+      const r = await step("risky_approve", st, outputs);
+      expect(r.ok, r.output).toBe(true);
+      expect(r.output).toContain("could not be made");
+      expect(issues()).toHaveLength(count);
+      expect(existsSync(st.file("reliability-followup.md"))).toBe(true);
+    });
+    // #1830: the flow runs follow-up only after a settle that exits 0. A settle that cannot save makes no story from an older text.
+    it("a settle that cannot save the ledger makes no story, and an older text is not published", async () => {
+      const st = story();
+      const count = issues().length;
+      writeFileSync(st.file("reliability-followup.md"), "Old\n\n- an old point\n");
+      mkdirSync(st.file("reliability-findings.json.new")); // the save of the ledger fails
+      const r = await step("risky_approve", st, outputs);
+      expect(r.output).toContain("not recorded");
+      expect(r.output).toContain("no follow-up story was made");
+      expect(r.output).not.toContain("FOLLOW_UP_STORY:");
+      expect(issues()).toHaveLength(count);
+      expect(existsSync(st.file("reliability-followup.md"))).toBe(false);
+    });
   });
 
   it("makes no story when what blocked was fixed and nothing else was found", async () => {
@@ -279,6 +356,309 @@ describe("record stops with an error when the ledger cannot be saved (#1755 revi
       expect(r.stdout).toContain("not recorded");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a ledger that cannot be read is kept (#1898)", () => {
+  const run = (command: string, content: string, args: string[] = []) => {
+    const tmp = mkdtempSync(join(tmpdir(), "ledger-kept-"));
+    try {
+      writeFileSync(join(tmp, "reliability-findings.json"), content);
+      writeFileSync(join(tmp, "reliability-followup.md"), "Title\n\n- a point\n");
+      const r = spawnSync(process.execPath, [resolve("tools/risky-findings.mjs"), command, tmp, ...args], {
+        encoding: "utf8",
+        env: { ...process.env, FACTORY_RUN_ID: "r-kept", FACTORY_RAN_RELIABILITY_REVIEW: "2", FACTORY_OUT_RELIABILITY_REVIEW: "[low] src/a.ts:1 a nit\nVERDICT: APPROVE" },
+      });
+      return { r, ledger: readFileSync(join(tmp, "reliability-findings.json"), "utf8"), pending: existsSync(join(tmp, "reliability-followup.md")) };
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  };
+
+  it("settle on invalid JSON exits 0, says so, and leaves the file as it is", () => {
+    const { r, ledger } = run("settle", "{");
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("not recorded");
+    expect(ledger).toBe("{");
+  });
+
+  it("settle writes no follow-up text when the ledger cannot be used", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ledger-kept-"));
+    try {
+      writeFileSync(join(tmp, "reliability-findings.json"), "{");
+      const r = spawnSync(process.execPath, [resolve("tools/risky-findings.mjs"), "settle", tmp], {
+        encoding: "utf8",
+        env: { ...process.env, FACTORY_RUN_ID: "r-kept", FACTORY_RAN_RELIABILITY_REVIEW: "2", FACTORY_OUT_RELIABILITY_REVIEW: "[low] src/a.ts:1 a nit\nVERDICT: APPROVE" },
+      });
+      expect(r.status).toBe(0);
+      expect(existsSync(join(tmp, "reliability-followup.md"))).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("made on invalid JSON exits 0 and leaves the file as it is", () => {
+    const { r, ledger } = run("made", "{", ["https://example.invalid/1"]);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("not recorded");
+    expect(ledger).toBe("{");
+  });
+
+  it("a ledger that is a folder (cannot be read) is not replaced", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ledger-kept-"));
+    try {
+      mkdirSync(join(tmp, "reliability-findings.json"));
+      const r = spawnSync(process.execPath, [resolve("tools/risky-findings.mjs"), "settle", tmp], { encoding: "utf8", env: { ...process.env, FACTORY_RAN_RELIABILITY_REVIEW: "1", FACTORY_OUT_RELIABILITY_REVIEW: "VERDICT: APPROVE" } });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toContain("cannot be read");
+      expect(existsSync(join(tmp, "reliability-findings.json", "x"))).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("settle keeps a ledger with a malformed question, asked, answered or followup", () => {
+    for (const bad of [{ question: { id: "bad" } }, { asked: "F1" }, { answered: [{ id: 1 }] }, { followup: 42 }]) {
+      const content = JSON.stringify({ reviews: 1, rounds: [], ...bad });
+      const { r, ledger } = run("settle", content);
+      expect(r.stdout, JSON.stringify(bad)).toContain("not recorded");
+      expect(ledger).toBe(content);
+    }
+  });
+
+  it("settle on a missing ledger still starts empty", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ledger-kept-"));
+    try {
+      const r = spawnSync(process.execPath, [resolve("tools/risky-findings.mjs"), "settle", tmp], {
+        encoding: "utf8",
+        env: { ...process.env, FACTORY_RAN_RELIABILITY_REVIEW: "1", FACTORY_OUT_RELIABILITY_REVIEW: "VERDICT: APPROVE" },
+      });
+      expect(r.status).toBe(0);
+      expect(JSON.parse(readFileSync(join(tmp, "reliability-findings.json"), "utf8")).reviews).toBe(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("follow-up on invalid JSON exits 1 and keeps the pending text and the file", () => {
+    const { r, ledger, pending } = run("follow-up", "{");
+    expect(r.status).toBe(1);
+    expect(ledger).toBe("{");
+    expect(pending).toBe(true);
+  });
+});
+
+describe("a finding's newest round decides, and a failed settle exits 1 (#1830)", () => {
+  // In-process: runCommand is the tool's command line; the environment is what the flow sets for each command.
+  const HIGH = "[high] [changed] src/a.ts:3 a hang\nSEVERITY: high\nVERDICT: CHANGES";
+  const APPROVE = "looks fine\nSEVERITY: none\nVERDICT: APPROVE";
+  const MEDIUM_OLD = "Old\n\n- an old point\n";
+  const saved = { ...process.env };
+  let dir: string;
+  let out: string[];
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "newest-round-"));
+    out = [];
+    vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      out.push(args.map(String).join(" "));
+    });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+    process.exitCode = undefined;
+    chmodSync(dir, 0o755);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  /** One command for review `n`, with its output (undefined: no review output). */
+  const call = (command: string, n: string, review?: string, extra: Record<string, string> = {}) => {
+    process.env.FACTORY_RUN_ID = "r-x";
+    process.env.FACTORY_RAN_RELIABILITY_REVIEW = n;
+    if (review === undefined) delete process.env.FACTORY_OUT_RELIABILITY_REVIEW;
+    else process.env.FACTORY_OUT_RELIABILITY_REVIEW = review;
+    Object.assign(process.env, extra);
+    runCommand(command, dir, undefined, []);
+  };
+  const followUpFile = () => join(dir, "reliability-followup.md");
+
+  it("a high finding that a later round repeats as medium goes to the follow-up story", () => {
+    call("record", "1", HIGH, { RF_NO_ROUND: "1" });
+    call("settle", "2", "[medium] [changed] (F1) src/a.ts:3 a hang on a slow disk\nSEVERITY: medium\nVERDICT: APPROVE");
+    expect(out).toContain("RELIABILITY_FINDINGS: 0 fixed, 1 to a follow-up story, 2 review round(s)");
+    expect(readFileSync(followUpFile(), "utf8")).toContain("- **medium**, changed behaviour (round 2): src/a.ts:3 a hang on a slow disk");
+  });
+
+  it("a medium finding that a later round makes high, and that is then fixed, is counted as fixed", () => {
+    call("record", "1", "[medium] [changed] src/a.ts:3 a hang\nSEVERITY: medium\nVERDICT: APPROVE", { RF_NO_ROUND: "1" });
+    call("record", "2", "[high] [changed] (F1) src/a.ts:3 a hang\nSEVERITY: high\nVERDICT: CHANGES", { RF_NO_ROUND: "1" });
+    call("settle", "3", APPROVE);
+    expect(out).toContain("RELIABILITY_FINDINGS: 1 fixed, 0 to a follow-up story, 3 review round(s)");
+    expect(existsSync(followUpFile())).toBe(false);
+  });
+
+  it("a ledger save that fails exits 1, and the old follow-up text is removed", () => {
+    writeFileSync(followUpFile(), MEDIUM_OLD);
+    mkdirSync(join(dir, "reliability-findings.json.new"));
+    call("settle", "1", "[medium] [changed] src/a.ts:9 a nit\nVERDICT: APPROVE");
+    expect(process.exitCode).toBe(1);
+    expect(out.join("\n")).toContain("not recorded");
+    expect(existsSync(followUpFile())).toBe(false);
+  });
+
+  it("a follow-up write that fails exits 1, removes the old text, and follow-up then publishes nothing", () => {
+    writeFileSync(followUpFile(), MEDIUM_OLD);
+    mkdirSync(join(dir, "reliability-followup.md.tmp"));
+    call("settle", "1", "[medium] [changed] src/a.ts:9 a nit\nVERDICT: APPROVE");
+    expect(process.exitCode).toBe(1);
+    expect(out.join("\n")).toContain("not recorded");
+    expect(existsSync(followUpFile())).toBe(false);
+    process.exitCode = undefined;
+    call("follow-up", "1");
+    expect(out.join("\n")).not.toContain("FOLLOW_UP_STORY:");
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("a read-only run folder: the failed settle exits 1 and leaves the old text in place (the flow then makes no story)", () => {
+    writeFileSync(followUpFile(), MEDIUM_OLD);
+    chmodSync(dir, 0o555);
+    call("settle", "1", "[medium] [changed] src/a.ts:9 a nit\nVERDICT: APPROVE");
+    expect(process.exitCode).toBe(1);
+    expect(out.join("\n")).toContain("not recorded");
+    expect(readFileSync(followUpFile(), "utf8")).toBe(MEDIUM_OLD);
+  });
+
+  it("the entry point (the command line) exits 1 for a failed settle, in one bounded process", () => {
+    writeFileSync(followUpFile(), MEDIUM_OLD);
+    chmodSync(dir, 0o555);
+    const r = spawnSync(process.execPath, [resolve("tools/risky-findings.mjs"), "settle", dir], {
+      encoding: "utf8",
+      timeout: 20_000,
+      env: { ...process.env, FACTORY_RUN_ID: "r-x", FACTORY_RAN_RELIABILITY_REVIEW: "1", FACTORY_OUT_RELIABILITY_REVIEW: "[medium] [changed] src/a.ts:9 a nit\nVERDICT: APPROVE" },
+    });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("not recorded");
+  });
+});
+
+describe("a run resumed with a flow saved before #1830 (#1960)", () => {
+  const OLD = "Old\n\n- an old point\n";
+  const NITS = "[medium] [changed] src/a.ts:9 a nit\nVERDICT: APPROVE";
+  const canNotLock = process.getuid?.() === 0 || process.platform === "win32";
+  const saved = { ...process.env };
+  let dir: string;
+  let out: string[];
+  let err: string[];
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "stale-followup-"));
+    out = [];
+    err = [];
+    vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      out.push(args.map(String).join(" "));
+    });
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      err.push(String(chunk));
+      return true;
+    });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+    process.exitCode = undefined;
+    chmodSync(dir, 0o755);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const call = (command: string, n: string, text?: string, extra: Record<string, string> = {}) => {
+    process.env.FACTORY_RUN_ID = "r-x";
+    process.env.FACTORY_RAN_RELIABILITY_REVIEW = n;
+    if (text === undefined) delete process.env.FACTORY_OUT_RELIABILITY_REVIEW;
+    else process.env.FACTORY_OUT_RELIABILITY_REVIEW = text;
+    Object.assign(process.env, extra);
+    runCommand(command, dir, undefined, []);
+  };
+  const pendingFile = () => join(dir, "reliability-followup.md");
+
+  it.skipIf(canNotLock)("a read-only folder: settle fails, and follow-up refuses because the review is not recorded", () => {
+    call("record", "1", NITS, { RF_NO_ROUND: "1" });
+    call("settle", "1", NITS);
+    const first = readFileSync(pendingFile(), "utf8");
+    chmodSync(dir, 0o555);
+    call("settle", "2", "[low] [changed] src/b.ts:1 another\nVERDICT: APPROVE");
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+    call("follow-up", "2", "[low] [changed] src/b.ts:1 another\nVERDICT: APPROVE");
+    expect(process.exitCode).toBe(1);
+    expect(err.join("")).toContain("the newest review (2) is not recorded");
+    expect(out.join("\n")).not.toContain("FOLLOW_UP_STORY:");
+    expect(readFileSync(pendingFile(), "utf8")).toBe(first);
+  });
+
+  it("a pending text that is not what the ledger produces is refused and kept", () => {
+    call("record", "1", NITS, { RF_NO_ROUND: "1" });
+    writeFileSync(pendingFile(), OLD);
+    call("follow-up", "1", NITS);
+    expect(process.exitCode).toBe(1);
+    expect(err.join("")).toContain("does not match the findings");
+    expect(out.join("\n")).not.toContain("FOLLOW_UP_STORY:");
+    expect(readFileSync(pendingFile(), "utf8")).toBe(OLD);
+  });
+
+  it("a leftover text while the ledger has nothing for a follow-up story is refused and kept", () => {
+    call("record", "1", "[high] [changed] src/a.ts:3 a hang\nSEVERITY: high\nVERDICT: CHANGES", { RF_NO_ROUND: "1" });
+    call("record", "2", "looks fine\nSEVERITY: none\nVERDICT: APPROVE", { RF_NO_ROUND: "1" });
+    writeFileSync(pendingFile(), OLD);
+    call("follow-up", "2", "looks fine\nSEVERITY: none\nVERDICT: APPROVE");
+    expect(process.exitCode).toBe(1);
+    expect(out.join("\n")).not.toContain("FOLLOW_UP_STORY:");
+    expect(readFileSync(pendingFile(), "utf8")).toBe(OLD);
+  });
+
+  it("a text that settle wrote passes the check (it stops later, at the missing run id)", () => {
+    call("settle", "1", NITS);
+    expect(existsSync(pendingFile())).toBe(true);
+    process.exitCode = undefined;
+    delete process.env.FACTORY_RUN_ID;
+    runCommand("follow-up", dir, undefined, []);
+    expect(process.exitCode).toBe(1);
+    expect(err.join("")).toContain("FACTORY_RUN_ID is not set");
+    expect(err.join("")).not.toContain("does not match");
+  });
+
+  it.skipIf(canNotLock)("the real risky_approve step with the pre-#1830 script makes no issue in a read-only run folder", async () => {
+    const approve = flow.steps.find((s) => s.id === "risky_approve") as ShellStep;
+    const legacyRun = approve.run.replace(
+      /^if node "\$FACTORY_TOOLS\/risky-findings\.mjs" settle .*; fi$/m,
+      [
+        'node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}"',
+        'node "$FACTORY_TOOLS/risky-findings.mjs" follow-up "{{run.dir}}" || echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"',
+      ].join("\n"),
+    );
+    expect(legacyRun).not.toBe(approve.run);
+    const legacy = { ...flow, steps: flow.steps.map((s) => (s.id === "risky_approve" ? { ...approve, run: legacyRun } : s)) };
+    // The afterEach of this block removes the fake GitHub variables, so set them again: the issue store is the one beforeAll made.
+    process.env.FAKE_GH_LOG = join(tmp, "gh.log");
+    process.env.FAKE_GH_CLI_ISSUES = "1";
+    expect(issueFile()).toBe(join(tmp, "gh.log.cli-issues.json"));
+    const st = story();
+    const vars = { develop_branch: "develop", main_branch: "main", feature_prefix: "feature/", github_repo: "o/r", issue: "6", test_slots: "0" };
+    const common = { workspace: st.dir, runDir: st.runDir, runId: runIdOf(st), fakeTools: bin, vars };
+    await runShellStepAlone({ ...common, flow, stepId: "risky_round", outputs: [["reliability_review", ROUND1]] });
+    const file = join(st.runDir, "reliability-followup.md");
+    writeFileSync(file, OLD);
+    const before = issues().length;
+    chmodSync(st.runDir, 0o555);
+    try {
+      const r = await runShellStepAlone({
+        ...common, flow: legacy, stepId: "risky_approve", outputs: [["reliability_review", ROUND1], ["reliability_review", UNRELATED_MEDIUM]],
+      });
+      expect(issues().length).toBe(before);
+      expect(r.output).not.toContain("FOLLOW_UP_STORY:");
+      expect(r.output + r.stderr).toContain("is not recorded");
+      expect(readFileSync(file, "utf8")).toBe(OLD);
+    } finally {
+      chmodSync(st.runDir, 0o755);
     }
   });
 });

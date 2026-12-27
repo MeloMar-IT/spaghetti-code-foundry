@@ -144,6 +144,19 @@ describe("bwrapArgs", () => {
     expect(triples(bwrapArgs(base, same, fs))).not.toContain(`--tmpfs ${all}`);
   });
 
+  it("hides the security request folders the same way: a tmpfs, and only the step's own bound (#1987)", () => {
+    const all = `${R}/security-requests`;
+    const own = `${all}/0123456789abcdef`;
+    const fs = fsOf(["/usr", "/etc", `${R}/run.json`, `${R}/live.log`, `${R}/logs`], ["/home/ubuntu/.scf/delivery-keys", all, own], { "/bin": "usr/bin", "/lib": "usr/lib", "/lib64": "usr/lib64" });
+    const u = triples(bwrapArgs({ ...base, securityRequests: { all, own } }, same, fs));
+    expect(u).toContain(`--tmpfs ${all}`);
+    expect(u.indexOf(`--bind ${own} ${own}`)).toBeGreaterThan(u.indexOf(`--tmpfs ${all}`));
+    const none = triples(bwrapArgs({ ...base, securityRequests: { all } }, same, fs));
+    expect(none).toContain(`--tmpfs ${all}`);
+    expect(none.some((m) => m.includes(own))).toBe(false);
+    expect(triples(bwrapArgs(base, same, fs))).not.toContain(`--tmpfs ${all}`);
+  });
+
   it("makes the connectors folder before the profile, so the tmpfs has a mount point on a read-only run folder (#1741)", () => {
     const tmp = realpathSync(mkdtempSync(join(tmpdir(), "scf-linux-conn-")));
     try {

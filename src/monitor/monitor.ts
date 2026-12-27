@@ -33,6 +33,7 @@ import { activeMutes, expireMutes, muteFor } from "./mutes.js";
 import { repairsSince } from "./repair-log.js";
 import { openRepairSubjects, pruneRepairSubjects, reconcileRepairs, readRepairSubjects, REPAIR_FAILED, repairedSubjects, repairStateFile } from "./repair-state.js";
 import { CALL_BUDGET, type Reporter, type StoryNowResult } from "./report.js";
+import { MAX_INVESTIGATIONS_PER_CHECK } from "./investigate.js";
 import { withStory } from "./state.js";
 import { errorBudgetResolved, keptSeverity } from "./slo-detectors.js";
 import { SloInputCache, sloLookbackHours } from "./slo-input.js";
@@ -64,7 +65,8 @@ export interface MonitorDeps {
   reporter?: Pick<Reporter, "report"> & Partial<Pick<Reporter, "storyNow">>;
   /** Investigates new product faults (#1803), once per normal check, not for "make a story now". A throw does not fail the check. */
   /** `left`: the GitHub calls of this check that are not spent yet (the monitor's CALL_BUDGET, less what it spent). */
-  productFaults?: (now: Date, left: number) => Promise<void>;
+  /** `investigations`: what is left of MAX_INVESTIGATIONS_PER_CHECK after the Reporter's investigations of this check (#1842). */
+  productFaults?: (now: Date, left: number, investigations: number) => Promise<void>;
   /** GitHub CI workflows that are red on main (see ci-watch.ts). */
   ciWatch?: () => DetectorInput["ciWatch"];
   /** Sources of the incident record (incident-check.ts) that only the server knows. */
@@ -505,6 +507,7 @@ export class Monitor {
     let filed = 0;
     // The calls to GitHub this check has spent so far; the product fault stories get what is left of the same budget (#1804).
     let reportCalls = githubCalls;
+    let investigated = 0;
     const wish = this.wish;
     this.wish = undefined;
     if (wish && this.d.reporter?.storyNow) {
@@ -519,12 +522,13 @@ export class Monitor {
       this.status.notes = r.notes.length ? r.notes : undefined;
       filed = r.made ?? 0;
       reportCalls = r.calls ?? reportCalls;
+      investigated = r.investigated ?? 0;
     }
     // A wished check makes its one story and nothing else.
     if (!wish) {
       if (this.d.productFaults) {
         try {
-          await this.d.productFaults(start, Math.max(0, CALL_BUDGET - reportCalls));
+          await this.d.productFaults(start, Math.max(0, CALL_BUDGET - reportCalls), Math.max(0, MAX_INVESTIGATIONS_PER_CHECK - investigated));
         } catch (e) {
           this.d.log(`[${this.cfg.id}] product faults: ${e instanceof Error ? e.message.slice(0, 200) : "failed"}`);
         }

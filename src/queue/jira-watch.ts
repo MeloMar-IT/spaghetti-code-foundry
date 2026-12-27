@@ -20,6 +20,7 @@ export const JIRA_SOURCE_NAME = "jira";
 export const JIRA_LIST_LIMIT = 100;
 /** When every ticket of a full list has a run already, the next list asks for twice as many, up to this many. */
 export const JIRA_LIST_MAX = 800;
+const LIST_FULL = `Jira: the oldest ${JIRA_LIST_MAX} open tickets of this watcher all have a run or cannot start; later tickets wait. Close finished tickets or remove their label`;
 export const JIRA_RETRY_BASE_MS = 60_000;
 export const JIRA_RETRY_MAX_MS = 3_600_000;
 export const JIRA_POSTS_PER_CHECK = 20;
@@ -158,56 +159,102 @@ export function postsWanted(ref: JiraRunRef, run: RunSummary | undefined, link?:
   return posts;
 }
 
-const LogSchema = z.object({ version: z.literal(1), runs: z.record(z.string(), z.array(z.string().max(120)).max(100)) }).strict();
+const logSchema = (keys: number) => z.object({ version: z.literal(1), runs: z.record(z.string(), z.array(z.string().max(120)).max(keys)) }).strict();
+const LogSchema = logSchema(100);
+/** A work source run records the comments that were there before its question and the ones that answered it: at most MAX_COMMENTS each, and a few keys more. */
+const StrictLogSchema = logSchema(2 * MAX_COMMENTS + 100);
 
 /** The posts (and transitions) already delivered, by run: a file written to a temporary name and renamed, so a crash leaves the old one. */
 export class JiraPostLog {
   private runs = new Map<string, Set<string>>();
   /** Why the file was not used or not written; undefined when all is well. The marker on the ticket guards the posts meanwhile. */
   problem: string | undefined;
+  /**
+   * Strict mode only (work-source watchers): the file exists but cannot be read or parsed. Nothing is written then, so the
+   * original bytes survive until a person fixes the file; the watcher posts and answers nothing meanwhile.
+   */
+  blocked = false;
 
-  constructor(private readonly file: string) {
+  constructor(private readonly file: string, what = "Jira post log", private readonly strict = false) {
     let text: string;
     try {
       text = readFileSync(file, "utf8");
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") this.problem = "the Jira post log cannot be read; it starts empty";
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") this.fail(`the ${what} cannot be read; it starts empty`, what);
       return;
     }
     try {
-      const parsed = LogSchema.safeParse(JSON.parse(text));
+      const parsed = (strict ? StrictLogSchema : LogSchema).safeParse(JSON.parse(text));
       if (!parsed.success) throw new Error("not a post log");
       for (const [id, keys] of Object.entries(parsed.data.runs)) this.runs.set(id, new Set(keys));
     } catch {
-      this.problem = "the Jira post log is broken; it starts empty";
+      this.fail(`the ${what} is broken; it starts empty`, what);
     }
+  }
+
+  private fail(problem: string, what: string): void {
+    if (!this.strict) {
+      this.problem = problem;
+      return;
+    }
+    this.blocked = true;
+    this.problem = `the ${what} cannot be used and is left as it is: fix or remove ${this.file}`;
   }
 
   has(runId: string, key: string): boolean {
     return this.runs.get(runId)?.has(key) === true;
   }
 
-  add(runId: string, key: string): void {
-    const set = this.runs.get(runId) ?? new Set<string>();
+  /** The keys of a run, in the order they were added. */
+  keys(runId: string): string[] {
+    return [...(this.runs.get(runId) ?? [])];
+  }
+
+  /** Records the key. Answers false when it was not written (strict mode: blocked file or failed write); then nothing changed in memory either. */
+  add(runId: string, key: string): boolean {
+    if (this.blocked) return false;
+    const before = this.runs.get(runId);
+    const set = new Set(before ?? []);
     set.add(key);
     this.runs.set(runId, set);
-    this.save();
+    if (this.save()) return true;
+    if (this.strict) {
+      if (before) this.runs.set(runId, before);
+      else this.runs.delete(runId);
+      return false;
+    }
+    return true;
+  }
+
+  /** Puts exactly these keys on a run, in one write. False when it was not written; then the old keys stay. */
+  replace(runId: string, keys: readonly string[]): boolean {
+    if (this.blocked) return false;
+    const before = this.runs.get(runId);
+    this.runs.set(runId, new Set(keys));
+    if (this.save()) return true;
+    if (before) this.runs.set(runId, before);
+    else this.runs.delete(runId);
+    return false;
   }
 
   /** Drops the oldest runs beyond the newest JIRA_POST_LOG_RUNS, never one of `keep` (runs with posts still to deliver). */
   prune(keep: ReadonlySet<string>): void {
+    if (this.blocked) return;
     let over = this.runs.size - JIRA_POST_LOG_RUNS;
     if (over <= 0) return;
+    const old = new Map(this.runs);
     for (const id of [...this.runs.keys()]) {
       if (over <= 0) break;
       if (keep.has(id)) continue;
       this.runs.delete(id);
       over--;
     }
-    this.save();
+    if (!this.save() && this.strict) this.runs = old;
   }
 
-  private save(): void {
+  /** Writes the file through a temporary name; true when it is written. A failure keeps the old file. */
+  private save(): boolean {
+    if (this.blocked) return false;
     const tmp = `${this.file}.${process.pid}.tmp`;
     try {
       mkdirSync(join(this.file, ".."), { recursive: true });
@@ -216,9 +263,17 @@ export class JiraPostLog {
       writeFileSync(tmp, JSON.stringify({ version: 1, runs }));
       renameSync(tmp, this.file);
       this.problem = undefined;
+      return true;
     } catch {
-      rmSync(tmp, { force: true });
-      this.problem = "the Jira post log cannot be written; the marker on the ticket stops a repeated post";
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        /* a temporary name that cannot be removed leaves the old file as it is */
+      }
+      this.problem = this.strict
+        ? `the work source post log cannot be written; the marker on the item stops a repeated post`
+        : "the Jira post log cannot be written; the marker on the ticket stops a repeated post";
+      return false;
     }
   }
 }
@@ -296,18 +351,27 @@ async function deliver(d: JiraCheckDeps, ref: JiraRunRef, wanted: JiraPost[]): P
       const current = await d.source.read(ref.ticketId);
       if (!current) throw new Error("the ticket cannot be read (it may be deleted)");
       if (current.item.statuses.some((s) => sameName(s, to))) {
-        d.posts.add(ref.runId, `${p.key}:transition`); // already there
-        continue;
+        // A label that an earlier try left behind (its move was not verified) looks the same as a status: take it away and look again.
+        if (!d.alive()) return false;
+        await d.source.removeStatus(ref.ticketId, to);
+        const again = await d.source.read(ref.ticketId);
+        if (!again) throw new Error("the ticket cannot be read (it may be deleted)");
+        if (again.item.statuses.some((s) => sameName(s, to))) {
+          d.posts.add(ref.runId, `${p.key}:transition`); // already there
+          continue;
+        }
       }
       if (!d.alive()) return false;
       await d.source.addStatus(ref.ticketId, to);
       const moved = await d.source.read(ref.ticketId);
-      if (moved?.item.statuses.some((s) => sameName(s, to))) {
+      if (!moved) throw new Error("the ticket cannot be read (it may be deleted)");
+      if (moved.item.statuses.some((s) => sameName(s, to))) {
         // A name that is not a workflow status of the plugin only becomes a label. Taking the name away again removes such a label
         // and leaves a real status alone, so a second look tells the two apart.
         await d.source.removeStatus(ref.ticketId, to);
         const after = await d.source.read(ref.ticketId);
-        if (after?.item.statuses.some((s) => sameName(s, to))) {
+        if (!after) throw new Error("the ticket cannot be read (it may be deleted)");
+        if (after.item.statuses.some((s) => sameName(s, to))) {
           d.posts.add(ref.runId, `${p.key}:transition`);
           continue;
         }
@@ -323,7 +387,10 @@ async function postPhase(d: JiraCheckDeps): Promise<void> {
   const deadline = d.now() + JIRA_POST_PHASE_MS;
   const keep = new Set<string>();
   let worked = 0;
-  const own = d.runs().runs.filter((r) => r.watcherId === d.watcherId).sort((a, b) => (a.startedAt ?? "").localeCompare(b.startedAt ?? ""));
+  const own = d.runs().runs.filter((r) => r.watcherId === d.watcherId).sort(
+    // runs without a failure first, then the ones that failed before (fewest failures first); the oldest first within a group
+    (a, b) => (d.retry.get(a.runId)?.n ?? 0) - (d.retry.get(b.runId)?.n ?? 0) || (a.startedAt ?? "").localeCompare(b.startedAt ?? ""),
+  );
   for (const ref of own) {
     if (!d.alive()) return;
     if (worked >= JIRA_POSTS_PER_CHECK || d.now() > deadline) {
@@ -372,6 +439,7 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
   const errors: unknown[] = [];
   let started = 0;
   let limit = JIRA_LIST_LIMIT;
+  const tried = new Set<number>();
   for (;;) {
     const items = await d.source.listOpen(d.trigger, limit);
     if (!d.alive()) throw new Error("this check was given up");
@@ -380,17 +448,17 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
       d.actOnce("no new Jira runs: some run records cannot be read");
       return;
     }
-    let candidates = 0;
     for (const listed of items) {
       if (started >= d.maxPerTick) break;
       if (listed.state !== "open" || listed.statuses.some((s) => excluded.has(s.toLowerCase()))) continue;
       if (hasRun(before.runs, listed.id) || d.isLocked(jiraLockKey(d.repo, listed.id))) continue;
-      candidates++;
+      if (tried.has(listed.id)) continue; // read already in this check
       const hold = d.holdReason();
       if (hold) {
         d.actOnce(`no new Jira runs: ${hold}`);
         return;
       }
+      tried.add(listed.id);
       let ticket: Awaited<ReturnType<WorkSourceHandle["read"]>>;
       try {
         ticket = await d.source.read(listed.id);
@@ -418,8 +486,11 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
       started++;
       d.act(`Jira ${key} → run ${runId}`);
     }
-    // A full list in which every ticket has a run already may hide later tickets: look further, up to a limit.
-    if (candidates > 0 || started > 0 || items.length < limit || limit >= JIRA_LIST_MAX) break;
+    // A full list that did not fill this check may hide later tickets (they have a run, or cannot start): look further, up to a limit.
+    if (started >= d.maxPerTick || items.length < limit || limit >= JIRA_LIST_MAX) {
+      if (limit >= JIRA_LIST_MAX && items.length >= limit && started < d.maxPerTick) d.actOnce(LIST_FULL);
+      break;
+    }
     limit = Math.min(limit * 2, JIRA_LIST_MAX);
   }
   if (errors.length > 0) throw new Error(`${errors.length} Jira ticket${errors.length === 1 ? "" : "s"} could not be read: ${failure(errors[0])}`);

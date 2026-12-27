@@ -135,6 +135,8 @@ export interface SandboxPaths {
   connectorFolder?: { all: string; own?: string };
   /** Every sandboxed step (#1876): `<runDir>/platform-requests` is closed to reads and writes, except `own`, the request folder of this step's channel, which it reads and writes (not its own entry). */
   platformRequests?: { all: string; own?: string };
+  /** The same for `<runDir>/security-requests` (#1987): the channel of the security-learning steps, whose engine does the store work. */
+  securityRequests?: { all: string; own?: string };
   /** The one mirror folder of this step (`<data>/mirrors/<owner>/<name>/<id>`): read and write. No other mirror is named (#1325). */
   mirrorDir?: string;
   /** Folders the step may read and write (the workspace cache); read-only for a read-only workspace. */
@@ -270,9 +272,10 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
     if (paths.connectorFolder.own) out.push(`(allow file-read* (subpath ${quote(namedReal(paths.connectorFolder.own, real))}))`);
   }
   // a sibling step's request folder holds its requests and answers: only this step's own folder stays readable (#1876)
-  if (paths.platformRequests) {
-    out.push(`(deny file-read* (subpath ${quote(namedReal(paths.platformRequests.all, real))}))`);
-    if (paths.platformRequests.own) out.push(`(allow file-read* (subpath ${quote(namedReal(paths.platformRequests.own, real))}))`);
+  for (const folder of [paths.platformRequests, paths.securityRequests]) {
+    if (!folder) continue;
+    out.push(`(deny file-read* (subpath ${quote(namedReal(folder.all, real))}))`);
+    if (folder.own) out.push(`(allow file-read* (subpath ${quote(namedReal(folder.own, real))}))`);
   }
   // writes
   out.push("(deny file-write*)");
@@ -305,10 +308,11 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
   out.push(`(deny file-write* (subpath ${quote(join(runDir, "step-pids"))}))`);
   if (paths.connectorFolder) out.push(`(deny file-write* (subpath ${quote(namedReal(paths.connectorFolder.all, real))}))`);
   // the request folders: no step writes in any of them, except inside its own; its own folder itself cannot be moved or swapped (#1876)
-  if (paths.platformRequests) {
-    out.push(`(deny file-write* (subpath ${quote(namedReal(paths.platformRequests.all, real))}))`);
-    if (paths.platformRequests.own) {
-      const own = namedReal(paths.platformRequests.own, real);
+  for (const folder of [paths.platformRequests, paths.securityRequests]) {
+    if (!folder) continue;
+    out.push(`(deny file-write* (subpath ${quote(namedReal(folder.all, real))}))`);
+    if (folder.own) {
+      const own = namedReal(folder.own, real);
       out.push(`(allow file-write* (subpath ${quote(own)}))`, `(deny file-write* (literal ${quote(own)}))`);
     }
   }
@@ -400,9 +404,11 @@ function onPath(name: string, path = process.env.PATH ?? ""): string | undefined
 
 /** `<runDir>/platform-requests`: the request folders of the shell steps on a plugin code platform (#1876). */
 export const PLATFORM_REQUESTS_DIR = "platform-requests";
+/** `<runDir>/security-requests`: the request folders of the security-learning steps of a sandboxed run (#1987). */
+export const SECURITY_REQUESTS_DIR = "security-requests";
 
 /** The profile paths of one step of a run (see the notes in `sandboxProfile`). */
-export function stepSandboxPaths(o: { connectorFolder?: SandboxPaths["connectorFolder"]; platformRequestsOwn?: string; runDir: string; learnings: string; ghDir?: string; claudeBin?: string; codexBin?: string; userRead?: string[]; agentBin?: string; workspaceReadOnly?: boolean; requestsDir?: string; pushLogDir?: string; runsDir?: string; lockDir?: string; mirrorDir?: string; network?: SandboxPaths["network"]; enginePorts?: number[]; shared?: string[]; readOnly?: string[]; slots?: SandboxPaths["slots"] }): SandboxPaths {
+export function stepSandboxPaths(o: { connectorFolder?: SandboxPaths["connectorFolder"]; platformRequestsOwn?: string; securityRequestsOwn?: string; runDir: string; learnings: string; ghDir?: string; claudeBin?: string; codexBin?: string; userRead?: string[]; agentBin?: string; workspaceReadOnly?: boolean; requestsDir?: string; pushLogDir?: string; runsDir?: string; lockDir?: string; mirrorDir?: string; network?: SandboxPaths["network"]; enginePorts?: number[]; shared?: string[]; readOnly?: string[]; slots?: SandboxPaths["slots"] }): SandboxPaths {
   const data = process.env.FACTORY_HOME ?? factoryHome();
   const programs = [process.execPath, onPath("git"), o.claudeBin ? (isAbsolute(o.claudeBin) ? o.claudeBin : onPath(o.claudeBin)) : onPath("claude"), o.codexBin ? (isAbsolute(o.codexBin) ? o.codexBin : onPath(o.codexBin)) : onPath("codex")];
   const limit = evaluationLimits();
@@ -431,6 +437,7 @@ export function stepSandboxPaths(o: { connectorFolder?: SandboxPaths["connectorF
     ...(o.connectorFolder ? { connectorFolder: o.connectorFolder } : {}),
     // every step is denied the request folders; a step with a channel gets its own (#1876)
     platformRequests: { all: join(o.runDir, PLATFORM_REQUESTS_DIR), ...(o.platformRequestsOwn ? { own: o.platformRequestsOwn } : {}) },
+    securityRequests: { all: join(o.runDir, SECURITY_REQUESTS_DIR), ...(o.securityRequestsOwn ? { own: o.securityRequestsOwn } : {}) },
     ...(o.shared ? { shared: o.shared } : {}),
     ...(o.readOnly ? { readOnly: o.readOnly } : {}),
     ...(o.slots ? { slots: o.slots } : {}),

@@ -370,7 +370,7 @@ export interface DeployRecoveryOptions {
   everyMs?: number;
   /** Lock wait of one attempt. The wait blocks the event loop, so it stays short. */
   waitMs?: number;
-  /** Test hook: every attempt, and "done" when the record is gone. */
+  /** Test hook: every attempt, and "done" on every check that finds no record. */
   onAttempt?: (outcome: DeployPendingOutcome) => void;
 }
 
@@ -387,7 +387,8 @@ function recordGone(): boolean {
 /**
  * Settles the record of an unfinished deploy token change at server start. The first attempt runs now; while the record
  * stays (lock held by another process, unreadable record or log), it is tried again after each of `retryMs`, then every
- * `everyMs`. Gives the function that stops it. Timers never keep the process alive.
+ * `everyMs`. After the record is settled it keeps checking every `everyMs` (one lstat when there is no record), so a
+ * record left later is settled too. Gives the function that stops it. Timers never keep the process alive.
  */
 export function startDeployTokenRecovery(o?: DeployRecoveryOptions): () => void {
   const retryMs = o?.retryMs ?? DEPLOY_RECOVERY_RETRY_MS;
@@ -398,6 +399,7 @@ export function startDeployTokenRecovery(o?: DeployRecoveryOptions): () => void 
   let lastFailed: string | undefined;
   let saidLocked = false;
   let saidPeriodic = false;
+  let watching = false;
 
   const say = (message: string): void => {
     try {
@@ -429,6 +431,14 @@ export function startDeployTokenRecovery(o?: DeployRecoveryOptions): () => void 
     timer.unref();
   };
 
+  /** The record is settled or gone: look again every `everyMs`, so a record left later is settled too. */
+  const watch = (): void => {
+    if (stopped) return;
+    watching = true;
+    timer = setTimeout(tick, everyMs);
+    timer.unref();
+  };
+
   const attempt = (): void => {
     const { outcome, message } = tryResolveDeployTokenPending(o?.waitMs ?? 500);
     hook(outcome);
@@ -446,19 +456,34 @@ export function startDeployTokenRecovery(o?: DeployRecoveryOptions): () => void 
       say(message);
     }
     // the line is written (or was there), but removing the record can fail: look again, never write a second line
-    if ((outcome === "done" || outcome === "written") && recordGone()) return;
+    if ((outcome === "done" || outcome === "written") && recordGone()) {
+      watch();
+      return;
+    }
+    watching = false;
     schedule();
   };
 
   const tick = (): void => {
     if (stopped) return;
     if (o?.off?.()) {
-      schedule();
+      if (watching) watch();
+      else schedule();
       return;
     }
+    // no record: one lstat, no lock, no log
     if (recordGone()) {
       hook("done");
+      watch();
       return;
+    }
+    if (watching) {
+      // a new record turned up: it starts its own round
+      watching = false;
+      retryIndex = 0;
+      saidLocked = false;
+      saidPeriodic = false;
+      lastFailed = undefined;
     }
     attempt();
   };

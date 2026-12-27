@@ -7,7 +7,7 @@ import { addRepo, reposPath, setRepoSettings } from "../src/auth/repos.js";
 import { ConfigSchema } from "../src/config.js";
 import { publicKeyLine } from "../src/delivery/sshsig.js";
 import { verifyProvenance } from "../src/release/provenance.js";
-import { runFlow } from "../src/engine/runner.js";
+import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { loadFlow } from "../src/flow/load.js";
 import { hasCommit, markCommit } from "../src/release/build-claims.js";
 import { TOOLCHAIN_VARS } from "../src/release/host.js";
@@ -19,6 +19,7 @@ import { Watched } from "./helpers/stray-procs.js";
 // test-budget: this is the end-to-end file of the whole release-build flow (about 23 real runs of the flow, most of them there
 // before the SBOM and provenance steps). The only case this change adds is the signed upload, which checks the wiring of the
 // three steps; the SBOM gate and the unsigned note are unit tests (tests/release-sbom.test.ts, tests/release-provenance.test.ts).
+// #1832 adds one more short run (a build resumed for a run an older version resolved).
 // The file runs alone in about 76 seconds on the author's machine.
 // The flow release-build end to end: a bare git repository as the remote, three recipes of different kinds.
 const MARKERS = { JAVA_HOME: "m-java", GH_TOKEN: "m-gh", GITHUB_TOKEN: "m-github", GH_ENTERPRISE_TOKEN: "m-ent", MY_BOT_TOKEN: "m-bot", FACTORY_VAR_SECRETISH: "m-factory" };
@@ -281,6 +282,21 @@ describe("release-build flow", () => {
       const wait = Number(/--wait-sec (\d+)/.exec(step.run)![1]);
       expect(wait, id).toBeLessThan(step.timeout_sec ?? flow.defaults?.timeout_sec ?? 3600);
     }
+  });
+
+  it("resolves again when a build is resumed for a run an older version resolved (#1832)", async () => {
+    commit("builds:\n  - {name: cli, run: 'echo one > a.tgz', artifacts: ['*.tgz']}\n");
+    const first = await go("main", undefined, [], {}, (id) => (id === "build" ? "test: before build" : undefined));
+    expect(first.s.history.map((h) => h.id)).toEqual(["lock", "clone", "resolve"]);
+    rmSync(join(first.s.runDir, "provenance"), { recursive: true, force: true }); // as a run resolved before the provenance
+    const log: string[] = [];
+    const s = await resumeRun({ runId: first.s.runId, runsDir: join(gh.tmp, "runs"), claudeBin, config: runConfig, stopBefore: buildOnly, log: (l) => void log.push(l) });
+    expect(s.status).toBe("stopped");
+    expect(s.reason).toBe(NO_UPLOAD);
+    expect(s.history.slice(-2).map((h) => [h.id, h.ok])).toEqual([["resolve", true], ["build", true]]);
+    expect(log.join("\n")).toContain('goes back to step "resolve"');
+    expect(existsSync(join(s.runDir, "provenance", "source.json"))).toBe(true);
+    expect(readdirSync(join(s.runDir, "release", "out"))).toContain(PROV);
   });
 
   it("stops before any build when the settings cannot be read, so no secret name is missed", async () => {

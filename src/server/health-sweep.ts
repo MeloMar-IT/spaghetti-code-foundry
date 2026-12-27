@@ -55,13 +55,24 @@ const errorName = (e: unknown): string => (e instanceof Error ? e.name : "error"
  * The store under the auth lock. The lock is never waited for in one blocking call (that would stop the answers and the deadlines of
  * the other checks): a held lock is tried again after a pause that lets the event loop run. Stops with an error when `off` turns true.
  */
-export function lockedRecorder(log: (m: string) => void, off: () => boolean = () => false): HealthRecorder {
+export function lockedRecorder(log: (m: string) => void, off: () => boolean = () => false, paused: (repo: string) => boolean = () => false): HealthRecorder {
   const unlock = (e: StoreError) => log(`product-signals: a health fault was recorded, but the lock was not released (${e.kind})`);
-  const underLock = async <T>(fn: () => T): Promise<T> => {
+  const underLock = async <T>(repo: string, fn: () => T): Promise<T> => {
+    // a stop or a pause (also one that starts while the lock is waited for) writes nothing: the work stays owed
+    const held = (): string | undefined => (off() ? "the sweep is off" : paused(repo) ? "the repository is paused" : undefined);
     for (let i = 1; ; i++) {
-      if (off()) throw new Error("the sweep is off");
+      const before = held();
+      if (before) throw new HealthWriteHeldError(before);
       try {
-        return withAuthLock(fn, 0, unlock);
+        return withAuthLock(
+          () => {
+            const inside = held();
+            if (inside) throw new HealthWriteHeldError(inside);
+            return fn();
+          },
+          0,
+          unlock,
+        );
       } catch (e) {
         if (!(e instanceof StoreError && e.kind === "locked") || i >= LOCK_TRIES) throw e;
       }
@@ -69,9 +80,17 @@ export function lockedRecorder(log: (m: string) => void, off: () => boolean = ()
     }
   };
   return {
-    failure: (f, now) => underLock(() => recordHealthFailure(f, now)),
-    pass: (repo, url, now) => underLock(() => recordHealthPass(repo, url, now)),
+    failure: (f, now) => underLock(f.repo, () => recordHealthFailure(f, now)),
+    pass: (repo, url, now) => underLock(repo, () => recordHealthPass(repo, url, now)),
   };
+}
+
+/** A write was not made because the sweep stopped or the repository paused. It is not a failure: the work stays owed. */
+export class HealthWriteHeldError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HealthWriteHeldError";
+  }
 }
 
 const keyOf = (c: { repo: string; index: number; check: HealthCheck }) => `${c.repo}\u0000${c.index}\u0000${c.check.url}`;
@@ -88,7 +107,7 @@ export async function runHealthChecks(deps: HealthSweepDeps, tracks: Map<string,
   const all = deps.checks();
   const known = new Set(all.map(keyOf));
   for (const k of [...tracks.keys()]) if (!known.has(k)) tracks.delete(k);
-  const record = deps.record ?? lockedRecorder(deps.log, off);
+  const record = deps.record ?? lockedRecorder(deps.log, off, deps.paused);
   const journal = deps.journal;
   // the faults an earlier run owed (and could not write before it ended) are owed again, before anything else is judged
   // Done once, and only after a successful read: while the journal cannot be read it is not written either (that would delete what
@@ -153,8 +172,11 @@ export async function runHealthChecks(deps: HealthSweepDeps, tracks: Map<string,
         open = false;
       }
     } catch (e) {
-      const what = e instanceof StoreError || e instanceof RedactionUnavailableError || e instanceof FaultsFullError ? errorName(e) : "error";
-      deps.log(`! product-signals: ${label} could not be recorded (${what}); it is tried again`);
+      // a pause or a stop is not a failure: the write stays owed and is made after it
+      if (!(e instanceof HealthWriteHeldError)) {
+        const what = e instanceof StoreError || e instanceof RedactionUnavailableError || e instanceof FaultsFullError ? errorName(e) : "error";
+        deps.log(`! product-signals: ${label} could not be recorded (${what}); it is tried again`);
+      }
     }
     const { pending, ...rest } = t;
     return { ...rest, open, ...(pending ? { pending } : {}) };

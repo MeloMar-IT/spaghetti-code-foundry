@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
-import { appendAuditLocked } from "./audit.js";
+import { appendAuditLocked, DETAIL_MAX } from "./audit.js";
+import { auditMark } from "./audit-tail.js";
 import { groupGrantsText } from "./group-roles.js";
+import { replayAuditsLocked } from "./roles.js";
 import { addSessionLocked, readSessions } from "./sessions.js";
 import { withAuthLock } from "./store.js";
 import { readUsersFile, writeUsersFileLocked, type Grant, type User } from "./users.js";
@@ -44,11 +46,50 @@ function withIdentity(u: User, identity: ProviderIdentity): User {
   return { ...base, ...(grants ? { grants } : {}) };
 }
 
-/** The best-effort audit line of a change of the grants that come from groups, written by the account itself. */
-function groupGrantAudit(before: User | undefined, after: User): void {
-  if (isDeepStrictEqual(before?.grants, after.grants) && isDeepStrictEqual(before?.groupAccess, after.groupAccess)) return;
+/** The detail text of the audit line of a change of the grants that come from groups, or undefined when nothing of it changed. */
+function groupGrantEvent(before: User | undefined, after: User): string | undefined {
+  if (isDeepStrictEqual(before?.grants, after.grants) && isDeepStrictEqual(before?.groupAccess, after.groupAccess)) return undefined;
   const detail = after.groupAccess ? `from groups: ${groupGrantsText(after.grants ?? [])}` : "groups no longer decide";
-  appendAuditLocked(after.id, { action: "grant-change", result: "ok", target: after.id, detail });
+  return detail.slice(0, DETAIL_MAX).trim(); // a cut can end on a space, which the log refuses
+}
+
+/** Replays the owed lines (role and group changes). True when some are still owed, or the replay itself failed. Only inside withAuthLock. */
+function replayDebtLocked(): boolean {
+  try {
+    return replayAuditsLocked() > 0;
+  } catch {
+    return true;
+  }
+}
+
+/** True when some account of users.json owes a line. Read from the file the caller has already read. */
+const anyOwed = (users: readonly User[]): boolean => users.some((u) => (u.owedAudit?.length ?? 0) > 0);
+
+/**
+ * The time of a new line: now, but after every line the account still owes, so two owed lines of one account never share a time and
+ * detail (the replay tells them apart by that, #1847).
+ */
+function lineTime(now: Date, owed: readonly { time: string }[]): string {
+  const last = owed.reduce((m, o) => Math.max(m, Date.parse(o.time)), 0);
+  return new Date(Math.max(now.getTime(), last + 1)).toISOString();
+}
+
+/**
+ * Saves a change of the account and, when its grants or group access change, keeps the `grant-change` line owed on the account in the
+ * SAME write (#1847). Then the owed lines are replayed. A group change can take access away, so the change is never refused because
+ * of its line: a log that cannot be written only leaves the line owed. A failure of `write` propagates and nothing is changed.
+ * `debt`: the replay before this change left lines, so a second one now would not help. Returns true when a line is still owed (the
+ * caller reports it). Only inside withAuthLock.
+ */
+function writeGrantChangeLocked(before: User | undefined, after: User, debt: boolean, write: (u: User) => void): boolean {
+  const detail = groupGrantEvent(before, after);
+  if (detail === undefined) {
+    write(after);
+    return debt;
+  }
+  const owed = after.owedAudit ?? [];
+  write({ ...after, owedAudit: [...owed, { time: lineTime(new Date(), owed), detail, ...auditMark() }] });
+  return debt || replayDebtLocked();
 }
 
 export type ProviderStart = { kind: "ok"; user: User; token: string; auditFailed?: true } | { kind: "blocked" } | { kind: "taken" };
@@ -59,6 +100,7 @@ export type ProviderStart = { kind: "ok"; user: User; token: string; auditFailed
  */
 export function startProviderSession(identity: ProviderIdentity, replaces?: string, now = new Date(), target: "identity-provider" | "directory" = "identity-provider"): ProviderStart {
   return withAuthLock((): ProviderStart => {
+    const debt = replayDebtLocked();
     const file = readUsersFile();
     const i = file.users.findIndex((u) => u.id === identity.id);
     const cur = file.users[i];
@@ -69,45 +111,42 @@ export function startProviderSession(identity: ProviderIdentity, replaces?: stri
     const lastSignIn = now.toISOString();
     const start: User = cur ?? { id: identity.id, name: identity.name, email, role: identity.role, status: "active", source: "provider", workspace: identity.workspace, created: lastSignIn, lastSignIn };
     const user: User = { ...withIdentity(start, identity), lastSignIn };
-    writeUsersFileLocked({ ...file, users: cur ? file.users.map((u, j) => (j === i ? user : u)) : [...file.users, user] });
+    const owedLeft = writeGrantChangeLocked(cur, user, debt, (u) => writeUsersFileLocked({ ...file, users: cur ? file.users.map((x, j) => (j === i ? u : x)) : [...file.users, u] }));
     const token = addSessionLocked(user.id, replaces, now.getTime());
+    let failed = owedLeft;
     try {
-      groupGrantAudit(cur, user);
       appendAuditLocked(user.id, { action: "sign-in", result: "ok", target });
-      return { kind: "ok", user, token };
     } catch {
-      return { kind: "ok", user, token, auditFailed: true }; // best-effort: the session stands
+      failed = true; // best-effort: the session stands
     }
+    return failed ? { kind: "ok", user, token, auditFailed: true } : { kind: "ok", user, token };
   });
 }
 
-export type ProviderRefresh = { kind: "ok"; user: User } | { kind: "refused" };
+export type ProviderRefresh = { kind: "ok"; user: User; auditFailed?: true } | { kind: "refused" };
 
 const same = (u: User, id: ProviderIdentity) => isDeepStrictEqual(withIdentity(u, id), u);
 
 /**
  * A recheck after the provider answered again. The session and the account are read now, after the answer: a revoked or expired
- * session, or a missing, blocked or local account is refused. Nothing is created, and nothing is written when nothing changed
- * (that path takes no lock).
+ * session, or a missing, blocked or local account is refused. Nothing is created, and nothing is written when nothing changed.
+ * That path takes no lock, except while an account owes an audit line: then the owed lines are replayed and reported (#1847).
  */
 export function refreshProviderSession(sessionKey: string, identity: ProviderIdentity, now = Date.now()): ProviderRefresh {
   const live = () => readSessions().some((s) => s.id === sessionKey && s.userId === identity.id && Date.parse(s.expires) > now);
-  const fast = readUsersFile().users.find((u) => u.id === identity.id);
-  if (fast && fast.source === "provider" && fast.status === "active" && same(fast, identity)) return live() ? { kind: "ok", user: fast } : { kind: "refused" };
+  const known = readUsersFile().users;
+  const fast = known.find((u) => u.id === identity.id);
+  if (fast && fast.source === "provider" && fast.status === "active" && same(fast, identity) && !anyOwed(known)) return live() ? { kind: "ok", user: fast } : { kind: "refused" };
   return withAuthLock((): ProviderRefresh => {
     if (!live()) return { kind: "refused" };
+    const debt = replayDebtLocked();
     const file = readUsersFile();
     const i = file.users.findIndex((u) => u.id === identity.id);
     const cur = file.users[i];
     if (!cur || cur.source !== "provider" || cur.status !== "active") return { kind: "refused" };
-    if (same(cur, identity)) return { kind: "ok", user: cur };
+    if (same(cur, identity)) return debt ? { kind: "ok", user: cur, auditFailed: true } : { kind: "ok", user: cur };
     const user = withIdentity(cur, identity);
-    writeUsersFileLocked({ ...file, users: file.users.map((u, j) => (j === i ? user : u)) });
-    try {
-      groupGrantAudit(cur, user);
-    } catch {
-      /* best effort: the change stands without its line */
-    }
-    return { kind: "ok", user };
+    const owedLeft = writeGrantChangeLocked(cur, user, debt, (u) => writeUsersFileLocked({ ...file, users: file.users.map((x, j) => (j === i ? u : x)) }));
+    return owedLeft ? { kind: "ok", user, auditFailed: true } : { kind: "ok", user };
   });
 }

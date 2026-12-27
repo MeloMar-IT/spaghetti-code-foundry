@@ -131,6 +131,87 @@ describe("size_gate", () => {
   });
 });
 
+describe("size_gate: the room of a split part", () => {
+  const issues = (...i: object[]) => ({ FAKE_GH_ISSUES: JSON.stringify(i) });
+  const PART_BODY = "Part 1 of 2 of #4 (x), split by Spaghetti Code Foundry.\n\nBody.";
+  const ORIGINAL = { number: 4, state: "closed", title: "Original", body: "" };
+  const PART = issues(ORIGINAL, { number: 5, title: "Issue 5", body: PART_BODY });
+  const NORMAL = issues({ number: 5, title: "Issue 5", body: "" });
+  const ROOM = "over the size limit, but within the room of a split part";
+
+  it("builds a part just inside the room and says so", async () => {
+    const r = await size(plan("SIZE: 18 files, 1000 lines"), { gh: PART });
+    expect(r.stdout).toContain(ROOM);
+    expect(r.stdout).toContain("18 files, 1000 lines");
+    expect(r.stdout).toContain("SIZE: room");
+    expect(r.stdout).not.toContain("SIZE: over");
+  });
+
+  it("keeps the limit for a part just outside the room, without a family lookup", async () => {
+    for (const s of ["SIZE: 19 files, 100 lines", "SIZE: 3 files, 1001 lines"]) {
+      const r = await size(plan(s), { gh: PART });
+      expect(r.stdout).toContain("SIZE: over");
+      expect(r.stdout).not.toContain(ROOM);
+      expect(r.ghLog).toBe("");
+    }
+  });
+
+  it("keeps the limit for a normal story", async () => {
+    const r = await size(plan("SIZE: 16 files, 100 lines"), { gh: NORMAL });
+    expect(r.stdout).toContain("SIZE: over");
+    expect(r.stdout).not.toContain(ROOM);
+  });
+
+  it("uses the room of other limits", async () => {
+    const vars = { max_files: "4", max_code_lines: "100" };
+    expect((await size(plan("SIZE: 5 files, 125 lines"), { gh: PART, vars })).stdout).toContain("SIZE: room");
+    expect((await size(plan("SIZE: 6 files, 10 lines"), { gh: PART, vars })).stdout).toContain("SIZE: over");
+  });
+
+  it("keeps the limit when the split-part check fails", async () => {
+    const r = await size(plan("SIZE: 17 files, 100 lines"), { gh: { ...PART, FAKE_GH_FAIL: "issue list" } });
+    expect(r.stdout).toContain("could not check whether this issue is a split part");
+    expect(r.stdout).toContain("SIZE: over");
+  });
+
+  it("keeps the limit when the parent cannot be read", async () => {
+    const r = await size(plan("SIZE: 17 files, 100 lines"), { gh: issues({ number: 5, title: "Issue 5", body: PART_BODY }) });
+    expect(r.stdout).toContain("SIZE: over");
+    expect(r.stdout).not.toContain(ROOM);
+  });
+
+  it("keeps the limit for a Part line written by someone without write access, or when that cannot be checked", async () => {
+    const forged = await size(plan("SIZE: 17 files, 100 lines"), { gh: { ...PART, FAKE_GH_ISSUE_AUTHOR: "mallory", FAKE_GH_READONLY: "mallory" } });
+    expect(forged.stdout).toContain("the room of a split part does not count");
+    expect(forged.stdout).toContain("mallory (read)");
+    expect(forged.stdout).toContain("SIZE: over");
+    expect(forged.stdout).not.toContain("SIZE: room");
+    const unknown = await size(plan("SIZE: 17 files, 100 lines"), { gh: { ...PART, FAKE_GH_PERMISSION: "fail" } });
+    expect(unknown.stdout).toContain("SIZE: over");
+    expect(unknown.stdout).not.toContain("SIZE: room");
+  });
+
+  it("keeps the limit under an epic", async () => {
+    const epic = { number: 4, title: "Epic", body: "- [ ] #5\n- [ ] #6", labels: [{ name: "epic" }] };
+    const r = await size(plan("SIZE: 17 files, 100 lines"), { gh: issues(epic, { number: 5, title: "Issue 5", body: "Part 1 of 2 of #4\n\nBody." }) });
+    expect(r.stdout).toContain("SIZE: over");
+    expect(r.stdout).not.toContain(ROOM);
+  });
+
+  it("shows the room in the plan comment", async () => {
+    const note = `${ROOM} (at most 25% over: 18 files, 1000 lines) — built as one change\nSIZE: room`;
+    const r = await exec("risk_gate", { outputs: [["plan", plan("RISK_SCORE: 10", "RISK_REASON: low")], ["size_gate", note]], vars: { risk_threshold: "75" } });
+    expect(r.ghLog).toContain(`**Size:** ${ROOM}`);
+    expect(r.stdout).toContain("GATE: no");
+  });
+
+  it("tells the planner about the room", () => {
+    expect(promptOf("plan")).toContain("25% over each limit");
+    expect(promptOf("plan")).toContain("split part");
+    expect(promptOf("revise_plan")).toContain("25% over each limit");
+  });
+});
+
 describe("risk_gate and the size exception", () => {
   const MECH = "over the size limit, but mechanical — built as one change: only moves files\nSIZE: mechanical";
   const risk = (...earlier: Array<[string, string]>) =>

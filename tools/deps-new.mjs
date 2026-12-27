@@ -7,12 +7,13 @@
 //                                  Exit 0: passed, nothing to check, or osv-scanner is not installed (one line). Exit 3: findings or a
 //                                  check that could not finish (it fails closed). Exit 2: bad usage. Another exit: the tool crashed.
 // Files in <run-dir>: osv-scanner.toml (the scanner's trusted configuration: a file of the checkout is never used),
-//   deps-new.json (the reasons of DEPENDENCY_KEPT lines and the last verdict).
+//   deps-new.json (the reasons of DEPENDENCY_KEPT lines and the last verdict). A save that fails is said in one line before the
+//   summary line; the verdict and the exit code do not change, and an older deps-new.json stays as it was.
 // Env: FACTORY_VAR_DEVELOP_BRANCH, FACTORY_VAR_DEPS_LICENCES_ALLOWED, FACTORY_VAR_DEPS_LICENCES_REFUSED (SPDX ids),
 //      FACTORY_OSV_BIN (default osv-scanner), FACTORY_OUT_<STEP> of the coder's steps (DEPENDENCY_KEPT lines; never put into a command),
 //      FACTORY_DEPS_GIT_MAX_BYTES, FACTORY_DEPS_MANIFEST_MAX_BYTES and FACTORY_DEPS_OSV_TIMEOUT_MS (limits, for tests).
 import { spawnSync } from "node:child_process";
-import { lstatSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
 
 const env = process.env;
@@ -133,8 +134,24 @@ function changesOf(found) {
 }
 
 const atomic = (file, text) => {
-  writeFileSync(`${file}.tmp`, text);
-  renameSync(`${file}.tmp`, file);
+  try {
+    writeFileSync(`${file}.tmp`, text);
+    renameSync(`${file}.tmp`, file);
+  } catch (e) {
+    try {
+      unlinkSync(`${file}.tmp`);
+    } catch {
+      // best effort: the temporary file may not exist
+    }
+    throw e;
+  }
+};
+
+/** The one line for a state file that could not be saved: only a filtered Node error code, never a path or the message. */
+const stateSaveLine = (e) => {
+  const code = String(e?.code ?? "");
+  const what = /^[A-Z][A-Z0-9_]{0,19}$/.test(code) ? code : "a write error";
+  return `Could not save the kept reasons in deps-new.json (${what}): new or updated kept reasons may need to be given again as DEPENDENCY_KEPT lines in the next check.`;
 };
 
 function readState(file) {
@@ -196,16 +213,20 @@ async function main() {
   const kept = new Map(Object.entries(readState(stateFile)));
   for (const [k, v] of N.parseKept(N.KEPT_OUTPUTS.map((n) => env[n])).entries()) kept.set(k, v);
   const result = N.judgeNewDeps({ added, problems, scan, licences, rules, kept, root });
+  let saveNote = "";
   try {
     atomic(stateFile, JSON.stringify({
       version: 1,
       kept: Object.fromEntries([...kept.entries()].slice(0, 1000)),
       last: { blocked: result.blocked, problems: result.problems.slice(0, 50), findings: result.findings.slice(0, 50) },
     }));
-  } catch {
-    // the state is only a memory of the kept reasons; the verdict stands without it
+  } catch (e) {
+    // the state is only a memory of the kept reasons; the verdict stands without it, but the failure is said
+    saveNote = stateSaveLine(e);
   }
-  finish(result.blocked ? N.DEPS_FINDINGS_EXIT : 0, [N.newDepsText(result)]);
+  const text = N.newDepsText(result).split("\n");
+  if (saveNote) text.splice(text.length - 1, 0, saveNote); // the summary stays the last line
+  finish(result.blocked ? N.DEPS_FINDINGS_EXIT : 0, text);
 }
 
 try {

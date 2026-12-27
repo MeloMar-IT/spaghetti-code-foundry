@@ -8,6 +8,8 @@ import { validWorkspaceId } from "../workspaces/list.js";
 import { HttpError } from "./http.js";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { NO_ACCESS, platformAccessOn, platformAllows, platformRefusal, type Need, type PlatformTarget } from "./platform-access.js";
+import type { GrantTarget, Permission } from "../auth/roles.js";
+import { allowedAt, placeOfRecord, placesOfName, placesOfRun, seesName, seesRun } from "./access-scope.js";
 import type { Rule, RuleScope } from "./permissions.js";
 import type { ApiContext } from "./server.js";
 
@@ -75,8 +77,12 @@ export function inWorkspaces(ws: Set_, value: unknown): boolean {
   return ws.has(validWorkspaceId(value) ? value : DEFAULT_WORKSPACE);
 }
 
-/** A run brief the caller may see: an admin all; a user their own runs that are in their workspaces. */
+/** A run brief the caller may see: an admin all; a user their own runs that are in their workspaces. The access decider (#1710) must allow each. */
 export function briefInScope(user: Who, ws: Set_, b: RunBrief): boolean {
+  return ownBriefInScope(user, ws, b) && seesRun(user, b);
+}
+
+function ownBriefInScope(user: Who, ws: Set_, b: RunBrief): boolean {
   return (
     user.role === "admin" ||
     (b.owner === user.id &&
@@ -114,6 +120,34 @@ function runReaches(grants: readonly Grant[] | undefined, userId: string, find: 
 
 /** The "is it mine" check for a run: an admin all; a user the runs they started that are in their workspaces (and, for a group-managed account, that its grants reach). */
 export function runInScope(ctx: ApiContext, user: Who, runId: string): boolean {
+  return ownRunInScope(ctx, user, runId) && seesRunId(ctx, user, runId);
+}
+
+/** The places of a run by its id (#1710): its local project or repository, also while it is still queued. */
+export function placesOfRunId(ctx: ApiContext, runId: string): GrantTarget[] {
+  const vars = ctx.scheduler.slimOf(runId)?.vars;
+  const githubRepo = vars?.github_repo || ctx.scheduler.repoOf(runId);
+  return placesOfRun({ ...(!githubRepo && vars?.repo_id ? { repoId: vars.repo_id } : {}), githubRepo, owner: ctx.scheduler.ownerOf(runId), workspace: ctx.scheduler.workspaceOf(runId) });
+}
+
+/** The access decider's part (#1710): may the account see work at the place of this run? Always true without a decider. */
+export const seesRunId = (ctx: ApiContext, user: Who, runId: string): boolean => allowedAt(user, "see-work", () => placesOfRunId(ctx, runId));
+
+/** What a record (a next step, a card, an item of Your turn) is about: a run and/or a repository name. */
+export interface WorkRef { repo?: string; runId?: string }
+
+/** True when the access decider (#1710) lets the account use `permission` where the record's work is. Always true without a decider. */
+export function mayAtWork(ctx: ApiContext, user: Who, permission: Permission, work: WorkRef): boolean {
+  return allowedAt(user, permission, () => {
+    const { runId } = work;
+    const known = runId !== undefined && (ctx.scheduler.slimOf(runId) !== undefined || ctx.scheduler.repoOf(runId) !== undefined);
+    return known ? placesOfRunId(ctx, runId) : placesOfName(work.repo, user.role === "admin" ? undefined : user.id);
+  });
+}
+
+export const seesWork = (ctx: ApiContext, user: Who, work: WorkRef): boolean => mayAtWork(ctx, user, "see-work", work);
+
+function ownRunInScope(ctx: ApiContext, user: Who, runId: string): boolean {
   if (user.role === "admin") return true;
   const ws = userWorkspaces(user.id);
   const workspace = ctx.scheduler.workspaceOf(runId);
@@ -127,6 +161,11 @@ export function runInScope(ctx: ApiContext, user: Who, runId: string): boolean {
 
 /** The records in the caller's workspaces (all for an admin); for a group-managed account only those its grants reach (#1705). */
 export function scopedRepos<T extends { id?: string; workspace?: string }>(user: Who, repos: T[]): T[] {
+  return ownScopedRepos(user, repos).filter((r) => allowedAt(user, "see-work", () => [r.id === undefined ? { workspace: r.workspace ?? DEFAULT_WORKSPACE } : placeOfRecord({ id: r.id, workspace: r.workspace })]));
+}
+
+/** `scopedRepos` without the access decider: for a lookup made for another account than the caller (the caller is then asked about the result). */
+export function ownScopedRepos<T extends { id?: string; workspace?: string }>(user: Who, repos: T[]): T[] {
   const ws = callerWorkspaces(user);
   const grants = groupGrantsOf(user);
   if (ws === undefined) return repos;
@@ -316,8 +355,9 @@ export function platformWatchTarget(ctx: ApiContext, who: Who, rule: Pick<Rule, 
   }
 }
 
-/** The refusal for a refinement session or change request (read access), or undefined. For list filters. */
+/** The refusal for a refinement session or change request (read access), or undefined. For list filters; also the access decider's (#1710). */
 export function sessionPlatformRefusal(who: Who, s: Pick<Session, "owner" | "repo">): string | undefined {
+  if (!seesName(who, s.repo, s.owner)) return NO_ACCESS;
   if (!platformAccessOn()) return undefined;
   return platformRefusal(who, sessionTarget(s), "read");
 }

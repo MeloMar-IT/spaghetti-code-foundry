@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UserIo } from "../src/auth/cli.js";
-import { auditPath, type PreparedAudit } from "../src/auth/audit.js";
+import { auditPath, prepareAuditLocked, type PreparedAudit } from "../src/auth/audit.js";
+import { dataHome } from "../src/auth/store.js";
 import { parseConfigText, writeConfigFile } from "../src/config.js";
 import { PLUGIN_TRUST_WARNING, pluginInstallText, pluginsCommand, type PluginsCliOptions } from "../src/plugins/cli.js";
 import { emitUsage, usageIdle } from "../src/usage/hub.js";
@@ -221,6 +222,100 @@ describe("scf plugins install", () => {
     expect(count()).toBe(1);
     expect(await pluginsCommand(["install", file], options(s, { yes: true }), fakeIo().io)).toBe(1);
     expect(count()).toBe(1);
+  });
+
+  // an audit write that appends the real line and then fails, as a stop right after the append would
+  const appendThenStop = (): NonNullable<PluginsCliOptions["prepareAudit"]> => (by, ev, time) => {
+    const real = prepareAuditLocked(by, ev, time);
+    return {
+      write: () => {
+        real.write();
+        throw new Error("stopped after the append");
+      },
+      close: () => real.close(),
+    };
+  };
+  const noAppend: NonNullable<PluginsCliOptions["prepareAudit"]> = () => ({
+    write: () => {
+      throw new Error("stopped");
+    },
+    close: () => undefined,
+  });
+  const lineCount = (label: string) => readFileSync(auditPath(), "utf8").split("\n").filter((l) => l.includes(`plugins: added ${label}`)).length;
+
+  it("leaves one audit line when the install stopped after the append and before the note was removed", async () => {
+    const s = setup(BASE);
+    const file = s.plug("after-append.mjs", GOOD);
+    expect(await pluginsCommand(["install", file], options(s, { yes: true, prepareAudit: appendThenStop() }), fakeIo().io)).toBe(1);
+    expect(lineCount("after-append.mjs")).toBe(1);
+    const again = fakeIo();
+    expect(await pluginsCommand(["install", file], options(s, { yes: true }), again.io)).toBe(1);
+    expect(again.out.join("\n")).not.toContain("recorded the earlier install");
+    expect(lineCount("after-append.mjs")).toBe(1);
+    expect(await pluginsCommand(["install", file], options(s, { yes: true }), fakeIo().io)).toBe(1);
+    expect(lineCount("after-append.mjs")).toBe(1);
+  });
+
+  it("leaves one audit line when the recovery itself stopped after its own append", async () => {
+    const s = setup(BASE);
+    const file = s.plug("recover-twice.mjs", GOOD);
+    expect(await pluginsCommand(["install", file], options(s, { yes: true, prepareAudit: noAppend }), fakeIo().io)).toBe(1);
+    expect(lineCount("recover-twice.mjs")).toBe(0);
+    const second = fakeIo();
+    expect(await pluginsCommand(["install", file], options(s, { yes: true, prepareAudit: appendThenStop() }), second.io)).toBe(1);
+    expect(second.err.join("\n")).toContain("earlier install could not be recorded");
+    expect(lineCount("recover-twice.mjs")).toBe(1);
+    await pluginsCommand(["install", file], options(s, { yes: true }), fakeIo().io);
+    expect(lineCount("recover-twice.mjs")).toBe(1);
+  });
+
+  it("records a note of the old format once, and only once", async () => {
+    const s = setup(BASE);
+    const file = s.plug("old-note.mjs", GOOD);
+    writeFileSync(s.config, `${BASE}  - module: ${file}\n`);
+    writeFileSync(join(dataHome(), "plugin-install-pending.json"), JSON.stringify({ module: file }));
+    const t = fakeIo();
+    expect(await pluginsCommand(["install", file], options(s, { yes: true }), t.io)).toBe(1);
+    expect(t.out.join("\n")).toContain("recorded the earlier install of old-note.mjs");
+    expect(lineCount("old-note.mjs")).toBe(1);
+    await pluginsCommand(["install", file], options(s, { yes: true }), fakeIo().io);
+    expect(lineCount("old-note.mjs")).toBe(1);
+  });
+
+  it("ignores an identity left without a note (a stop between the two removals) and records the next install once", async () => {
+    const s = setup(BASE);
+    writeFileSync(join(dataHome(), "plugin-install-pending-id.json"), JSON.stringify({ module: "/x/gone.mjs", time: "2026-12-01T10:00:00.000Z" }));
+    const file = s.plug("stale-id.mjs", GOOD);
+    expect(await pluginsCommand(["install", file], options(s, { yes: true }), fakeIo().io)).toBe(0);
+    expect(lineCount("stale-id.mjs")).toBe(1);
+    expect(readFileSync(auditPath(), "utf8")).toContain("plugins: added stale-id.mjs");
+  });
+
+  it("keeps the note format an older CLI reads", async () => {
+    const s = setup(BASE);
+    expect(await pluginsCommand(["install", s.plug("compat.mjs", GOOD)], options(s, { yes: true, prepareAudit: noAppend }), fakeIo().io)).toBe(1);
+    const note = JSON.parse(readFileSync(join(dataHome(), "plugin-install-pending.json"), "utf8")) as Record<string, unknown>;
+    expect(Object.keys(note)).toEqual(["module"]);
+  });
+
+  it("does not mistake another module with the same file name and the same clock for a recorded install", async () => {
+    const s = setup(BASE);
+    mkdirSync(join(s.dir, "plug2"), { recursive: true });
+    const a = s.plug("same-name.mjs", GOOD);
+    const b = join(s.dir, "plug2", "same-name.mjs");
+    writeFileSync(b, GOOD);
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-01T10:00:00.000Z"));
+    try {
+      expect(await pluginsCommand(["install", a], options(s, { yes: true }), fakeIo().io)).toBe(0);
+      expect(await pluginsCommand(["install", b], options(s, { yes: true, prepareAudit: noAppend }), fakeIo().io)).toBe(1);
+      expect(lineCount("same-name.mjs")).toBe(1);
+      const t = fakeIo();
+      expect(await pluginsCommand(["install", b], options(s, { yes: true }), t.io)).toBe(1);
+      expect(t.out.join("\n")).toContain("recorded the earlier install of same-name.mjs");
+    } finally {
+      now.mockRestore();
+    }
+    expect(lineCount("same-name.mjs")).toBe(2);
   });
 
   it("does not lose the audit line of another install that stopped while this one waited for its answer", async () => {

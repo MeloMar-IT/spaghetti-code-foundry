@@ -25,16 +25,18 @@ export type BranchSource = Extract<HandMergeSource, { kind: "branch" }>;
  * Is a branch source merged? The branch name is compared first: a person may rebase or amend the branch and
  * force-push it before the merge, so the pushed commit is never in the base (#1698). Only when the branch is gone
  * (deleted after the merge, #1684) and the push saved a commit, that commit is compared, within the time left.
+ * That comparison is one more read of the check's budget: `another()` asks for it, and when it says no the state is unknown (#1752).
  */
 export async function branchSourceState(
   s: BranchSource,
   compare: (base: string, head: string, timeoutMs: number) => Promise<BranchMergeState>,
   msLeft: () => number,
+  another: () => boolean = () => true,
 ): Promise<BranchMergeState> {
   const byName = await compare(s.base, s.head, Math.max(1, msLeft()));
   if (byName !== "gone" || !s.sha) return byName;
   const left = msLeft();
-  if (left <= 0) return "unknown";
+  if (left <= 0 || !another()) return "unknown";
   return await compare(s.base, s.sha, left);
 }
 export type HandMergeState = "merged" | "not_merged" | "unknown";
@@ -121,7 +123,7 @@ export class HandMergeReads {
    * Reads until `max` reads are made or `stop()` says the round is over (a deadline). Only a run that was tried is marked as
    * read: a run the round did not reach keeps its place for the next check. Returns the merged ones.
    */
-  async next<T extends HandMergeCandidate>(candidates: T[], read: (s: HandMergeSource, c: T) => Promise<HandMergeState>, max = HAND_MERGE_READS_PER_CHECK, stop: () => boolean = () => false): Promise<{ candidate: T; source: HandMergeSource }[]> {
+  async next<T extends HandMergeCandidate>(candidates: T[], read: (s: HandMergeSource, c: T, more: () => boolean) => Promise<HandMergeState>, max = HAND_MERGE_READS_PER_CHECK, stop: () => boolean = () => false): Promise<{ candidate: T; source: HandMergeSource }[]> {
     const ids = new Set(candidates.map((c) => c.runId));
     for (const id of [...this.lastRead.keys()]) if (!ids.has(id)) this.lastRead.delete(id);
     const ordered = [...candidates].sort((a, b) => (this.lastRead.get(a.runId) ?? 0) - (this.lastRead.get(b.runId) ?? 0));
@@ -132,15 +134,28 @@ export class HandMergeReads {
       // A run is read whole or waits for the next check, where it is among the first.
       if (reads + candidate.sources.length > max) break;
       let tried = false;
+      let cut = false;
+      // One more read for the same source (the pushed commit of a deleted branch, #1752): charged when it is made.
+      const more = (): boolean => {
+        if (reads >= max) {
+          cut = true;
+          return false;
+        }
+        reads++;
+        return true;
+      };
       for (const source of candidate.sources) {
         if (stop()) return found;
-        reads++;
+        if (!more()) break;
         tried = true;
-        if ((await read(source, candidate)) === "merged") {
+        if ((await read(source, candidate, more)) === "merged") {
           found.push({ candidate, source });
           break;
         }
+        if (cut) break;
       }
+      // A run cut short by the budget keeps its place and is read first at the next check.
+      if (cut) return found;
       if (tried) this.lastRead.set(candidate.runId, this.round);
     }
     return found;

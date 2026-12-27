@@ -9,7 +9,7 @@ import {
 import { ConnectorSchema, type Connector } from "../src/connectors/schema.js";
 import { SESSION_DENY_RULES, buildClaudeArgs } from "../src/steps/claude.js";
 import { buildCodexArgs } from "../src/steps/codex.js";
-import type { StepConnectorGrant } from "../src/tool-profile/resolve.js";
+import { assembleToolProfile, resolveStepConnectors, type StepConnectorGrant } from "../src/tool-profile/resolve.js";
 
 const http = (id: string, tools: [string, "read" | "write"][]): Connector =>
   ConnectorSchema.parse({ id, title: id, transport: { type: "http", url: `https://example.invalid/${id}` }, hosts: [], tools: tools.map(([name, access]) => ({ name: `${id}/${name}`, access })) });
@@ -26,8 +26,55 @@ describe("grantedServers", () => {
     expect(grantedServers(whole, approved).map((s) => [s.id, s.all])).toEqual([["jira", true]]);
   });
 
+  it("maps a plugin connector with no address of its own and the granted tool parts (#1942)", () => {
+    const plug = ConnectorSchema.parse({ id: "docs", title: "Docs", transport: { type: "plugin", plugin: "docs.mjs" }, hosts: [], tools: [{ name: "docs/search", access: "read" }, { name: "docs/read_page", access: "read" }] });
+    expect(grantedServers({ connectors: ["docs"], mcp: ["docs/read_page"], withheld: [] }, [...approved, plug])).toEqual([{ id: "docs", url: "", tools: ["read_page"], all: false }]);
+  });
+
   it("maps no stdio connector", () => {
     expect(grantedServers({ connectors: ["local"], mcp: ["local/run"], withheld: [] }, approved)).toEqual([]);
+  });
+});
+
+describe("resolveStepConnectors with a plugin connector (#1942)", () => {
+  const plug = ConnectorSchema.parse({
+    id: "docs",
+    title: "Docs",
+    transport: { type: "plugin", plugin: "docs.mjs" },
+    hosts: [],
+    tools: [{ name: "docs/search", access: "read" }, { name: "docs/read_page", access: "read" }, { name: "docs/edit_page", access: "write" }, { name: "docs/delete_page", access: "read" }],
+  });
+  const allowed = { workspace: ["docs", "jira"], repository: [] as string[] };
+  const offered = (c: Connector): ReadonlySet<string> | undefined => (c.id === "docs" ? new Set(["search", "read_page", "edit_page"]) : undefined);
+  const allow = (targets: string[]) => {
+    const g = (kind: "builtin" | "mcp", t: string[]) => ({ kind, operation: "call", targets: t, dataClassification: "restricted", credential: "none", timeoutMs: null, maxConcurrent: null, outputCapBytes: null, approval: "none" }) as const;
+    return assembleToolProfile({ id: "p", version: "1" }, [g("builtin", ["*"]), g("mcp", targets)]);
+  };
+
+  it("grants only tools that are offered and listed read; the rest is withheld", () => {
+    const r = resolveStepConnectors({ step: ["docs"], approved: [plug], allowed, offered });
+    expect(r).toEqual({ ok: true, grant: { connectors: ["docs"], mcp: ["docs/read_page", "docs/search"], withheld: ["docs/delete_page", "docs/edit_page"] } });
+  });
+
+  it("never grants a write tool, also under a profile that allows mcp call on it", () => {
+    const r = resolveStepConnectors({ step: ["docs"], approved: [plug], allowed, offered, profile: allow(["docs/*"]) });
+    expect(r.ok && r.grant.mcp).toEqual(["docs/read_page", "docs/search"]);
+    expect(r.ok && r.grant.withheld).toContain("docs/edit_page");
+  });
+
+  it("grants no tool without `offered`, or when the plugin is not loaded", () => {
+    for (const o of [undefined, () => undefined]) {
+      expect(resolveStepConnectors({ step: ["docs"], approved: [plug], allowed, ...(o ? { offered: o } : {}) })).toEqual({
+        ok: true,
+        grant: { connectors: [], mcp: [], withheld: ["docs/delete_page", "docs/edit_page", "docs/read_page", "docs/search"] },
+      });
+    }
+  });
+
+  it("leaves an http connector as it was, with or without `offered`", () => {
+    const base = resolveStepConnectors({ step: ["jira"], approved: [jira], allowed });
+    expect(resolveStepConnectors({ step: ["jira"], approved: [jira], allowed, offered })).toEqual(base);
+    expect(base).toEqual({ ok: true, grant: { connectors: ["jira"], mcp: ["jira/search"], withheld: ["jira/create_issue"] } });
   });
 });
 
@@ -103,18 +150,24 @@ describe("connectorTargetRefusal", () => {
     }
   });
 
-  it("refuses a plugin connector on every agent, also with the API runner or a container, before any session starts (#1941)", () => {
+  it("lets Claude Code use a granted plugin connector and refuses the other targets (#1942)", () => {
     const plug = ConnectorSchema.parse({ id: "docs", title: "Docs", transport: { type: "plugin", plugin: "docs.mjs" }, hosts: [], tools: [{ name: "docs/search", access: "read" }] });
     const grant: StepConnectorGrant = { connectors: ["docs"], mcp: ["docs/search"], withheld: [] };
     const p = { ...o, requested: ["docs"], grant, approved: [...approved, plug] };
-    for (const agent of ["claude", "codex", "copilot"] as const) {
-      const r = connectorTargetRefusal({ ...p, agent });
-      expect(r, agent).toContain("[connector-plugin]");
-      expect(r, agent).toContain("cannot be reached yet");
-    }
-    expect(connectorTargetRefusal({ ...p, via: true })).toContain("[connector-plugin]");
-    expect(connectorTargetRefusal({ ...p, container: true })).toContain("[connector-plugin]");
+    expect(connectorTargetRefusal({ ...p, agent: "claude" })).toBeUndefined();
+    expect(connectorTargetRefusal({ ...p, agent: "codex" })).toContain("[connector-plugin-codex]");
+    expect(connectorTargetRefusal({ ...p, agent: "copilot" })).toContain("[connector-copilot]");
+    expect(connectorTargetRefusal({ ...p, via: true })).toContain("[connector-api]");
+    expect(connectorTargetRefusal({ ...p, container: true })).toContain("[connector-container]");
+    expect(connectorTargetRefusal({ ...p, container: true, hosts: { listed: [], gaps: [] } })).toContain("[connector-host]");
     expect(connectorTargetRefusal({ ...o, requested: [] })).toBeUndefined();
+  });
+
+  it("refuses a requested plugin connector that got no tool as [connector-plugin], not as [connector-none]", () => {
+    const plug = ConnectorSchema.parse({ id: "docs", title: "Docs", transport: { type: "plugin", plugin: "docs.mjs" }, hosts: [], tools: [{ name: "docs/search", access: "read" }] });
+    const r = connectorTargetRefusal({ ...o, requested: ["docs"], grant: { connectors: [], mcp: [], withheld: [] }, approved: [...approved, plug] });
+    expect(r).toContain("[connector-plugin]");
+    expect(r).not.toContain("[connector-none]");
   });
 
   it("refuses a named connector with no granted tool", () => {

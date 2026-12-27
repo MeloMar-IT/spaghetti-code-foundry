@@ -7,6 +7,7 @@ import { parse } from "yaml";
 import { factoryHome } from "../flow/load.js";
 import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/identity.js";
 import { disposeDirectory, supplyDirectory, type Directory } from "../auth/directory.js";
+import { disposeAccessDecider, readAccessDecider, supplyAccessDecider, type AccessDecider } from "../auth/access-decider.js";
 import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform, type CodePlatform } from "../code-platforms/contract.js";
 import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource } from "../work-sources/contract.js";
 import { disposeNoticeChannels, readNoticeChannel, supplyNoticeChannel, type NoticeChannel } from "../notice-channels/contract.js";
@@ -73,6 +74,14 @@ export interface PluginApi {
    */
   readonly directory: (directory: Directory) => void;
   /**
+   * Supplies the access decider (#1710): `decider.decide(question, signal)` says whether an account may use a permission at a
+   * place (a connector to your RBAC or policy system). It is asked for each API call after the Foundry's own checks, and answers
+   * `{ decision: "allow" | "deny" }`. A deny, an error, a timeout (5 s) or an answer that is not valid refuses the call. One decider
+   * for the whole install, once, and only while register(api) runs; a second call, a call after register ended, or a decider
+   * without decide() stops the start. Detect it with `typeof api.accessDecider === "function"`.
+   */
+  readonly accessDecider: (decider: AccessDecider) => void;
+  /**
    * Supplies a work source (#1767): a named source of work items with seven functions (listOpen, read, postComment, editComment,
    * addStatus, removeStatus, isClosed). Once per plugin, and only while register(api) runs; an invalid source stops the start. A
    * second plugin with the same name is reported in the problem list. No watcher uses a plugin source yet. Detect it with
@@ -104,7 +113,8 @@ export interface PluginApi {
    * Supplies an outside gate (#1772): a named system (a scanner, a change board) that answers check results or an approval for an
    * `approval` step with `outside:`. `gate.ask(request, signal)` answers pending, passed or refused. Once per plugin, and only while
    * register(api) runs; an invalid gate stops the start. A second plugin with the same name is reported in the problem list. A
-   * gate fails closed: the run stops when it cannot be asked. Detect it with `typeof api.outsideGate === "function"`.
+   * gate fails closed: the run stops when it cannot be asked. `ask()` is called at once and then every `every_sec`, so it must be
+   * safe to repeat; stop when the signal aborts (deadline or run cancel). Detect it with `typeof api.outsideGate === "function"`.
    */
   readonly outsideGate: (gate: OutsideGate) => void;
   /**
@@ -188,6 +198,8 @@ export interface LoadDeps {
   pluginSettings?: () => Record<string, unknown> | undefined;
   /** The lookup behind `api.secret` (a test can replace it). */
   secret?: (name: string) => string | undefined;
+  /** Ends the process when a plugin blocks the event loop in import or register(api) (see stall-guard.ts). */
+  guard?: { arm(text: string, ms: number): void; disarm(): void };
 }
 
 const firstLine = (e: unknown, max = 300) => String((e as Error)?.message ?? e).split("\n")[0]!.slice(0, max);
@@ -224,16 +236,19 @@ const real = (p: string): string => {
  * Runs `work` and fails with a PluginLoadError when it does not settle in time. The timer is referenced on purpose: a
  * pending promise alone does not keep Node alive, and the start would end silently. It is cleared on every path.
  */
-async function withDeadline<T>(spec: string, what: string, ms: number, work: () => T | PromiseLike<T>): Promise<T> {
+async function withDeadline<T>(spec: string, what: string, ms: number, work: () => T | PromiseLike<T>, guard?: LoadDeps["guard"]): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
+  const limit = ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`;
   try {
+    // a plugin that blocks this event loop cannot be timed out here: the guard (another thread) ends the process instead
+    guard?.arm(`plugin "${spec}" ${what} did not finish within ${limit} and blocks the Foundry; the process is stopped`, ms);
     const deadline = new Promise<never>((_, reject) => {
-      const limit = ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`;
       timer = setTimeout(() => reject(new PluginLoadError(spec, `${what} did not finish within ${limit}`)), ms);
     });
     return await Promise.race([Promise.resolve().then(work), deadline]);
   } finally {
     clearTimeout(timer);
+    guard?.disarm();
   }
 }
 
@@ -272,6 +287,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeChecks(owner);
     disposeIdentity(owner);
     disposeDirectory(owner);
+    disposeAccessDecider(owner);
     disposeWorkSources(owner);
     disposeCodePlatforms(owner);
     disposeNoticeChannels(owner);
@@ -291,7 +307,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
   const blocked = deps.blockedDirs.map(real);
   const plugins: LoadedPlugin[] = [];
   const uiEntries: PluginUiEntry[] = [];
-  // A wrong identityProvider() or connector() call is recorded here and stops the start, also when the plugin catches the error it got.
+  // A wrong identityProvider(), accessDecider() or connector() call is recorded here and stops the start, also when the plugin catches the error it got.
   let fatal: { spec: string; reason: string } | undefined;
   let finished = false;
   const failStart = (spec: string, reason: string): string => {
@@ -313,7 +329,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     if (dir) throw new PluginLoadError(spec, "is inside a folder where runs write: install it outside");
     let mod: Record<string, unknown>;
     try {
-      mod = await withDeadline(spec, "import", timeoutMs, () => importModule(pathToFileURL(path).href));
+      mod = await withDeadline(spec, "import", timeoutMs, () => importModule(pathToFileURL(path).href), deps.guard);
     } catch (e) {
       if (e instanceof PluginLoadError) throw e;
       throw new PluginLoadError(spec, `could not be imported: ${firstLine(e)}`);
@@ -346,6 +362,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let checkCount = 0;
     let suppliesIdentity = false;
     let suppliesDirectory = false;
+    let suppliesAccessDecider = false;
     let suppliesWorkSource = false;
     let suppliesCodePlatform = false;
     let suppliesNoticeChannel = false;
@@ -471,6 +488,34 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         suppliesDirectory = true;
         usage.push({ point: "directory", name: "directory" });
+      },
+      accessDecider: (decider: AccessDecider): void => {
+        if (!open) {
+          if (finished) {
+            const reason = "accessDecider(decider) was called after register(api) ended; it is not used";
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          } else {
+            failStart(spec, "called accessDecider(decider) after register(api) ended");
+          }
+          return; // no throw: the error must not land in another plugin's register() or a timer
+        }
+        // the decider is read once; the copy is what is supplied, so a later getter change has no effect
+        const read = readAccessDecider(decider);
+        if ("problem" in read) throw new TypeError(failStart(spec, read.problem));
+        if (suppliesAccessDecider) throw new Error(failStart(spec, "accessDecider(decider) can only be called once"));
+        const r = supplyAccessDecider({
+          owner,
+          plugin: label,
+          decider: read.decider,
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") throw new Error(failStart(spec, `accessDecider(decider): plugin "${r.taken}" is the access decider already`));
+        suppliesAccessDecider = true;
+        usage.push({ point: "access", name: "accessDecider" });
       },
       workSource: (source: WorkSource): void => {
         if (!open) throw new Error("workSource(source) can only be called while register(api) runs");
@@ -634,7 +679,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     });
     let failed: PluginLoadError | undefined;
     try {
-      await withDeadline(spec, "register(api)", timeoutMs, () => (register as (a: PluginApi) => unknown)(api));
+      await withDeadline(spec, "register(api)", timeoutMs, () => (register as (a: PluginApi) => unknown)(api), deps.guard);
     } catch (e) {
       failed = e instanceof PluginLoadError ? e : new PluginLoadError(spec, `register(api) failed: ${firstLine(e)}`);
     } finally {
@@ -677,6 +722,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeChecks(owner);
       disposeIdentity(owner);
       disposeDirectory(owner);
+      disposeAccessDecider(owner);
       disposeWorkSources(owner);
       disposeCodePlatforms(owner);
       disposeNoticeChannels(owner);

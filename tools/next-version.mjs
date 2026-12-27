@@ -412,35 +412,45 @@ function bump(mainFile, dir, date, dryRun, state, io) {
   return 0;
 }
 
-function realIo() {
+/**
+ * The file I/O of the CLI, made from the given file-system functions (node:fs in production; a test wraps them to inject faults).
+ * @param {{statSync: Function, readFileSync: Function, writeFileSync: Function, renameSync: Function, rmSync: Function, mkdirSync: Function}} fsOps
+ */
+export function fileIo(fsOps) {
   return {
-    env: process.env,
-    out: (l) => console.log(l),
     // undefined only for a file that does not exist; any other failure (unreadable, larger than the limit) throws
     readFile: (path) => {
       let st;
       try {
-        st = statSync(path);
+        st = fsOps.statSync(path);
       } catch (e) {
         if (e && typeof e === "object" && "code" in e && e.code === "ENOENT") return undefined;
         throw e;
       }
       if (st.size > MAX_BYTES) throw new Error(`${path} is larger than the limit`);
-      return readFileSync(path, "utf8");
+      return fsOps.readFileSync(path, "utf8");
     },
     // written beside the file and renamed into place: a full disk or a stop never leaves half a file
     writeFile: (path, text) => {
-      mkdirSync(dirname(path), { recursive: true });
+      fsOps.mkdirSync(dirname(path), { recursive: true });
       const tmp = `${path}.tmp-${process.pid}`;
       try {
-        writeFileSync(tmp, text);
-        renameSync(tmp, path);
+        fsOps.writeFileSync(tmp, text);
+        fsOps.renameSync(tmp, path);
       } catch (e) {
-        rmSync(tmp, { force: true });
+        fsOps.rmSync(tmp, { force: true });
         throw e;
       }
     },
-    remove: (path) => rmSync(path, { force: true }),
+    remove: (path) => fsOps.rmSync(path, { force: true }),
+  };
+}
+
+function realIo() {
+  return {
+    env: process.env,
+    out: (l) => console.log(l),
+    ...fileIo({ statSync, readFileSync, writeFileSync, renameSync, rmSync, mkdirSync }),
   };
 }
 

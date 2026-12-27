@@ -69,14 +69,18 @@ export function connectorRows(d: unknown): ConnectorRow[] {
   });
 }
 
-function connectorsText(d: unknown): string {
-  return table(connectorRows(d).map((c) => ({
+export function connectorsText(d: unknown): string {
+  const out = table(connectorRows(d).map((c) => ({
     id: c.id, title: c.title,
     transport: c.transport.type === "stdio" ? `stdio ${c.transport.command} (+${c.transport.arg_count} args)` : c.transport.type === "http" ? `http ${c.transport.origin}` : `plugin ${c.transport.plugin}`,
     tools: c.tools.map((t) => `${t.name} (${t.access})`).join(", "),
     hosts: c.hosts.length ? c.hosts.join(", ") : "none",
     credential: c.credential ?? "",
   })), cols("id", "title", "transport", "tools", "hosts", "credential"), "no connectors approved");
+  if (isRecord(d) && d.applied === false) {
+    return `${out}\n! config.yaml changed since the server read it: new runs use this list after a restart or a settings save`;
+  }
+  return out;
 }
 
 /** The server itself and its watchers: the template for the other areas. */

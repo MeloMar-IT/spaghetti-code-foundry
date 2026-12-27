@@ -381,6 +381,30 @@ describe("step methods send the arguments of the old flow steps and return gh's 
     for (const log of [lines, reviews]) expect(log.split('contains("spaghetti-code-foundry")')).toHaveLength(2);
   });
 
+  it("the merge steps send the merge-state read and the head-bound merge (#1861)", async () => {
+    const sha = "c".repeat(40);
+    const state = JSON.stringify({ state: "OPEN", headRefOid: sha, baseRefName: "main", reviewDecision: "APPROVED", reviews: [{ state: "APPROVED", authorAssociation: "MEMBER", commit: { oid: sha } }] });
+    await withEnv({ FAKE_GH_PR_MERGE_STATE: state }, async () => {
+      expect(await sent(() => store.stepMergeState("b", 120000))).toEqual([`gh pr view b --repo ${R} --json state,headRefOid,baseRefName,reviewDecision,reviews`]);
+      expect(await store.stepMergeState("b", 120000)).toBe(`${sha} main APPROVED yes OPEN\n`);
+    });
+    expect(await sent(() => store.stepMerge("b", sha))).toEqual([`gh pr merge b --repo ${R} --squash --delete-branch --match-head-commit ${sha}`]);
+    expect(await sent(() => store.stepMerge("b"))).toEqual([`gh pr merge b --repo ${R} --squash --delete-branch`]);
+  });
+
+  it("refuses a merge head that is not a commit id, and a merge-state branch that is an option, before gh runs", async () => {
+    expect(await logOf(async () => void (await store.stepMerge("b", "xyz").then(() => expect.unreachable(), (e) => expect(e).toBeInstanceOf(Error))))).toBe("");
+    expect(await logOf(async () => void (await store.stepMergeState("-x", 1000).then(() => expect.unreachable(), (e) => expect(e).toBeInstanceOf(Error))))).toBe("");
+  });
+
+  it("a merge-state read that gets no answer fails at its timeout (gh-timeout.test.ts checks that the child is stopped)", async () => {
+    await withEnv({ FAKE_GH_HANG: "1" }, async () => {
+      const started = Date.now();
+      await expect(store.stepMergeState("b", 300)).rejects.toBeInstanceOf(Error);
+      expect(Date.now() - started).toBeLessThan(20_000);
+    });
+  });
+
   it.each<[string, () => Promise<unknown>]>([
     ["stepClose(0)", () => store.stepClose(0, "completed")],
     ["stepClose reason", () => store.stepClose(7, "x" as "completed")],
@@ -651,6 +675,192 @@ describe("probeAccess", () => {
     ]);
     expect(out.stories).toEqual({ status: "fulfilled", value: "ok" });
     expect(out.changes.status).toBe("rejected");
+  });
+});
+
+describe("stepKeepCommentOnChange", () => {
+  const D = (id: string) => `<!-- claude-factory run=${id} daily -->`;
+  const text = (id: string, extra = "x") => `report ${extra}\n\n${D(id)}\n`;
+  const env = { FAKE_GH_COMMENTS_FROM_LOG: "1" };
+  const keep = (pr: number, body: string, marker: string, ms?: number) => store.stepKeepCommentOnChange!(pr, body, marker, ms);
+  const posts = (calls: string[], pr: number) => calls.filter((c) => c.startsWith(`gh pr comment ${pr} `));
+
+  it("posts when there is no comment of ours", async () => {
+    await withEnv(env, async () => {
+      const calls = await callsOf(async () => expect(await keep(31, text("r-0"), D("r-0"))).toBe(""));
+      expect(posts(calls, 31)).toEqual([`gh pr comment 31 --repo ${R} --body-file -`]);
+    });
+  });
+
+  it("makes no second post with the same body, and edits a changed body in place", async () => {
+    await withEnv(env, async () => {
+      await keep(32, text("r-0"), D("r-0"));
+      const same = await callsOf(() => keep(32, text("r-0"), D("r-0")));
+      expect(posts(same, 32)).toEqual([]);
+      expect(same.some((c) => c.includes("-X PATCH"))).toBe(false);
+      const changed = await callsOf(() => keep(32, text("r-0", "y"), D("r-0")));
+      expect(posts(changed, 32)).toEqual([]);
+      expect(changed.filter((c) => c.includes("-X PATCH"))).toHaveLength(1);
+    });
+  });
+
+  it("posts a new comment when ours ends with another run's marker", async () => {
+    await withEnv(env, async () => {
+      await keep(33, text("r-0"), D("r-0"));
+      const calls = await callsOf(() => keep(33, text("r-1"), D("r-1")));
+      expect(posts(calls, 33)).toHaveLength(1);
+      expect(calls.some((c) => c.includes("-X PATCH"))).toBe(false);
+    });
+  });
+
+  it("removes an extra comment of ours with the same marker, and succeeds when the removal fails", async () => {
+    await withEnv(env, async () => {
+      await keep(34, text("r-0"), D("r-0"));
+      await store.stepCommentOnChange(34, text("r-0"));
+      const calls = await callsOf(() => keep(34, text("r-0"), D("r-0")));
+      expect(calls.filter((c) => c.includes("-X DELETE"))).toHaveLength(1);
+      await store.stepCommentOnChange(34, text("r-0"));
+      await withEnv({ FAKE_GH_FAIL_ON: "-X DELETE" }, async () => {
+        expect(await keep(34, text("r-0"), D("r-0"))).toBe("");
+      });
+    });
+  });
+
+  it("rejects a text that does not end with its marker, before any gh call", async () => {
+    for (const body of [`${D("r-0")}\nmore\n`, "no marker\n", `a ${D("r-0")}\n`]) {
+      expect(await callsOf(async () => {
+        await expect(keep(35, body, D("r-0"))).rejects.toThrow("does not end with its marker");
+      })).toEqual([]);
+    }
+  });
+
+  it("rejects a marker that is not a run marker, and a bad pull request number, before any gh call", async () => {
+    for (const marker of ["<!-- x -->", "<!-- claude-factory run=a b c -->", `${D("r-0")}\n<!-- x -->`, `${D("r-0")} x`]) {
+      expect(await callsOf(async () => {
+        await expect(keep(35, `t\n${marker}\n`, marker)).rejects.toThrow();
+      })).toEqual([]);
+    }
+    for (const pr of [0, -1]) {
+      expect(await callsOf(async () => {
+        await expect(keep(pr, text("r-0"), D("r-0"))).rejects.toThrow();
+      })).toEqual([]);
+    }
+  });
+
+  it("rejects with a time budget of 0 before any gh call", async () => {
+    expect(await callsOf(async () => {
+      await expect(keep(36, text("r-0"), D("r-0"), 0)).rejects.toThrow("out of time");
+    })).toEqual([]);
+  });
+});
+
+describe("stepKeepComment", () => {
+  const D = (id: string) => `<!-- claude-factory run=${id} plan -->`;
+  const text = (id: string, extra = "x") => `plan ${extra}\n\n${D(id)}\n`;
+  const env = { FAKE_GH_COMMENTS_FROM_LOG: "1" };
+  const keep = (issue: number, body: string, marker: string, ms?: number) => store.stepKeepComment!(issue, body, marker, ms);
+  const posts = (calls: string[], issue: number) => calls.filter((c) => c.startsWith(`gh issue comment ${issue} `));
+  const edits = (calls: string[]) => calls.filter((c) => c.includes("-X PATCH"));
+
+  it("posts when there is no comment of ours, and prints the link", async () => {
+    await withEnv(env, async () => {
+      let link = "";
+      const calls = await callsOf(async () => { link = await keep(41, text("r-0"), D("r-0")); });
+      expect(posts(calls, 41)).toEqual([`gh issue comment 41 --repo ${R} --body-file -`]);
+      expect(link).toMatch(/#issuecomment-\d+\s*$/);
+    });
+  });
+
+  it("makes no second post and no edit with the same text, and gives the same link", async () => {
+    await withEnv(env, async () => {
+      const first = await keep(42, text("r-0"), D("r-0"));
+      let again = "";
+      const calls = await callsOf(async () => { again = await keep(42, text("r-0"), D("r-0")); });
+      expect(posts(calls, 42)).toEqual([]);
+      expect(edits(calls)).toEqual([]);
+      expect(again.trim()).toBe(first.trim());
+    });
+  });
+
+  it("edits a changed text in place", async () => {
+    await withEnv(env, async () => {
+      const first = await keep(43, text("r-0"), D("r-0"));
+      let again = "";
+      const calls = await callsOf(async () => { again = await keep(43, text("r-0", "y"), D("r-0")); });
+      expect(posts(calls, 43)).toEqual([]);
+      expect(edits(calls)).toHaveLength(1);
+      expect(again.trim()).toBe(first.trim());
+    });
+  });
+
+  it("posts a new comment when ours ends with another run's marker", async () => {
+    await withEnv(env, async () => {
+      await keep(44, text("r-0"), D("r-0"));
+      const calls = await callsOf(() => keep(44, text("r-1"), D("r-1")));
+      expect(posts(calls, 44)).toHaveLength(1);
+      expect(edits(calls)).toEqual([]);
+    });
+  });
+
+  it("updates the comment GitHub took when the answer was lost, instead of posting twice", async () => {
+    await withEnv(env, async () => {
+      await withEnv({ FAKE_GH_COMMENT_THEN_FAIL: "1" }, async () => {
+        await expect(keep(45, text("r-0"), D("r-0"))).rejects.toThrow();
+      });
+      const calls = await callsOf(() => keep(45, text("r-0"), D("r-0")));
+      expect(posts(calls, 45)).toEqual([]);
+      expect(edits(calls)).toEqual([]);
+    });
+  });
+
+  it("rejects a bad marker, a text without its marker and a bad issue number, before any gh call", async () => {
+    const bad: Array<[number, string, string]> = [
+      [46, `t\n<!-- x -->\n`, "<!-- x -->"],
+      [46, `${D("r-0")}\nmore\n`, D("r-0")],
+      [46, "no marker\n", D("r-0")],
+      [0, text("r-0"), D("r-0")],
+    ];
+    for (const [issue, body, marker] of bad) {
+      expect(await callsOf(async () => {
+        await expect(keep(issue, body, marker)).rejects.toThrow();
+      })).toEqual([]);
+    }
+  });
+
+  it("rejects and posts nothing when the comments cannot be read", async () => {
+    await withEnv({ ...env, FAKE_GH_FAIL: "issue view" }, async () => {
+      const calls = await callsOf(async () => {
+        await expect(keep(47, text("r-0"), D("r-0"))).rejects.toThrow();
+      });
+      expect(posts(calls, 47)).toEqual([]);
+    });
+  });
+
+  it("rejects with a time budget of 0 before any gh call", async () => {
+    expect(await callsOf(async () => {
+      await expect(keep(48, text("r-0"), D("r-0"), 0)).rejects.toThrow("out of time");
+    })).toEqual([]);
+  });
+});
+
+describe("openChangesForReview firstPage", () => {
+  const pulls = Array.from({ length: 150 }, (_, i) => ({ number: i + 1 }));
+
+  it("starts at the given page and reads only from there", async () => {
+    await withEnv({ FAKE_GH_PULLS: JSON.stringify({ [R]: pulls }) }, async () => {
+      let got: { entries: unknown[]; more: boolean } | undefined;
+      const calls = await callsOf(async () => {
+        got = await store.openChangesForReview!(1, undefined, 2);
+      });
+      expect(got!.entries).toHaveLength(50);
+      expect(got!.more).toBe(false);
+      expect(calls.some((c) => c.includes("&page=2"))).toBe(true);
+      expect(calls.some((c) => c.includes("&page=1"))).toBe(false);
+    });
+  });
+
+  it("rejects a first page that is not a whole number in range", async () => {
+    for (const p of [0, 1.5, 100_001]) await expect(store.openChangesForReview!(1, undefined, p)).rejects.toThrow("not a page number");
   });
 });
 
