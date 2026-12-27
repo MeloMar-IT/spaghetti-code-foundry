@@ -115,6 +115,14 @@ describe.concurrent("test-env silence", () => {
     child.kill("SIGTERM"); // the step is cancelled while the second run goes on
     await finish(child);
     expect(b.here()).toBe(2);
+    // The resumed step counts its first run on top of the cut-off one.
+    const resumed = spawnSync(process.execPath, [resolve("tools/develop-batch.mjs"), "ran", c.tmp], {
+      env: { ...process.env, ...b.env, FACTORY_TOOLS: resolve("tools") },
+      timeout: 15_000,
+      killSignal: "SIGKILL",
+    });
+    expect(resumed.status).toBe(0);
+    expect(b.here()).toBe(3);
   });
 
   it("does not run the tests of a batch search once more when the search is at its limit", async ({ onTestFinished }) => {
