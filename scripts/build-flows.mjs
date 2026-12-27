@@ -1450,6 +1450,14 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     'fi',
     'exit "$code"',
   ].join("\n");
+  // The batch search of test_develop counts every full run when it starts (#1867): `develop-batch.mjs ran` goes before each RUN_TESTS
+  // (the first run and the run once more). The watchdog (tools/test-silence.mjs) calls it itself before it repeats a run that hung: it
+  // gets the run folder in FACTORY_BATCH_RUN_DIR. A run that cannot be counted, or is over a limit, does not start: the step leaves
+  // the marker batch-uncounted or batch-stopped and the loop drops the batch (after a hang the result is "unfinished", which drops it too).
+  const BATCH_RAN = 'node "$FACTORY_TOOLS/develop-batch.mjs" ran "{{run.dir}}"; rc=$?; [ "$rc" -eq 0 ] || { if [ "$rc" -eq 6 ]; then touch "{{run.dir}}/batch-stopped"; else echo "batch: this test run could not be counted — it is not started"; touch "{{run.dir}}/batch-uncounted"; fi; exit 1; }';
+  const batchParts = testsRunReuse.split(RUN_TESTS);
+  if (batchParts.length !== 3) throw new Error(`build-flows: expected 2 test runs in the tests, found ${batchParts.length - 1}`);
+  const batchTestsRun = batchParts.join(BATCH_RAN + '; FACTORY_BATCH_RUN_DIR="{{run.dir}}" ' + RUN_TESTS);
   // The same with the quick tests (ahead of the merge). The key is of the command that really runs: a quick pass is
   // never recorded as a full pass, and after the fallback the full command is recorded.
   const testsRunReuseQuick = swap(
@@ -3493,7 +3501,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     run: [
       LOCAL_YES,
       '# A new merge is never pushed on the strength of an earlier test.',
-      'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked" "{{run.dir}}/batch-red-commit" "{{run.dir}}/sign-rebuild"',
+      'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked" "{{run.dir}}/batch-github-helper" "{{run.dir}}/batch-uncounted" "{{run.dir}}/batch-stopped" "{{run.dir}}/batch-red-commit" "{{run.dir}}/sign-rebuild"',
       '# This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_develop does.',
       'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?',
       'if [ "$code" -ne 0 ]; then',
@@ -3775,7 +3783,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       // Every test of the search asks GitHub: a commit without an answer ends the visit, and the helper answers it. A commit that
       // GitHub answered "none" for is tested here. The search runs here only when the helper has not been used in this run
       // (no github-tests.json), when a red baseline needs local names, or when github_tests is off.
-      'gh_on=""; if [ -f "{{run.dir}}/batch.json" ] && [ ! -f "{{run.dir}}/baseline-red.json" ] && [ -f "{{run.dir}}/github-tests.json" ] && [ "$FACTORY_VAR_GITHUB_TESTS" != no ]; then gh_on=yes; fi',
+      // batch-github-helper: the helper skipped a commit because the batch is over a limit (it writes no result then); GitHub is in use.
+      'gh_on=""; if [ -f "{{run.dir}}/batch.json" ] && [ ! -f "{{run.dir}}/baseline-red.json" ] && { [ -f "{{run.dir}}/github-tests.json" ] || [ -f "{{run.dir}}/batch-github-helper" ]; } && [ "$FACTORY_VAR_GITHUB_TESTS" != no ]; then gh_on=yes; fi',
       // A commit that was already handed to the helper (batch-github-asked) and still has no result file: the helper failed before it
       // wrote one (no sign-in, a crash). It is tested here, so a failing helper cannot send the step round in circles.
       'gh_ready() {',
@@ -3791,7 +3800,10 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '    node "$FACTORY_TOOLS/develop-batch.mjs" next "{{run.dir}}"; ncode=$?',
       '    [ "$ncode" -eq 0 ] || break',
       '    gh_ready || to_github "the next test run of the search"',
-      '    ( ' + testsRunReuse.split("\n").join("\n      ") + ' ); bcode=$?',
+      '    ( ' + batchTestsRun.split("\n").join("\n      ") + ' ); bcode=$?',
+      // A run the limits no longer allow is not started: the batch is dropped without a result, and the own merge goes to GitHub.
+      '    if [ -f "{{run.dir}}/batch-stopped" ]; then rm -f "{{run.dir}}/batch-stopped"; node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; echo "BATCH_GITHUB"; exit 0; fi',
+      '    if [ -f "{{run.dir}}/batch-uncounted" ]; then rm -f "{{run.dir}}/batch-uncounted"; node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; exit 1; fi',
       '    if [ -s "$FACTORY_ENV_STOP_FILE" ]; then node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; exit 1; fi',
       '    outcome=fail; [ "$bcode" -ne 0 ] || outcome=pass',
       '    if [ "$bcode" -ne 0 ] && grep -qs "^test-silence: " "{{run.dir}}/tests.log"; then outcome=unfinished; fi',
