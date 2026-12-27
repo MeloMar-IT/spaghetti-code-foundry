@@ -125,7 +125,8 @@ describe("findings_confirm", () => {
 
   it("a killed test run (a failed summary that names no test) stops the run as a check stop", async () => {
     await collectFirst();
-    const r = await run("findings_confirm", second("result: FAILED (exit 1)", APPROVE), { FACTORY_FAILED_RUN_TESTS_1: "1" });
+    // after the last fix round (the history of `third`), so the step stops the run
+    const r = await run("findings_confirm", third("result: FAILED (exit 1)", APPROVE), { FACTORY_FAILED_RUN_TESTS_1: "1" });
     expect(r.exitCode).toBe(1);
     expect(r.output.trim().split("\n").at(-1)!.startsWith("FINDINGS_STOP: check — ")).toBe(true);
   });

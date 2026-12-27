@@ -431,7 +431,7 @@ export function stopLine(findings) {
   const sorted = [...blockers.filter((f) => f.check === true), ...blockers.filter((f) => f.check !== true)];
   const named = sorted.slice(0, 5).map((f) => `${f.id} ${f.sources.join("+")}`).join(", ");
   const more = sorted.length > 5 ? `, ${sorted.length - 5} more` : "";
-  return `${STOP_PREFIX} ${kind} — the confirm pass failed: ${blockers.length} blocking finding(s) left after the one fix pass (${named}${more}); there is no second fix pass. The whole list is in ${FILE}.`;
+  return `${STOP_PREFIX} ${kind} — the confirm pass failed: ${blockers.length} blocking finding(s) left after the last fix round (${named}${more}); there is no second fix pass. The whole list is in ${FILE}.`;
 }
 
 /** The confirm pass: adds what is left to findings.json. ok is false when a blocking finding is left. Throws on an invalid file. */
