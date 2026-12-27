@@ -114,6 +114,9 @@ const previewHeader = (shown) => (shown ? { "x-watcher-preview": shown } : undef
 
 /** How long a save of a watcher may take. */
 export const SAVE_TIMEOUT_MS = 15000;
+/** How long loading the stored credentials may take. */
+export const CREDENTIALS_TIMEOUT_MS = 15000;
+export const CREDENTIALS_LATE_TEXT = "The credentials did not load in time.";
 /** The review of a watcher may include one model call of up to 120 s. */
 export const REVIEW_TIMEOUT_MS = 150000;
 /** The words when a save's answer is late: the save may have been written, so the watcher is looked at again. */
@@ -366,7 +369,23 @@ export const api = {
   previewControllerSuggestion: (id) => req("POST", `/api/admin/controller-suggestions/${enc(id)}/preview`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
   approveControllerSuggestion: (id, shown) => req("POST", `/api/admin/controller-suggestions/${enc(id)}/approve`, { shown }, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
   dismissControllerSuggestion: (id, reason) => req("POST", withReason(`/api/admin/controller-suggestions/${enc(id)}/dismiss`, reason), undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
-  allCredentials: () => req("GET", "/api/admin/credentials"),
+  /** The stored credentials. `signal` (optional) cancels the call; it also ends by itself after CREDENTIALS_TIMEOUT_MS. */
+  allCredentials: (signal) => {
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(new DOMException("the credentials took too long", "TimeoutError")), CREDENTIALS_TIMEOUT_MS);
+    const onAbort = () => limit.abort(signal.reason);
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+    return req("GET", "/api/admin/credentials", undefined, false, false, undefined, limit.signal)
+      .catch((e) => {
+        if (!signal?.aborted && timedOut(e, limit.signal)) throw new Error(CREDENTIALS_LATE_TEXT);
+        throw e;
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      });
+  },
   aiAccounts: () => req("GET", "/api/admin/ai-accounts"),
   addAiAccount: (body) => req("POST", "/api/admin/ai-accounts", body),
   removeAiAccount: (id) => req("DELETE", `/api/admin/ai-accounts/${enc(id)}`),

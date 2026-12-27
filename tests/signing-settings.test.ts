@@ -1,12 +1,12 @@
 // The signing settings of a repository (#1818): the key check, the settings check, the file beside repos.json, the journal.
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RepoSettingsSchema, checkRepoSettings } from "../src/auth/repo-settings.js";
 import { RepoError, addRepo, allowRemotePush, getRepo, listAllRepos, recoverRepoSigning, removeRepo, reposPath, setRepoSettings, transferRepo } from "../src/auth/repos.js";
-import { type PendingSigning, MAX_SIGNER, MAX_SIGNERS, SIGNER_TYPES, readSigning, settlePendingSigning, signingPath, signingPendingPath, stricterSigning, validSignerKey } from "../src/auth/signing-settings.js";
+import { type PendingSigning, MAX_SIGNER, MAX_SIGNERS, SIGNER_TYPES, readSigning, settlePendingSigning, signerConflicts, signingPath, signingPendingPath, stricterSigning, validSignerKey } from "../src/auth/signing-settings.js";
 import { sonarHoldPath, sonarHoldPendingPath } from "../src/auth/sonar-switch.js";
 import { StoreError } from "../src/auth/store.js";
 import { addCredential } from "../src/credentials/store.js";
@@ -353,17 +353,29 @@ describe("a left-over record", () => {
   const before = { sha: sha("1"), file: "old" };
   const after = { sha: sha("2"), file: "new" };
   const other = { sha: sha("3"), file: "other" };
+  const narrowed = { [rid]: { signing_key: kid, require_signed: true as const } };
 
   it.each([
     ["the records were written", {}, after, "completed", {}],
     ["the records were not written", {}, before, "undone", on],
     ["the signing file was not written", on, before, "undone", on],
-    ["the records were changed by something else", {}, other, "left", on],
-    ["the old text was written again by something else", {}, { ...before, file: "other" }, "left", on],
+    ["the records were changed by something else", {}, other, "left", narrowed],
+    ["the old text was written again by something else", {}, { ...before, file: "other" }, "left", narrowed],
     ["the records cannot be read", {}, undefined, "waiting", {}],
-    ["the signing file holds a third state", { [rid]: { signers: [signer] } }, after, "left", on],
+    ["the signing file holds a third state", { [rid]: { signers: [signer] } }, after, "left", narrowed],
   ])("%s", (_name, current, repos, outcome, map) => {
     expect(settlePendingSigning(record, current, repos)).toMatchObject({ outcome, map });
+  });
+
+  it("names the repository whose allowed signers differ, and none when they agree as sets", () => {
+    expect(settlePendingSigning(record, {}, other).conflicts).toEqual([rid]);
+    const same = { ...record, before: { [rid]: { signing_key: kid, signers: [signer] } }, after: { [rid]: { signers: [signer, signer] } } };
+    expect(settlePendingSigning(same, { [rid]: { signers: [signer] } }, other)).not.toHaveProperty("conflicts");
+    const b = edKey();
+    const order = { ...record, before: { [rid]: { signers: [signer, b] } }, after: { [rid]: { signers: [b, signer] } } };
+    // the two lists agree as sets (order does not count): no conflict between them
+    expect(signerConflicts(order.before, order.after)).toEqual([]);
+    expect(signerConflicts(order.before, order.after, { [rid]: { signers: [signer, b, signer] } })).toEqual([]);
   });
 
   it("finishes a change that leaves repos.json alone once the signing file is written, and covers the hold", () => {
@@ -384,10 +396,10 @@ describe("a left-over record", () => {
     const rec = { ...record, before: { [id]: on[rid] }, after: {} };
     write(rec);
     vi.spyOn(console, "error").mockImplementation(() => undefined);
-    expect(getRepo(id)?.settings).toEqual({ signing_key: kid, require_signed: true, signers: [signer] });
+    expect(getRepo(id)?.settings).toEqual({ signing_key: kid, require_signed: true });
     expect(existsSync(signingPendingPath())).toBe(false);
     expect(unresolved()).toHaveLength(1);
-    expect(readSigning()).toEqual({ [id]: on[rid] });
+    expect(readSigning()).toEqual({ [id]: { signing_key: kid, require_signed: true } });
   });
 
   it("sets a broken record aside and logs it", () => {
@@ -422,11 +434,124 @@ describe("recovery of two signer lists that do not fit together", () => {
   const rid = randomUUID();
   const entry = (signers: string[]) => ({ [rid]: { signing_key: kid, require_signed: true as const, signers } });
 
-  it("never merges past MAX_SIGNERS: the file's own list is kept, and a union that fits is kept whole", () => {
+  it("keeps only the signers every state allows, in the order of the first", () => {
+    const [a, b, c] = [edKey(), edKey(), edKey()] as [string, string, string];
+    expect(stricterSigning(entry([a, b]), entry([b, a, c]))[rid]?.signers).toEqual([a, b]);
     const ours = Array.from({ length: MAX_SIGNERS }, edKey);
     const theirs = Array.from({ length: MAX_SIGNERS }, edKey);
-    expect(stricterSigning(entry(ours), entry(ours), entry(theirs))[rid]?.signers).toEqual(ours);
-    expect(stricterSigning(entry(ours.slice(0, 2)), entry(theirs.slice(0, 2)))[rid]?.signers).toHaveLength(4);
+    const none = stricterSigning(entry(ours), entry(theirs))[rid];
+    expect(none?.signers).toBeUndefined();
+    expect(none).toMatchObject({ signing_key: kid, require_signed: true });
+  });
+
+  it("recovers a key rotation that removed a signer without restoring it", () => {
+    const id = add();
+    const [a, b, c] = [edKey(), edKey(), edKey()] as [string, string, string];
+    const sha = (ch: string) => ch.repeat(64);
+    const state = (signers: string[]) => ({ [id]: { signing_key: kid, signers } });
+    writeFileSync(signingPath(), JSON.stringify({ version: 1, repos: state([a, c]) }));
+    const journal: PendingSigning = { version: 1, before: state([a, b]), after: state([a, c]), reposBefore: sha("1"), reposAfter: sha("2"), reposFileBefore: "old", reposFileAfter: "new" };
+    writeFileSync(signingPendingPath(), JSON.stringify(journal));
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    expect(recoverRepoSigning()).toBe("left");
+    expect(readSigning()[id]?.signers).toEqual([a]);
+    expect(existsSync(signingPendingPath())).toBe(false);
+    expect(unresolved()).toHaveLength(1);
+    const text = log.mock.calls.join("\n");
+    expect(text).toContain(id);
+    expect(text).toContain("allowed signers");
+  });
+
+  describe("that stops halfway", () => {
+    let id: string;
+    let a: string;
+    let b: string;
+    let log: { mock: { calls: unknown[][] }; mockClear: () => unknown };
+    const wanted = () => ({ [id]: { signing_key: kid, require_signed: true, signers: [a] } });
+
+    // B was removed by the save; the file is a third state: key and requirement gone, and C allowed. `repos.json` is the
+    // one from before the save, so taking the narrowed list for the save's own would undo it and bring B back.
+    beforeEach(() => {
+      id = add();
+      a = edKey();
+      b = edKey();
+      writeFileSync(signingPath(), JSON.stringify({ version: 1, repos: { [id]: { signers: [a, edKey()] } } }));
+      const st = statSync(reposPath());
+      const on = (signers: string[]) => ({ [id]: { signing_key: kid, require_signed: true as const, signers } });
+      const journal: PendingSigning = {
+        version: 1,
+        before: on([a, b]),
+        after: on([a]),
+        reposBefore: createHash("sha256").update(readFileSync(reposPath())).digest("hex"),
+        reposAfter: "2".repeat(64),
+        reposFileBefore: `${st.ino}:${st.size}:${st.mtimeMs}`,
+        holdBefore: [],
+        holdAfter: [id],
+      };
+      expect(settlePendingSigning(journal, on([a]), { sha: journal.reposBefore, file: journal.reposFileBefore }).outcome).toBe("undone");
+      writeFileSync(signingPendingPath(), JSON.stringify(journal));
+      log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    });
+
+    const failAt = (name: string) => {
+      hook.beforeWrite = (path) => {
+        if (path.slice(path.lastIndexOf("/") + 1).startsWith(name)) throw new StoreError("cannot-write", path, "disk full");
+      };
+    };
+
+    it.each(["repo-signing.unresolved.", "repo-signing.pending.json", "repo-signing.json"])("a failed write of %s: reads are strict, and the next run finishes", (name) => {
+      failAt(name);
+      expect(() => recoverRepoSigning()).toThrow("disk full");
+      expect(existsSync(signingPendingPath())).toBe(true);
+      expect(getRepo(id)?.settings).toEqual(wanted()[id]);
+      // nothing can be saved over an unfinished change
+      expect(() => setRepoSettings(id, { mainBranch: "dev" })).toThrow("disk full");
+      hook.beforeWrite = undefined;
+      expect(recoverRepoSigning()).toBe("left");
+      expect(readSigning()).toEqual(wanted());
+      expect(existsSync(signingPendingPath())).toBe(false);
+      expect(unresolved()).toHaveLength(1);
+      expect(readJson(join(home, unresolved()[0]!)).before[id].signers).toEqual([a, b]);
+      expect(recoverRepoSigning()).toBe("none");
+    });
+
+    /** Everything is written, and only the removal of the record is missing. */
+    const stoppedBeforeTheEnd = () => {
+      failAt("repo-signing.json");
+      expect(() => recoverRepoSigning()).toThrow("disk full");
+      hook.beforeWrite = undefined;
+      const record = readFileSync(signingPendingPath(), "utf8");
+      recoverRepoSigning();
+      writeFileSync(signingPendingPath(), record);
+      log.mockClear();
+      return JSON.parse(record) as PendingSigning;
+    };
+
+    it("a stop before the record is removed: the same signers, one kept record, the conflict logged again, the hold unchanged", () => {
+      stoppedBeforeTheEnd();
+      expect(recoverRepoSigning()).toBe("left");
+      expect(readSigning()).toEqual(wanted());
+      expect(existsSync(signingPendingPath())).toBe(false);
+      expect(unresolved()).toHaveLength(1);
+      expect(existsSync(sonarHoldPath())).toBe(false);
+      const text = log.mock.calls.join("\n");
+      expect(text).toContain(`the allowed signers of ${id} differ`);
+      expect(text).toContain(unresolved()[0]);
+    });
+
+    it("an older version, which does not know `decided`, finishes it the same way, and its later save stays", () => {
+      const { decided, ...old } = stoppedBeforeTheEnd();
+      expect(decided?.conflicts).toEqual([id]);
+      const settled = settlePendingSigning(old, readSigning(), undefined);
+      expect(settled).toEqual({ outcome: "completed", map: wanted() });
+      // the older version removes the record before it saves, so nothing is left to replay over its save
+      rmSync(signingPendingPath());
+      const later = { [id]: { signing_key: kid } };
+      writeFileSync(signingPath(), JSON.stringify({ version: 1, repos: later }));
+      expect(getRepo(id)?.settings).toEqual(later[id]);
+      expect(recoverRepoSigning()).toBe("none");
+      expect(readSigning()).toEqual(later);
+    });
   });
 
   it("recovers a journal of two disjoint 50-signer lists into a file that reads back", () => {
@@ -442,7 +567,7 @@ describe("recovery of two signer lists that do not fit together", () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     expect(recoverRepoSigning()).toBe("left");
     expect(existsSync(signingPendingPath())).toBe(false);
-    expect(readSigning()[id]?.signers).toEqual([ours[0]]);
-    expect(getRepo(id)?.settings).toEqual({ signing_key: kid, require_signed: true, signers: [ours[0]] });
+    expect(readSigning()[id]?.signers).toBeUndefined();
+    expect(getRepo(id)?.settings).toEqual({ signing_key: kid, require_signed: true });
   });
 });

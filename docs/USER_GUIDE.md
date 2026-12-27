@@ -8320,7 +8320,13 @@ public key per line)**, a text area with at most 50 keys. A key line is accepted
 The server refuses a signing key that is not an `ssh-key` credential of the repository's owner (400). The
 settings are kept in `repo-signing.json` in the data folder, beside `repos.json`, and removing the repository
 removes them. A save that stops half way is put right at the next start or read: signing stays on if either side
-had it on. A file that cannot be explained is kept as `repo-signing.unresolved.<id>.json` for a person to look at.
+had it on, and the allowed signers are only those that every state of the save allows, so a signer removed in the
+save does not come back (#1826). A file that cannot be explained is kept as `repo-signing.unresolved.<id>.json` for
+a person to look at. When the allowed signers of the two states differ, the log names the repositories, and a person
+adds back by hand any signer that should stay.
+The dialog's key list (**Signing key**) loads with a time limit of 15 seconds. When the load fails or stalls, the
+dialog shows "The credentials did not load in time." (or the error) and offers **Load the keys again**; closing the
+dialog cancels the load.
 When a repository has a signing key, a shell step of a flow that is marked `sign: true` signs its commits and
 annotated tags with that key (#1819). No other step gets the key. The flow author sets `sign: true` on the
 step (see `docs/FLOW_AUTHORING.md`). The run stops before the step's script runs, with the reason shown, when
