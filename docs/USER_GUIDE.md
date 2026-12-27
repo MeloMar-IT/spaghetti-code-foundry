@@ -4966,6 +4966,7 @@ Notes:
   by shell steps); the waits and pauses are the ones the run records for the step, and retries add up.
   A visit whose pauses and waits together are longer than the visit counts as 0 work time.
   A short visit that only reused an earlier test pass (no test run of its own, at most 2 minutes of work) is left out of both sides, so it is never a usual time and never reported as slow.
+  A step visit in which a test file went over its time budget (its test-run record has `over`, #2015) is left out of both sides too: that time is the story's own test cost, not a slowdown of the Foundry.
   An agent visit whose tool time holds its own test runs, or whose test counts are unknown, is not compared on time per tool call (its tool time is mostly test runs, #1880): only its turns are compared, and the usual visits are judged on the same terms. Such visits do not count in the tool-call figures either. Each agent visit records `speed`: `compared` when its turns (and, where it has them, its tool calls) were compared, or `whole` when only its whole working time was. The `slow-step` finding adds `slow_by_whole_time` to its counts when some of its slow visits were decided by whole time alone.
 - The monitor keeps running while a new version waits for the server to restart.
 - The five service-level detectors (policy service failed, evidence not finalized, step latency
@@ -5991,6 +5992,9 @@ the budget. This check has its own step (`test_budget_1`, `test_budget_2`) and n
   file that starts with `test-budget:` and says why it needs the time, for example
   `// test-budget: starts a real database once` (`#` in Python). A reason the reviewer finds clearly
   wrong is still a point.
+  A file over the budget is also recorded in the step's test-run record as `over`, so the monitor
+  does not report the step as slow for that visit (#2015). If that record cannot be written, the
+  check leaves a marker that says its counts are not known.
 - **Not checked.** When a file cannot be timed alone, the step says so in one line and the review
   goes on. Go runs a whole package, so its files are not timed. Gradle and Maven files are timed only
   from a new test report that names the file. Measuring stops after 3000 seconds; the files after

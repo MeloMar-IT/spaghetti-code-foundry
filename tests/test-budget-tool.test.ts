@@ -1,9 +1,144 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readTestRuns, removeTestRuns } from "../src/steps/slot-waits.js";
 // @ts-expect-error a plain .mjs tool without types
-import { budgetOf, capOf, changedTestFiles, limitOf, namesTarget, reasonIn, reportTime, testingNote, testTarget, verdictLine } from "../tools/test-budget.mjs";
+import { budgetOf, capOf, changedTestFiles, clearPending, guarded, limitOf, markPending, namesTarget, reasonIn, recordOver, reportTime, testingNote, testTarget, verdictLine } from "../tools/test-budget.mjs";
+
+describe("recordOver (#2015)", () => {
+  let d: string;
+  beforeEach(() => {
+    d = mkdtempSync(join(tmpdir(), "record-over-"));
+  });
+  afterEach(() => {
+    rmSync(d, { recursive: true, force: true });
+  });
+  const env = (extra: Record<string, string> = {}) => ({ FACTORY_TEST_SLOT_WAIT_DIR: d, ...extra });
+  const failing = (only?: string) => ({
+    open: (path: string) => {
+      if (!only || path.includes(only)) throw new Error("fake write failure");
+      return 1;
+    },
+    write: () => 0,
+    close: () => undefined,
+  });
+  const markers = () => readdirSync(d).filter((n) => n.endsWith(".missing"));
+
+  it("adds one `over` line per call after an earlier line", () => {
+    writeFileSync(join(d, "test-runs"), "alone\n");
+    recordOver(env());
+    recordOver(env());
+    expect(readTestRuns(d)).toEqual({ alone: 1, over: 2 });
+  });
+
+  it("writes nothing without a folder or inside a test slot", () => {
+    recordOver({});
+    recordOver(env({ FACTORY_IN_TEST_SLOT: "1" }));
+    expect(readdirSync(d)).toEqual([]);
+  });
+
+  it("makes its own marker when the line cannot be added, so the counts are not known", () => {
+    mkdirSync(join(d, "test-runs")); // appending to a folder fails; the real marker is made
+    recordOver(env());
+    expect(markers()).toHaveLength(1);
+    expect(readTestRuns(d)).toBeUndefined();
+    rmSync(join(d, "test-runs"), { recursive: true });
+    removeTestRuns(d);
+    expect(readTestRuns(d)).toEqual({});
+  });
+
+  it("throws when the line and the marker both fail", () => {
+    expect(() => recordOver(env(), failing())).toThrow(/could not record/);
+  });
+
+  it("never follows a link at the record's path", () => {
+    const target = join(d, "target");
+    writeFileSync(target, "keep\n");
+    symlinkSync(target, join(d, "test-runs"));
+    recordOver(env());
+    expect(readFileSync(target, "utf8")).toBe("keep\n");
+    expect(markers()).toHaveLength(1);
+  });
+
+  it("marks the record as not known when a write is short, and never reads the fragment as counts (#2015)", () => {
+    writeFileSync(join(d, "test-runs"), "alone\n");
+    // A real file, but every write stores only two bytes of the line, as on a full disk.
+    const shortWrite = { open: openSync, write: (fd: number, text: string) => writeSync(fd, Buffer.from(text).subarray(0, 2)), close: closeSync };
+    recordOver(env(), shortWrite);
+    expect(readFileSync(join(d, "test-runs"), "utf8")).toBe("alone\nov");
+    expect(markers()).toHaveLength(1);
+    expect(readTestRuns(d)).toBeUndefined();
+  });
+
+  it("the pending marker keeps the counts unknown while the check runs, and clearing it restores them", () => {
+    writeFileSync(join(d, "test-runs"), "alone\n");
+    const now = vi.spyOn(Date, "now").mockReturnValue(5000);
+    try {
+      const path = markPending(env());
+      expect(path).toBe(join(d, `test-runs.5000-${process.pid}.pending`));
+      expect(readTestRuns(d)).toBeUndefined();
+      expect(() => markPending(env())).toThrow(); // exclusive: an existing marker is never taken over
+      clearPending(path);
+      expect(readTestRuns(d)).toEqual({ alone: 1 });
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("reports a failed line, and the pending marker it leaves is what an older reader sees (#2015, rollback)", () => {
+    writeFileSync(join(d, "test-runs"), "alone\n");
+    const pending = markPending(env());
+    const failAppend = {
+      open: (p: string, flags: number, mode: number) => {
+        if (p.endsWith("test-runs")) throw Object.assign(new Error("fake append failure"), { code: "ENOSPC" });
+        return openSync(p, flags, mode);
+      },
+      write: (fd: number, t: string) => writeSync(fd, t),
+      close: closeSync,
+    };
+    expect(recordOver(env(), failAppend)).toBe(true);
+    rmSync(join(d, markers()[0]!)); // an older reader ignores the writer's own marker
+    expect(readTestRuns(d)).toBeUndefined(); // so the pending marker must still be there
+    expect(existsSync(pending)).toBe(true);
+    clearPending(pending);
+  });
+
+  it("reports a written line as no marker", () => {
+    writeFileSync(join(d, "test-runs"), "alone\n");
+    expect(recordOver(env())).toBe(false);
+    expect(readTestRuns(d)).toEqual({ alone: 1, over: 1 });
+  });
+
+  it("makes no marker without a folder or inside a test slot", () => {
+    expect(markPending({})).toBeUndefined();
+    expect(markPending(env({ FACTORY_IN_TEST_SLOT: "1" }))).toBeUndefined();
+    expect(readdirSync(d)).toEqual([]);
+  });
+
+  it("says the failed check in one line and gives status 1 when the record cannot be written (#2015)", () => {
+    const lines: string[] = [];
+    const status = guarded(() => recordOver(env(), failing()), (line: string) => lines.push(line));
+    expect(status).toBe(1);
+    expect(lines).toEqual(["time budget: not checked — the check stopped with an error (error)"]);
+    expect(guarded(() => undefined, (line: string) => lines.push(line))).toBe(0);
+  });
+
+  it("leaves a separate marker for each writer that fails, and never overwrites one", () => {
+    mkdirSync(join(d, "test-runs"));
+    const now = vi.spyOn(Date, "now");
+    try {
+      now.mockReturnValue(1000);
+      recordOver(env());
+      recordOver(env()); // same pid and time: the marker is there, nothing is overwritten
+      now.mockReturnValue(1001);
+      recordOver(env());
+    } finally {
+      now.mockRestore();
+    }
+    expect(markers()).toHaveLength(2);
+  });
+});
 
 it("stops at the budget's own limit, or at the step's time when that comes first", () => {
   expect(capOf(20, 3000)).toEqual({ limit: 60, byDeadline: false });

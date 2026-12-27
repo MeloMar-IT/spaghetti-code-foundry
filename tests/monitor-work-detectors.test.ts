@@ -1048,8 +1048,24 @@ describe("slow step", () => {
       expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|test_budget_1");
     });
 
-    it("reports files that all got slower, up to the time limit", () => {
+    it("reports files that all got slower, while none went over its budget", () => {
       expect(find("slow-step", { runs: seven(300, 5), history: buildHistory(usual(20, 5)) })).toHaveLength(1);
+    });
+
+    it("does not report files that got slower up to the time limit: the budget step records them as over (#2015)", () => {
+      // 60 s per file is the limit of a 20 s budget: every file is `over`, as tools/test-budget.mjs writes it.
+      const runs = Array.from({ length: 7 }, (_, i) => visit(300, { alone: 5, over: 5 }, 10 * (i + 1)));
+      expect(find("slow-step", { runs, history: buildHistory(usual(20, 5)) })).toEqual([]);
+    });
+
+    it("does not report visits whose files went over the budget (#2015)", () => {
+      // The figures of the evidence: usual 0 min, slowest 1 min, three visits of 150 s with two heavy files each.
+      const history = buildHistory([...usual(15, 1), ...none]);
+      const heavy = (testRuns: object) => [10, 20, 30].map((m) => visit(150, testRuns, m));
+      const f = find("slow-step", { runs: heavy({ alone: 2 }), history });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ slow_visits: 3, usual_minutes: 0, slowest_minutes: 1 });
+      expect(find("slow-step", { runs: heavy({ alone: 2, over: 2 }), history })).toEqual([]);
     });
 
     it("leaves a visit under 2 minutes alone, also with one slow file among fast ones", () => {
