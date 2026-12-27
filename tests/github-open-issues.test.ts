@@ -97,6 +97,30 @@ describe("listAllIssues", () => {
   it("rejects a bad page count", async () => {
     await expect(listAllIssues("o/r", { pages: 0 })).rejects.toThrow(/pages/);
   });
+  it("reads pages from fromPage on, with the probe page after them", async () => {
+    gh.setBugIssues(many(501));
+    const at = gh.ghLog().length;
+    const r = await listAllIssues("o/r", { fromPage: 3, pages: 2 });
+    expect(r.cut).toBe(true);
+    expect(r.issues).toHaveLength(200);
+    expect(r.issues[0]!.number).toBe(many(501)[300]!.number);
+    expect(r.issues.at(-1)!.number).toBe(many(501)[101]!.number);
+    const calls = listCalls(at);
+    expect(calls).toHaveLength(3);
+    expect(calls.map((l) => /&page=(\d+)/.exec(l)?.[1])).toEqual(["3", "4", "5"]);
+  });
+  it("rejects a fromPage that is not a whole number of 1 or more", async () => {
+    await expect(listAllIssues("o/r", { fromPage: 0, pages: 1 })).rejects.toThrow(/fromPage/);
+    await expect(listAllIssues("o/r", { fromPage: 1.5, pages: 1 })).rejects.toThrow(/fromPage/);
+  });
+  it("keeps pull requests, marked, when asked", async () => {
+    gh.setBugIssues([...many(501), issue(502, { pull_request: {} }), issue(503, { pull_request: {} })]);
+    const r = await listAllIssues("o/r", { pages: 1, pulls: true });
+    expect(r.issues.slice(0, 2).map((i) => i.number)).toEqual([503, 502]);
+    expect(r.issues.slice(0, 2).every((i) => i.pull_request !== undefined)).toBe(true);
+    const plain = await listAllIssues("o/r", { pages: 1 });
+    expect(plain.issues.some((i) => i.pull_request !== undefined)).toBe(false);
+  });
   it("rejects an issue that is not well formed", async () => {
     const bad: unknown[] = [
       null, { ...issue(1), title: undefined }, { ...issue(1), state: "weird" }, { ...issue(1), labels: "bug" }, { ...issue(1), labels: [1] },
