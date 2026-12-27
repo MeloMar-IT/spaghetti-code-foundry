@@ -5707,6 +5707,14 @@ You can also ask for it in the issue text, for example "build this as one change
 your exception only when the issue's author or the last person who edited the issue text has write access
 to the repository; a note in a comment does not count. Without that, the plan is split as usual.
 
+A **split part** (an issue with a **Part N of M of #X** line) may also be built as one change when its plan is at
+most 25% over each limit: with the defaults, up to 18 files and 1000 lines of production code. The plan comment
+shows `**Size:** over the size limit, but within the room of a split part`, and the run log says the same. A plan
+further over than that is split as usual, and a story that is not a split part keeps the limits. The room counts
+only when the Foundry sees the issue as a split part and the `Part` line was written by someone with write access
+to the repository (the issue's author or the last person who edited the issue text); anyone can type the line in a
+comment. If the check fails, or a parent issue cannot be read, the limit holds.
+
 When an issue is built **as one change** after all, and it is a split parent or its text says `Build #N as one change`
 (N is the split parent), the Foundry closes the open parts of that split before it codes. This happens after the plan
 is approved and before the code areas are locked. Each open part gets the comment "Closed as a duplicate of #P: it is
@@ -6720,7 +6728,8 @@ flowchart LR
   into `develop` yourself — until then the daily release pull request can show conflicts.
 - **Size limit:** a plan over 15 files or about 800 lines of production code (tests and docs
   don't count) is split into smaller issues instead — automatically when the split risk is low
-  (`max_files`, `max_code_lines`).
+  (`max_files`, `max_code_lines`). A split part may be up to 25% over each limit and is built as one change
+  (see "Issues that are too big").
 
 #### The human-in-the-loop pipeline
 
