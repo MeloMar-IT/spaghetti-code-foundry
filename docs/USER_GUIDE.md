@@ -1885,6 +1885,7 @@ An admin sets the list with `PUT /api/admin/repos/:id/environments`, or in the *
 
 - `workflow`, `smoke`, `watch_minutes` and `production` are checked and stored; later parts of the Foundry use them. They change nothing on this page yet.
 - A bad list gets 400 with the field that is wrong, for example `environments.0.name: …`. `null`, `[]` or empty text clears the list.
+- A save that finishes a leftover change from an earlier save checks the audit log first, for at most 5 seconds in all. If that check runs out of time or reads more than 32 MB, the save answers 503 "try again in a moment" and the leftover change stays pending; the next save checks again.
 - The list covers every record of the same GitHub repository, and each save writes an audit line.
 - Only an admin can change it. The owner of the repository and admins can read it, as for the **Environments** section of the repository page.
 
