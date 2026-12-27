@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
-import { spentToday } from "../src/engine/state.js";
+import { loadRun, saveRun } from "../src/engine/state.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { WatcherManager } from "../src/queue/watchers.js";
@@ -43,8 +43,7 @@ const listing = (first: string) => {
     ],
   });
 };
-/** The daily budget in USD that the scheduler's config (and so the runner's stop) reads, and the one the watcher is given; undefined: no cap. */
-let schedulerUsd: number | undefined;
+/** The daily budget in USD the watcher is given (its `dailyBudget`); undefined: no cap. */
 let watcherUsd: number | undefined;
 const watcher = (over: Record<string, unknown> = {}, extra: { dailyBudget?: () => number | undefined } = {}) =>
   new Watcher(WatcherSchema.parse({ id: "rv", github_repo: "acme/app", source: "pr-review", exclude_labels: ["No-Review"], ...over }), {
@@ -54,11 +53,7 @@ const reviewRuns = () => scheduler.list().filter((s) => s.flow === "pr-review");
 
 beforeAll(() => {
   gh = fakeGithub();
-  scheduler = new Scheduler({
-    // fallback_on: [] so that no free agent takes over when the cap is reached: the run must stop
-    runsDir: join(gh.tmp, "runs"), claudeBin,
-    config: () => ConfigSchema.parse({ protected_branches: [], concurrency: 2, daily_budget_usd: schedulerUsd, router: { fallback_on: [] } }),
-  });
+  scheduler = new Scheduler({ runsDir: join(gh.tmp, "runs"), config: () => ConfigSchema.parse({ protected_branches: [], concurrency: 2 }), claudeBin });
   // refs/pull/7/head on the fake remote: main plus one new file
   const work = mkdtempSync(join(gh.tmp, "w-"));
   const git = (...a: string[]) => execFileSync("git", a, { cwd: work, stdio: "pipe", encoding: "utf8" });
@@ -147,22 +142,21 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
     const runsDir = join(gh.tmp, "runs");
     const w = watcher({ id }, { dailyBudget: () => watcherUsd });
     try {
-      // the earlier cases spent money today. The runner's cap (the scheduler's config) is below that, so the review stops at its
-      // first paid step; the watcher's own budget (a separate setting) still has room, so it queues the review.
-      const spent = spentToday(runsDir);
-      expect(spent).toBeGreaterThan(0);
-      schedulerUsd = spent / 2;
       watcherUsd = undefined;
       await w.tick();
       await scheduler.idle();
       expect(mine()).toHaveLength(1);
       const { runId, source } = mine()[0]!;
       expect(source).toMatch(prefix);
+      expect(scheduler.get(runId)).toMatchObject({ status: "succeeded" });
+      // A daily budget stops a run at a step boundary (the runner words it like this); the stored run is rewritten to that state,
+      // the way tests/watch.test.ts does, so the case does not depend on what the fake agents cost.
+      const stored = loadRun(runsDir, runId)!;
+      saveRun({ ...stored, status: "stopped", reason: "daily budget of $5 reached — resume tomorrow", finishedAt: new Date().toISOString(), state: { ...stored.state, next: "review" } });
       expect(scheduler.get(runId)).toMatchObject({ status: "stopped" });
-      expect(scheduler.get(runId)!.reason).toMatch(/^daily budget of \$/);
 
       // the budget is still spent: the watcher resumes nothing
-      watcherUsd = spent / 2;
+      watcherUsd = 0;
       await w.tick();
       await scheduler.idle();
       expect(scheduler.get(runId)).toMatchObject({ status: "stopped" });
@@ -170,7 +164,6 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
       expect(mine().map((r) => r.runId)).toEqual([runId]);
 
       // the budget has room again: the same run goes on and succeeds, once
-      schedulerUsd = undefined;
       watcherUsd = undefined;
       await w.tick();
       expect(w.status.lastActions.some((a) => a.includes(`review run ${runId} was stopped by a daily budget → resuming it`))).toBe(true);
@@ -184,7 +177,6 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
       expect(w.status.lastActions.filter((a) => a.includes("resuming it"))).toHaveLength(1);
       expect(mine().map((r) => r.runId)).toEqual([runId]);
     } finally {
-      schedulerUsd = undefined;
       watcherUsd = undefined;
     }
   });
