@@ -353,8 +353,14 @@ export interface RunSummary {
   healing?: RunHealing;
 }
 
-/** An answer a person gave on the run page to the questions a run stopped with. */
-export interface RunAnswer { at: string; text: string; by: string }
+/** An answer a person gave on the run page, or in comments on a work item, to the questions a run stopped with. */
+export interface RunAnswer {
+  at: string;
+  text: string;
+  by: string;
+  /** The comments a work-source watcher took the answer from (workCommentRef), so a restart does not save them again (#1967). Absent otherwise. */
+  comments?: string[];
+}
 
 export const ANSWER_MAX_CHARS = 4000;
 export const TASK_MAX_BYTES = 100_000;

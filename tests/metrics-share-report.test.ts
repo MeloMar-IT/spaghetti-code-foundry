@@ -6,6 +6,7 @@ import { shareReportFrom } from "../src/metrics-share/build.js";
 import {
   CUSTOM, DEFAULT_MODEL, DURATION_EDGES_MS, KNOWN_MODELS, NO_INSTALL, SHARE_SOURCES, SHIPPED_FLOWS, SHIPPED_STEPS, ShareReportSchema, bucketOf, flowKeyOf, modelKeyOf, stepKeyOf,
 } from "../src/metrics-share/report.js";
+import { watcherSources } from "../src/metrics-share/sources.js";
 import { WATCHER_SOURCES } from "../src/telemetry/envelope.js";
 import { DEFAULT_PRICES } from "../src/usage/events.js";
 
@@ -91,7 +92,9 @@ describe("the fixed lists", () => {
 
   it("KNOWN_MODELS has every model of the price table; SHARE_SOURCES every watcher source", () => {
     for (const m of Object.keys(DEFAULT_PRICES)) expect(KNOWN_MODELS as readonly string[]).toContain(m);
-    for (const s of WATCHER_SOURCES) expect(SHARE_SOURCES as readonly string[]).toContain(s);
+    // "work-source" is shared as "unknown": a new value would make the report invalid for older receivers
+    for (const s of WATCHER_SOURCES.filter((x) => x !== "work-source")) expect(SHARE_SOURCES as readonly string[]).toContain(s);
+    expect(watcherSources([{ id: "t", source: "work-source" }], []).get("t")).toBe("unknown");
   });
 });
 
