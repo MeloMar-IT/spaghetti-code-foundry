@@ -104,7 +104,8 @@ export interface PluginApi {
    * Supplies an outside gate (#1772): a named system (a scanner, a change board) that answers check results or an approval for an
    * `approval` step with `outside:`. `gate.ask(request, signal)` answers pending, passed or refused. Once per plugin, and only while
    * register(api) runs; an invalid gate stops the start. A second plugin with the same name is reported in the problem list. A
-   * gate fails closed: the run stops when it cannot be asked. Detect it with `typeof api.outsideGate === "function"`.
+   * gate fails closed: the run stops when it cannot be asked. `ask()` is called at once and then every `every_sec`, so it must be
+   * safe to repeat; stop when the signal aborts (deadline or run cancel). Detect it with `typeof api.outsideGate === "function"`.
    */
   readonly outsideGate: (gate: OutsideGate) => void;
   /**
