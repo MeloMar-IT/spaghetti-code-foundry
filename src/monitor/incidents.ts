@@ -54,6 +54,13 @@ export interface Incident {
   /** A red branch only: the start of the red streak each source (`base`, `ci:<workflow>`, `findings`) was last seen with (#1328). */
   streaks?: Record<string, string>;
 }
+/**
+ * Where the search for a product fault's gap stories stopped (#2003). The issue list is newest first. `top`: the newest creation time
+ * read so far. `next`: the last page read (the next check reads it again, so the boundary is found). `boundary`: the last issue of
+ * that page; without it in the next batch the list moved too much and the search starts again. `head`: the last issue of the newest
+ * page when it was read; it tells that the newest page still reaches back when many issues share one time.
+ */
+export interface GapScan { repo: string; top: string; next: number; boundary: { number: number; created_at: string }; head?: { number: number; created_at: string } }
 export interface PostmortemRef {
   /** The file name in the postmortems folder. */
   file: string;
@@ -64,8 +71,8 @@ export interface PostmortemRef {
   url?: string;
   /** An issue may have been made in `repo`: it is searched before anything is made. */
   attempt?: { repo: string; at: string; pages: number; /** The login of the account that made the issue (#1921), in lower case. */ by?: string };
-  /** A product fault: how many pages of issues the search for its gap stories reads at the next check (#1921). */
-  gapPages?: number;
+  /** A product fault: where the search for its gap stories goes on at the next check (#2003). */
+  gapScan?: GapScan;
   /** When filing the issue was tried last without success. */
   triedAt?: string;
   /** The gaps the incident shows, each with its story (gap-stories.ts). */
@@ -232,6 +239,19 @@ const cleanGaps = (v: unknown): GapRef[] | undefined => {
   return out.length ? out : undefined;
 };
 
+const cleanGapScan = (v: unknown): GapScan | undefined => {
+  if (!isObject(v) || typeof v.repo !== "string" || v.repo === "" || !isTime(v.top)) return undefined;
+  const next = int(v.next);
+  const b = v.boundary;
+  if (next === undefined || next < 1 || !isObject(b)) return undefined;
+  const number = int(b.number);
+  if (number === undefined || number < 1 || !isTime(b.created_at)) return undefined;
+  const h = v.head;
+  const hn = isObject(h) ? int(h.number) : undefined;
+  const head = isObject(h) && hn !== undefined && hn >= 1 && isTime(h.created_at) ? { number: hn, created_at: h.created_at } : undefined;
+  return { repo: v.repo, top: v.top, next, boundary: { number, created_at: b.created_at }, ...(head ? { head } : {}) };
+};
+
 const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
   if (!isObject(v) || typeof v.file !== "string" || !isTime(v.at)) return undefined;
   const repo = text(v.repo);
@@ -242,14 +262,14 @@ const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
   const by = cleanLogin(a?.by);
   const attempt = a && typeof a.repo === "string" && isTime(a.at) && pages !== undefined && pages >= 1 ? { repo: a.repo, at: a.at, pages, ...(by ? { by } : {}) } : undefined;
   const gaps = cleanGaps(v.gaps);
-  const gapPages = int(v.gapPages);
+  const gapScan = cleanGapScan(v.gapScan);
   return {
     file: v.file, at: v.at,
     ...(repo !== undefined ? { repo } : {}),
     ...(issue !== undefined && issue > 0 ? { issue } : {}),
     ...(url !== undefined ? { url } : {}),
     ...(attempt ? { attempt } : {}),
-    ...(gapPages !== undefined && gapPages >= 1 ? { gapPages } : {}),
+    ...(gapScan ? { gapScan } : {}),
     ...(isTime(v.triedAt) ? { triedAt: v.triedAt } : {}),
     ...(gaps ? { gaps } : {}),
     ...(v.gapsListed === true ? { gapsListed: true as const } : {}),

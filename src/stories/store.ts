@@ -116,7 +116,11 @@ export interface StoryStore {
   searchOverrules(o: { since: string; limit: number; timeoutMs?: number }): Promise<{ number: number; updatedAt?: string }[]>;
   listOpenByLabelPages(label: string, o: { fromPage: number; pages: number; timeoutMs?: number }): Promise<{ pages: Map<number, RestIssue[]>; next: number }>;
   listOpen(o: { pages: number; timeoutMs?: number }): Promise<{ issues: RestIssue[]; cut: boolean }>;
-  listAll(o: { pages: number; timeoutMs?: number }): Promise<{ issues: RestIssue[]; cut: boolean }>;
+  /**
+   * `fromPage` (default 1) is the first page read, 100 per page; `pages` pages are read from there. `cut`: there is more after the last
+   * page read. `pulls`: a GitHub store keeps pull requests in the answer (marked by `pull_request`).
+   */
+  listAll(o: { pages: number; fromPage?: number; pulls?: boolean; timeoutMs?: number }): Promise<{ issues: RestIssue[]; cut: boolean }>;
   listNewest(timeoutMs?: number): Promise<RestIssue[]>;
   listNewestCut(timeoutMs?: number): Promise<{ issues: RestIssue[]; cut: boolean }>;
   get(issue: number, timeoutMs?: number): Promise<RestIssue | undefined>;

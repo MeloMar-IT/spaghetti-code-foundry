@@ -4,6 +4,14 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2003, part 1 of #1995, follow-up of the reliability review of #1921): the search for the gap stories of a product fault keeps its place between checks, so a gap story hidden behind more than 6,400 newer issues is still found.
+  - **No page ceiling.** The first check reads 5 pages and one probe page; each later check reads the newest page (plus its probe) and 10 pages from the saved position. A gap story is made only when the search is complete, and exactly once.
+  - **The position is saved.** `gapScan` (in the incident file, with the repository, the top time, the next page, a boundary issue and the newest page's last issue) replaces `gapPages`. A later check goes on only when the boundary issue is in the re-read pages; otherwise the search restarts from page 1. A legacy `gapPages` is dropped.
+  - **Pull requests are filtered after the checks.** The boundary and head checks use the raw list, so a first page of only pull requests does not restart the search.
+  - **Stories found in a batch are taken up at once.** A story found while another is still missing is taken up and saved before the throw; the create of a missing story is not made when a save fails.
+  - Code: `listAll` (store, GitHub store, local store, fake store) and `listAllIssues` / `pagedIssues` (`src/github.ts`) take `fromPage` and `pulls`; `fromPage` below 1 rejects. `MAX_SEARCH_PAGES` is removed.
+  - Tests: the 64-page cases in `tests/product-fault-recovery.test.ts` are replaced; new `tests/gap-scan-local-store.test.ts` (the real chain through the local store on temp files, GitHub replaced); paging cases in `tests/github-open-issues.test.ts`, `tests/local-store.test.ts`, `tests/fake-store.test.ts`, `tests/incident-record-fields.test.ts`.
+  - Docs: `docs/USER_GUIDE.md` (the postmortem and follow-up stories paragraph).
 - Fixed (#1997, follow-up of the reliability review of #1959), the startup wait of the second-factor crash test (`tests/second-factor-crash.test.ts`). Test code only; no product code changed.
   - **The startup wait is one helper.** `waitForPort` (in the test file) reads the port from the child's first stdout line. It sets its startup timer only for that wait and clears the timer and the stdout listener when the wait ends, on every path.
   - **A spawn error ends the wait with the error.** The `error` listener stays for the child's whole life. A spawn failure such as `EAGAIN` rejects the wait, so the test fails with the error instead of an unhandled event. An error after the wait has settled is written with `console.error` (with the process id), never thrown.
