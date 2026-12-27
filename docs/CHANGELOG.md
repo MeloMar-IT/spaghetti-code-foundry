@@ -4,6 +4,16 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2015, the second time of #1659): the monitor no longer reports `test_budget_1` as a slow step when a changed test file was itself over its time budget. The fix of #1659 compared each file's time with other per-file visits, but a file over its budget is slow because of the story's own test, not because the Foundry got slower, so such visits still counted.
+  - **An over-budget file is recorded.** When `tools/test-budget.mjs` finds a file over its budget, it adds an `over` line to the step's `test-runs` record. The visit is then neither judged nor used as a usual time (`storyTimed` in `src/estimate.ts`). Run estimates still count it, and agent visits ignore `over`.
+  - **A failed record is marked.** If the `over` line cannot be written, the tool makes its own marker `test-runs.over-<pid>-<time>.missing`, which says the counts are not known. If the marker cannot be made either, the tool throws and the check says "not checked" in one line with exit status 1. The check now removes its own pending marker only when every file is recorded (`markPending`, `clearPending`, `recordOver`, `guarded`).
+  - **Older readers.** `over` is a known word of the record (`TEST_RUN_KINDS`), and the writer's own `.missing` markers are read as "counts not known" (`isTestRunMarker`). Older readers ignore the `over` line and keep the earlier rule.
+  - The slow-step description in the Problems page no longer says "2 minutes on the whole visit" and now says a file over its budget is not compared (`src/monitor/work-detectors.ts`).
+  - Code: `tools/test-budget.mjs`, `src/steps/slot-waits.ts`, `src/estimate.ts`, `src/monitor/work-detectors.ts`.
+  - Tests: `tests/test-counts.test.ts` (the `over` record and the marker), `tests/test-budget-tool.test.ts` (`recordOver`, `markPending`, `guarded`), `tests/estimate.test.ts` (an `over` visit is not judged or used as usual), `tests/monitor-work-detectors.test.ts` (the evidence case: three 150 s visits with `alone: 2` give a finding, and with `over: 2` none; files that got slower without `over` still report), `tests/test-budget-step.test.ts` and `tests/test-budget-chain.test.ts` (the step at a 20 s budget gives `{ alone: 3, over: 3 }`, at 60 s `{ alone: 3 }`).
+  - Not checked here: `tests/test-budget-step.test.ts` and `tests/test-budget-chain.test.ts` did not run in the sandbox (their temporary git repository fails there), so their new assertions are unverified until the gate runs them. `npm run build`, the full `npm test` and `npm run website` were not run here.
+  - Docs: `docs/USER_GUIDE.md` ("Test rules and time budget for coding steps" and the slow-step rules).
+
 ## 0.14.0 — 2026-12-27
 
 - Fixed (#2004, part 2 of #1995, follow-up of the reliability review of #1921), a product-fault postmortem issue and its gap stories need a readable sign-in login before they are made. The "best effort" login of #1921 no longer applies.

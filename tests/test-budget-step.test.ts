@@ -66,13 +66,15 @@ describe("the time budget step", () => {
   });
 
   it("records each file it runs alone, for the slow-step check (#1659)", async () => {
-    const record = async () => {
+    const record = async (budget = "60") => {
       const records = mkdtempSync(join(tmp, "records-"));
-      await step({}, { FACTORY_TEST_SLOT_WAIT_DIR: records });
+      await step({ test_file_budget_sec: budget }, { FACTORY_TEST_SLOT_WAIT_DIR: records });
       return readTestRuns(records);
     };
     for (let i = 0; i < 3; i++) add(`tests/f${i}.test.ts`);
     expect(await record()).toEqual({ alone: 3 });
+    // The fake reports 30 s: over a 20 s budget, each file also counts as `over` (#2015).
+    expect(await record("20")).toEqual({ alone: 3, over: 3 });
     git("clean", "-qfd");
     expect(await record()).toEqual({});
   });
