@@ -5071,6 +5071,12 @@ fault sooner"). Its stories are filed in the fault's own repository, once for ea
 - **Below that level:** the story still gets the labels above, but no build label and no epic line, and
   **Your turn** shows it as "waiting for you — a story for a gap". Add the build label yourself to have it
   built, or raise the autonomy level. The item stays until you press Dismiss.
+- **What failed:** a story for a "Runs failed in a row" incident has a "What failed" section. It lists each
+  failed step (at most 5) with a short error line from its newest run. Tokens, local paths and account names
+  are removed from both. A value that cannot be cleaned is shown as "(left out)".
+- **Different causes:** when the runs of such an incident failed for different reasons, no gap story is filed
+  and the Gaps section says so. A run that does not say why it failed does not count as a different cause.
+  Stories that already exist stay linked.
 - **The list:** the postmortem file gets a `## Gaps` section and the postmortem issue is edited to match.
   Each gap is listed with its story number.
 
