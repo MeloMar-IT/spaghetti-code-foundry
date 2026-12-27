@@ -85,3 +85,13 @@ npm run flows          # regenerate flows/*.yaml (node scripts/build-flows.mjs; 
 - Keep backward compatibility for existing installs (config, runs, flows, watchers, the markers in
   GitHub comments such as `<!-- claude-factory run=… -->`).
 - Plain, short English in user-facing text and docs.
+
+<!-- spaghetti-code-foundry:review-rules:begin -->
+## Review rules (kept by the Foundry)
+
+- Never let a failed write or recovery step fall through to a destructive overwrite; stop and report so the earlier record survives. (review finding error-handling, seen in 16 stories, since 2026-12-26)
+- When data formats change, block newer writers from producing fields that older readers reject, and test the mixed-version case. (review finding compatibility, seen in 9 stories, since 2026-12-26)
+- Make replay and retry idempotent with a stable event ID, and give every spawned process a bounded timeout and a cleanup step. (review finding resource-cleanup, seen in 8 stories, since 2026-12-26)
+- Handle every exit path, including unchanged and failed ones, and release locks only after the protected change is finished. (review finding concurrency, seen in 7 stories, since 2026-12-26)
+- Write tests that fail if the real behavior breaks, by exercising the actual code path and cleaning up in a finally block. (review finding test-coverage, seen in 6 stories, since 2026-12-26)
+<!-- spaghetti-code-foundry:review-rules:end -->

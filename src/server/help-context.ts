@@ -13,7 +13,8 @@ import type { NextStep } from "../next-step.js";
 import { allNext, nextFor, ownQueue, ownRecord, queueWithNext } from "./next.js";
 import { authorize, findRule } from "./permissions.js";
 import type { ApiContext } from "./server.js";
-import { runInScope, scopedRepos } from "./workspace-scope.js";
+import { seesName, seesRecord } from "./access-scope.js";
+import { runInScope, scopedRepos, seesRunId } from "./workspace-scope.js";
 import { userRecord, userRun } from "./user-view.js";
 
 /**
@@ -168,7 +169,8 @@ const ADAPTERS: Record<SnapshotKind, Adapter> = {
     if (!allowed(ctx, user, ["queue"])) return undefined;
     const omit = ["source", "locks", "folders", "owner"];
     if (user.role === "admin") {
-      const q = queueWithNext(ctx);
+      const all = queueWithNext(ctx);
+      const q = { pending: all.pending.filter((x) => seesRunId(ctx, user, x.runId)), active: all.active.filter((x) => seesRunId(ctx, user, x.runId)) };
       if (id === "queue") return make("queue", id, "the queue", { waiting: q.pending.length, working: q.active.length, firstWaitsFor: q.pending[0]?.next.status }, omit, guard);
       const p = RUN_ID.test(id) ? q.pending.find((x) => x.runId === id) : undefined;
       return p ? make("queue", id, "a queued run", { position: q.pending.indexOf(p) + 1, kind: p.kind, enqueuedAt: p.enqueuedAt, status: p.next.status, why: p.next.why }, omit, guard) : undefined;
@@ -183,7 +185,7 @@ const ADAPTERS: Record<SnapshotKind, Adapter> = {
   // settings of a repository are left out for both roles.
   repository: (ctx, user, id, guard) => {
     if (!UUID.test(id)) return undefined;
-    const rec = user.role === "admin" && allowed(ctx, user, ["admin", "repos"]) ? listAllRepos().find((r) => r.id === id) : allowed(ctx, user, ["repos"]) ? scopedRepos(user, listRepos(user.id)).find((r) => r.id === id) : undefined;
+    const rec = user.role === "admin" && allowed(ctx, user, ["admin", "repos"]) ? listAllRepos().find((r) => r.id === id && seesRecord(user, r)) : allowed(ctx, user, ["repos"]) ? scopedRepos(user, listRepos(user.id)).find((r) => r.id === id) : undefined;
     if (!rec) return undefined;
     const name = rec.url.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "");
     return make("repository", id, `the repository ${name}`, { name, signIn: rec.method, added: rec.added, connectionOk: rec.connection?.ok, connectionCheckedAt: rec.connection?.at },
@@ -202,7 +204,7 @@ const ADAPTERS: Record<SnapshotKind, Adapter> = {
   // GET /api/board — admin only. The id is the card's key, or "owner/name#number".
   issue: (ctx, user, id, guard) => {
     if (id.length > 200 || !allowed(ctx, user, ["board"])) return undefined;
-    for (const r of boardFor(ctx).repos) {
+    for (const r of boardFor(ctx, new Date(), user).repos) {
       for (const col of r.columns) {
         const c = col.cards.find((x) => x.key === id || `${r.repo}#${x.issue}` === id);
         if (!c) continue;
@@ -218,7 +220,7 @@ const ADAPTERS: Record<SnapshotKind, Adapter> = {
     if (!/^[0-9a-f]{16}$/.test(id) || !allowed(ctx, user, ["monitor", "findings", id])) return undefined;
     const { findings, broken } = readFindings();
     const f = broken ? undefined : findings.find((x) => markerHash(x.fingerprint) === id);
-    if (!f) return undefined;
+    if (!f || !seesName(user, f.repo)) return undefined;
     return make("problem", id, "a finding of the monitor", { detector: f.detector, severity: f.severity, summary: f.summary, about: f.about, repository: f.repo, firstSeen: f.firstSeen, lastSeen: f.lastSeen, timesSeen: f.count, gone: f.gone, bugStory: f.report?.issue },
       ["fingerprint", "evidence", "earlier stories", "skipped"], guard, f.gone ? ["lastSeen", "timesSeen"] : []);
   },

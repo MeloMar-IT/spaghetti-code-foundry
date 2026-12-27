@@ -83,6 +83,22 @@ describe("the connector secret store", () => {
     expect(listConnectorCredentials()).toEqual([]);
   });
 
+  it("a repeat after a failed old-key delete cleans the old keys and reports what is left", () => {
+    setConnectorSecret("jira-token", SECRET);
+    kc.fail("delete");
+    try {
+      expect(removeConnectorSecret("jira-token")).toMatchObject({ removed: 1 });
+      expect(removeConnectorSecret("jira-token").oldKeysLeft).toBeGreaterThan(0);
+      const again = removeConnectorSecret("jira-token");
+      expect(again.removed).toBe(0);
+      expect(again.oldKeysLeft).toBeGreaterThan(0);
+    } finally {
+      kc.fail();
+    }
+    expect(removeConnectorSecret("jira-token")).toEqual({ removed: 0, keyId: null, oldKeysLeft: 0 });
+    expect(kc.items()).toEqual({});
+  });
+
   it("reads a stored secret, and names the connector and the config name when it is not stored", () => {
     setConnectorSecret("jira-token", SECRET);
     expect(readConnectorSecret("jira", "jira-token")).toEqual({ secret: SECRET });
@@ -154,6 +170,24 @@ describe("scf credential connector-…", () => {
     expect(await connectorCredentialCommand(["connector-remove", "jira-token"], gone)).toBe(0);
     expect(gone.lines[1]).toContain("there is no connector credential");
     for (const line of [...set.lines, ...list.lines, ...gone.lines]) expect(line).not.toContain(SECRET);
+  });
+
+  it("a repeated connector-remove after a failed old-key delete still names the old keys, and exits 0 once it works", async () => {
+    await connectorCredentialCommand(["connector-set", "jira-token"], io({ stdin: [SECRET] }));
+    kc.fail("delete");
+    const first = io();
+    const second = io();
+    try {
+      expect(await connectorCredentialCommand(["connector-remove", "jira-token"], first)).toBe(1);
+      expect(await connectorCredentialCommand(["connector-remove", "jira-token"], second)).toBe(1);
+    } finally {
+      kc.fail();
+    }
+    expect(second.lines.join("\n")).toContain("there is no connector credential");
+    expect(second.lines.join("\n")).toContain("old key(s) are still");
+    const fixed = io();
+    expect(await connectorCredentialCommand(["connector-remove", "jira-token"], fixed)).toBe(0);
+    for (const line of [...first.lines, ...second.lines, ...fixed.lines]) expect(line).not.toContain(SECRET);
   });
 
   it("asks hidden on a terminal, and refuses an empty secret", async () => {

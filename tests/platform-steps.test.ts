@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -46,14 +46,15 @@ function withOld(flow: Flow, stepId: string, pairs: Array<[string, string]>): Fl
 
 interface Case { flow: Flow; stepId: string; vars?: Record<string, string>; outputs?: Array<[string, string]>; gh?: Record<string, string> }
 
-async function exec(c: Case, tag: string) {
+async function exec(c: Case, tag: string, extra?: { signal?: AbortSignal; env?: Record<string, string> }) {
   const log = join(home, `gh-${tag}.log`);
   const raw = `${log}.raw`; // the calls with their backslashes
   vi.unstubAllEnvs();
   for (const [k, v] of Object.entries({ FAKE_GH_LOG: log, ...c.gh })) vi.stubEnv(k, v);
   const r = await runShellStepAlone({
     flow: c.flow, stepId: c.stepId, workspace: join(home, "ws"), runDir: home, runId: "r-1", fakeTools: join(home, "bin"), outputs: c.outputs,
-    vars: { github_repo: "acme/app", ...c.vars }, env: { FACTORY_GH_RETRY_MS: "0", FACTORY_VAR_CI_SETTLE_SEC: "0" },
+    vars: { github_repo: "acme/app", ...c.vars }, env: { FACTORY_GH_RETRY_MS: "0", FACTORY_VAR_CI_SETTLE_SEC: "0", ...extra?.env },
+    signal: extra?.signal,
   });
   let ghLog = "";
   try {
@@ -61,7 +62,7 @@ async function exec(c: Case, tag: string) {
   } catch {
     // gh was never called
   }
-  return { output: r.output, exitCode: r.exitCode, calls: ghLog.split("\n").filter((l) => l.startsWith("gh ")) };
+  return { output: r.output, exitCode: r.exitCode, cancelled: r.cancelled, command: r.command, calls: ghLog.split("\n").filter((l) => l.startsWith("gh ")) };
 }
 
 /** Runs the step as it is and with the old text; the outputs and exit codes are equal. Returns both. */
@@ -122,8 +123,9 @@ describe("wait_ci", () => {
 describe("ci_logs", () => {
   const PAIRS: Array<[string, string]> = [
     ['node "$FACTORY_TOOLS/story" ci-run "$FACTORY_VAR_CI_RUN"', `gh run view "$FACTORY_VAR_CI_RUN" --repo "$FACTORY_VAR_GITHUB_REPO" --json workflowName,headSha,headBranch,url \\\n  --jq ${SUMMARY_JQ}`],
-    ['node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" 2>&1 | tail -200', 'gh run view "$FACTORY_VAR_CI_RUN" --repo "$FACTORY_VAR_GITHUB_REPO" --log-failed 2>&1 | tail -200'],
+    ['node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN"', 'gh run view "$FACTORY_VAR_CI_RUN" --repo "$FACTORY_VAR_GITHUB_REPO" --log-failed'],
   ];
+  const ci = (vars: Record<string, string>, gh: Record<string, string>): Case => ({ flow: load("ci-fix"), stepId: "ci_logs", vars, gh });
   const lines = Array.from({ length: 250 }, (_, i) => `log line ${i + 1}`).join("\n");
   const summary = "workflow: CI\ncommit: abc\nbranch: feat\nurl: https://example.invalid/runs/31";
 
@@ -136,6 +138,80 @@ describe("ci_logs", () => {
     expect(nu.calls).toHaveLength(2);
     expect(nu.calls).toEqual(old.calls); // the whole jq program too
     expect(nu.calls[0]).toContain(String.raw`--jq "workflow: \(.workflowName)\ncommit: \(.headSha)\nbranch: \(.headBranch)\nurl: \(.url)"`);
+  });
+
+  it("fails when neither the summary nor the log can be read", async () => {
+    const r = await exec(ci({ ci_run: "31" }, { FAKE_GH_FAIL: "run view", FAKE_GH_FAILED_LOG: lines }), "new");
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("could not read the summary of CI run 31");
+    expect(r.output).not.toContain("=== failed job logs (tail) ===");
+    expect(r.calls).toHaveLength(1);
+  });
+
+  it("fails when only the summary cannot be read, and does not fetch the log", async () => {
+    const r = await exec(ci({ ci_run: "31" }, { FAKE_GH_FAIL_ON: "workflowName", FAKE_GH_FAILED_LOG: lines }), "new");
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("could not read the summary of CI run 31");
+    expect(r.output).not.toContain("log line");
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]).toMatch(/^gh run view 31/);
+  });
+
+  it("fails when the failed log cannot be read, and still shows the error", async () => {
+    const r = await exec(ci({ ci_run: "31" }, { FAKE_GH_RUN_SUMMARY: summary, FAKE_GH_FAIL_ON: "--log-failed", FAKE_GH_FAIL_TEXT: "HTTP 404: Not Found" }), "new");
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain(summary);
+    expect(r.output).toContain("=== failed job logs (tail) ===");
+    expect(r.output).toContain("HTTP 404: Not Found");
+    expect(r.output).toContain("could not read the failed job logs of CI run 31");
+    expect(r.calls).toHaveLength(2);
+  });
+
+  it("writes nothing to the temporary folder, also when it is cancelled during the log call", async () => {
+    const tmp = join(home, "tmp");
+    mkdirSync(tmp);
+    const hold = join(home, "hold");
+    writeFileSync(hold, "");
+    const ac = new AbortController();
+    const c = ci({ ci_run: "31" }, { FAKE_GH_RUN_SUMMARY: summary, FAKE_GH_FAILED_LOG: lines, FAKE_GH_HOLD: hold, FAKE_GH_HOLD_ON: "--log-failed" });
+    const running = exec(c, "new", { signal: ac.signal, env: { TMPDIR: tmp } });
+    running.catch(() => undefined); // settled in finally, also when an assertion fails first
+    try {
+      await vi.waitFor(() => expect(readFileSync(join(home, "gh-new.log.raw"), "utf8")).toContain("--log-failed"), { timeout: 10_000, interval: 20 });
+      expect(readdirSync(tmp)).toEqual([]);
+      ac.abort();
+      const r = await running;
+      expect(r.cancelled).toBe(true);
+      expect(readdirSync(tmp)).toEqual([]);
+      expect(r.command).not.toContain("mktemp");
+      expect(r.command).not.toContain("trap");
+    } finally {
+      ac.abort();
+      rmSync(hold, { force: true });
+      await running.catch(() => undefined);
+    }
+  });
+
+  it("leaves the temporary folder empty on success and on a failed log call", async () => {
+    const tmp = join(home, "tmp");
+    mkdirSync(tmp);
+    const ok = await exec(ci({ ci_run: "31" }, { FAKE_GH_RUN_SUMMARY: summary, FAKE_GH_FAILED_LOG: lines }), "new", { env: { TMPDIR: tmp } });
+    expect(ok.exitCode).toBe(0);
+    expect(readdirSync(tmp)).toEqual([]);
+    const bad = await exec(ci({ ci_run: "31" }, { FAKE_GH_RUN_SUMMARY: summary, FAKE_GH_FAIL_ON: "--log-failed" }), "new", { env: { TMPDIR: tmp } });
+    expect(bad.exitCode).toBe(1);
+    expect(bad.output).toContain("could not read the failed job logs of CI run 31");
+    expect(readdirSync(tmp)).toEqual([]);
+  });
+
+  it("fails when the log cannot be printed", async () => {
+    const fakeTail = join(home, "bin", "tail");
+    writeFileSync(fakeTail, "#!/bin/sh\necho 'tail: cannot read' >&2\nexit 1\n");
+    chmodSync(fakeTail, 0o755);
+    const r = await exec(ci({ ci_run: "31" }, { FAKE_GH_RUN_SUMMARY: summary, FAKE_GH_FAILED_LOG: lines }), "new");
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("could not print the failed job logs of CI run 31");
+    expect(r.calls).toHaveLength(2);
   });
 
   it("refuses a run id that is not a number, with no gh call", async () => {

@@ -24,6 +24,7 @@ import { nextStep } from "../src/next-step.js";
 import { stampHolds, waitStarts } from "../src/queue/wait-reason.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { fakeGithub } from "./helpers/fake-github.js";
+import { confirmFindings } from "../tools/findings-list.mjs";
 
 const NOW = new Date("2026-10-01T12:00:00Z");
 const MIN = 60_000;
@@ -235,6 +236,55 @@ describe("same step failing", () => {
 
     it("still counts a stop of red mode", () => {
       expect(find("same-step-failing", { runs: ids.map((i) => stopOf(i, "BASELINE: stopped — the issue names no failing tests to fix\n")) })).toHaveLength(1);
+    });
+  });
+
+  describe("a stop by the story's own findings after the one fix pass (#1943)", () => {
+    const stop = (i: string, output: string, id = "findings_confirm", type = "shell") =>
+      run({ reason: `step "${id}" failed: exit code 1`, vars: { github_repo: "acme/app", issue: i }, flowDef: flowDef([{ id, type: "shell", run: "x" }]), history: [rec({ id, type: type as never, ok: false, error: "exit code 1", output })] });
+    const STORY = "FINDINGS_LEFT: 1 (1 block)\n- BLOCKS T1 [tests] high: tests failed\nFINDINGS_STOP: story — the confirm pass failed: 1 blocking finding(s) left after the one fix pass (T1 tests); there is no second fix pass. The whole list is in findings.json.\n";
+    const CHECK = STORY.replace("FINDINGS_STOP: story", "FINDINGS_STOP: check");
+    const ids = ["1", "2", "3"];
+    const many = (out: string, id?: string, type?: string) => find("same-step-failing", { runs: ids.map((i) => stop(i, out, id, type)) });
+
+    it("does not count a stop of the story's own findings", () => {
+      expect(many(STORY)).toEqual([]);
+    });
+
+    it("counts a stop of a check that failed closed, with the marker line as evidence", () => {
+      const f = many(CHECK);
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("same-step-failing|acme/app|issue-gitflow|findings_confirm");
+      expect(f[0]!.evidence.lines).toContain(CHECK.trim().split("\n").at(-1)!.slice(0, 160));
+    });
+
+    it("counts a marker that is not the last line, another step, an agent step and older output", () => {
+      expect(many(`${STORY}findings: the list could not be checked`)).toHaveLength(1);
+      expect(many(STORY, "tests")).toHaveLength(1);
+      expect(many(STORY, "findings_confirm", "claude")).toHaveLength(1);
+      expect(many("FINDINGS_LEFT: 1 (1 block)\nstopped: 1 blocking finding(s) are left after the one fix pass; there is no second fix pass.\n")).toHaveLength(1);
+    });
+
+    it("takes the real output of the confirm pass: a failing test is the story's, a stopped test run is counted", () => {
+      const env = (out: string) => ({ FACTORY_RAN_FIX_FINDINGS: "7", FACTORY_RAN_RUN_TESTS_1: "8", FACTORY_FAILED_RUN_TESTS_1: "1", FACTORY_OUT_RUN_TESTS_1: out });
+      const outputOf = (out: string) => {
+        const d = mkdtempSync(join(tmpdir(), "confirm-chain-"));
+        try {
+          return confirmFindings(env(out), d).text;
+        } finally {
+          rmSync(d, { recursive: true, force: true });
+        }
+      };
+      expect(many(outputOf(" FAIL  a.test.ts > one\nresult: FAILED (exit 1)"))).toEqual([]);
+      // the tests were killed: no test is named
+      expect(many(outputOf("result: FAILED (exit 1)"))).toHaveLength(1);
+      const f = many(outputOf("test-slot: stopped after 900 s — the time limit is 900 s\nresult: FAILED (exit 124)"));
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.lines!.some((l) => l.startsWith("FINDINGS_STOP: check"))).toBe(true);
+    });
+
+    it("counts only the issues that are not story stops", () => {
+      expect(find("same-step-failing", { runs: [stop("1", STORY), stop("2", STORY), stop("3", CHECK)] })).toEqual([]);
     });
   });
 
@@ -802,6 +852,13 @@ describe("develop is red", () => {
       expect(find("develop-red", { runs: [staticRed(60), failedOn(30)] })).toHaveLength(1);
     });
 
+    it("counts failed static checks apart from stories that share one named test", () => {
+      const two = find("develop-red", { runs: [staticRed(60), staticRed(30)] });
+      expect(two[0]!.evidence.counts).toEqual({ failures_in_a_row: 2, stories: 2, stories_with_unnamed_tests: 0, stories_with_one_same_test: 0, stories_with_failed_static_checks: 2 });
+      const mixed = find("develop-red", { runs: [staticRed(60), failedOn(30)] });
+      expect(mixed[0]!.evidence.counts).toMatchObject({ stories_with_unnamed_tests: 1, stories_with_one_same_test: 0, stories_with_failed_static_checks: 1 });
+    });
+
     it("does not match a test item named (static checks) with a static-check red", () => {
       expect(find("develop-red", { runs: [staticRed(60), failedOn(30, "(static checks): failure")] })).toEqual([]);
     });
@@ -991,12 +1048,63 @@ describe("slow step", () => {
       expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|test_budget_1");
     });
 
-    it("reports files that all got slower, up to the time limit", () => {
+    it("reports files that all got slower, while none went over its budget", () => {
       expect(find("slow-step", { runs: seven(300, 5), history: buildHistory(usual(20, 5)) })).toHaveLength(1);
+    });
+
+    it("does not report files that got slower up to the time limit: the budget step records them as over (#2015)", () => {
+      // 60 s per file is the limit of a 20 s budget: every file is `over`, as tools/test-budget.mjs writes it.
+      const runs = Array.from({ length: 7 }, (_, i) => visit(300, { alone: 5, over: 5 }, 10 * (i + 1)));
+      expect(find("slow-step", { runs, history: buildHistory(usual(20, 5)) })).toEqual([]);
+    });
+
+    it("does not report visits whose files went over the budget (#2015)", () => {
+      // The figures of the evidence: usual 0 min, slowest 1 min, three visits of 150 s with two heavy files each.
+      const history = buildHistory([...usual(15, 1), ...none]);
+      const heavy = (testRuns: object) => [10, 20, 30].map((m) => visit(150, testRuns, m));
+      const f = find("slow-step", { runs: heavy({ alone: 2 }), history });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ slow_visits: 3, usual_minutes: 0, slowest_minutes: 1 });
+      expect(find("slow-step", { runs: heavy({ alone: 2, over: 2 }), history })).toEqual([]);
     });
 
     it("leaves a visit under 2 minutes alone, also with one slow file among fast ones", () => {
       expect(find("slow-step", { runs: seven(76, 5), history: buildHistory(usual(20, 5)) })).toEqual([]);
+    });
+  });
+
+  describe("risky check (#1936)", () => {
+    // Made-up figures from the evidence of the issue: 4 of 23 visits slow, usual 0 min, slowest 16 min.
+    const riskyFlow = flowDef([{ id: "a", type: "shell", run: "x" }, { id: "risky_check", type: "shell", run: "x" }]);
+    const visit = (sec: number, testRuns: object, endedMinAgo = 40) =>
+      done(0, { flowDef: riskyFlow, testRecording: 1, history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "risky_check", durationMs: sec * 1000, testRuns, startedAt: ago(endedMinAgo * MIN + sec * 1000) })] });
+    const noTests = (count: number) => Array.from({ length: count }, () => visit(0.1, {}));
+    const chain = (minutes: number[], testRuns: object) => minutes.map((m, i) => visit(m * 60, testRuns, 10 + 10 * i));
+    const slowFinding = (runs: ReturnType<typeof visit>[], history: ReturnType<typeof visit>[]) => find("slow-step", { runs, history: buildHistory(history) });
+
+    it("does not report chain-test visits against visits that ran no test (warm-up: too few per-file samples)", () => {
+      const history = [...noTests(30), ...chain([6, 6, 6], { alone: 3 })];
+      expect(slowFinding([...noTests(19), ...chain([10, 12, 14, 16], { alone: 3 })], history)).toEqual([]);
+    });
+
+    it("judges ordinary chain-test visits per file once there are enough, mixed with no-test visits", () => {
+      const history = [...noTests(30), ...chain(Array.from({ length: 12 }, () => 6), { alone: 3 })];
+      // 2 min per file, as usual: not slow, though far above the whole-visit time of the no-test visits
+      expect(slowFinding([...noTests(19), ...chain([6, 6, 7, 6], { alone: 3 })], history)).toEqual([]);
+    });
+
+    it("the same visits without the records are reported (the old behaviour)", () => {
+      const f = slowFinding([...noTests(19), ...chain([10, 12, 14, 16], {})], noTests(30));
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|risky_check");
+      expect(f[0]!.evidence.counts).toMatchObject({ slow_visits: 4, visits: 23, usual_minutes: 0 });
+    });
+
+    it("still reports chain tests that really got slower", () => {
+      const history = Array.from({ length: 10 }, () => visit(6 * 60, { alone: 3 }));
+      const f = slowFinding(chain([20, 20, 20], { alone: 1 }), history);
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|risky_check");
     });
   });
 
@@ -1118,6 +1226,7 @@ describe("slow step", () => {
   });
 
   describe("an agent step that runs the tests itself (address_reliability, #1880)", () => {
+    // The real chain (engine record → run.json → Monitor → stored finding) is in monitor-agent-timing-chain.test.ts.
     // Made-up figures built from the report (5 of 15 slow, usual 0%, usual 2 minutes, slowest 18): the run records were not available.
     const reliabilityFlow = flowDef([{ id: "implement", type: "claude", prompt: "p" }, { id: "address_reliability", type: "claude", prompt: "p" }]);
     /** A visit of `min` minutes at the usual 7.5 s per model turn; the rest is tool time. */

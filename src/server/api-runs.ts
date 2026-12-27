@@ -12,7 +12,7 @@ import { runEvidenceView } from "./evidence-view.js";
 import { runTestTimesView } from "./test-times-view.js";
 import { auditAction } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
-import { briefInScope, callerWorkspaces, findScopedRepo, inWorkspaces, runInScope, userWorkspaces } from "./workspace-scope.js";
+import { briefInScope, callerWorkspaces, findScopedRepo, inWorkspaces, runInScope, seesRunId, userWorkspaces } from "./workspace-scope.js";
 import { DELETED_OWNER, isRefinementRun, ownerNames } from "../auth/run-owner.js";
 import { isRefinementFlow } from "../flow/usage.js";
 import { AnswerRefused, effectiveVars } from "../engine/runner.js";
@@ -25,6 +25,10 @@ import { isVarName, type Flow } from "../flow/schema.js";
 import { guardedRepos } from "./api-repos.js";
 import { adminOrGranted, checkReleaseRef, isReleaseBuildFlow, publishedFlows } from "./permissions.js";
 import { requirePermission, targetOfRepo } from "./role-check.js";
+import { getRepo, listAllRepos } from "../auth/repos.js";
+import type { GrantTarget } from "../auth/roles.js";
+import { askWhileOpen, needsAccessAnswer } from "./access-check.js";
+import { placesOfName, seesRun } from "./access-scope.js";
 import { workspaceForJob } from "../workspaces/index.js";
 import { HttpError, NAME_RE, readJson, send, str } from "./http.js";
 import { hideForeign, nextFor, ownQueue, ownRecord, queueWithNext, runSince } from "./next.js";
@@ -112,7 +116,20 @@ export function runsFor(ctx: ApiContext, user: User, filter: RunFilter): RunSumm
     .flatMap((b) => slimRow(ctx.scheduler, b.dirName, want) ?? []);
 }
 
-export type ResumeAction = "resume" | "approve" | "reject";
+/**
+ * Every place a new run works in (#1710), whoever owns it: the repository of its final variables, the local project they name, and the
+ * connected local project whose folder it uses. Without any of them the workspace the job gets.
+ */
+function placesOfStart(user: User, flow: Flow, folder: string, vars: Record<string, string>): GrantTarget[] {
+  const name = vars.github_repo || undefined;
+  const project = vars.repo_id ? getRepo(vars.repo_id) : undefined;
+  const connected = flow.workspace === "empty" ? [] : listAllRepos().filter((r) => r.method === "local" && resolve(r.url) === folder);
+  const projects = [...(project ? [project] : []), ...connected].map(targetOfRepo);
+  if (name === undefined && projects.length) return projects;
+  return [...placesOfName(name, user.id, workspaceForJob({ githubRepo: name, owner: user.id })), ...projects];
+}
+
+export type ResumeAction ="resume" | "approve" | "reject";
 
 /** The lock key and the place of a bug story, for a job that resumes a run. */
 export function jobMetaFor(ctx: ApiContext, user: User, s: RunSummary, source: string): JobMeta {
@@ -207,12 +224,15 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (seg[0] === "queue" && method === "GET") {
     // A queued architect read says which refinement session it is for; the source itself stays with the admin.
     const sessionOf = new Map(scheduler.queue().pending.flatMap((p) => (refinementSessionOf(p.source) ? [[p.runId, refinementSessionOf(p.source)!] as const] : [])));
-    const q = admin ? queueWithNext(ctx) : ownQueue(ctx, user.id);
+    const own = admin ? queueWithNext(ctx) : ownQueue(ctx, user.id);
+    // the access decider (#1710) must allow each job, also for an admin
+    const seen = <T extends { runId: string }>(jobs: T[]): T[] => jobs.filter((j) => seesRunId(ctx, user, j.runId));
+    const q = { ...own, pending: seen<(typeof own.pending)[number]>(own.pending), active: seen<(typeof own.active)[number]>(own.active) };
     return send(res, 200, { ...q, pending: q.pending.map((p) => (sessionOf.has(p.runId) ? { ...p, refinement: sessionOf.get(p.runId) } : p)) }), true;
   }
   if (seg[0] === "run-owners" && !seg[1] && method === "GET") {
     const counts = new Map<string, number>();
-    for (const b of scheduler.briefs()) if (b.owner) counts.set(b.owner, (counts.get(b.owner) ?? 0) + 1);
+    for (const b of scheduler.briefs()) if (b.owner && seesRun(user, b)) counts.set(b.owner, (counts.get(b.owner) ?? 0) + 1);
     const names = ownerNames();
     const owners = [...counts].map(([oid, runs]) => ({ id: oid, name: names.get(oid) ?? DELETED_OWNER, runs }));
     return send(res, 200, owners.sort((a, b) => a.name.localeCompare(b.name))), true;
@@ -316,9 +336,22 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
         requirePermission(ctx, user, isReleaseBuildFlow(flow) ? ["start-work", "release"] : ["start-work"], target);
       }
     }
+    // The access decider (#1710) is asked for the permissions this start needs, where the run really works (the route rule could only
+    // name the workspace level): start-work, and release for a release build. The own checks above have passed.
+    let frozen = asUser;
+    if (needsAccessAnswer()) {
+      if (!frozen) {
+        // the repository can come from the flow or the folder's settings: they are applied now, and what was asked about is what runs
+        runVars = effectiveVars(flow, repo, vars, (m) => opts.log?.(m));
+        frozen = true;
+      }
+      const places = guardedRepos(ctx, () => placesOfStart(user, flow, repo, runVars));
+      // a request that disconnects while the decider is asked is not submitted (its slot is released when the decider settles)
+      if (!(await askWhileOpen(res, user, isReleaseBuildFlow(flow) ? ["start-work", "release"] : ["start-work"], places))) return true;
+    }
     const lockKey = runVars.github_repo && (runVars.issue || runVars.pr) ? `${runVars.github_repo}#${runVars.issue || runVars.pr}` : undefined;
     const runId = scheduler.submit(
-      { kind: "run", flow, task, repo, vars: runVars, ...(asUser ? { frozenVars: true } : {}) },
+      { kind: "run", flow, task, repo, vars: runVars, ...(frozen ? { frozenVars: true } : {}) },
       { lockKey, source: "ui", owner: user.id, queuedBy: user.id },
     );
     auditAction(ctx.diagLog, user.id, "run-start", runId);

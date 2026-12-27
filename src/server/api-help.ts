@@ -38,6 +38,8 @@ import {
 import { addStats, readStats, sumStats, sweepStats } from "../help/telemetry.js";
 import { HelpTurns, REFUSAL_WORDS, TurnRefused, helpPaused, helpTarget, type Asker, type RefusalCode } from "../help/turn.js";
 import type { Config } from "../config.js";
+import { needsAccessAnswer } from "./access-check.js";
+import { answered, ownAccessScope, settleAccess } from "./access-scope.js";
 import { currentAccount, helpSnapshot, snapshotResolver } from "./help-context.js";
 import { handoffsFor, recordHandoff } from "./help-handoff.js";
 import { CheckNotStored, liveEvidence, offerConversation, runOffer } from "./help-evidence.js";
@@ -141,6 +143,8 @@ export function helpTurnsOf(ctx: ApiContext): HelpTurns {
       tools: helpTools(ctx),
       after: (done) => actAlone(ctx, done, { allow: (a) => helpAllowed(ctx, a) }),
       accountBudget: (owner) => effectiveLimits(owner, ctx.diagLog).dailyBudgetUsd,
+      // only with an access decider (#1710), which is set while the server starts
+      ...(needsAccessAnswer() ? { access: { scope: ownAccessScope, settle: settleAccess } } : {}),
       evidence: (input) => {
         const guard = { patterns: ctx.config().help.sensitive_patterns ?? [] };
         const who = currentAccount({ id: input.owner, role: input.role });
@@ -332,7 +336,7 @@ export const helpRoutes: Route = async (ctx, req, res, seg, method, user) => {
     const no = helpAllowed(ctx, asker);
     if (no === "not-allowed") throw new HttpError(REFUSED[no], REFUSAL_WORDS[no]);
     const body = await readJson(req);
-    const { context, resolved } = guardedHelp(ctx, () => turns.describe(asker, body));
+    const { context, resolved } = await guardedHelpAsync(ctx, () => answered(() => turns.describe(asker, body)));
     send(res, 200, {
       context,
       size: context ? contextSize(context) : 0,
@@ -439,11 +443,13 @@ export const helpRoutes: Route = async (ctx, req, res, seg, method, user) => {
     const guard = { patterns: ctx.config().help.sensitive_patterns ?? [] };
     if (method === "GET") {
       const message = new URL(req.url ?? "/", "http://x").searchParams.get("message");
-      send(res, 200, { offers: guardedHelp(ctx, () => handoffsFor(ctx, asker, id, message, guard)).offers });
+      const { offers } = await guardedHelpAsync(ctx, () => answered(() => handoffsFor(ctx, asker, id, message, guard)));
+      send(res, 200, { offers });
       return true;
     }
     guardedHelp(ctx, () => offerConversation(ctx, asker, id));
     const body = await readJson(req);
+    await settleAccess(() => handoffsFor(ctx, asker, id, body.message, guard));
     const { conversation, offer } = guardedHelp(ctx, () => recordHandoff(ctx, asker, id, body, guard));
     auditHelp(ctx, user.id, "help-action", "ok", targetOf(id), `handoff ${offer.where}`);
     send(res, 200, { conversation: conversationView(conversation, user), offer });

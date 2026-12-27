@@ -1,0 +1,15 @@
+{
+  "name": "@melomar-it/scf-plugin-oidc",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OIDC sign-in for the Spaghetti Code Foundry (plugin API 0.12 or later)",
+  "license": "FSL-1.1-MIT",
+  "exports": {
+    ".": "./oidc-plugin.js",
+    "./oidc-plugin.js": "./oidc-plugin.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

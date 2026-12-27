@@ -9,7 +9,7 @@ const FLOWS = ["issue-gitflow", "issue-code-daily", "release-daily", "skill-writ
 const flows = Object.fromEntries(FLOWS.map((name) => [name, parseFlow(readFileSync(resolve(`flows/${name}.yaml`), "utf8"))]));
 const gitflow = flows["issue-gitflow"]!;
 const shellSteps = FLOWS.flatMap((name) => flows[name]!.steps.flatMap((s) => (s.type === "shell" ? [{ flow: name, step: s }] : [])));
-const MAKES_HISTORY = /git commit\b|git merge (?!--abort|-base)|git commit-tree|git tag -a/;
+const MAKES_HISTORY = /git commit\b|git merge (?!--abort|-base)|git commit-tree|git tag -a|git rebase (?!--abort)|git pull\b[^\n]*--rebase/;
 
 describe("built-in flows: steps that commit, merge or tag sign", () => {
   it("every step that makes a commit, merge, tag or commit-tree has sign: true, except pretest_merge", () => {
@@ -18,6 +18,16 @@ describe("built-in flows: steps that commit, merge or tag sign", () => {
     const trial = shellSteps.filter(({ step }) => step.id === "pretest_merge");
     expect(trial.length).toBeGreaterThan(0);
     expect(trial.every(({ step }) => step.sign !== true)).toBe(true);
+  });
+
+  it("the daily push signs its rebase, aborts a failed one and checks the signatures before it pushes (#1910)", () => {
+    const push = flows["issue-code-daily"]!.steps.find((s) => s.id === "push");
+    expect(push?.type === "shell" && push.sign === true).toBe(true);
+    const run = push?.type === "shell" ? push.run : "";
+    expect(run).toContain("git rebase --abort");
+    expect(run).toContain("UNSIGNED:");
+    expect(run).not.toContain("git pull");
+    expect(run.indexOf("UNSIGNED:")).toBeLessThan(run.indexOf("git push"));
   });
 
   it("no step that signs runs the tests", () => {

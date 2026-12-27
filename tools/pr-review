@@ -14,15 +14,22 @@
 //   pr-review post <run-dir>           posts one review for the head commit, at most once; then resolves the earlier comments of the Foundry that both
 //                                      agents call fixed (never a thread a person wrote or replied to)
 //   pr-review status error <run-dir>   sets the commit status to error after a failed step (only with review_status on)
+//   pr-review status start <run-dir>   under the lock @pr-review: looks again for a review of the head, then sets the final status from it
+//                                      (prints ALREADY_REVIEWED: yes) or pending; sets nothing when the reviews cannot be read (only with review_status on)
 // check verify: after 3 bad answers it prints VERIFY_GAVE_UP: yes and exits 0 (the flow routes to status_error).
 // repo-access: remote for info, post, status
 // Env of rules: FACTORY_REVIEW_RULES_TEAM, FACTORY_REVIEW_RULES_REPO, FACTORY_REVIEW_RULES_ERROR (set: a rule could not be read), FACTORY_WORKSPACE.
 // Files in <run-dir>: pr.json, changed-lines.json, scope.json, threads.json, review.json, verified.json, posting.json, posted.json, resolved.json,
 // status.json, verify-checks.json.
+// acceptance.json (#1737): the kind of every line comment posted, and which comments people accepted or rejected (read in `info`, and
+// when a thread is resolved). It stays in the run folder (the sandbox does not reach the data folder); the server folds it into its data
+// file when the run ends. FACTORY_REVIEW_DROP_KINDS: a JSON list of kinds people rarely accept on this repository; `post` leaves their
+// confirmed findings out (only style, rules, tests, performance and other: never security, correctness, error-handling or data-loss).
 // Env: FACTORY_VAR_GITHUB_REPO, FACTORY_VAR_PR, FACTORY_VAR_REVIEW_STATUS, FACTORY_RUN_ID, FACTORY_OUT_* and FACTORY_RAN_* of the steps.
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 process.env.FACTORY_GH_BIN ||= "gh";
 const env = process.env;
@@ -37,6 +44,12 @@ const firstLine = (e) => String(e?.message || e).split("\n")[0].slice(0, 300);
 let P;
 try {
   P = await import(new URL("../dist/review/pull-request.js", import.meta.url).href);
+} catch (e) {
+  fail(`could not load the review logic: ${firstLine(e)}`);
+}
+let A;
+try {
+  A = await import(new URL("../dist/review/acceptance.js", import.meta.url).href);
 } catch (e) {
   fail(`could not load the review logic: ${firstLine(e)}`);
 }
@@ -77,6 +90,35 @@ function saveJson(dir, name, value) {
 }
 const runDirOf = (a) => (a && a.length > 0 ? a : fail("the run folder is missing"));
 
+/**
+ * Brings acceptance.json up to date from the receipts of the run folder: the kinds posted (posted.json) and the comments resolved as fixed
+ * (resolved.json). Starts the file when `info` did not. Never fails the step: the accounting must not stop a review.
+ */
+function syncAcceptance(dir, pr, outcomes) {
+  try {
+    const old = readOptional(dir, A.RUN_FILE);
+    const before = JSON.stringify({ ...old, folded: false });
+    const base = old && old.version === 1 && old.head === pr.head
+      ? old
+      : { version: 1, pr: pr.number, head: pr.head, startedAt: new Date().toISOString(), posted: {}, outcomes: [], folded: false };
+    const posted = receiptOf(dir, "posted.json", pr.head)?.kinds;
+    if (posted && typeof posted === "object") {
+      base.posted = Object.fromEntries(Object.entries(posted).filter(([k, n]) => A.isKind(k) && Number.isInteger(n) && n >= 0 && n <= 1000));
+    }
+    const list = new Map((Array.isArray(base.outcomes) ? base.outcomes : []).map((o) => [o.thread, o]));
+    const fixed = receiptOf(dir, "resolved.json", pr.head)?.outcomes;
+    for (const o of [...(outcomes ?? []), ...(Array.isArray(fixed) ? fixed : [])]) {
+      if (o && typeof o.thread === "string" && A.isKind(o.kind) && (o.outcome === "accepted" || o.outcome === "rejected")) list.set(o.thread, { thread: o.thread, kind: o.kind, outcome: o.outcome, at: typeof o.at === "string" ? o.at : base.startedAt });
+    }
+    base.outcomes = [...list.values()].slice(0, 1000);
+    // A changed snapshot is pending again: the server folded an earlier state of this run (a failed run is folded too) and must fold this one.
+    if (JSON.stringify({ ...base, folded: false }) !== before) base.folded = false;
+    saveJson(dir, A.RUN_FILE, base);
+  } catch (e) {
+    console.log(`The comment accounting could not be written (${firstLine(e)}): the review goes on.`);
+  }
+}
+
 async function storeOf() {
   try {
     const { storeForTool } = await import(new URL("../dist/stories/store.js", import.meta.url).href);
@@ -86,13 +128,26 @@ async function storeOf() {
   }
 }
 
-/** The login gh acts as; "" when it cannot be read (for example a GitHub App token). */
+/** The login gh acts as; '' when it cannot be read (a GitHub App token): then readReviews asks GitHub which reviews are its own. */
 async function loginOf(store) {
   try {
     return String((await store.stepLogin?.(30_000)) ?? "").trim();
   } catch {
     return "";
   }
+}
+
+/**
+ * The reviews of the pull request. With no login (a GitHub App token has none), each is marked `mine` when GitHub says the account gh
+ * acts as wrote it (viewerDidAuthor); the REST list is read first, so a review missing from the second read counts as not ours.
+ * Throws when either read fails, or when this store cannot tell its own reviews.
+ */
+async function readReviews(store, number, login, timeoutMs) {
+  const reviews = await store.changeReviews(number, timeoutMs);
+  if (login) return reviews;
+  if (typeof store.ownReviewIds !== "function") throw new Error("this store cannot tell its own reviews without a login");
+  const own = new Set(await store.ownReviewIds(number, timeoutMs));
+  return reviews.map((r) => ({ ...r, mine: typeof r.id === "number" && own.has(r.id) }));
 }
 
 /**
@@ -106,6 +161,57 @@ async function setStatus(store, dir, head, status, counts) {
   await store.setCommitStatus(head, status, 60_000);
   saveJson(dir, "status.json", { head, state: status.state, ...extra });
   console.log(`Commit status ${status.context}: ${status.state} — ${status.description}`);
+}
+
+/**
+ * The Foundry's own open line comments, and what people did with its comments so far. Never throws: threads that cannot be read give
+ * no comments and no outcomes.
+ */
+async function readFeedback(store, reviews, login, at) {
+  const none = { comments: [], outcomes: [] };
+  // With no login (a GitHub App token) the open comments are still read (by `mine`); outcomes need a login and stay empty.
+  if (!reviews) return none;
+  if (typeof store.reviewThreads !== "function") {
+    console.log("This store cannot read review threads: no earlier comments are offered.");
+    return none;
+  }
+  try {
+    const threads = await store.reviewThreads(prNumber, 90_000);
+    const trusted = P.trustedReviewIds(reviews, login);
+    const comments = P.openComments(threads, login, trusted);
+    // Only people with write access on the repository count: an outsider's reaction cannot steer what is posted. A lookup that fails counts nobody.
+    const people = new Set();
+    for (const who of A.feedbackLogins(threads, login, trusted)) {
+      try {
+        if (["write", "maintain", "admin"].includes(await store.permission(who, 30_000))) people.add(who);
+      } catch {
+        // unknown: not counted
+      }
+    }
+    const outcomes = A.observedOutcomes(threads, login, trusted, people).slice(0, 1000).map((o) => ({ ...o, at }));
+    console.log(`${outcomes.length} comments of the Foundry that people accepted or rejected`);
+    console.log(`${comments.length} open comments of the Foundry (of ${threads.length} threads)`);
+    return { comments, outcomes };
+  } catch (e) {
+    console.log(`The review threads could not be read (${firstLine(e)}): no earlier comments are offered.`);
+    return none;
+  }
+}
+
+/** The posted kinds of the review that is on GitHub already, from the markers of its comments; undefined when they cannot be read. */
+async function kindsOnGithub(store, pr, reviews, login) {
+  try {
+    const ids = P.trustedReviewIds(reviews.filter((r) => r.commitId === pr.head), login);
+    const kinds = {};
+    for (const t of await store.reviewThreads(pr.number, 60_000)) {
+      const kind = t.author === login && ids.has(t.reviewId) ? A.kindFromBody(t.body) : undefined;
+      if (kind) kinds[kind] = (kinds[kind] ?? 0) + 1;
+    }
+    return kinds;
+  } catch (e) {
+    console.log(`The kinds of the posted comments could not be read (${firstLine(e)}): they are not counted.`);
+    return undefined;
+  }
 }
 
 async function info() {
@@ -127,14 +233,11 @@ async function info() {
   // Only saves the cost of the agents: the check that counts is the one in `post`. Anything unreadable here means a full review with no comments offered.
   const login = await loginOf(store);
   let reviews;
-  if (!login) {
-    console.log("The account gh acts as is not known: earlier reviews are not looked for.");
-  } else {
-    try {
-      reviews = await store.changeReviews(prNumber, 60_000);
-    } catch (e) {
-      console.log(`The earlier reviews could not be read (${firstLine(e)}): the check is made again before posting.`);
-    }
+  if (!login) console.log("gh has no login here (a GitHub App token): the Foundry's own reviews are the ones GitHub says this account wrote.");
+  try {
+    reviews = await readReviews(store, prNumber, login, 60_000);
+  } catch (e) {
+    console.log(`The earlier reviews could not be read (${firstLine(e)}): the check is made again before posting.`);
   }
   const head = change.headRefOid;
   const reviewed = reviews ? P.reviewedHeads(reviews, login).filter((h) => h !== head) : [];
@@ -143,46 +246,32 @@ async function info() {
   renameSync("pr.md.tmp", "pr.md");
   console.log(`HEAD: ${head}`);
   console.log(`BASE: ${change.baseRefName}`);
-  if (reviews && P.alreadyReviewed(reviews, head, login)) {
-    if (level !== undefined) {
-      const counts = P.reviewedCounts(reviews, head, login);
-      if (!counts) {
-        console.log("the earlier review has no finding counts: no commit status is set");
-      } else {
-        try {
-          await setStatus(store, dir, head, P.outcomeStatus(counts, level), counts);
-        } catch (e) {
-          fail(`could not set the commit status of the earlier review: ${firstLine(e)}`);
-        }
-      }
-    }
-    console.log("ALREADY_REVIEWED: yes");
-    console.log(`The commit ${head.slice(0, 12)} of pull request #${prNumber} has a review of the Foundry already: nothing to do.`);
-    return;
-  }
-  if (level !== undefined) {
-    try {
-      await setStatus(store, dir, head, P.PENDING_STATUS);
-    } catch (e) {
-      console.log(`could not set the commit status to pending (${firstLine(e)}): the review goes on`);
+  const startedAt = new Date().toISOString();
+  // With review_status on, the status is set under the lock @pr-review. The current read_pr step does that after this command, in
+  // `status start` (FACTORY_PR_REVIEW_STATUS_START=1). A saved run of an older flow calls only `info`: this command takes the lock
+  // itself and does the same, so no status is ever written without it.
+  // With review_status off, nothing runs later, so info itself says ALREADY_REVIEWED.
+  const statusLater = env.FACTORY_PR_REVIEW_STATUS_START === "1" && level !== undefined;
+  if (!statusLater) {
+    const found = level === undefined
+      ? Boolean(reviews && P.alreadyReviewed(reviews, head, login))
+      : await withPrReviewLock(dir, () => reconcileStatus(store, dir, prNumber, head, login));
+    if (found === true) {
+      // Feedback given since the last push: a run started again for a reviewed head still counts it.
+      syncAcceptance(dir, { number: prNumber, head }, (await readFeedback(store, reviews, login, startedAt)).outcomes);
+      console.log("ALREADY_REVIEWED: yes");
+      console.log(`The commit ${head.slice(0, 12)} of pull request #${prNumber} has a review of the Foundry already: nothing to do.`);
+      return;
     }
   }
   // The Foundry's own open line comments, offered to both agents as C1…Cn.
-  let comments = [];
-  if (reviews && login) {
-    if (typeof store.reviewThreads !== "function") {
-      console.log("This store cannot read review threads: no earlier comments are offered.");
-    } else {
-      try {
-        const threads = await store.reviewThreads(prNumber, 90_000);
-        comments = P.openComments(threads, login, P.trustedReviewIds(reviews, login));
-        console.log(`${comments.length} open comments of the Foundry (of ${threads.length} threads)`);
-      } catch (e) {
-        console.log(`The review threads could not be read (${firstLine(e)}): no earlier comments are offered.`);
-      }
-    }
-  }
+  const { comments, outcomes } = await readFeedback(store, reviews, login, startedAt);
   saveJson(dir, "threads.json", { comments });
+  try {
+    saveJson(dir, A.RUN_FILE, { version: 1, pr: prNumber, head, startedAt, posted: {}, outcomes, folded: false });
+  } catch (e) {
+    console.log(`The comment accounting could not be written (${firstLine(e)}): the review goes on.`);
+  }
   writeFileSync("open-comments.md.tmp", P.openCommentsText(comments, prNumber));
   renameSync("open-comments.md.tmp", "open-comments.md");
 }
@@ -482,8 +571,7 @@ async function resolveFixed(dir, pr, ctx) {
       return [];
     }
     ctx.login ??= await loginOf(store);
-    if (!ctx.login) return ["the account gh acts as cannot be read, so no comment was resolved"];
-    ctx.reviews ??= await store.changeReviews(pr.number, left());
+    ctx.reviews ??= await readReviews(store, pr.number, ctx.login, left());
     const trusted = P.trustedReviewIds(ctx.reviews, ctx.login);
     // The verified head: a new push means the claims were made for other code.
     let now;
@@ -507,6 +595,8 @@ async function resolveFixed(dir, pr, ctx) {
     const receipt = receiptOf(dir, "resolved.json", pr.head);
     const done = new Set(Array.isArray(receipt?.threads) ? receipt.threads.filter((t) => typeof t === "string") : []);
     const pending = todo.filter((t) => !done.has(t));
+    // The kinds of the comments resolved as fixed are accepted ones (#1737); written with each resolution, so a later failure loses none.
+    const accepted = new Map((Array.isArray(receipt?.outcomes) ? receipt.outcomes : []).filter((o) => o && typeof o.thread === "string").map((o) => [o.thread, o]));
     let resolved = 0;
     for (const id of pending) {
       if (left() <= 0) return [`out of time: ${pending.length - resolved} of ${pending.length} fixed comments were not resolved`];
@@ -529,7 +619,11 @@ async function resolveFixed(dir, pr, ctx) {
       }
       resolved++;
       done.add(id);
-      saveJson(dir, "resolved.json", { head: pr.head, threads: [...done].sort(byText) });
+      const kind = A.kindFromBody(again.body);
+      // the time of this resolution: a later observation of the thread (another run) must not hide it
+      if (kind) accepted.set(id, { thread: id, kind, outcome: "accepted", at: new Date().toISOString() });
+      saveJson(dir, "resolved.json", { head: pr.head, threads: [...done].sort(byText), outcomes: [...accepted.values()] });
+      syncAcceptance(dir, pr);
     }
     console.log(`Resolved ${resolved} fixed comments of the Foundry${pending.length > resolved ? ` (${pending.length - resolved} were left open)` : ""}.`);
     return [];
@@ -539,6 +633,7 @@ async function resolveFixed(dir, pr, ctx) {
 }
 
 async function finish(dir, pr, ctx) {
+  syncAcceptance(dir, pr);
   const problems = await resolveFixed(dir, pr, ctx);
   if (problems.length > 0) fail(`the review was posted; ${problems.join("; ")}. A rerun resolves what is left, and posts nothing again.`);
 }
@@ -565,6 +660,7 @@ async function post() {
   const done = receiptOf(dir, "posted.json", pr.head);
   if (done) {
     console.log(`Already posted for commit ${pr.head.slice(0, 12)}${done.url ? `: ${done.url}` : ""}. Nothing was posted again.`);
+    syncAcceptance(dir, pr); // before the status: a status failure must not lose the counts
     if (level !== undefined) {
       const store = (ctx.store = await storeOf());
       // Counts of the receipt only when all four are sound; else those of the review on GitHub. Never findings that were not posted.
@@ -572,7 +668,7 @@ async function post() {
       if (!counts) {
         const login = await loginOf(store);
         try {
-          counts = P.reviewedCounts(await store.changeReviews(pr.number, 60_000), pr.head, login);
+          counts = P.reviewedCounts(await readReviews(store, pr.number, login, 60_000), pr.head, login);
         } catch (e) {
           fail(`the review is posted, but its counts could not be read to set the commit status: ${firstLine(e)}`);
         }
@@ -584,20 +680,24 @@ async function post() {
   }
   const store = (ctx.store = await storeOf());
   const login = (ctx.login = await loginOf(store));
-  if (!login) fail("the account gh acts as cannot be read, so an earlier review cannot be told from a forged one: nothing was posted");
   let reviews;
   try {
-    reviews = ctx.reviews = await store.changeReviews(pr.number, 60_000);
+    reviews = ctx.reviews = await readReviews(store, pr.number, login, 60_000);
   } catch (e) {
-    return fail(`could not read the reviews of pull request #${pr.number}: ${firstLine(e)}; nothing was posted`);
+    return fail(login
+      ? `could not read the reviews of pull request #${pr.number}: ${firstLine(e)}; nothing was posted`
+      : `the account gh acts as has no login and GitHub could not say which reviews are its own (${firstLine(e)}), so an earlier review cannot be told from a forged one: nothing was posted`);
   }
   if (P.alreadyReviewed(reviews, pr.head, login)) {
     const counts = P.reviewedCounts(reviews, pr.head, login);
+    // A stop between the post and its receipt lost the kinds: the comments on GitHub still name them.
+    const kinds = await kindsOnGithub(store, pr, reviews, login);
     try {
-      saveJson(dir, "posted.json", { head: pr.head, url: "", found: true, ...(counts ? { counts } : {}) });
+      saveJson(dir, "posted.json", { head: pr.head, url: "", found: true, ...(counts ? { counts } : {}), ...(kinds ? { kinds } : {}) });
     } catch {
       // the review on GitHub is the proof; the receipt is only a convenience
     }
+    syncAcceptance(dir, pr);
     console.log(`The commit ${pr.head.slice(0, 12)} has a review of the Foundry already. Nothing was posted.`);
     await finalStatus(store, dir, pr, counts, "");
     await finish(dir, pr, ctx);
@@ -608,8 +708,10 @@ async function post() {
   }
   const { findings } = readJson(dir, "review.json");
   const since = readOptional(dir, "scope.json")?.since;
-  const verified = readJson(dir, "verified.json");
-  const planned = P.planReview({ findings, answer: verified, changed: readJson(dir, "changed-lines.json"), head: pr.head, runId, pr: pr.number, ...(typeof since === "string" && P.SHA.test(since) ? { since } : {}) });
+  // Kinds that people on this repository rarely act on are not posted (only droppable kinds; a protected kind in the list is ignored).
+  const { answer: verified, leftOut } = A.withoutDropped(findings, readJson(dir, "verified.json"), A.parseDropKinds(env.FACTORY_REVIEW_DROP_KINDS));
+  if (leftOut.count > 0) console.log(`${leftOut.count} confirmed findings were left out (${leftOut.kinds.join(", ")}): people rarely act on them here.`);
+  const planned = P.planReview({ findings, answer: verified, leftOut, changed: readJson(dir, "changed-lines.json"), head: pr.head, runId, pr: pr.number, ...(typeof since === "string" && P.SHA.test(since) ? { since } : {}) });
   const counts = P.confirmedCounts(findings, verified);
   saveJson(dir, "posting.json", { head: pr.head, at: new Date().toISOString() });
   let made;
@@ -619,7 +721,11 @@ async function post() {
     return fail(`could not post the review (it may or may not have arrived): ${firstLine(e)}`);
   }
   try {
-    saveJson(dir, "posted.json", { head: pr.head, id: made.id, url: made.url, counts });
+    const kinds = {};
+    for (const c of planned.comments) kinds[c.kind] = (kinds[c.kind] ?? 0) + 1;
+    saveJson(dir, "posted.json", { head: pr.head, id: made.id, url: made.url, counts, kinds });
+    // the accounting is written before the status: a status failure after this point loses no posted counts
+    syncAcceptance(dir, pr);
   } catch (e) {
     return fail(`the review was posted but its receipt could not be written (${firstLine(e)}); a rerun finds the review on GitHub`);
   }
@@ -647,7 +753,7 @@ async function statusError() {
   const login = await loginOf(store);
   let counts;
   try {
-    counts = P.reviewedCounts(await store.changeReviews(pr.number, 60_000), pr.head, login);
+    counts = P.reviewedCounts(await readReviews(store, pr.number, login, 60_000), pr.head, login);
   } catch (e) {
     console.log(`The earlier reviews could not be read (${firstLine(e)}): the status is set to error`);
   }
@@ -665,6 +771,85 @@ async function statusError() {
   console.log("the run failed at an earlier step (see its output)");
 }
 
+const AREA_LOCK = join(dirname(fileURLToPath(import.meta.url)), "area-lock");
+
+/**
+ * Runs `work` while holding the lock @pr-review, the lock `post` uses. Fails the step when the lock cannot be had (no status is set)
+ * or cannot be released (the lock would stay held for the other reviews of the repository). The lock is released on every path,
+ * also when `work` throws.
+ */
+async function withPrReviewLock(dir, work) {
+  const lock = spawnSync(AREA_LOCK, ["acquire", runId, dir, "@pr-review", "--wait-sec", env.FACTORY_PR_REVIEW_LOCK_SEC ?? "600"], { encoding: "utf8" });
+  if (lock.error || lock.status !== 0) fail("could not get the lock @pr-review: no commit status was set");
+  let result;
+  let failure;
+  try {
+    result = await work();
+  } catch (e) {
+    failure = e;
+  }
+  const rel = spawnSync(AREA_LOCK, ["release", runId, "@pr-review"], { encoding: "utf8", timeout: 120_000 });
+  const released = !rel.error && rel.status === 0;
+  if (failure !== undefined) fail(released ? firstLine(failure) : `${firstLine(failure)}; and could not release the lock @pr-review`);
+  if (!released) fail("could not release the lock @pr-review");
+  return result;
+}
+
+/**
+ * Under the lock @pr-review: looks again for a review of the head and sets the status: the final one from that review's counts,
+ * else pending. Returns true when the head has a Foundry review, false when it has none, null when the reviews cannot be read
+ * (then no status is written, so the final status of another run is never overwritten).
+ * Throws when the final status of an earlier review cannot be set.
+ */
+async function reconcileStatus(store, dir, number, head, login) {
+  let reviews;
+  try {
+    reviews = await readReviews(store, number, login, 60_000);
+  } catch (e) {
+    console.log(`The earlier reviews could not be read (${firstLine(e)}): no commit status is set, so the status of another run is not overwritten`);
+    return null;
+  }
+  if (P.alreadyReviewed(reviews, head, login)) {
+    const counts = P.reviewedCounts(reviews, head, login);
+    if (!counts) {
+      console.log("the earlier review has no finding counts: no commit status is set");
+    } else {
+      try {
+        await setStatus(store, dir, head, P.outcomeStatus(counts, level), counts);
+      } catch (e) {
+        throw new Error(`could not set the commit status of the earlier review: ${firstLine(e)}`, { cause: e });
+      }
+    }
+    return true;
+  }
+  try {
+    await setStatus(store, dir, head, P.PENDING_STATUS);
+  } catch (e) {
+    console.log(`could not set the commit status to pending (${firstLine(e)}): the review goes on`);
+  }
+  return false;
+}
+
+/** `status start`: the locked reconciliation of read_pr. Prints ALREADY_REVIEWED: yes only after it succeeded, so the flow ends only then. */
+async function statusStart() {
+  validate();
+  const dir = runDirOf(args[1]);
+  if (level === undefined) {
+    console.log("review_status is off: no commit status");
+    return;
+  }
+  const pr = readJson(dir, "pr.json");
+  const store = await storeOf();
+  const login = await loginOf(store);
+  let found;
+  try {
+    found = await reconcileStatus(store, dir, pr.number, pr.head, login);
+  } catch (e) {
+    fail(firstLine(e));
+  }
+  if (found === true) console.log("ALREADY_REVIEWED: yes");
+}
+
 if (cmd === "validate") {
   validate();
   console.log("settings ok");
@@ -675,4 +860,5 @@ else if (cmd === "rules") rules();
 else if (cmd === "check") check();
 else if (cmd === "post") await post();
 else if (cmd === "status" && args[0] === "error") await statusError();
-else fail("usage: pr-review validate|info|ref|diff|rules|check|post|status error");
+else if (cmd === "status" && args[0] === "start") await statusStart();
+else fail("usage: pr-review validate|info|ref|diff|rules|check|post|status start|status error");

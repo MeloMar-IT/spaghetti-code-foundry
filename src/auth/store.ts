@@ -1,5 +1,6 @@
 import { closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { ZodType } from "zod";
 import { factoryHome, claimHomeWrite } from "../home.js";
 import { acquireLock, releaseLock } from "../home-migrate.js";
@@ -23,6 +24,7 @@ export const dataHome = () => process.env.FACTORY_HOME ?? factoryHome();
 
 const LOCK_NAME = "auth.lock";
 const WAIT_MS = 2000;
+const RETRY_MS = 50;
 
 /** The lock this process holds (the account folder), set only inside withAuthLock. */
 let held: string | undefined;
@@ -103,6 +105,37 @@ export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS, onUnlockFailed?: 
     onUnlockFailed && ((e, moveLock) => onUnlockFailed(cannotUnlock(moveLock, e))),
   );
   return result.value;
+}
+
+/**
+ * Like `withAuthLock`, but a lock held by someone else is waited for without blocking the event loop: every 50 ms the
+ * lock is tried again, until `waitMs` is over. `fn` is sync and runs once, under the lock. Inside a lock this process
+ * already holds, `fn` just runs.
+ */
+export async function withAuthLockAsync<T>(fn: () => T, waitMs = WAIT_MS, onUnlockFailed?: (e: StoreError) => void): Promise<T> {
+  if (held) return fn();
+  const until = Date.now() + waitMs;
+  let started = false;
+  const attempt = (): { value: T } | StoreError => {
+    try {
+      const run = () => {
+        started = true;
+        return fn();
+      };
+      return { value: withAuthLock(run, 0, onUnlockFailed) };
+    } catch (e) {
+      // only a lock that was not got is tried again; an `fn` that started is never run twice
+      if (!started && e instanceof StoreError && e.kind === "locked") return e;
+      throw e;
+    }
+  };
+  let r = attempt();
+  while (r instanceof StoreError) {
+    if (Date.now() >= until) throw r;
+    await sleep(RETRY_MS);
+    r = attempt();
+  }
+  return r.value;
 }
 
 const lstatOk = (p: string) => {

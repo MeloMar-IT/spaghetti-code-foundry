@@ -10,15 +10,16 @@
 //        FACTORY_VAR_GITHUB_REPO and FACTORY_VAR_DEVELOP_BRANCH (local projects), FACTORY_TOOLS,
 //        FACTORY_GIT (the git program for its own calls; it is removed from the environment of the test runs),
 //        FACTORY_TEST_SLOT_MAX_WAIT_SEC (caps the wait for a slot of each file run; `factory-check budget` sets it).
-//   Exit 0 always (the check never stops a story); exit 2 on bad usage.
+//   Exit 0 unless the check itself failed (then 1, and the line says so); exit 2 on bad usage.
 //   Each file run is recorded as `alone` in the step's test-runs record, so the monitor can compare the time per file.
+//   A file over the budget is also recorded as `over`, so the monitor does not judge that visit's time (#2015).
 //
 // A file's time comes from the report of its own run (written after it started, and naming it). Without one, the time of
 // the command counts, unless the command does more than run tests (` && `) or is Gradle or Maven (they may skip the run,
 // and their time includes the build). File names come from git: only focusedCommand (strict patterns, quoted) puts one
 // into a command.
 import { execFileSync, spawnSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { focusedCommand } from "./failed-first.mjs";
@@ -161,6 +162,67 @@ export function reasonIn(text, file = "x.js") {
     if (reason) return reason;
   }
   return undefined;
+}
+
+const realFs = { open: openSync, write: (fd, text) => writeSync(fd, text), close: closeSync };
+const { O_WRONLY, O_APPEND, O_CREAT, O_EXCL, O_NOFOLLOW } = fsConstants;
+
+/**
+ * Records one file over its budget as `over` in the step's test-runs record (#2015), so the monitor does not judge the
+ * visit's time. Nothing is written without FACTORY_TEST_SLOT_WAIT_DIR, or inside a test slot (like tools/test-slot). When
+ * the line cannot be added, this writer makes its own marker `test-runs.over-<pid>-<time>.missing` (exclusive, no link
+ * followed): the counts are then not known. When that also fails, it throws, so the step fails visibly.
+ */
+export function recordOver(env = process.env, fsOps = realFs) {
+  const dir = recordFolder(env);
+  if (!dir) return false;
+  try {
+    putFile(fsOps, join(dir, "test-runs"), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, "over\n");
+    return false;
+  } catch (cause) {
+    try {
+      putFile(fsOps, join(dir, `test-runs.over-${process.pid}-${Date.now()}.missing`), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, "");
+      return true;
+    } catch (markerError) {
+      // The same writer made this marker a moment ago (same pid and millisecond): the record is already marked.
+      if (markerError?.code === "EEXIST") return true;
+      throw new Error("test-budget: could not record a file over its budget, nor mark the record as incomplete", { cause: markerError ?? cause });
+    }
+  }
+}
+
+/**
+ * Marks the step's record as not complete while this check runs (#2015). The name is the one test-slot uses for a command
+ * (`test-runs.<ms>-<pid>.pending`), so older readers also take it as a marker. It stays when the check stops before every
+ * file is recorded; only a finished check removes it (clearPending). Throws when it cannot be made.
+ */
+export function markPending(env = process.env, fsOps = realFs) {
+  const dir = recordFolder(env);
+  if (!dir) return undefined;
+  const path = join(dir, `test-runs.${Date.now()}-${process.pid}.pending`);
+  putFile(fsOps, path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, "");
+  return path;
+}
+
+/** Removes the marker of markPending once every file of the check is recorded. */
+export function clearPending(path) {
+  if (path) rmSync(path, { force: true });
+}
+
+/** The folder where this process records its runs, or undefined: none without one, and none inside a test slot. */
+function recordFolder(env) {
+  return env.FACTORY_TEST_SLOT_WAIT_DIR && !env.FACTORY_IN_TEST_SLOT ? env.FACTORY_TEST_SLOT_WAIT_DIR : undefined;
+}
+
+/** Writes all of `text` to a new or appended file. A short write throws, so the caller marks the record as not complete. */
+function putFile(fsOps, path, flags, text) {
+  const fd = fsOps.open(path, flags, 0o600);
+  try {
+    const want = Buffer.byteLength(text);
+    if (want && fsOps.write(fd, text) !== want) throw new Error("test-budget: short write to the test run record");
+  } finally {
+    fsOps.close(fd);
+  }
 }
 
 const seconds = (t) => `${Math.round(t * 10) / 10} s`;
@@ -339,6 +401,9 @@ function check(runDir, slotsDir, cmd, say) {
   const waitEnv = process.env.FACTORY_TEST_SLOT_MAX_WAIT_SEC ?? "";
   const maxWait = /^\d{1,6}$/.test(waitEnv) ? Math.min(600, Number(waitEnv)) : 600;
   let over = 0;
+  // Kept when a file's line could not be added: an older reader ignores the writer's own marker, but not this one.
+  let incomplete = false;
+  const pending = markPending();
   files.forEach((file, index) => {
     const t = testTarget(file);
     const left = Math.floor((end - Date.now()) / 1000);
@@ -353,10 +418,26 @@ function check(runDir, slotsDir, cmd, say) {
       if (result.stopped !== undefined && cap.byDeadline) result = { unmeasured: `the measuring time of this step (${TOTAL_SEC} s) ran out first` };
     }
     const verdict = verdictLine(budget.seconds, { file: JSON.stringify(file).slice(1, -1), reason: readReason(file), ...result });
-    if (verdict.over) over++;
+    // The verdict is printed first: a record that cannot be written then still leaves the line in the output.
     say(verdict.line);
+    if (verdict.over) {
+      over++;
+      if (recordOver()) incomplete = true;
+    }
   });
   if (over) say(`${over} file(s) over the budget.`);
+  if (!incomplete) clearPending(pending);
+}
+
+/** Runs the check; a failure is said in one line and gives exit status 1 (the flow then reads the line). */
+export function guarded(run, say) {
+  try {
+    run();
+    return 0;
+  } catch (e) {
+    say(`time budget: not checked — the check stopped with an error (${e?.code ?? "error"})`);
+    return 1;
+  }
 }
 
 function main() {
@@ -373,11 +454,7 @@ function main() {
   } catch {
     say("testing note: could not be written");
   }
-  try {
-    check(runDir, slotsDir, cmd.trim(), say);
-  } catch (e) {
-    say(`time budget: not checked — the check stopped with an error (${e.code ?? "error"})`);
-  }
+  process.exitCode = guarded(() => check(runDir, slotsDir, cmd.trim(), say), say);
 }
 
 let isMain = false;

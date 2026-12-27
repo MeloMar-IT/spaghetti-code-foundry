@@ -5,7 +5,13 @@ import { syncBuiltinESMExports } from "node:module";
 
 const at = process.env.SCF_TEST_KILL_AT;
 const die = () => process.kill(process.pid, "SIGKILL");
-const { writeSync, rmSync } = fs;
+const { writeSync, rmSync, renameSync } = fs;
+
+// the marker of an async change is saved, the secret store is not yet changed (tests/copilot-token-async.test.ts)
+fs.renameSync = (from, to) => {
+  renameSync(from, to);
+  if (at === "after-busy" && /copilot-token-busy\.json$/.test(String(to))) die();
+};
 
 // the store is changed, the audit line is not yet written (the line is compact JSON, the pending file is not)
 fs.writeSync = (fd, data, ...rest) => {

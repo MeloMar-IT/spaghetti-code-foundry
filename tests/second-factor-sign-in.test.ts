@@ -4,14 +4,27 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { scanAudit } from "../src/auth/audit.js";
-import { readSessions } from "../src/auth/sessions.js";
+import { findSession, readSessions, sessionId } from "../src/auth/sessions.js";
 import { base32Decode, confirmEnrollment, secondFactorStatus, secondFactorsPath, setSecondFactorRequired, startEnrollment, totp, useSecondFactorCode } from "../src/auth/second-factors.js";
 import { createUser, deleteUser, setPassword, setStatus } from "../src/auth/users.js";
 import { startTestServer } from "./helpers/port.js";
 import { TEST_PASSWORD as PW, signInAs, type TestSession } from "./helpers/session.js";
 
 // The release of the account lock fails on the n-th call (one test: the code is used up, then the lock cannot be released).
-const hook = vi.hoisted(() => ({ failOn: 0 }));
+const hook = vi.hoisted(() => ({ failOn: 0, failSessionsWrite: 0 }));
+// The n-th write of sessions.json fails (one test: the old session cannot be revoked after the code is used up).
+vi.mock("../src/auth/store.js", async (orig) => {
+  const real = await orig<typeof import("../src/auth/store.js")>();
+  return {
+    ...real,
+    writeJsonFile: (path: string, data: unknown, beforeRename?: (tmp: string) => void) => {
+      if (hook.failSessionsWrite > 0 && path.endsWith("sessions.json") && --hook.failSessionsWrite === 0) {
+        throw new real.StoreError("cannot-write", path, "cannot be written (EIO)");
+      }
+      real.writeJsonFile(path, data, beforeRename);
+    },
+  };
+});
 vi.mock("../src/home-migrate.js", async (orig) => {
   const real = await orig<typeof import("../src/home-migrate.js")>();
   return {
@@ -47,6 +60,7 @@ beforeEach(() => {
   clock.now += 2 * 60 * 60 * 1000; // the wrong tries of an earlier case are forgotten
   logs.length = 0;
   hook.failOn = 0;
+  hook.failSessionsWrite = 0;
 });
 
 const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
@@ -71,6 +85,22 @@ async function person(opts: { admin?: boolean; factor?: boolean } = {}) {
   const key = base32Decode(secret)!;
   const r = confirmEnrollment(u.id, totp(key, Date.now()), u.id, u.passwordHash)!;
   return { u, email, key, codes: r.recoveryCodes };
+}
+/** An account that signed in with its password first (the browser's session), then turned the factor on. */
+async function signedInThenFactor() {
+  const p = await person();
+  const who = await signInAs(base, { email: p.email, create: false });
+  const { secret } = startEnrollment(p.u.id);
+  const key = base32Decode(secret)!;
+  const codes = confirmEnrollment(p.u.id, totp(key, Date.now()), p.u.id, p.u.passwordHash)!.recoveryCodes;
+  const cookie = { cookie: who.cookie };
+  const challenge = async () => {
+    const r = await post("/api/session", { email: p.email, password: PW }, cookie);
+    expect(r.status).toBe(200);
+    return (await json(r)).challenge as string;
+  };
+  const step = (c: string, code: string) => post("/api/session/second-factor", { challenge: c, code }, cookie);
+  return { p, oldToken: who.token, oldCookie: who.cookie, codes, challenge, step };
 }
 const now = (key: Buffer, ahead = 0) => totp(key, Date.now() + ahead * 30_000);
 /** The password step of a person with a factor: the challenge. */
@@ -238,6 +268,45 @@ describe("the two-step sign-in", () => {
     expect(r.headers.getSetCookie()[0]).toContain("scf_session_");
     expect(logs).toContain("auth: second-factors.json cannot-unlock");
     expect((await codeStep(await challengeOf(p.email), p.codes[0]!)).status).toBe(401);
+  });
+
+  it("a handled failure with a session cookie keeps the session the browser came with", async () => {
+    const s = await signedInThenFactor();
+    const c = await s.challenge();
+    mkdirSync(tmpFile());
+    const r = await s.step(c, s.codes[0]!);
+    rmSync(tmpFile(), { recursive: true });
+    expect(r.status).toBe(500);
+    expect(r.headers.get("set-cookie")).toBeNull();
+    expect(findSession(s.oldToken)).toBeDefined();
+    expect(sessionsOf(s.p.u.id).map((x) => x.id)).toEqual([sessionId(s.oldToken)]);
+    expect(secondFactorStatus(s.p.u.id).recoveryLeft).toBe(10);
+  });
+
+  it("a right code with a session cookie replaces that session", async () => {
+    const s = await signedInThenFactor();
+    const r = await s.step(await s.challenge(), s.codes[0]!);
+    expect(r.status).toBe(200);
+    expect(r.headers.getSetCookie()[0]).toContain("scf_session_");
+    expect(r.headers.getSetCookie()[0]!.split(";")[0]).not.toBe(s.oldCookie);
+    expect(findSession(s.oldToken)).toBeUndefined();
+    expect(sessionsOf(s.p.u.id)).toHaveLength(1);
+  });
+
+  it("the old session cannot be revoked after the code is used up: the sign-in stands, the old session stays, and it is logged", async () => {
+    const s = await signedInThenFactor();
+    const c = await s.challenge();
+    hook.failSessionsWrite = 2; // write 1 saves the new session, write 2 is the revocation
+    const r = await s.step(c, s.codes[0]!);
+    hook.failSessionsWrite = 0;
+    expect(r.status).toBe(200);
+    const cookie = r.headers.getSetCookie()[0]!;
+    expect(cookie).toContain("scf_session_");
+    expect(logs).toContain("auth: sessions.json cannot-write");
+    expect(findSession(s.oldToken)).toBeDefined();
+    expect(findSession(cookie.split(";")[0]!.split("=")[1])).toBeDefined();
+    expect(secondFactorStatus(s.p.u.id).recoveryLeft).toBe(9);
+    expect((await codeStep(await challengeOf(s.p.email), s.codes[0]!)).status).toBe(401);
   });
 
   it("two requests with the same challenge and recovery code: one cookie, one session", async () => {

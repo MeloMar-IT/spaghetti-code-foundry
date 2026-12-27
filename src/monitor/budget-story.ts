@@ -7,7 +7,7 @@ const WHERE: Record<TargetId, string> = {
   stories_unaided: "`storyEvents` in `src/reliability/targets.ts` (which stories count as needing help)",
   release_installed: "`releaseEvents` in `src/reliability/targets.ts` and the release record in `src/reliability/record.ts` (when a commit of main was seen and installed)",
   branches_green: "`redIntervals` in `src/reliability/targets.ts` and the red-branch incidents in `src/monitor/incidents.ts`",
-  fault_found: "`faultEvents` in `src/reliability/targets.ts` and `firstEvidence` in `src/monitor/findings.ts` (the time of a fault's first evidence)",
+  fault_found: "`faultEvents` in `src/reliability/targets.ts` and `detectableTime` in `src/monitor/findings.ts` (when a fault could first be found)",
   health_up: "`upMinutes` in `src/reliability/record.ts` (the minutes with a heartbeat)",
 };
 

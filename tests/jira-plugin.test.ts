@@ -4,9 +4,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { createUser } from "../src/auth/users.js";
 import { addCredential, removeCredential } from "../src/credentials/store.js";
 import { loadPlugins, PluginLoadError, type PluginRegistry } from "../src/plugins/load.js";
-import { suppliedWorkSource } from "../src/work-sources/contract.js";
+import { suppliedWorkSource, WORK_AUTHOR_ID_RE } from "../src/work-sources/contract.js";
 import { createJiraSource, parseJiraOptions, register } from "../plugins/jira/jira-plugin.js";
-import { UNKNOWN_OUTCOME } from "../plugins/jira/jira-source.js";
+import { ACCOUNT_ID, UNKNOWN_OUTCOME } from "../plugins/jira/jira-source.js";
 import { fakeJira, type FakeIssue, type FakeJiraOptions } from "./fixtures/fake-jira.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
@@ -122,6 +122,18 @@ describe("read, comments and statuses", () => {
     expect(r.item).toMatchObject({ id: 1, body: "the text", state: "open" });
     expect(r.comments.map((c: { mine: boolean }) => c.mine)).toEqual([true, false]);
     expect(r.comments[0].createdAt).toBe("2026-01-02T10:00:00.000Z");
+    expect(r.comments.map((c: { authorId?: string }) => c.authorId)).toEqual(["acct-me", "acct-other"]);
+  });
+  it("leaves authorId out for a bad Jira account id, and keeps the same character rule as the contract (#1947)", async () => {
+    const comments = [
+      { id: "10", accountId: "bad id!", displayName: "A", body: "x", created: "2026-01-02T10:00:00.000+0000" },
+      { id: "11", accountId: "x".repeat(129), displayName: "B", body: "y", created: "2026-01-02T11:00:00.000+0000" },
+    ];
+    const { src } = setup({ issues: [issue(1, { comments })] });
+    const r = await src.read(1, signal());
+    expect(r.comments).toHaveLength(2);
+    for (const c of r.comments) expect(c).not.toHaveProperty("authorId");
+    expect(ACCOUNT_ID.source).toBe(WORK_AUTHOR_ID_RE.source);
   });
   it("answers null for a missing issue, closed for a done one, and cuts a long description", async () => {
     const { src } = setup({ issues: [issue(1, { category: "done", status: "Done", description: "x".repeat(200_000) })] });
@@ -404,19 +416,43 @@ describe("malformed successful answers are refused, never turned into empty or f
   });
 });
 
+describe("assignee status (#1745)", () => {
+  const withAssignee = [issue(1, { assignee: "acct-x" }), issue(2, { labels: [], assignee: "acct-y" }), issue(3, { labels: ["factory"] })];
+  it("lists the issues assigned to an account by JQL and shows the assignee as a status", async () => {
+    const { fake, src } = setup({ issues: withAssignee });
+    const items = await src.listOpen("assignee:acct-x", 10, signal());
+    expect(items.map((i) => i.id)).toEqual([1]);
+    expect(items[0]!.statuses[0]).toBe("assignee:acct-x");
+    expect(fake.searches.at(-1)).toContain('assignee = "acct-x"');
+  });
+  it("gives an issue with no assignee no such status, and still lists it by label", async () => {
+    const { src } = setup({ issues: withAssignee });
+    const items = await src.listOpen("factory", 10, signal());
+    expect(items.find((i) => i.id === 3)!.statuses.some((s) => s.startsWith("assignee:"))).toBe(false);
+  });
+  it("never adds or removes an assignee", async () => {
+    const { fake, src } = setup({ issues: withAssignee });
+    const before = fake.requests.length;
+    await expect(src.addStatus(1, "assignee:acct-x", signal())).rejects.toThrow("assignee");
+    await expect(src.removeStatus(1, "assignee:acct-x", signal())).rejects.toThrow("assignee");
+    expect(fake.requests.length).toBe(before);
+  });
+});
+
 describe("package and boundary", () => {
   const pkg = JSON.parse(readFileSync("plugins/jira/package.json", "utf8")) as Record<string, unknown>;
   it("is its own private ESM package with no dependencies, outside the core build and package", () => {
     expect(pkg).toMatchObject({ private: true, type: "module" });
     expect(pkg.dependencies).toBeUndefined();
     const root = JSON.parse(readFileSync("package.json", "utf8")) as { files: string[] };
-    expect(root.files.some((f) => f.startsWith("plugins") || f.includes("jira"))).toBe(false);
+    expect(root.files.some((f) => (f.startsWith("plugins") && f !== "plugins/oidc" && f !== "plugins/docs-site" && f !== "plugins/github-issues") || f.includes("jira")) /* the built-in OIDC (#1706), docs-site (#1942) and github-issues (#1938) plugins ship with the core */).toBe(false);
     const ts = JSON.parse(readFileSync("tsconfig.build.json", "utf8")) as { include: string[] };
     expect(ts.include).toEqual(["src"]);
   });
-  it("leaves no Jira code in src/", () => {
+  it("leaves no Jira plugin code in src/ (the Jira watcher of #1745 only talks to the work source contract)", () => {
     const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((d) => (d.isDirectory() ? walk(join(dir, d.name)) : [join(dir, d.name)]));
-    const hits = walk("src").filter((f) => /jira/i.test(readFileSync(f, "utf8")) || /jira/i.test(f));
+    const plugin = /createJiraSource|rest\/api\/[23]|atlassian|JIRA_API_TOKEN|jira-plugin|jira-source/i;
+    const hits = walk("src").filter((f) => plugin.test(readFileSync(f, "utf8")) || /jira-(plugin|source)/i.test(f));
     expect(hits).toEqual([]);
   });
 });

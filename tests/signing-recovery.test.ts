@@ -2,8 +2,8 @@
 // Restart recovery of the signing settings (#1818): a process stopped between the writes of one save, and a copy of the
 // unfinished change through a real export and import. The child is the one of tests/sonar-hold-recovery.test.ts.
 import { spawn } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -120,19 +120,44 @@ describe("a process stopped between the writes of the signing settings", () => {
 
 describe("an unfinished change that is copied", () => {
   /** Exports the data folder as another folder than the running one, so the export settles nothing, and imports it. */
-  async function exportAndImport(): Promise<string> {
+  async function exportAndImport(state = true): Promise<string> {
     const root = mkdtempSync(join(tmpdir(), "signing-copy-"));
     const target = join(root, ".spaghetti-code-foundry");
     const out = join(root, "bundle.tar");
     process.env.FACTORY_HOME = join(root, "elsewhere");
     try {
-      await writeBundle({ home, out, selection: DEFAULT_SELECTION, stateIncluded: true, now: Date.now(), foundry: { version: "1.2.3", commit: null }, host: "box" });
+      await writeBundle({ home, out, selection: { ...DEFAULT_SELECTION, state }, stateIncluded: state, now: Date.now(), foundry: { version: "1.2.3", commit: null }, host: "box" });
       await importBundle({ bundle: out, home: target, userHome: root, version: "1.2.3" });
     } finally {
       process.env.FACTORY_HOME = home;
     }
     return target;
   }
+
+  it("a recovery killed after it narrowed the signers never brings the removed one back, here or in a bundle without state (#1826)", async () => {
+    const { id, on } = signedRepo();
+    const [a, removed] = [on.signers[0]!, signer()];
+    const entry = (signers: string[]) => ({ [id]: { ...on, signers } });
+    // the file is a third state, and repos.json is the one from before the save that removed a signer
+    writeFileSync(signingPath(), JSON.stringify({ version: 1, repos: entry([a, signer()]) }));
+    const repos = join(home, "repos.json");
+    const st = statSync(repos);
+    const reposBefore = createHash("sha256").update(readFileSync(repos)).digest("hex");
+    writeFileSync(signingPendingPath(), JSON.stringify({ version: 1, before: entry([a, removed]), after: entry([a]), reposBefore, reposAfter: "2".repeat(64), reposFileBefore: `${st.ino}:${st.size}:${st.mtimeMs}` }));
+    // the save of the child settles the record first, and the child dies right after that write of the signing file
+    expect((await stopDuring(id, "repo-signing.json", { mainBranch: "dev" })).signal).toBe("SIGKILL");
+    expect(existsSync(signingPendingPath())).toBe(true);
+    const target = await exportAndImport(false);
+    try {
+      expect(readdirSync(target)).not.toContain("repo-signing.pending.json");
+      expect(JSON.parse(readFileSync(join(target, "repo-signing.json"), "utf8")).repos).toEqual(entry([a]));
+    } finally {
+      rmSync(join(target, ".."), { recursive: true, force: true });
+    }
+    expect(recoverRepoSigning()).toBe("left");
+    expect(getRepo(id)?.settings).toEqual({ ...on, signers: [a] });
+    expect(readdirSync(home).filter((n) => n.startsWith("repo-signing.unresolved."))).toHaveLength(1);
+  }, 60_000);
 
   it("an interrupted disable is not applied as off through a real export and import", async () => {
     const { id, on } = signedRepo(true);

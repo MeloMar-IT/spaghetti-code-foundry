@@ -61,6 +61,8 @@ export interface PreviewServiceOptions {
   off?: () => boolean;
   /** Is a start held (the import pause)? Defaults to the file in `home`. Following open previews goes on. */
   paused?: () => boolean;
+  /** `scf watch`: a sweep only checks saved "ready" records against GitHub, in memory; it starts, saves and writes nothing. */
+  verifyOnly?: boolean;
 }
 
 const isoOf = (ms: number): string => new Date(ms).toISOString();
@@ -91,6 +93,8 @@ export class PreviewEnvService {
   private running: Promise<void> | undefined;
   private stopped = false;
   private replayed = false;
+  /** Intents written up to now are leftovers; a later one may belong to a running request. */
+  private readonly bornAt = Date.now();
   /** The starts of this process: a `starting` record that is not here was cut off. */
   private readonly mine = new Set<string>();
   /** When a run was last looked at on GitHub, by repository, issue and run. */
@@ -173,9 +177,9 @@ export class PreviewEnvService {
 
   private async sweep(): Promise<void> {
     if (this.off()) return;
-    if (!this.replayed) {
+    if (!this.replayed && !this.o.verifyOnly) {
       this.replayed = true;
-      replayPreviewEnvironmentPending();
+      replayPreviewEnvironmentPending(this.bornAt);
       replayPreviewAudits();
     }
     for (const u of [...this.unsaved.values()]) {
@@ -190,6 +194,7 @@ export class PreviewEnvService {
       return;
     }
     const all = allRecords(repos);
+    if (this.o.verifyOnly) return void (await this.verifyReady(all)); // only checks saved "ready" records, writes nothing
     const now = this.now();
     // cut-off starts first: no GitHub call, so nothing can delay them
     for (const { githubRepo, rec } of all) {
@@ -273,6 +278,7 @@ export class PreviewEnvService {
    */
   private confirm(githubRepo: string, rec: PreviewRecord, deployed: Deployed): void {
     if (deployed.state !== "deployed" || deployed.sha !== rec.commit || !isHttpsUrl(deployed.url)) return;
+    if (deployed.url !== rec.url && this.o.verifyOnly) return; // writes nothing: the server saves the new link
     if (deployed.url !== rec.url && !this.save(githubRepo, { ...rec, url: deployed.url, checkedAt: isoOf(this.now()) })) {
       this.unsaved.delete(rec.id); // the next check reads it again
       return;
@@ -445,9 +451,10 @@ export class PreviewEnvService {
   /** Reads one queued preview. True when it was settled (ready or failed) and saved. */
   private async follow(githubRepo: string, rec: PreviewRecord, token: string): Promise<boolean> {
     const now = this.now();
-    const { deployed, rawUrl } = await this.readEnvironment(githubRepo, rec.githubEnvironment, token);
-    if (deployed.state === "deployed" && deployed.sha === rec.commit) return this.settle(githubRepo, rec, deployed, rawUrl);
-    if (deployed.state === "unknown" || rec.ghRunId === undefined) return false;
+    // a read that fails still lets the run be looked at (#1914)
+    const read = await this.readEnvironment(githubRepo, rec.githubEnvironment, token).catch(() => undefined);
+    if (read?.deployed.state === "deployed" && read.deployed.sha === rec.commit) return this.settle(githubRepo, rec, read.deployed, read.rawUrl);
+    if (rec.ghRunId === undefined) return false;
     const run = runState(await this.github(token).run(githubRepo, rec.ghRunId), { repo: githubRepo, runId: rec.ghRunId });
     if (run?.state !== "failed") return false;
     this.save(githubRepo, { ...rec, state: "failed", reason: PREVIEW_FAILED, checkedAt: isoOf(now) });

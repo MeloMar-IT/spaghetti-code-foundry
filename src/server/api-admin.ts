@@ -42,6 +42,8 @@ import { importRoute } from "./data-import.js";
 import { installRoute } from "./api-install.js";
 import { selectionView, saveSelection } from "./data-selection.js";
 import { exportHoldRoute } from "./data-export-hold.js";
+import { placesOfWatcher } from "./access-check.js";
+import { allowedAt } from "./access-scope.js";
 import type { Route } from "./server.js";
 
 /** The settings in this text of the file; undefined when it cannot be read (the running ones are used then). */
@@ -331,7 +333,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       const text = readConfigText();
       res.setHeader("x-config-version", configVersion(text));
       const file = fileSnapshot(text)?.watchers.find((w) => w.source === "monitor");
-      const rows = watcherRows(ctx).map((w) => (file && w.source === "monitor" && w.id === file.id ? { ...w, file: { id: file.id, every: file.every, enabled: file.enabled } } : w));
+      const rows = watcherRows(ctx).filter((w) => allowedAt(user, "see-work", () => placesOfWatcher(w))).map((w) => (file && w.source === "monitor" && w.id === file.id ? { ...w, file: { id: file.id, every: file.every, enabled: file.enabled } } : w));
       return send(res, 200, rows), true;
     }
     if (seg[1] && seg[2] === "tick" && method === "POST") return send(res, 200, await watchers.runNow(seg[1])), true;

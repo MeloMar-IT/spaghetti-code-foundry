@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHiddenValues } from "./hidden-values.js";
 import http from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
@@ -8,6 +9,7 @@ import { StringDecoder } from "node:string_decoder";
 import { hideValueSource, makeRedactor, redactStream, type Redactor } from "../credentials/redact.js";
 import { accessOf, answerDigest, callAnswers, safeToolName, type BrokerCall, type ConnectorCallSink } from "./calls.js";
 import { readConnectorSecret } from "./credentials.js";
+import { closeRunPluginEndpoint } from "./plugin-endpoint.js";
 import type { Connector } from "./schema.js";
 import type { ConnectorServer } from "./session.js";
 
@@ -57,13 +59,18 @@ interface RouteState {
   closed: boolean;
 }
 
-/** The run tokens and route ids this process made: hidden in every log, record and answer. */
-const hidden = new Set<string>();
+/**
+ * The run tokens and route ids this process made: hidden in every log, record and answer. Values of open brokers and routes
+ * are kept until they close, however many there are; only the retired (closed) ones are limited to the newest KEEP_HIDDEN (#1855).
+ */
+const hiddenValues = createHiddenValues(KEEP_HIDDEN);
 function hide(value: string): void {
-  hidden.add(value);
-  const oldest = hidden.values().next();
-  if (hidden.size > KEEP_HIDDEN && !oldest.done) hidden.delete(oldest.value);
-  hideValueSource("connector-broker", () => hidden);
+  hiddenValues.hide(value);
+  hideValueSource("connector-broker", hiddenValues.values);
+}
+function retire(value: string): void {
+  hiddenValues.retire(value);
+  hideValueSource("connector-broker", hiddenValues.values);
 }
 
 const code = (e: unknown): string => {
@@ -171,7 +178,6 @@ export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes
   const maxBody = o.maxBodyBytes ?? MAX_BODY_BYTES;
   const idleMs = o.idleMs ?? IDLE_MS;
   const token = randomBytes(32).toString("base64url");
-  hide(token);
   const routes = new Map<string, RouteState>();
 
   /**
@@ -330,6 +336,7 @@ export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes
   const closeRoute = (state: RouteState): void => {
     state.closed = true;
     routes.delete(state.id);
+    retire(state.id);
     // requests whose body is still arriving, then the upstream work already under way
     for (const [req, res] of state.incoming) {
       req.destroy();
@@ -349,6 +356,7 @@ export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes
       server.off("error", reject);
       server.on("error", (e) => o.log(`connectors: the broker failed (${code(e)})`));
       const port = (server.address() as AddressInfo).port;
+      hide(token); // only once listening: a failed start leaves nothing active
       resolve({
         port,
         open(route) {
@@ -360,6 +368,7 @@ export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes
         },
         close() {
           for (const s of [...routes.values()]) closeRoute(s);
+          retire(token);
           return new Promise<void>((done) => {
             server.close(() => done());
             server.closeAllConnections();
@@ -389,6 +398,7 @@ export function runBroker(runId: string, log: (m: string) => void): Promise<Conn
 
 /** Closes the broker of a run, if there is one. Never throws. */
 export async function closeRunBroker(runId: string): Promise<void> {
+  await closeRunPluginEndpoint(runId); // also aborts the plugin calls in flight (#1942)
   const b = brokers.get(runId);
   if (!b) return;
   brokers.delete(runId);
@@ -447,12 +457,15 @@ export async function openSessionRoutes(o: {
   servers: readonly ConnectorServer[];
   approved: readonly Connector[];
   log: (m: string) => void;
+  /** The plugin endpoint address of each granted plugin connector (#1942). */
+  pluginUpstreams?: ReadonlyMap<string, string>;
   /** Each call the broker carried, with its access and `source: "broker"`. */
   onCall?: ConnectorCallSink;
 }): Promise<SessionRoutes | { refused: string; busy?: true }> {
   const wanted = o.servers.flatMap((s) => {
     const c = o.approved.find((a) => a.id === s.id);
-    return c && c.transport.type === "http" ? [{ s, name: c.credential, upstream: c.transport.url }] : [];
+    const upstream = c?.transport.type === "http" ? c.transport.url : c?.transport.type === "plugin" ? o.pluginUpstreams?.get(s.id) : undefined;
+    return c && upstream ? [{ s, name: c.credential, upstream }] : [];
   });
   if (!wanted.length) return { urls: new Map(), close: () => undefined };
   const secrets: string[] = [];

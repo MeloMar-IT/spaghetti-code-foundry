@@ -8,7 +8,7 @@ import { firstTagNotes, makeTagRelease, storyNotes } from "../release/tag-releas
 import { validCommit } from "../release/build-claims.js";
 import { storeFor } from "../stories/store.js";
 import {
-  closedIssues, faultCheckIssues, isTagHandled, markTagCommit, readTagRelease, waitingReleases, writeTagRelease, readTagObject, readTagState, writeTagObject, writeTagState, type ReleaseTagState, type TagWork,
+  closedIssues, faultCheckIssues, isTagHandled, keepForRecovery, markTagCommit, MAX_CLOSES, readTagRelease, waitingReleases, writeTagRefs, writeTagRelease, readTagObject, readTagState, writeTagObject, writeTagState, type ReleaseTagState, type TagWork,
 } from "../release/tag-claims.js";
 import { dayIn, DEFAULT_RELEASE_TAG, nextTagName, releaseTagMatcher, releaseTagPrefix, releaseTagProblem } from "../release/tag-name.js";
 import { firstLine, GH_TIMEOUT_MS, inOrder, readMain } from "./release-trigger.js";
@@ -224,12 +224,14 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
       const rec = readTagRelease(repo, sha);
       if (!rec || rec.state !== "wait") return;
       const body = rec.first ? firstTagNotes(branch) : rec.pr ? storyNotes(rec.body ?? "", rec.pr) : "Tagged by the Spaghetti Code Foundry.";
-      const res = await makeTagRelease({ gh: sessionRunner(left), repo, tag: rec.name, body, at: new Date(rec.at) });
+      const res = await makeTagRelease({ gh: sessionRunner(left), repo, tag: rec.name, body, at: new Date(rec.at), ...(rec.unknownAt ? { unknownAt: true } : {}) });
       alive();
       if (res.kind === "failed") left(); // a call that failed because the time ran out or the check was given up is not a failure of GitHub
       if (res.kind === "failed" && res.retry) return; // a passing error: the next check tries again
       const done = res.kind === "created" ? "made" : res.kind === "left" ? "left" : "failed";
-      writeTagRelease(repo, sha, { state: done, name: rec.name, at: rec.at, ...(rec.pr ? { pr: rec.pr } : {}), ...(rec.closes ? { closes: rec.closes } : {}), ...(rec.checks ? { checks: rec.checks } : {}), ...(rec.madeAt ? { madeAt: rec.madeAt } : {}) });
+      // The stored body is the only full copy of a long issue list: repaired into the refs file here, or kept on the record (#1994).
+      const keep = keepForRecovery(repo, sha, rec);
+      writeTagRelease(repo, sha, { state: done, name: rec.name, at: rec.at, ...(rec.pr ? { pr: rec.pr } : {}), ...(keep ? { body: keep } : {}), ...(rec.closes ? { closes: rec.closes } : {}), ...(rec.checks ? { checks: rec.checks } : {}), ...(rec.madeAt ? { madeAt: rec.madeAt } : {}) });
       const work = { sha, name: rec.name, ...(rec.pr ? { pr: rec.pr } : {}) };
       if (res.kind === "created") report({ kind: "released", ...work, url: res.url, latest: res.latest });
       else if (res.kind === "left") report({ kind: "release_left", ...work, draft: res.draft });
@@ -264,9 +266,22 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
       });
       if (there === pending.sha) {
         // A stop between the tag and its release record: the record is rebuilt from what was written before the tag calls.
-        if (pending.rec && !readTagRelease(repo, pending.sha)) {
+        if (!readTagRelease(repo, pending.sha)) {
           const r = pending.rec;
-          writeTagRelease(repo, pending.sha, { state: "wait", name: pending.name, at: r.at, madeAt: r.madeAt, ...(pending.pr ? { pr: pending.pr } : {}), ...(r.body ? { body: r.body } : {}), ...(r.first ? { first: true } : {}), ...(r.closes?.length ? { closes: r.closes } : {}), ...(r.checks?.length ? { checks: r.checks } : {}) });
+          if (r) {
+            // The saved lists hold 100 each: when the saved body names more, the full lists are rebuilt from it (the refs file may be gone) (#1994).
+            const fullCloses = r.body && !r.first ? closedIssues(r.body) : [];
+            const fullChecks = r.body && !r.first ? faultCheckIssues(r.body) : [];
+            const long = fullCloses.length > MAX_CLOSES || fullChecks.length > MAX_CLOSES;
+            const closes = long ? fullCloses : r.closes;
+            const checks = long ? fullChecks : r.checks;
+            writeTagRelease(repo, pending.sha, { state: "wait", name: pending.name, at: r.at, madeAt: r.madeAt, ...(pending.pr ? { pr: pending.pr } : {}), ...(r.body ? { body: r.body } : {}), ...(r.first ? { first: true } : {}), ...(closes?.length ? { closes } : {}), ...(checks?.length ? { checks } : {}) });
+          } else {
+            // A pending tag from before #1806 has no saved record: a minimal one, so its draft release is still made (#1777).
+            const at = now().toISOString();
+            const merged = releases.find((c) => c.sha === pending.sha)?.at;
+            writeTagRelease(repo, pending.sha, { state: "wait", name: pending.name, madeAt: at, at: merged ? merged.toISOString() : at, ...(merged ? {} : { unknownAt: true }), ...(pending.pr ? { pr: pending.pr } : {}), ...(state.initial === pending.sha ? { first: true } : {}) });
+          }
         }
         settle(pending.sha, `tagged ${pending.name}`);
         report({ kind: "found", sha: pending.sha, name: pending.name, ...(pending.pr ? { pr: pending.pr } : {}) });
@@ -309,7 +324,9 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
         const madeAt = now().toISOString();
         const closes = first || !item.body ? [] : closedIssues(item.body);
         const checks = first || !item.body ? [] : faultCheckIssues(item.body);
-        const rec = { at: item.at.toISOString(), madeAt, ...(closes.length ? { closes } : {}), ...(checks.length ? { checks } : {}), ...(item.body ? { body: item.body } : {}), ...(first ? { first: true } : {}) };
+        // A longer list is saved whole before the tag (#1908); the pending record keeps 100 of each, which an older Foundry can recover.
+        if (closes.length > MAX_CLOSES || checks.length > MAX_CLOSES) writeTagRefs(repo, item.sha, { name, madeAt, closes, checks });
+        const rec = { at: item.at.toISOString(), madeAt, ...(closes.length ? { closes: closes.slice(0, MAX_CLOSES) } : {}), ...(checks.length ? { checks: checks.slice(0, MAX_CLOSES) } : {}), ...(item.body ? { body: item.body } : {}), ...(first ? { first: true } : {}) };
         save((s) => { s.pending = { sha: item.sha, name, day: item.day, ...pr, rec }; });
         try {
           const message = first

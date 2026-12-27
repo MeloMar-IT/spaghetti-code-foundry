@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { reviewRulesPath } from "../src/auth/review-rules.js";
-import { runFlow } from "../src/engine/runner.js";
+import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { loadFlow } from "../src/flow/load.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
@@ -65,7 +65,7 @@ describe("pr-review flow", { timeout: 60_000 }, () => {
     const [one, ...more] = posted();
     expect(more).toEqual([]);
     expect(one!.commit_id).toBe(head);
-    expect(one!.comments).toEqual([{ path: "src/app.js", line: 2, side: "RIGHT", body: "**high** Finding F1\n\nd" }]);
+    expect(one!.comments).toEqual([{ path: "src/app.js", line: 2, side: "RIGHT", body: "**high** Finding F1\n\nd\n\n<!-- claude-factory pr-review kind=correctness -->" }]);
     expect(one!.body).toContain("Off the diff");
     expect(one!.body).not.toContain("Dropped finding");
     expect(one!.body).toContain(`pr-review head=${head} -->`);
@@ -101,7 +101,7 @@ describe("pr-review flow", { timeout: 60_000 }, () => {
     expect(existsSync(join(again.workdir!, "repo"))).toBe(false);
   });
 
-  it("stops at the clone step when a review rule cannot be read, and a rerun after the repair writes rules.md (#1733)", async () => {
+  it("stops at the clone step when a review rule cannot be read, and a resume of the same run after the repair clones again (#1733, #1894)", async () => {
     try {
       writeFileSync(reviewRulesPath(), "{ not json");
       const failed = await run();
@@ -110,10 +110,18 @@ describe("pr-review flow", { timeout: 60_000 }, () => {
       expect(ids(failed)).toEqual(["read_pr", "clone", "status_error"]);
       expect(posted()).toHaveLength(0);
       expect(existsSync(join(failed.workdir!, "rules.md"))).toBe(false);
+      const workdir = failed.workdir;
+      if (!workdir) throw new Error("the failed run has no workdir");
+      // the checkout the failed try left behind is what used to block a retry
+      expect(existsSync(join(workdir, "repo", ".git"))).toBe(true);
+      writeFileSync(join(workdir, "repo", "leftover.txt"), "stray");
       writeFileSync(reviewRulesPath(), JSON.stringify({ version: 1, repos: {} }));
-      const again = await run();
+      const again = await resumeRun({ runId: failed.runId, runsDir: join(gh.tmp, "runs"), claudeBin, from: "clone" });
       expect(again.status).toBe("succeeded");
-      expect(readFileSync(join(again.workdir!, "rules.md"), "utf8")).toContain("# Review rules");
+      expect(again.runId).toBe(failed.runId);
+      expect(existsSync(join(workdir, "repo", "leftover.txt"))).toBe(false);
+      expect(execFileSync("git", ["-C", join(workdir, "repo"), "remote"], { encoding: "utf8" }).trim()).toBe("");
+      expect(readFileSync(join(workdir, "rules.md"), "utf8")).toContain("# Review rules");
       expect(posted()).toHaveLength(1);
     } finally {
       rmSync(reviewRulesPath(), { force: true });
