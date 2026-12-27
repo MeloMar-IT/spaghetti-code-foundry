@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { User } from "../auth/users.js";
 import type { WatcherConfig } from "../config.js";
 import { withGhEnv, type GhSession } from "../github.js";
-import { aboutOf, sameAbout, type ActionDef, type StoryAbout } from "../help/contract.js";
+import { aboutOf, sameAbout, type About, type ActionDef, type StoryAbout } from "../help/contract.js";
 import { grantsOf, sameBinding, textDigest, type Grant, type GrantBinding } from "../help/grants.js";
 import { OutcomeSchema, type Outcome, type OutcomeResult, type Seen } from "../help/outcome.js";
 import { HelpError } from "../help/store.js";
@@ -11,16 +11,18 @@ import { isTrackingEpic } from "../queue/issue-list.js";
 import { labelNames } from "../queue/watcher.js";
 import type { LocalStore, LocalStoryFacts } from "../stories/local-store.js";
 import { isLocalRepoName, storeFor } from "../stories/store.js";
-import { ActionRefused, ConfirmBody, OUTCOME_WORDS, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, confirmAction, defOf, prepareAction, proposalsOf, refusalOf, type ActionDeps, type Preview, type StoryDetail } from "./help-actions.js";
+import { ActionRefused, ConfirmBody, OUTCOME_WORDS, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, confirmAction, defOf, mayAct, prepareAction, proposalsOf, verbOf, refusalOf, type ActionDeps, type Preview, type StoryDetail } from "./help-actions.js";
 import { currentAccount } from "./help-context.js";
-import { confirmFileStory, prepareFileStory } from "./help-file-story.js";
+import { confirmFileStory, prepareFileStory, repoWatcherFor } from "./help-file-story.js";
 import { confirmRepoChange, prepareRepoChange } from "./help-repo-change.js";
 import { confirmWorkspaceFix, prepareWorkspaceFix } from "./help-workspace-fix.js";
-import { confirmWatch, prepareWatch } from "./help-watch.js";
+import { confirmWatch, maySee, prepareWatch } from "./help-watch.js";
 import { answerPreviewOf, answerRefusal, answerVersion, answerWords, checkAnswer, checkRecommendation, readQuestion, type OpenQuestion } from "./help-story-answer.js";
 import { checkGate, checkHint, claimStory,decideHint, hintPreviewOf, hintRefusal, hintWords, writeHint, type HintWrite } from "./help-story-hint.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
+import { placesOfWatcher } from "./access-check.js";
+import { placesOfName, settleAccess } from "./access-scope.js";
 import type { ApiContext } from "./server.js";
 import { ownsWatcher } from "./turn-actions.js";
 import { compareCodeUnits } from "../code-unit-order.js";
@@ -79,13 +81,14 @@ export function storyWatchers(ctx: ApiContext, repo: string, issue: number): Wat
 export function storyWatcherFor(ctx: ApiContext, account: User, about: StoryAbout): WatcherConfig {
   const seg = ["your-turn", "act"];
   const rule = findRule("POST", seg);
+  const found = storyWatchers(ctx, about.repo, about.issue);
   try {
     if (!rule) throw new Error("no rule");
-    authorize(ctx, account, rule, seg);
+    // the access decider (#1710) is asked about the repository itself, which the rule cannot name
+    authorize(ctx, account, rule, seg, () => (found.length ? found.flatMap(placesOfWatcher) : placesOfName(about.repo)));
   } catch {
     throw notFound();
   }
-  const found = storyWatchers(ctx, about.repo, about.issue);
   const admin = account.role === "admin";
   if (!found.length || !found.every((w) => ownsWatcher(ctx, w, account, admin))) throw notFound();
   if (found.length > 1) throw new ActionRefused("not-applies", 409, "more than one watcher looks after this story, so Ask Foundry does not change it");
@@ -165,6 +168,7 @@ async function readForAction(about: StoryAbout, session: GhSession | undefined):
 
 /** The watcher of a story and the story as it is now, for the account, read with the watcher's own sign-in. */
 export async function lookAtStory(ctx: ApiContext, account: User, about: StoryAbout): Promise<{ cfg: WatcherConfig; facts: StoryFacts }> {
+  await settleAccess(() => storyWatcherFor(ctx, account, about));
   const cfg = storyWatcherFor(ctx, account, about);
   const session = await signIn(ctx, cfg, account.role === "admin");
   return { cfg, facts: await readForAction(about, session) };
@@ -471,17 +475,34 @@ const switchedOn = (ctx: ApiContext): boolean => {
   return help.enabled && help.paused !== true && help.actions === true;
 };
 
+/**
+ * Gets the answers of the access decider (#1710) for an action before it is prepared or confirmed: the action makes the same check
+ * again, synchronously, also under the lock of a story or right before the write, and refuses without them.
+ */
+async function settleAction(ctx: ApiContext, user: User, action: string, about: About): Promise<void> {
+  await settleAccess(() => {
+    const account = currentAccount(asAsker(user));
+    if (!account) return;
+    if (about.kind === "story") storyWatcherFor(ctx, account, about);
+    else if (about.kind === "repo") repoWatcherFor(ctx, account, about.repo);
+    else if (action === "watch-run") maySee(ctx, account, about.id);
+    else mayAct(ctx, account, verbOf(action), about.id);
+  });
+}
+
 /** The preview of the proposed action, about a run, a story or a repository. Anything else is the run's to answer. */
 export async function prepareAnyAction(ctx: ApiContext, user: User, conversation: string, body: unknown, deps: ActionDeps): Promise<{ token?: string; expiresAt?: string; preview: Preview }> {
   const parsed = PrepareBody.safeParse(body);
   if (switchedOn(ctx) && parsed.success) {
-    let kind: string | undefined;
+    let about: About | undefined;
     let id: string | undefined;
     try {
-      ({ id, about: { kind } } = proposalsOf(deps).action(user.id, conversation, parsed.data.message, parsed.data.index));
+      ({ id, about } = proposalsOf(deps).action(user.id, conversation, parsed.data.message, parsed.data.index));
     } catch {
-      kind = undefined; // refused with the same words below
+      about = undefined; // refused with the same words below
     }
+    const kind = about?.kind;
+    if (id !== undefined && about) await settleAction(ctx, user, id, about);
     if (id === "watch-run") return prepareWatch(ctx, user, conversation, body, deps);
     if (id === "workspace-fix") return prepareWorkspaceFix(ctx, user, conversation, body, deps);
     if (id === "repo-change") return prepareRepoChange(ctx, user, conversation, body, deps);
@@ -503,6 +524,7 @@ export async function confirmAnyAction(ctx: ApiContext, user: User, conversation
   } catch {
     peeked = undefined; // the same rejection is met again below
   }
+  if (peeked) await settleAction(ctx, user, peeked.action, peeked.about);
   if (peeked?.action === "watch-run") return confirmWatch(ctx, user, conversation, once, deps);
   if (peeked?.action === "workspace-fix") return confirmWorkspaceFix(ctx, user, conversation, once, deps);
   if (peeked?.action === "repo-change") return confirmRepoChange(ctx, user, conversation, once, deps);

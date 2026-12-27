@@ -90,6 +90,26 @@ describe("plugins at server start", () => {
     await expect(startTestServer({ repo: tmp, runsDir: join(tmp, "runs"), watchers: false, claudeBin: resolve("tests/fixtures/fake-claude.mjs") })).rejects.toThrow(/scf user create --admin/);
   });
 
+  it("asks the access decider for each call: an allow passes, a deny gives 403 also for an admin", async () => {
+    const { hasAccessDecider } = await import("../src/auth/access-decider.js");
+    const holder = globalThis as { __scfAccessDecision?: { decision: string } };
+    holder.__scfAccessDecision = { decision: "allow" };
+    const s = await start([fx("access-decider.mjs")]);
+    try {
+      expect(s.ctx.plugins!.plugins[0]!.registered).toEqual([{ point: "access", name: "accessDecider" }]);
+      const admin = await asAdmin(s.base);
+      expect((await call(s.base, admin, "GET", "/api/plugins")).status).toBe(200);
+      holder.__scfAccessDecision = { decision: "deny" };
+      const denied = await call(s.base, admin, "GET", "/api/plugins");
+      expect(denied.status).toBe(403);
+      expect(await denied.text()).toContain("your company's access system does not allow this here");
+    } finally {
+      delete holder.__scfAccessDecision;
+      s.close();
+    }
+    expect(hasAccessDecider()).toBe(false);
+  });
+
   it("refuses a plugin inside the runs folder without importing it", async () => {
     mkdirSync(join(tmp, "runs"), { recursive: true });
     const file = join(tmp, "runs", "p.mjs");

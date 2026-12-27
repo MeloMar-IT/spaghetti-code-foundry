@@ -14,6 +14,7 @@ import { HttpError, send } from "./http.js";
 import { historyFor, ownRecord } from "./next.js";
 import type { ApiContext, Route } from "./server.js";
 import { userRecord } from "./user-view.js";
+import { settleOrRefuse } from "./access-check.js";
 import { callerWorkspaces, inWorkspaces, runInScope } from "./workspace-scope.js";
 
 const SAVE_WAIT_MS = 500;
@@ -73,7 +74,8 @@ export const epicRoutes: Route = async (ctx, _req, res, seg, method, user) => {
   if (seg[0] !== "repos" || seg[2] !== "epics" || method !== "GET" || (seg.length !== 3 && seg.length !== 4)) return false;
   const now = new Date();
   await ctx.scheduler.whenIndexReady();
-  let input = epicsInput(ctx, user, seg[1]!, now);
+  await settleOrRefuse(() => epicsInput(ctx, user, seg[1]!, now));
+  let input =epicsInput(ctx, user, seg[1]!, now);
   // After a save the answer is made again from what the file holds: it never shows a day that was not saved, and a day
   // that another request saved first is the one shown.
   const settle = async (save: Map<string, Forecast>): Promise<boolean> => {

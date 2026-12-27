@@ -6,8 +6,9 @@ import { HttpError, NAME_RE } from "./http.js";
 import type { ApiContext } from "./server.js";
 import { CLASS_KEYS, GRANTABLE_CLASSES, INBOX_FAMILIES, type DataClass, type GrantableClass } from "./data-classes.js";
 import { checkPlatformScope, checkScope } from "./workspace-scope.js";
-import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type Permission } from "../auth/roles.js";
+import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type GrantTarget, type Permission } from "../auth/roles.js";
 import { checkGrants, permissionOf } from "./role-check.js";
+import { askAccess, asksInHandler, checkAccessVerdict, keptAccess, needsAccessAnswer } from "./access-check.js";
 
 export type { DataClass };
 
@@ -472,8 +473,31 @@ export function findRule(method: string, seg: string[]): Rule | undefined {
  * queue entry), never from the request. Then the rule's scope is checked (see workspace-scope.ts): an object of the user's that is outside their
  * workspaces answers 404, the same as an unknown one. Last, the roles granted to the account for the workspace or repository of the
  * call are checked (role-check.ts, #1702); they can only take a right away, never give one.
+ * The access decider of a plugin (#1710) comes last: with one set, a deny or no answer gives 403, also for an admin. This
+ * synchronous form cannot ask it. It uses the answers the request already has (`settleAccess` in access-scope.ts gets them first)
+ * and fails closed (403) without one. `at` names the places when the caller knows them better than the rule does.
  */
-export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
+export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[], at?: () => readonly GrantTarget[]): void {
+  ownChecks(ctx, user, rule, seg);
+  if (needsAccessAnswer()) checkAccessVerdict(true, keptAccess(ctx, user, rule, seg, at));
+}
+
+/**
+ * Like `authorize()`, then asks the access decider (#1710) when one is set and the own checks passed. Whether an answer is
+ * required is fixed before the call is awaited, so a decider that is disposed meanwhile cannot waive a pending deny.
+ * `signal` is the request's disconnect signal; it aborts the decider's call.
+ */
+export async function authorizeAsking(ctx: ApiContext, user: User, rule: Rule, seg: string[], signal?: AbortSignal): Promise<void> {
+  ownChecks(ctx, user, rule, seg);
+  // POST runs is asked by its handler at the repository the run works on (askPermissionsAt), not at the route's workspace
+  if (asksInHandler(rule)) return;
+  const required = needsAccessAnswer();
+  const verdict = required ? await askAccess(ctx, user, rule, seg, signal ? { signal } : {}) : undefined;
+  checkAccessVerdict(required, verdict);
+}
+
+/** The Foundry's own checks of `authorize()`: role, ownership, workspace, platform access and grants. */
+function ownChecks(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
   if (user.kind === "service") {
     // A service account (#866) passes only a rule listed in its scope, and never one that can not be granted (also not when the file was edited by hand).
     if (!serviceAllows(user, rule)) throw new HttpError(403, "outside the scope of this service account");

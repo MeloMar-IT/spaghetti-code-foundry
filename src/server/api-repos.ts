@@ -285,10 +285,11 @@ function budgetView(ctx: ApiContext, rec: RepoRecord) {
   };
 }
 
-async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string, by: string): Promise<boolean> {
+async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string, caller: User): Promise<boolean> {
+  const by = caller.id;
   if (seg[1] !== "repos") return false;
   if (seg.length === 2 && method === "GET") {
-    const all = guardedRepos(ctx, () => listAllRepos());
+    const all = scopedRepos(caller, guardedRepos(ctx, () => listAllRepos()));
     const remotes = await remoteFlags(all);
     const rows = guardedRepos(ctx, () => {
       const users = new Map(listUsers().map((u) => [u.id, u]));
@@ -744,7 +745,7 @@ async function publishRemote(ctx: ApiContext, req: IncomingMessage, user: User, 
 
 /** The caller's own repositories: list, add, change how to reach one, remove. A token is only ever accepted, a private key never leaves the server. */
 export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
-  if (seg[0] === "admin") return adminRepos(ctx, req, res, seg, method, caller.id);
+  if (seg[0] === "admin") return adminRepos(ctx, req, res, seg, method, caller);
   if (seg[0] !== "repos") return false;
   const user = caller;
   if (seg.length === 1 && method === "GET") {

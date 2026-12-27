@@ -15,6 +15,8 @@ import { approvalRefusal } from "./four-eyes.js";
 import { HttpError, readJson, send } from "./http.js";
 import { clientAddress } from "./net.js";
 import type { ApiContext, Route } from "./server.js";
+import { askWhileOpen } from "./access-check.js";
+import { placesOfName } from "./access-scope.js";
 import { findScopedRepo } from "./workspace-scope.js";
 
 /** Product alerts (#1799): POST product-signals/:owner/:name (signed, no session) and GET product-faults?repo=. Every failure answers fixed text. */
@@ -464,6 +466,8 @@ export const productFaultRoutes: Route = async (ctx, req, res, seg, method, user
     }
     if (!mine) throw new HttpError(404, "no such repository");
   }
+  // the repository is in the query, so the access decider (#1710) is asked here
+  if (!(await askWhileOpen(res, user, ["see-work"], placesOfName(repo, user.role === "admin" ? undefined : user.id)))) return true;
   try {
     const r = listProductFaults(repo);
     send(res, 200, { repo: repo.toLowerCase(), faults: r.faults, ...(r.partial ? { partial: true } : {}) });
