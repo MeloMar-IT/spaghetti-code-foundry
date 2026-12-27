@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { z } from "zod";
+import { olderVersionReads } from "./fixtures/workspace-schema-before-1733.js";
 import { addRepo } from "../src/auth/repos.js";
 import { RepoError } from "../src/auth/repo-url.js";
 import {
@@ -149,6 +149,15 @@ describe("teamReviewRules", () => {
     expect(teamReviewRules("team-x", { supplied: () => ({ ok: false }), load: () => ({ workspaces: [] }) })).toEqual({ error: true });
     expect(teamReviewRules("team-x", { supplied: () => undefined, load: () => { throw new Error("no config"); } })).toEqual({ error: true });
   });
+  it("says error while the rules are saved aside and config.yaml has none (#2011)", () => {
+    const list = [ws("team-x"), ws("team-y")];
+    const d = (saved: () => ReadonlySet<string>) => ({ supplied: () => undefined, load: () => ({ workspaces: list }), saved });
+    expect(teamReviewRules("team-x", d(() => new Set(["team-x"])))).toEqual({ error: true });
+    expect(teamReviewRules("team-y", d(() => new Set(["team-x"])))).toEqual({});
+    expect(teamReviewRules("team-x", { supplied: () => undefined, load: () => ({ workspaces: [ws("team-x", "T")] }), saved: () => new Set(["team-x"]) })).toEqual({ text: "T" });
+    expect(teamReviewRules("team-x", d(() => { throw new Error("unreadable"); }))).toEqual({ error: true });
+    expect(teamReviewRules("team-x", { supplied: () => ({ ok: true, list }), load: () => ({ workspaces: [] }), saved: () => new Set(["team-x"]) })).toEqual({});
+  });
 });
 
 describe("reviewRulesEnv", () => {
@@ -189,14 +198,7 @@ describe("a workspace's review_rules", () => {
 
 // Going back to a version before #1733 and forward again (#1894): that version refuses the whole list when one workspace has review_rules.
 describe("a rollback to a version that does not know review_rules", () => {
-  // The fields of a workspace just before #1733 was merged (1d53b7d3^1), written out: it must not follow today's schema.
-  const olderList = z.array(
-    z.object({
-      id: z.string(), name: z.string(), members: z.array(z.string()).default([]), limits: z.object({}).prefault({}),
-      hosts: z.array(z.string()).default([]), connectors: z.array(z.string()).default([]),
-    }).strict(),
-  );
-  const olderReads = (list: unknown) => olderList.safeParse(list).success;
+  const olderReads = olderVersionReads;
   const RULES = "NO RAW SQL\nNO SECRETS IN LOGS\n";
 
   it("config.yaml: with the field taken out both versions read it, and putting it back restores the team's rules", () => {
