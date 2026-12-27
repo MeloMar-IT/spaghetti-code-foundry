@@ -115,6 +115,7 @@ import { startCampaignSweep } from "../campaigns/sweep.js";
 import { campaignRoutes, campaignSweepDeps } from "./api-campaigns.js";
 import { campaignControlRoutes, endedCampaignCleanup } from "./api-campaign-control.js";
 import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js";
+import { scimRoute } from "./api-scim.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
 import { restoreRoutes } from "./api-restore.js";
@@ -908,6 +909,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (!call && plain && (await authRoutes(ctx, req, res, seg, method))) return;
     // a product's signed alert (#1799): no session, the signature is the check
     if (!call && plain && (await productSignalRoute(ctx, req, res, seg, method))) return;
+    // the company directory (#1709): no session, a SCIM bearer token is the check
+    if (!call && plain && (await scimRoute(ctx, req, res, seg, method))) return;
     const caller = call ? serviceCaller(ctx, req, call, as) : await requireSession(ctx, req, method);
     // in a view an unexpected error gets the fixed sentence of a user
     const admin = as === undefined && caller.role === "admin";

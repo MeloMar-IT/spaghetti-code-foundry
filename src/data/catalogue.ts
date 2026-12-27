@@ -74,6 +74,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "config.yaml", "settings, with the Slack webhook and service environment", SECRET),
   item("state", "config.yaml.before-watcher-move-*", "the settings as they were before watchers moved to repositories", SECRET),
   item("essential", "users.json", "accounts", { ...SECRET, ...VERSIONED }),
+  item("essential", "scim.json", "SCIM: the hashed directory token, the directory's user names linked to accounts, and its groups with their members", { ...SECRET, ...VERSIONED }),
   item("essential", "roles.json", "custom roles: names and permissions", VERSIONED),
   item("essential", "platform-logins.json", "the GitHub login an admin linked to each account, and link changes whose audit line is not written yet", { ...PERSONAL, ...VERSIONED }),
   item("state", "role-intents.json", "role and grant changes whose audit line is not written yet (names, permissions and account ids; no secret)", VERSIONED),
