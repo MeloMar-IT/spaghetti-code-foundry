@@ -187,7 +187,7 @@ export interface StoryStore {
   /** The review comments of the repository created since `since` (ISO time), newest first, up to `pages` pages of 100; entries unchecked. GitHub only (the /fix command). */
   recentReviewComments?(o: { since: string; pages: number }, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }>;
   /** The review comments of one pull request (replies included), up to `pages` pages of 100; entries unchecked. `more`: the bound stopped the reading. GitHub only. */
-  changeReviewComments?(pr: number, pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }>;
+  changeReviewComments?(pr: number, pages: number, timeoutMs?: number, fromPage?: number): Promise<{ entries: unknown[]; more: boolean }>;
   /** One review comment of the repository, as the REST API gives it (unchecked). GitHub only. */
   reviewComment?(id: number, timeoutMs?: number): Promise<unknown>;
   /** One review of a pull request by its id. GitHub only. */

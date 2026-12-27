@@ -1,0 +1,158 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { writeLog } from "../src/monitor/guard.js";
+import { addEntries, addToLedger, countMade, readLedger, readMade, recordStoryMade, storyMadeId, type LedgerEntry } from "../src/monitor/story-ledger.js";
+
+// The count file of the bug stories (#1852): unit tests with temporary files, no server and no process.
+
+const NOW = new Date("2026-01-10T12:00:00.000Z");
+const DAY = new Date("2026-01-10T00:00:00.000Z");
+let dir: string;
+let file: string;
+let log: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "story-ledger-"));
+  file = join(dir, "monitor-stories.json");
+  log = join(dir, "monitor-log.jsonl");
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+const entry = (id: string | undefined, at = "2026-01-10T01:00:00.000Z", detector = "product-fault"): LedgerEntry => ({ at, detector, ...(id ? { id } : {}) });
+const entries = (): LedgerEntry[] => {
+  const r = readLedger(file);
+  if (!r.ok) throw new Error("not readable");
+  return r.entries;
+};
+
+describe("the count file", () => {
+  it("is made with mode 0600, writes an entry with an id once, and writes entries without an id every time", () => {
+    expect(addToLedger(entry("a"), { file, now: NOW })).toBe(true);
+    expect(addToLedger(entry("a"), { file, now: NOW })).toBe(false);
+    expect(addToLedger(entry(undefined), { file, now: NOW })).toBe(true);
+    expect(addToLedger(entry(undefined), { file, now: NOW })).toBe(true);
+    expect(entries()).toHaveLength(3);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(existsSync(join(dir, "monitor-stories.lock"))).toBe(false);
+  });
+
+  it("drops entries older than 7 days and keeps at most 2000", () => {
+    addEntries([entry("old", "2026-01-02T11:59:00.000Z"), entry("kept", "2026-01-03T12:01:00.000Z")], { file, now: NOW });
+    expect(entries().map((e) => e.id)).toEqual(["kept"]);
+    const many = Array.from({ length: 2100 }, (_, n) => entry(`id-${n}`, new Date(NOW.getTime() - (2100 - n) * 1000).toISOString()));
+    addEntries(many, { file, now: NOW });
+    const kept = entries();
+    expect(kept).toHaveLength(2000);
+    expect(kept.at(-1)?.id).toBe("id-2099");
+  });
+
+  it("reads a missing file as empty, and a broken file, another version, a bad entry or a folder as not readable", () => {
+    expect(readLedger(file)).toEqual({ ok: true, entries: [] });
+    for (const text of ["{ broken", JSON.stringify({ version: 2, entries: [] }), JSON.stringify({ version: 1, entries: [{ at: "nope", detector: "x" }] }), JSON.stringify({ version: 1, entries: [{ at: "2026-01-10T00:00:00.000Z", detector: "x", issue: 0 }] })]) {
+      writeFileSync(file, text);
+      expect(readLedger(file)).toEqual({ ok: false });
+    }
+    rmSync(file);
+    mkdirSync(file);
+    expect(readLedger(file)).toEqual({ ok: false });
+  });
+
+  it("never overwrites a file it cannot read: adding throws and the bytes stay", () => {
+    writeFileSync(file, "{ broken");
+    expect(() => addToLedger(entry("a"), { file, now: NOW })).toThrow(/cannot be read/);
+    expect(readFileSync(file, "utf8")).toBe("{ broken");
+    expect(existsSync(join(dir, "monitor-stories.lock"))).toBe(false);
+  });
+
+  it("throws when the lock is held by a live process", () => {
+    const lock = join(dir, "monitor-stories.lock");
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), String(process.pid));
+    expect(() => addToLedger(entry("a"), { file, now: NOW, waitMs: 0 })).toThrow(/locked/);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("refuses a malformed entry", () => {
+    expect(() => addToLedger({ at: "nope", detector: "x" }, { file, now: NOW })).toThrow(/malformed/);
+  });
+});
+
+describe("the count of the stories made", () => {
+  it("counts from the file with no log at all, filtered by time and detector", () => {
+    addEntries([entry("a", "2026-01-09T23:00:00.000Z"), entry("b"), entry("c", "2026-01-10T02:00:00.000Z", "other")], { file, now: NOW });
+    const o = { file, logFiles: [log], now: NOW };
+    expect(countMade(DAY, o)).toBe(2);
+    expect(countMade(DAY, { ...o, detector: "product-fault" })).toBe(1);
+    expect(countMade(new Date("2026-01-09T00:00:00.000Z"), o)).toBe(3);
+  });
+
+  it("moves the story lines of a log into the file, so a log that rotates or is lost does not lose them", () => {
+    writeLog({ event: "story-made", detector: "product-fault", repo: "acme/shop", issue: 5, id: "pf-5" }, { file: log, now: new Date("2026-01-10T03:00:00.000Z") });
+    writeLog({ event: "story-made", detector: "monitor", repo: "acme/shop", issue: 6 }, { file: log, now: new Date("2026-01-10T04:00:00.000Z") });
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBe(2);
+    expect(entries()).toHaveLength(2);
+    rmSync(log);
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBe(2);
+  });
+
+  it("counts a story that is in the file and the log once, and the stories only one of them has", () => {
+    addEntries([entry("pf-1"), entry("only-file")], { file, now: NOW });
+    writeLog({ event: "story-made", detector: "product-fault", id: "pf-1" }, { file: log, now: new Date("2026-01-10T01:00:00.000Z") });
+    writeLog({ event: "story-made", detector: "product-fault", id: "only-log" }, { file: log, now: new Date("2026-01-10T02:00:00.000Z") });
+    expect(readMade(DAY, { file, logFiles: [log], now: NOW })?.map((e) => e.id).sort((a, b) => (a! < b! ? -1 : 1))).toEqual(["only-file", "only-log", "pf-1"]);
+    expect(entries()).toHaveLength(3);
+  });
+
+  it("keeps the legacy lines of two repositories with the same issue number apart, and counts a recovered legacy story once (#1852 review)", () => {
+    // older lines carry only the old id `pf-<n>`; the repository and the issue make the id of the story
+    writeLog({ event: "story-made", detector: "product-fault", repo: "acme/shop", issue: 101, id: "pf-101" }, { file: log, now: new Date("2026-01-10T01:00:00.000Z") });
+    writeLog({ event: "story-made", detector: "product-fault", repo: "acme/other", issue: 101, id: "pf-101" }, { file: log, now: new Date("2026-01-10T02:00:00.000Z") });
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBe(2);
+    // the story of acme/shop #101 is recovered after the upgrade: it is the one already counted, not a second one
+    expect(addToLedger(entry(storyMadeId("acme/shop", 101)), { file, now: NOW })).toBe(false);
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBe(2);
+  });
+
+  it("is undefined, so the limits fail closed, when the file or a log file cannot be read", () => {
+    writeFileSync(file, "{ broken");
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBeUndefined();
+    rmSync(file);
+    mkdirSync(log); // a folder in place of the log
+    expect(countMade(DAY, { file, logFiles: [log], now: NOW })).toBeUndefined();
+  });
+});
+
+describe("recordStoryMade", () => {
+  const rec = (e: Parameters<typeof recordStoryMade>[0], at?: Date) => recordStoryMade(e, { at, now: NOW, file, logFile: log });
+  const lines = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((l) => l.includes('"story-made"')) : []);
+
+  it("writes one entry and one log line, and nothing the second time", () => {
+    const e = { event: "story-made", detector: "product-fault", repo: "acme/shop", issue: 7, id: storyMadeId("acme/shop", 7) } as const;
+    expect(rec(e, new Date("2026-01-10T05:00:00.000Z"))).toBe(true);
+    expect(rec(e)).toBe(false);
+    expect(entries()).toMatchObject([{ at: "2026-01-10T05:00:00.000Z", detector: "product-fault", id: e.id, issue: 7 }]);
+    expect(lines()).toHaveLength(1);
+  });
+
+  it("gives one id to the same story of two writers, and two ids to the same number in two repositories", () => {
+    expect(rec({ event: "story-made", detector: "product-fault", repo: "acme/shop", issue: 7 })).toBe(true);
+    expect(rec({ event: "story-made", detector: "monitor", repo: "Acme/Shop.git", issue: 7 })).toBe(false);
+    expect(rec({ event: "story-made", detector: "monitor", repo: "acme/other", issue: 7 })).toBe(true);
+    expect(entries()).toHaveLength(2);
+  });
+
+  it("throws and writes no log line when the file cannot be read", () => {
+    writeFileSync(file, "{ broken");
+    expect(() => rec({ event: "story-made", detector: "monitor", repo: "acme/shop", issue: 8 })).toThrow();
+    expect(lines()).toHaveLength(0);
+  });
+
+  it("writes and reads again a repository name of more than 100 characters", () => {
+    const repo = `${"o".repeat(39)}/${"r".repeat(100)}`;
+    expect(rec({ event: "story-made", detector: "monitor", repo, issue: 9 })).toBe(true);
+    expect(entries()[0]?.repo).toBe(repo);
+    expect(storyMadeId(repo, 9).length).toBeLessThanOrEqual(40);
+  });
+});
