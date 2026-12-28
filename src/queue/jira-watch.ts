@@ -1,13 +1,12 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { z } from "zod";
 import type { WatcherConfig } from "../config.js";
 import { redactText } from "../credentials/redact.js";
 import type { RunStatus, RunSummary } from "../engine/state.js";
 import { errorLine } from "../errors.js";
-import { factoryHome } from "../home.js";
-import { MAX_COMMENTS, type WorkComment, type WorkItem, type WorkSourceHandle } from "../work-sources/contract.js";
+import { MAX_COMMENTS, isAfterCursor, type WorkComment, type WorkCursor, type WorkItem, type WorkSourceHandle } from "../work-sources/contract.js";
+import { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile } from "./jira-post-log.js";
 import type { Scheduler } from "./scheduler.js";
+
+export { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile };
 
 /**
  * The Jira watcher (#1745): Jira tickets with the watcher's label (or assignee) start `jira-story` runs, and what the runs do
@@ -27,7 +26,15 @@ export const JIRA_POSTS_PER_CHECK = 20;
 export const JIRA_POST_PHASE_MS = 180_000;
 export const JIRA_TASK_MAX_BYTES = 90_000;
 export const JIRA_COMMENT_PART_MAX = 30_000;
-export const JIRA_POST_LOG_RUNS = 1000;
+/** The time one check has for reading tickets before it starts runs (and never beyond the overall check deadline). */
+export const JIRA_START_PHASE_MS = 180_000;
+/** Once this many ticket reads failed in one check, tickets that failed in earlier checks wait for the next one. */
+export const JIRA_READ_FAILS_PER_CHECK = 3;
+/** The most tickets with a read backoff that are remembered. */
+export const JIRA_READ_RETRY_MAX = 1000;
+export const JIRA_CURSOR_IDS_MAX = 1000;
+const READS_TIMED_OUT = "Jira: the time for reading tickets in this check is used up; the other tickets wait for the next check";
+const CURSOR_TIE = `Jira: more than ${JIRA_CURSOR_IDS_MAX} tickets share one creation time; discovery starts again at the oldest ticket`;
 
 const SOURCE_RE = /^watcher ([\w-]+) jira #(\d+)$/;
 const TICKET_KEY_RE = /^([A-Z][A-Z0-9_]{0,29}-[1-9]\d{0,9}): /;
@@ -159,126 +166,11 @@ export function postsWanted(ref: JiraRunRef, run: RunSummary | undefined, link?:
   return posts;
 }
 
-const logSchema = (keys: number) => z.object({ version: z.literal(1), runs: z.record(z.string(), z.array(z.string().max(120)).max(keys)) }).strict();
-const LogSchema = logSchema(100);
-/** A work source run records the comments that were there before its question and the ones that answered it: at most MAX_COMMENTS each, and a few keys more. */
-const StrictLogSchema = logSchema(2 * MAX_COMMENTS + 100);
-
-/** The posts (and transitions) already delivered, by run: a file written to a temporary name and renamed, so a crash leaves the old one. */
-export class JiraPostLog {
-  private runs = new Map<string, Set<string>>();
-  /** Why the file was not used or not written; undefined when all is well. The marker on the ticket guards the posts meanwhile. */
-  problem: string | undefined;
-  /**
-   * Strict mode only (work-source watchers): the file exists but cannot be read or parsed. Nothing is written then, so the
-   * original bytes survive until a person fixes the file; the watcher posts and answers nothing meanwhile.
-   */
-  blocked = false;
-
-  constructor(private readonly file: string, what = "Jira post log", private readonly strict = false) {
-    let text: string;
-    try {
-      text = readFileSync(file, "utf8");
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") this.fail(`the ${what} cannot be read; it starts empty`, what);
-      return;
-    }
-    try {
-      const parsed = (strict ? StrictLogSchema : LogSchema).safeParse(JSON.parse(text));
-      if (!parsed.success) throw new Error("not a post log");
-      for (const [id, keys] of Object.entries(parsed.data.runs)) this.runs.set(id, new Set(keys));
-    } catch {
-      this.fail(`the ${what} is broken; it starts empty`, what);
-    }
-  }
-
-  private fail(problem: string, what: string): void {
-    if (!this.strict) {
-      this.problem = problem;
-      return;
-    }
-    this.blocked = true;
-    this.problem = `the ${what} cannot be used and is left as it is: fix or remove ${this.file}`;
-  }
-
-  has(runId: string, key: string): boolean {
-    return this.runs.get(runId)?.has(key) === true;
-  }
-
-  /** The keys of a run, in the order they were added. */
-  keys(runId: string): string[] {
-    return [...(this.runs.get(runId) ?? [])];
-  }
-
-  /** Records the key. Answers false when it was not written (strict mode: blocked file or failed write); then nothing changed in memory either. */
-  add(runId: string, key: string): boolean {
-    if (this.blocked) return false;
-    const before = this.runs.get(runId);
-    const set = new Set(before ?? []);
-    set.add(key);
-    this.runs.set(runId, set);
-    if (this.save()) return true;
-    if (this.strict) {
-      if (before) this.runs.set(runId, before);
-      else this.runs.delete(runId);
-      return false;
-    }
-    return true;
-  }
-
-  /** Puts exactly these keys on a run, in one write. False when it was not written; then the old keys stay. */
-  replace(runId: string, keys: readonly string[]): boolean {
-    if (this.blocked) return false;
-    const before = this.runs.get(runId);
-    this.runs.set(runId, new Set(keys));
-    if (this.save()) return true;
-    if (before) this.runs.set(runId, before);
-    else this.runs.delete(runId);
-    return false;
-  }
-
-  /** Drops the oldest runs beyond the newest JIRA_POST_LOG_RUNS, never one of `keep` (runs with posts still to deliver). */
-  prune(keep: ReadonlySet<string>): void {
-    if (this.blocked) return;
-    let over = this.runs.size - JIRA_POST_LOG_RUNS;
-    if (over <= 0) return;
-    const old = new Map(this.runs);
-    for (const id of [...this.runs.keys()]) {
-      if (over <= 0) break;
-      if (keep.has(id)) continue;
-      this.runs.delete(id);
-      over--;
-    }
-    if (!this.save() && this.strict) this.runs = old;
-  }
-
-  /** Writes the file through a temporary name; true when it is written. A failure keeps the old file. */
-  private save(): boolean {
-    if (this.blocked) return false;
-    const tmp = `${this.file}.${process.pid}.tmp`;
-    try {
-      mkdirSync(join(this.file, ".."), { recursive: true });
-      const runs: Record<string, string[]> = {};
-      for (const [id, keys] of this.runs) runs[id] = [...keys];
-      writeFileSync(tmp, JSON.stringify({ version: 1, runs }));
-      renameSync(tmp, this.file);
-      this.problem = undefined;
-      return true;
-    } catch {
-      try {
-        rmSync(tmp, { force: true });
-      } catch {
-        /* a temporary name that cannot be removed leaves the old file as it is */
-      }
-      this.problem = this.strict
-        ? `the work source post log cannot be written; the marker on the item stops a repeated post`
-        : "the Jira post log cannot be written; the marker on the ticket stops a repeated post";
-      return false;
-    }
-  }
+/** What a Jira watcher remembers between checks, in memory only (a restart starts again at the oldest ticket). */
+export interface JiraDiscovery {
+  /** Where the next check goes on listing, when the oldest tickets all have a run. */
+  after?: WorkCursor;
 }
-
-export const jiraPostsFile = (watcherId: string): string => join(process.env.FACTORY_HOME ?? factoryHome(), "jira-posts", `${encodeURIComponent(watcherId)}.json`);
 
 export interface JiraCheckDeps {
   source: WorkSourceHandle;
@@ -300,6 +192,12 @@ export interface JiraCheckDeps {
   seen: Map<string, string>;
   /** Runs whose delivery failed: how often, and not before when (a failing run must not use the allowance of the others). */
   retry: Map<string, { n: number; until: number }>;
+  /** Tickets whose discovery read failed: how often, and not before when. Kept between checks. */
+  readRetry: Map<number, { n: number; until: number }>;
+  /** The cursor kept between checks. */
+  discovery: JiraDiscovery;
+  /** When the whole check is given up (a time of `now()`); discovery never starts a read after it. */
+  deadline?: number;
   act(message: string): void;
   actOnce(message: string): void;
   runLink(runId: string): string | undefined;
@@ -310,6 +208,49 @@ export interface JiraCheckDeps {
 
 const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const failure = (e: unknown) => errorLine(e instanceof Error ? e.message : String(e));
+/** The wait after the n-th failure in a row: 1 minute, doubling, up to 1 hour. */
+const backoffMs = (n: number): number => Math.min(JIRA_RETRY_BASE_MS * 2 ** Math.min(n - 1, 10), JIRA_RETRY_MAX_MS);
+
+/** Notes a failed read of a ticket: one more failure, and the wait counted from `now`. Keeps at most JIRA_READ_RETRY_MAX tickets (the oldest entry goes first). */
+export function noteReadFailure(map: Map<number, { n: number; until: number }>, ticketId: number, now: number): void {
+  const n = (map.get(ticketId)?.n ?? 0) + 1;
+  map.delete(ticketId);
+  if (map.size >= JIRA_READ_RETRY_MAX) {
+    const oldest = map.keys().next();
+    if (!oldest.done) map.delete(oldest.value);
+  }
+  map.set(ticketId, { n, until: now + backoffMs(n) });
+}
+
+const timeOf = (s: string | undefined): number => (s === undefined ? Number.NaN : Date.parse(s));
+
+/** The cursor after these items: the latest time and the ids at that time (plus `prev`'s when it has the same time). Undefined when an item has no time. */
+function cursorOf(items: WorkItem[], prev?: WorkCursor): WorkCursor | undefined {
+  let max = Number.NEGATIVE_INFINITY;
+  let at: string | undefined;
+  for (const it of items) {
+    const t = timeOf(it.createdAt);
+    if (Number.isNaN(t)) return undefined;
+    if (t > max) {
+      max = t;
+      at = it.createdAt;
+    }
+  }
+  if (at === undefined) return prev;
+  const ids = new Set(items.filter((it) => timeOf(it.createdAt) === max).map((it) => it.id));
+  if (prev && timeOf(prev.createdAt) === max) for (const id of prev.ids) ids.add(id);
+  return { createdAt: at, ids: [...ids] };
+}
+
+/** The later of two cursors; the ids are joined when the time is the same. */
+function laterCursor(a: WorkCursor | undefined, b: WorkCursor): WorkCursor {
+  if (!a) return b;
+  const ta = timeOf(a.createdAt);
+  const tb = timeOf(b.createdAt);
+  if (ta > tb) return a;
+  if (ta < tb) return b;
+  return { createdAt: b.createdAt, ids: [...new Set([...a.ids, ...b.ids])] };
+}
 
 /** The status a post moves the ticket to, when jira_transitions names one. */
 const targetOf = (d: JiraCheckDeps, p: JiraPost): string | undefined => (p.transition ? d.transitions?.[p.transition] : undefined);
@@ -404,7 +345,7 @@ async function postPhase(d: JiraCheckDeps): Promise<void> {
     }
     const later = () => {
       const n = (wait?.n ?? 0) + 1;
-      d.retry.set(ref.runId, { n, until: d.now() + Math.min(JIRA_RETRY_BASE_MS * 2 ** Math.min(n - 1, 10), JIRA_RETRY_MAX_MS) });
+      d.retry.set(ref.runId, { n, until: d.now() + backoffMs(n) });
     };
     try {
       if (ref.updatedAt !== undefined && ref.status !== "queued" && ref.status !== "active" && d.seen.get(ref.runId) === ref.updatedAt) continue;
@@ -440,9 +381,27 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
   let started = 0;
   let limit = JIRA_LIST_LIMIT;
   const tried = new Set<number>();
-  for (;;) {
-    const items = await d.source.listOpen(d.trigger, limit);
+  // The reads of this check share one limit, and never run past the end of the whole check.
+  const readsEnd = Math.min(d.now() + JIRA_START_PHASE_MS, d.deadline ?? Number.POSITIVE_INFINITY);
+  let failedReads = 0;
+  let outOfTime = false;
+  /** Writes what is kept between checks; a check that was given up writes nothing. */
+  const keepCursor = (c: WorkCursor | undefined) => {
     if (!d.alive()) throw new Error("this check was given up");
+    if (c) d.discovery.after = c;
+    else delete d.discovery.after;
+  };
+  let page: WorkCursor | undefined; // set while the list is a page after a cursor
+  for (;;) {
+    const items = await d.source.listOpen(d.trigger, limit, page);
+    if (!d.alive()) throw new Error("this check was given up");
+    const cursor = page;
+    if (cursor && !items.every((it) => isAfterCursor(it, cursor))) {
+      // the source ignored the cursor: only the oldest tickets can be reached, as before
+      d.actOnce(LIST_FULL);
+      keepCursor(undefined);
+      break;
+    }
     const before = d.runs();
     if (before.unreadable > 0) {
       d.actOnce("no new Jira runs: some run records cannot be read");
@@ -453,23 +412,34 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
       if (listed.state !== "open" || listed.statuses.some((s) => excluded.has(s.toLowerCase()))) continue;
       if (hasRun(before.runs, listed.id) || d.isLocked(jiraLockKey(d.repo, listed.id))) continue;
       if (tried.has(listed.id)) continue; // read already in this check
+      const wait = d.readRetry.get(listed.id);
+      // a ticket whose read failed waits; after enough failures in this check, so do the ones that failed in earlier checks
+      if (wait && (wait.until > d.now() || failedReads >= JIRA_READ_FAILS_PER_CHECK)) continue;
       const hold = d.holdReason();
       if (hold) {
         d.actOnce(`no new Jira runs: ${hold}`);
         return;
+      }
+      if (d.now() >= readsEnd) {
+        outOfTime = true;
+        d.actOnce(READS_TIMED_OUT);
+        break;
       }
       tried.add(listed.id);
       let ticket: Awaited<ReturnType<WorkSourceHandle["read"]>>;
       try {
         ticket = await d.source.read(listed.id);
       } catch (e) {
-        // one ticket that cannot be read must not hold back the others; it is tried again at the next check
+        // one ticket that cannot be read must not hold back the others; it is tried again after its wait
         if (!d.alive()) throw new Error("this check was given up", { cause: e });
+        failedReads++;
+        noteReadFailure(d.readRetry, listed.id, d.now());
         errors.push(e);
         d.actOnce(`Jira ticket ${listed.id} could not be read: ${failure(e)}`);
         continue;
       }
       if (!d.alive()) throw new Error("this check was given up");
+      d.readRetry.delete(listed.id);
       if (!ticket || ticket.item.state !== "open") continue;
       // the ticket as it is now: the label or assignee may be gone, an excluded label may be there
       const now = ticket.item.statuses;
@@ -486,12 +456,37 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
       started++;
       d.act(`Jira ${key} → run ${runId}`);
     }
-    // A full list that did not fill this check may hide later tickets (they have a run, or cannot start): look further, up to a limit.
-    if (started >= d.maxPerTick || items.length < limit || limit >= JIRA_LIST_MAX) {
-      if (limit >= JIRA_LIST_MAX && items.length >= limit && started < d.maxPerTick) d.actOnce(LIST_FULL);
+    // Out of time or runs: the cursor stays as it is, and the next check goes on from there.
+    if (outOfTime || started >= d.maxPerTick) break;
+    if (cursor) {
+      // one page after the cursor per check: the page's last ticket is the new place; an empty page is the end of the list (start again at the oldest)
+      const next = items.length === 0 ? undefined : cursorOf(items, cursor);
+      if (next && next.ids.length > JIRA_CURSOR_IDS_MAX) d.actOnce(CURSOR_TIE);
+      keepCursor(next && next.ids.length <= JIRA_CURSOR_IDS_MAX ? next : undefined);
       break;
     }
-    limit = Math.min(limit * 2, JIRA_LIST_MAX);
+    if (items.length < limit) {
+      keepCursor(undefined); // the whole list was seen
+      break;
+    }
+    // A full list that did not fill this check may hide later tickets (they have a run, or cannot start): look further.
+    if (limit < JIRA_LIST_MAX) {
+      limit = Math.min(limit * 2, JIRA_LIST_MAX);
+      continue;
+    }
+    // The deepest list is full: go on after its last ticket, or after the saved place when that is later.
+    const reached = cursorOf(items);
+    if (!reached) {
+      d.actOnce(LIST_FULL); // the source gives no creation times: later tickets cannot be reached
+      break;
+    }
+    const base = laterCursor(d.discovery.after, reached);
+    if (base.ids.length > JIRA_CURSOR_IDS_MAX) {
+      d.actOnce(CURSOR_TIE);
+      keepCursor(undefined);
+      break;
+    }
+    page = base;
   }
   if (errors.length > 0) throw new Error(`${errors.length} Jira ticket${errors.length === 1 ? "" : "s"} could not be read: ${failure(errors[0])}`);
 }

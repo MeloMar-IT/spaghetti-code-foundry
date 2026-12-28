@@ -4656,9 +4656,15 @@ watchers:
 - **Which tickets.** `label` names a Jira label; it has no spaces. Or set `jira_assignee` to a Jira account
   id instead of `label`: the watcher then reads the tickets assigned to that account. The Foundry never
   adds or removes an assignee. A check reads at most 100 open tickets, oldest first; when all of them already
-  have a run, it reads more, up to 800. A ticket that cannot be read, or that cannot start, is skipped for that
-  check and looked at again at the next one, so it does not hold back the tickets after it. Tickets beyond the
-  800th are not reached while the first 800 all have a run or cannot start; the log says when later tickets wait.
+  have a run, it reads more, up to 800. When the first 800 all have a run or cannot start, the next check goes
+  on from the last ticket it read, one page of up to 800 at a time, so tickets beyond the 800th are reached in
+  time. That place is kept in memory: a restart starts again at the oldest ticket. A ticket that cannot start
+  is skipped for that check and does not hold back the tickets after it.
+- **A ticket that cannot be read.** A failed read puts that ticket on a wait: 1 minute after the first failure,
+  doubling each time, up to 1 hour. The wait is counted from when the read fails. After 3 failed reads in one
+  check, the tickets that failed in earlier checks wait for a later check, so healthy tickets after them still
+  start. A check reads tickets for at most 3 minutes, and never past its own deadline; the rest wait for the
+  next check. The waits are kept in memory and start again after a restart.
 - **Each check.** First the watcher posts what its runs still owe the tickets (see below). Runs that have not
   failed before are served first, then runs that failed, so a run that keeps failing does not use up the
   allowance of the others. Then it starts one run for each ticket that has no run yet, up to `max_per_tick`.

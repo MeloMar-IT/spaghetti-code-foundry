@@ -65,7 +65,7 @@ import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { checkFixCommands } from "./pr-fix-watch.js";
 import { FixBacklogFile, prFixBacklogFile, type FixBacklog } from "./pr-fix-backlog.js";
-import { JIRA_SOURCE_NAME, JiraPostLog, checkJira, jiraLockKey, jiraPostsFile, jiraRunSource, jiraRuns, jiraTrigger } from "./jira-watch.js";
+import { JIRA_SOURCE_NAME, JiraPostLog, type JiraDiscovery, checkJira, jiraLockKey, jiraPostsFile, jiraRunSource, jiraRuns, jiraTrigger } from "./jira-watch.js";
 import { suppliedWorkSource } from "../work-sources/contract.js";
 import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
 import { fixSource } from "../review/pr-fix.js";
@@ -642,7 +642,7 @@ export class Watcher {
     else if (this.cfg.source === "pr-feedback") await this.tickPrs();
     else if (this.cfg.source === "ci-failures") await this.tickCi();
     else if (this.cfg.source === "pr-review") await this.tickPrReviews(token);
-    else if (this.cfg.source === "jira") await this.tickJira(token);
+    else if (this.cfg.source === "jira") await this.tickJira(token, checkStartedAt);
     else if (this.cfg.source === "work-source") await this.tickWorkSource(token);
     else await this.tickSchedule(token);
   }
@@ -3725,9 +3725,12 @@ export class Watcher {
   private jiraSeen = new Map<string, string>();
   private jiraRetry = new Map<string, { n: number; until: number }>();
   private jiraPosts?: JiraPostLog;
+  /** Tickets whose read failed (a wait that lasts across checks) and the place where discovery goes on; both are lost at a restart. */
+  private jiraReadRetry = new Map<number, { n: number; until: number }>();
+  private jiraDiscovery: JiraDiscovery = {};
 
   /** One check of a Jira watcher (#1745): the posts that are due, then new `jira-story` runs for the tickets with the label or assignee. */
-  private async tickJira(token: number) {
+  private async tickJira(token: number, checkStartedAt: number) {
     const source = suppliedWorkSource(JIRA_SOURCE_NAME);
     if (!source) throw new Error(`no plugin supplies the work source "${JIRA_SOURCE_NAME}": load the Jira plugin (see the user guide, "Jira watcher")`);
     const posts = (this.jiraPosts ??= new JiraPostLog(jiraPostsFile(this.cfg.id)));
@@ -3754,6 +3757,7 @@ export class Watcher {
         }, { lockKey: jiraLockKey(this.repo, ticketId), source: jiraRunSource(this.cfg.id, ticketId) });
       },
       posts, seen: this.jiraSeen, retry: this.jiraRetry,
+      readRetry: this.jiraReadRetry, discovery: this.jiraDiscovery, deadline: checkStartedAt + this.checkTimeoutMs,
       act: (m) => this.act(m), actOnce: once,
       runLink: (id) => appLink(this.d.publicUrl?.(), `#/runs/${id}`),
       alive: () => token === this.tickToken && !this.retired,

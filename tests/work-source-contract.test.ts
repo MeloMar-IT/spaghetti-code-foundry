@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  MAX_CURSOR_IDS,
   disposeWorkSources,
+  isAfterCursor,
   parseWorkComment,
   parseWorkItem,
   readWorkSource,
@@ -100,6 +102,48 @@ describe("workItemProblem and workCommentProblem", () => {
     expect(workItemProblem(null)).toMatch(/^the value: /);
     expect(workCommentProblem(good)).toBeUndefined();
     expect(workCommentProblem({ ...good, createdAt: "x" })).toContain("is not a date");
+  });
+});
+
+describe("listOpen cursor", () => {
+  const seen = () => {
+    const args: unknown[][] = [];
+    const f = fakeWorkSource({ items: [{ item: workItem(1, { statuses: ["ready"] }) }] });
+    supply({ ...f.source, listOpen: (...a: unknown[]) => { args.push(a); return []; } });
+    return { args, h: suppliedWorkSource("fake")! };
+  };
+  it("calls the plugin with exactly three arguments when there is no cursor", async () => {
+    const { args, h } = seen();
+    await h.listOpen("ready", 5);
+    expect(args[0]).toHaveLength(3);
+  });
+  it("passes a valid cursor as the fourth argument", async () => {
+    const { args, h } = seen();
+    await h.listOpen("ready", 5, { createdAt: "2026-01-01T00:00:00.000Z", ids: [3, 4] });
+    expect(args[0]).toHaveLength(4);
+    expect(args[0]![3]).toEqual({ createdAt: "2026-01-01T00:00:00.000Z", ids: [3, 4] });
+  });
+  it("refuses a malformed cursor with a TypeError before the plugin is called", async () => {
+    const { args, h } = seen();
+    const bad: unknown[] = [
+      "no", null, [], { ids: [] }, { createdAt: "x", ids: [] }, { createdAt: "2026-01-01T00:00:00Z", ids: [0] },
+      { createdAt: "2026-01-01T00:00:00Z", ids: ["1"] }, { createdAt: "2026-01-01T00:00:00Z", ids: "1" },
+      { createdAt: "2026-01-01T00:00:00Z", ids: Array.from({ length: MAX_CURSOR_IDS + 1 }, (_, i) => i + 1) },
+      { createdAt: "2026-01-01T00:00:00Z".padEnd(41, "0"), ids: [] },
+    ];
+    for (const c of bad) {
+      const e = await rejection(h.listOpen("ready", 5, c as never));
+      expect(e, JSON.stringify(c)?.slice(0, 40)).toBeInstanceOf(TypeError);
+    }
+    expect(args).toHaveLength(0);
+  });
+  it("says which items are after a cursor", () => {
+    const c = { createdAt: "2026-01-01T00:00:00.000Z", ids: [2] };
+    expect(isAfterCursor({ id: 1, createdAt: "2026-01-01T00:00:01.000Z" }, c)).toBe(true);
+    expect(isAfterCursor({ id: 3, createdAt: "2026-01-01T00:00:00.000Z" }, c)).toBe(true);
+    expect(isAfterCursor({ id: 2, createdAt: "2026-01-01T00:00:00.000Z" }, c)).toBe(false);
+    expect(isAfterCursor({ id: 9, createdAt: "2025-12-31T23:59:59.000Z" }, c)).toBe(false);
+    expect(isAfterCursor({ id: 9 }, c)).toBe(false);
   });
 });
 

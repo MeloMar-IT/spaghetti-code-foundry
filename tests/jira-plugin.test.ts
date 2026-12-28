@@ -6,7 +6,7 @@ import { addCredential, removeCredential } from "../src/credentials/store.js";
 import { loadPlugins, PluginLoadError, type PluginRegistry } from "../src/plugins/load.js";
 import { suppliedWorkSource, WORK_AUTHOR_ID_RE } from "../src/work-sources/contract.js";
 import { createJiraSource, parseJiraOptions, register } from "../plugins/jira/jira-plugin.js";
-import { ACCOUNT_ID, UNKNOWN_OUTCOME } from "../plugins/jira/jira-source.js";
+import { ACCOUNT_ID, MAX_SCAN_PAGES, UNKNOWN_OUTCOME } from "../plugins/jira/jira-source.js";
 import { fakeJira, type FakeIssue, type FakeJiraOptions } from "./fixtures/fake-jira.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
@@ -71,6 +71,64 @@ describe("options", () => {
   });
   it("needs plugin API 0.6", () => {
     expect(() => register({ options: OPTS, workSource: () => {} })).toThrow("needs plugin API 0.6");
+  });
+});
+
+describe("listOpen with a cursor", () => {
+  const at = (n: number) => `2026-01-01T00:0${n}:00.000+0000`;
+  const four = () => [1, 2, 3, 4].map((n) => issue(n, { created: at(n) }));
+  const cursor = { createdAt: "2026-01-01T00:02:00.000Z", ids: [2] };
+  it("answers only the items after the cursor, and asks for the day before it", async () => {
+    const { src, fake } = setup({ issues: four() });
+    const items = await src.listOpen("factory", 10, signal(), cursor);
+    expect(items.map((i: { id: number }) => i.id)).toEqual([3, 4]);
+    expect((fake.requests[0]!.body as { jql: string }).jql).toContain('created >= "2025-12-31"');
+  });
+  it("leaves out the items at the same time that are in ids, and returns the others", async () => {
+    const tied = [1, 2, 3, 4].map((n) => issue(n, { created: at(2) }));
+    const { src } = setup({ issues: tied });
+    const items = await src.listOpen("factory", 10, signal(), { createdAt: "2026-01-01T00:02:00.000Z", ids: [2, 3] });
+    expect(items.map((i: { id: number }) => i.id)).toEqual([1, 4]);
+  });
+  it("does not use a cursor to change a call without one", async () => {
+    const { src, fake } = setup({ issues: four() });
+    expect(await src.listOpen("factory", 10, signal())).toHaveLength(4);
+    expect((fake.requests[0]!.body as { jql: string }).jql).not.toContain("created >=");
+  });
+  it("refuses a malformed cursor", async () => {
+    const { src, fake } = setup({ issues: four() });
+    for (const bad of [{ createdAt: "no", ids: [] }, { createdAt: cursor.createdAt, ids: [0] }, { createdAt: cursor.createdAt, ids: "1" }, 5]) {
+      expect((await reasonOf(src.listOpen("factory", 10, signal(), bad))).message).toBe("the cursor is not valid");
+    }
+    expect(fake.requests).toHaveLength(0);
+  });
+  it("goes on past a dense day: a call answers what it reached, and the next call with that place goes on from there", async () => {
+    // 1700 tickets on one day, 30 s apart; the cursor is ticket 800, so one call reads 10 pages (1000 tickets) and cannot finish
+    const t = (n: number) => new Date(Date.parse("2026-01-01T00:00:00.000Z") + (n - 1) * 30_000).toISOString();
+    const dense = Array.from({ length: 1700 }, (_, i) => issue(i + 1, { created: t(i + 1).replace("Z", "+0000") }));
+    const { src } = setup({ issues: dense });
+    const first = await src.listOpen("factory", 800, signal(), { createdAt: t(800), ids: [800] });
+    expect(first.map((i: { id: number }) => i.id)).toEqual(Array.from({ length: 200 }, (_, i) => 801 + i));
+    const second = await src.listOpen("factory", 800, signal(), { createdAt: t(1000), ids: [1000] });
+    expect(second.map((i: { id: number }) => i.id)).toEqual(Array.from({ length: 700 }, (_, i) => 1001 + i));
+    const third = await src.listOpen("factory", 800, signal(), { createdAt: t(1700), ids: [1700] });
+    expect(third).toEqual([]);
+  });
+  it("does not skip a ticket when the limit ends a page early: the next call with the last answered ticket goes on right after it", async () => {
+    const t = (n: number) => new Date(Date.parse("2026-01-01T00:00:00.000Z") + (n - 1) * 60_000).toISOString();
+    const many = Array.from({ length: 30 }, (_, i) => issue(i + 1, { created: t(i + 1).replace("Z", "+0000") }));
+    const { src } = setup({ issues: many });
+    const a = await src.listOpen("factory", 5, signal(), { createdAt: t(1), ids: [1] });
+    expect(a.map((i: { id: number }) => i.id)).toEqual([2, 3, 4, 5, 6]);
+    const b = await src.listOpen("factory", 5, signal(), { createdAt: t(6), ids: [6] });
+    expect(b.map((i: { id: number }) => i.id)).toEqual([7, 8, 9, 10, 11]);
+  });
+  it("stops with a clear error when the tickets before the cursor fill more than MAX_SCAN_PAGES pages", async () => {
+    const dense = Array.from({ length: (MAX_SCAN_PAGES + 2) * 100 }, (_, i) => issue(i + 1, { created: "2026-01-01T00:00:00.000+0000" }));
+    const { src, fake } = setup({ issues: dense });
+    const e = await reasonOf(src.listOpen("factory", 5, signal(), { createdAt: "2026-01-01T00:00:00.000Z", ids: dense.map((x) => x.id).slice(0, 1000) }));
+    expect(e.message).toMatch(/too many issues before the cursor/);
+    expect(fake.requests).toHaveLength(MAX_SCAN_PAGES);
   });
 });
 
