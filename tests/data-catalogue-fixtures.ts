@@ -30,6 +30,8 @@ const wrongKind: Record<string, string[]> = {
   // a folder in the place of the audit log, so the accept line of a stop or take-back cannot be written (#1766)
   "campaigns-control": ["audit.jsonl"],
   "keychain-doctor": ["credentials.json"],
+  // a folder in the place of the monitor log, so the line of a made story cannot be appended (#2044)
+  "monitor-story-place": ["monitor-log.jsonl"],
   "mail-intents": ["audit.jsonl"],
   // a folder in the place of the audit log, and of the temporary file of second-factors.json, to make a write fail (#1704)
   "second-factors": ["audit.jsonl", "second-factors.json.tmp"],

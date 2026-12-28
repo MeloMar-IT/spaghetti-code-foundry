@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,7 +11,7 @@ import { Monitor } from "../src/monitor/monitor.js";
 import { createRefused, Reporter } from "../src/monitor/report.js";
 import { withStory } from "../src/monitor/state.js";
 import { markerFor } from "../src/monitor/story.js";
-import { countMade, readLedger, storyCounter, storyLedgerFile, storyMadeId } from "../src/monitor/story-ledger.js";
+import { countMade, readLedger, readLogStories, storyCounter, storyLedgerFile, storyMadeId } from "../src/monitor/story-ledger.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
@@ -61,7 +61,7 @@ describe("the place of a bug story in the day limit", () => {
     return new Reporter({
       config: cfg, buildLabel: () => "go", names: () => NAMES, builtinSteps: () => ({ "issue-gitflow": ["claim_areas"] }), log: (m) => log.push(m),
       clean: { scan: (t) => Promise.resolve(t) }, reserve: counter.reserve, release: counter.release,
-      record: (e) => { if (e.event === "story-made") counter.made(e); },
+      record: counter.record,
       ...over,
     });
   };
@@ -147,34 +147,81 @@ describe("the place of a bug story in the day limit", () => {
     expect(issues).toHaveLength(2);
   });
 
-  it("with the production recorder, a count and a log write that both fail are settled by the findings file (#2021)", async () => {
-    perDay = 2;
+  /** Both writes of a made story fail, also for root: the count file is locked, and the log is a directory (the append fails with EISDIR). */
+  const failBothWrites = () => {
     onCreate = () => {
-      holdLock(); // the count cannot be written
-      writeFileSync(logFile(), "", { mode: 0o400 }); // a read-only log: the line cannot be appended
+      holdLock();
+      mkdirSync(logFile(), { recursive: true });
     };
-    await report([finding("a")], reporter(), (fs) => saveFindings(fs));
+  };
+  /** Removes the blockers, and checks that nothing was written but the place, and that the findings file names it. */
+  const afterBothFailed = () => {
     expect(issues).toHaveLength(1);
-    expect(log.join("\n")).toContain("could not be counted");
+    const text = log.join("\n");
+    expect(text).toContain("could not be counted");
+    expect(text).toContain("the monitor log could not be written (EISDIR)");
     freeLock();
-    chmodSync(logFile(), 0o600);
-    rmSync(logFile(), { force: true });
+    rmSync(logFile(), { recursive: true, force: true });
     onCreate = () => {};
+    expect(readLogStories()).toEqual({ ok: true, entries: [] });
     expect(places()).toHaveLength(1);
+    expect(ids()).toEqual(places());
+    expect(readFindings().findings[0]!.report?.reservation).toBe(places()[0]);
+  };
+  const afterSettled = async () => {
     expect(countMade(DAY)).toBe(1);
     expect(places()).toEqual([]);
     expect(ids()).toEqual([storyMadeId(TARGET, 101)]);
+    // A restarted server: a new Reporter and counter, and everything comes from the files.
     await report([finding("b")]);
+    expect(issues).toHaveLength(2);
+    expect(countMade(DAY)).toBe(2);
+    expect(places()).toEqual([]);
+    expect(ids()).toEqual([storyMadeId(TARGET, 101), storyMadeId(TARGET, 102)]);
+  };
+
+  it("with the production recorder, a count and a log write that both fail are settled by the findings file (#2021)", async () => {
+    perDay = 2;
+    failBothWrites();
+    const first = await report([finding("a")], reporter(), (fs) => saveFindings(fs));
+    expect(first.made).toBe(1);
+    expect(log.join("\n")).toContain("the monitor log could not be written (EISDIR)");
+    afterBothFailed();
+    expect(countMade(DAY)).toBe(1);
+    await afterSettled();
     expect(issues).toHaveLength(2);
   });
 
-  it("the same through storyNow (#2021)", async () => {
+  it("the same through storyNow, with the production recorder (#2021)", async () => {
+    perDay = 2;
+    failBothWrites();
+    const r = await reporter().storyNow([finding("a")], "restart-loop|a", NOW, "admin-1", (f) => saveFindings([f]));
+    expect(r).toMatchObject({ ok: true, made: true });
+    expect(log.join("\n")).toContain("the monitor log could not be written (EISDIR)");
+    afterBothFailed();
+    expect(countMade(DAY)).toBe(1);
+    await afterSettled();
+    expect(issues).toHaveLength(2);
+  });
+
+  it("the same through storyNow, when the server stops right after the create (#2021)", async () => {
     perDay = 2;
     const r = await reporter({ record: () => {} }).storyNow([finding("a")], "restart-loop|a", NOW, "admin-1", (f) => saveFindings([f]));
     expect(r).toMatchObject({ ok: true, made: true });
     expect(readFindings().findings[0]!.report?.reservation).toMatch(/^rs-/);
     expect(countMade(DAY)).toBe(1);
     expect(places()).toEqual([]);
+  });
+
+  it("the production recorder counts a made story and writes every other event to the log", () => {
+    const counter = storyCounter((m) => log.push(m), { waitMs: 0 });
+    counter.record({ event: "story-skipped", reason: "one_off", detector: "restart-loop", fingerprint: "restart-loop|a", repo: TARGET });
+    expect(readFileSync(logFile(), "utf8")).toContain("story-skipped");
+    expect(ids()).toEqual([]);
+    counter.record({ event: "story-made", detector: "restart-loop", fingerprint: "restart-loop|a", repo: TARGET, issue: 5 });
+    expect(ids()).toEqual([storyMadeId(TARGET, 5)]);
+    const logged = readLogStories();
+    expect(logged.ok && logged.entries).toHaveLength(1);
   });
 
   it("is given back only when GitHub refused the story", async () => {

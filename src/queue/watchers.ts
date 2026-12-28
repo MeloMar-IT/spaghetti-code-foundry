@@ -14,7 +14,7 @@ import { signInWith, withRepoSignIn } from "../monitor/builtin.js";
 import { collectNames } from "../monitor/clean.js";
 import type { DetectorInput, ErrorBudgetReading, LogLine } from "../monitor/detectors.js";
 import { redBranchSources } from "../monitor/incident-check.js";
-import { describeEntry, loadGuard, reachesActivity, storiesVerdict, writeLog } from "../monitor/guard.js";
+import { describeEntry, loadGuard, reachesActivity, storiesVerdict } from "../monitor/guard.js";
 import { recordStoryMade, storyCounter } from "../monitor/story-ledger.js";
 import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
@@ -473,8 +473,7 @@ export class WatcherManager {
       reserve: counter.reserve,
       release: counter.release,
       record: (e) => {
-        if (e.event === "story-made") counter.made(e);
-        else writeLog(e, { onError });
+        counter.record(e);
         if (reachesActivity(e)) act(describeEntry(e));
       },
       log: this.o.log,
