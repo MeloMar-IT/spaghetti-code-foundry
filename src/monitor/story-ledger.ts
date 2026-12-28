@@ -347,24 +347,30 @@ export function recordStoryMade(e: LogEntry, o: { at?: Date; now?: Date; file?: 
   return added;
 }
 
-/** How the Reporter keeps the count: the place before a story, giving it back, and the story itself. `log` gets one line for each failure. */
-export function storyCounter(log: (m: string) => void, o: { waitMs?: number } = {}): { reserve: (r: { detector: string; repo: string; fingerprint?: string }) => string; release: (id: string) => void; made: (e: LogEntry) => void } {
+/** How the Reporter keeps the count: the place before a story, giving it back, and the story itself. `log` gets one line for each failure.
+ * `record` is how the server records a Reporter event: a made story is counted, every other event goes to the monitor log. */
+export function storyCounter(log: (m: string) => void, o: { waitMs?: number } = {}): { reserve: (r: { detector: string; repo: string; fingerprint?: string }) => string; release: (id: string) => void; made: (e: LogEntry) => void; record: (e: LogEntry) => void } {
+  const made = (e: LogEntry): void => {
+    try {
+      recordStoryMade(e, { ...o, onLogError: log });
+    } catch (err) {
+      // The story stands. The line still goes to the log, with the same id and the place it held: the next read of the count settles both.
+      log(`a bug story could not be counted in monitor-stories.json (its held place keeps counting, and the findings file and the log keep it; the next count settles it): ${(err as Error).message}`);
+      writeLog({ ...e, id: e.id ?? (e.repo !== undefined && e.issue !== undefined ? storyMadeId(e.repo, e.issue) : undefined) }, { onError: log });
+    }
+  };
   return {
+    made,
+    record: (e) => {
+      if (e.event === "story-made") made(e);
+      else writeLog(e, { onError: log });
+    },
     reserve: (r) => reserveStory(r, o),
     release: (id) => {
       try {
         releaseReservation(id, o);
       } catch (err) {
         log(`a held place of the day limit could not be given back; it counts until the day ends: ${(err as Error).message}`);
-      }
-    },
-    made: (e) => {
-      try {
-        recordStoryMade(e, { ...o, onLogError: log });
-      } catch (err) {
-        // The story stands. The line still goes to the log, with the same id and the place it held: the next read of the count settles both.
-        log(`a bug story could not be counted in monitor-stories.json (its held place keeps counting, and the findings file and the log keep it; the next count settles it): ${(err as Error).message}`);
-        writeLog({ ...e, id: e.id ?? (e.repo !== undefined && e.issue !== undefined ? storyMadeId(e.repo, e.issue) : undefined) }, { onError: log });
       }
     },
   };

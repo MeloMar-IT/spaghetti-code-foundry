@@ -4,6 +4,13 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tested (#2044, follow-up of the reliability review of #2021), the recovery of a made story when the count file and the monitor log both fail. Small code move, no behaviour change.
+  - **One recorder.** `storyCounter` in `src/monitor/story-ledger.ts` now has a `record(e)` method: a `story-made` event is counted, every other event goes to the monitor log. `makeReporter` in `src/queue/watchers.ts` calls it, so the routing is no longer copied in the test.
+  - **Real recovery.** The recovery tests in `tests/monitor-story-place.test.ts` use the production recorder. The count file is locked and a directory sits at `monitor-log.jsonl` (the log append fails with `EISDIR`, also as root). The test checks that the place stays, the findings file holds the reservation, and the story is counted once after the blocker is removed. A fresh Reporter (restart) then counts the next story once.
+  - **Routing.** A new case checks that `story-skipped` goes to the log and not the count.
+  - **Test fixture.** `tests/data-catalogue-fixtures.ts` lists `monitor-log.jsonl` under the wrong-kind group for `monitor-story-place`.
+  - **Not checked here:** the full `npm test` had 9 failures in `local-gitflow`, `pr-review-watcher`, `product-fault-hotfix-chain` and `self-repair-rules`, which were not compared with a clean checkout. `npm run website`, `factory-check` and the full build were not run.
+  - Tests: `tests/monitor-story-place.test.ts` (15 cases, about 2 s alone).
 - Changed (#2023, follow-up of the reliability review of #1901): tests now pin the bounded scan of the proposal branches (at most three git processes for the batch, settled tips kept, a second scan starts no git process) and the error for a review-learn folder that cannot be read (`ENOTDIR`, the run stops with exit 1 and keeps its file). The three findings of the review were already fixed in #1901; this change adds no behaviour.
 - Tested (#1979, postmortem #1978 "Runs failed in a row"), a test of the real chain for the step the postmortem names. Test code only; no product code changed.
   - **The real step fails.** `tests/failed-runs-chain.test.ts` has a third case that takes the real `findings_list` and `findings_confirm` of `issue-gitflow` (the rest of the flow is small stubs with the real step ids). Three runs go through the real scheduler and fail at the second visit of `findings_confirm`, after the second fix round.
