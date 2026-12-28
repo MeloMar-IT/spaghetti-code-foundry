@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Added (#1707): the dependency `@node-saml/node-saml` 5.2 (MIT), approved by the owner for SAML sign-in. Nothing uses it yet; #1707 builds the sign-in on it.
 - Tested (#2049, follow-up of the reliability review of #2043): the three findings on `conflict-pick` are pinned by tests. The fixes themselves were already in the #2043 code, so this change is test code and one fixture mode; no product code changed.
   - **Large files.** A file over 1 MB with 400,000 lines per side resolves with `ours`, `theirs` and `both` and the output is compared exactly. Lines are appended with a loop, not a spread into `push()`, so no argument limit is hit.
   - **Byte order mark.** The file is read with `ignoreBOM: true`, so the BOM stays. Tests check that `all` on a BOM file without conflicts leaves its bytes unchanged, and that picking one block of a BOM + CRLF file changes no byte outside that block.
