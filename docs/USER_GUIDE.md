@@ -5891,6 +5891,12 @@ baseline commit that passed or was named). The check passes only when:
 
 If it does not pass, the run stops at the test step, and the log lists what is not yet right.
 
+**One more try when the merge stays red.** When the tests on the merge with `develop` are still red after the 2 fixes, the run does not stop at once. It waits (`wait_develop_move`) until `develop` has a new commit, merges it and tests again. If that is still red, it makes one last fix with the planner's model and tests again. Then it stops and the log lists what was tried. The extra try happens once per run.
+
+- The wait lasts at most 6 hours. `FACTORY_DEVELOP_MOVE_MAX_SEC` changes the limit, in seconds. The deadline is saved in the run folder, so a restart keeps it.
+- A new commit on `develop` ends the wait. The run then merges it and tests again. Nothing is pushed to `develop` unless the tests pass.
+- A resume by a person (`scf resume`, or the same from an account) starts the count again: the fixes and the wait are available again, and the wait is skipped. A resume by the system does not reset the count.
+
 **Resume after a fix made by hand.** If a run stopped at `red_develop` and you commit a fix on the feature branch, resume the run at `merge_develop`, not at `test_develop`:
 
 ```bash

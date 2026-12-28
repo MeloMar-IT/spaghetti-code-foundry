@@ -34,6 +34,7 @@ const DELIBERATE_STOPS: Record<string, Record<string, string>> = {
     risky_gate_develop: "pushes and gives up develop before the stop",
     push_develop: "refuses an untested commit; a branch rule refused the push",
     wait_quiet_develop: "develop kept moving: gives up develop, then stops",
+    wait_develop_move: "no new commit on develop in time: stops",
     merge_main: "may push the hotfix branch, then stops on a conflict",
     red_main: "stop step: the merge with main fails the tests",
     push_main: "main accepts only pull requests; refuses an untested commit",
@@ -146,7 +147,7 @@ describe("deliberate stops (#1380)", () => {
     }
     expect(bare).toEqual([]);
     expect(found).toEqual(expect.arrayContaining([
-      ...["baseline_failed", "red_main", "merge_main", "red_develop", "wait_quiet_develop"].map((id) => `issue-gitflow/${id}`),
+      ...["baseline_failed", "red_main", "merge_main", "red_develop", "wait_quiet_develop", "wait_develop_move"].map((id) => `issue-gitflow/${id}`),
       "issue-code-daily/baseline_failed",
       "release-daily/rehearsal_failed",
     ]));

@@ -3408,7 +3408,7 @@ steps:
     type: shell
     repo_access: true
     sign: true
-    max_visits: 20
+    max_visits: 24
     timeout_sec: 3600
     description: Merge the feature branch into develop (one merge at a time); conflicts go to an agent
     run: |-
@@ -3913,8 +3913,8 @@ steps:
     sign: true
     repo_access: true
     jump_only: true
-    max_visits: 6
-    description: "The merge with develop fails the tests: give up develop, move the merge result onto the feature branch, then fix there (or test again when the tests did not finish)"
+    max_visits: 8
+    description: "The merge with develop fails the tests: give up develop, move the merge result onto the feature branch, then fix there (or test again when the tests did not finish; after 2 fixes wait for a new commit on develop and try one last fix)"
     run: |-
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"; dec="$d/red-decision"; f=$(cat "$d/feature-branch" 2>/dev/null)
       # A release that fails leaves develop held: stop here, before any fixer runs (this step runs again on a resume).
@@ -3935,15 +3935,30 @@ steps:
       fi
       val() { sed -n "s/^$1=//p" "$dec" 2>/dev/null | head -1; }
       # 1. The decision: made once for the merge commit that was tested, reused on a second run of this step.
+      # A resume by a person (the engine writes person-resume) starts the count again: the decision keeps the value it was made under.
+      pr=$(cat "$d/person-resume" 2>/dev/null)
       on=$(git rev-parse --abbrev-ref HEAD); key=""; [ "$on" = "$dev" ] && key=$(git rev-parse HEAD)
-      if [ -s "$dec" ] && { [ -z "$key" ] || [ "$key" = "$(val key)" ]; }; then :
+      if [ -s "$dec" ] && { [ -z "$key" ] || [ "$key" = "$(val key)" ]; } && [ "$pr" = "$(val resume)" ]; then :
       else
-        [ -n "$key" ] || { giveup; echo "the merge result is not in the workspace any more (not on $dev)"; exit 1; }
-        r=$(val retests); r=${r:-0}; x=$(val fixes); x=${x:-0}
+        r=$(val retests); r=${r:-0}; x=$(val fixes); x=${x:-0}; e=$(val extra)
         unf=0; printf '%s\n' "$FACTORY_OUT_TEST_DEVELOP" | grep -q '^=== summary ===$' || unf=1
+        fresh=""; if [ "$pr" != "$(val resume)" ]; then r=0; x=0; e=""; fresh=1; fi
+        # The merge is already on the feature branch: the new count is for the commit that was tested before.
+        if [ -z "$key" ] && [ -n "$fresh" ]; then key=$(val key); unf=$(val unfinished); unf=${unf:-0}; fi
+        [ -n "$key" ] || { giveup; echo "the merge result is not in the workspace any more (not on $dev)"; exit 1; }
+        wb=""; wu=""
         if [ "$unf" = 1 ]; then if [ "$r" -lt 2 ]; then next=retest; r=$((r + 1)); n=$r; else next=stop; n=$r; fi
-        else if [ "$x" -lt 2 ]; then next=fix; x=$((x + 1)); n=$x; else next=stop; n=$x; fi; fi
-        printf 'key=%s\nnext=%s\nunfinished=%s\nn=%s\nretests=%s\nfixes=%s\n' "$key" "$next" "$unf" "$n" "$r" "$x" > "$dec.tmp" && mv -f "$dec.tmp" "$dec" || { echo "cannot write the decision"; exit 1; }
+        elif [ "$x" -lt 2 ]; then next=fix; x=$((x + 1)); n=$x
+        elif [ -z "$e" ]; then
+          # After the 2 fixes: wait (once) for a new commit on develop. The deadline is kept in the decision, so a restart does not move it.
+          next=wait; e=wait; n=$x; lim=${FACTORY_DEVELOP_MOVE_MAX_SEC:-21600}
+          case "$lim" in ""|*[!0-9]*) lim=21600 ;; esac
+          [ "${#lim}" -le 9 ] || lim=21600
+          wb=$(cat "$d/develop-before" 2>/dev/null); wu=$(( $(date +%s) + lim ))
+          [ -n "$wb" ] || { giveup; echo "cannot wait for a new commit on $dev: the commit the merge was made on is not recorded"; exit 1; }
+        elif [ "$e" = wait ]; then next=extra; e=fix; n=$x
+        else next=stop; n=$x; fi
+        printf 'key=%s\nnext=%s\nunfinished=%s\nn=%s\nretests=%s\nfixes=%s\nextra=%s\nwait_base=%s\nwait_until=%s\nresume=%s\n' "$key" "$next" "$unf" "$n" "$r" "$x" "$e" "$wb" "$wu" "$pr" > "$dec.tmp" && mv -f "$dec.tmp" "$dec" || { echo "cannot write the decision"; exit 1; }
       fi
       next=$(val next); unf=$(val unfinished); n=$(val n)
       flag=""; [ "$unf" = 1 ] && flag="--unfinished"
@@ -3961,20 +3976,111 @@ steps:
       case "$next" in
         retest) echo "the tests on the merge with $dev did not finish — merging with the newest $dev and testing again, without an agent turn (test again $n of 2)"; echo "RETEST"; exit 0;;
         fix) echo "fix attempt $n of 2, on $f"; exit 0;;
+        wait) wu=$(val wait_until); case "$wu" in ""|*[!0-9]*) wu=0 ;; esac
+          echo "2 fix attempts did not make the tests pass: waiting for a new commit on $dev (at most $(( (wu - $(date +%s) + 59) / 60 )) minutes), then merging and testing again; if the tests still fail, one more fix attempt with the planner's model"
+          echo "WAIT_DEVELOP_MOVE"; exit 0;;
+        extra) echo "one more fix attempt (the last), with the planner's model, on $f"; echo "FIX_EXTRA"; exit 0;;
       esac
       if [ "$unf" = 1 ]; then echo "The tests on the merge with $dev did not finish, also after testing again 2 times: the machine is too busy, or a test hangs. $dev was not changed, and the work is kept on $f."
+      elif [ "$(val extra)" = fix ]; then echo "The tests still fail on the merge with $dev after 2 fix attempts, a wait for a new commit on $dev and one more fix attempt with the planner's model (the failing tests are above). $dev was not changed, and the work is kept on $f. A resume by a person starts the count again."
       else echo "The tests still fail on the merge with $dev after 2 fix attempts (the failing tests are above). $dev was not changed, and the work is kept on $f."; fi
       exit 1
     routes:
       - if: ^RETEST\s*$
         goto: merge_develop
+      - if: ^WAIT_DEVELOP_MOVE\s*$
+        goto: wait_develop_move
+      - if: ^FIX_EXTRA\s*$
+        goto: fix_develop_extra
     on_success: fix_develop
+  - id: wait_develop_move
+    on_failure: fail
+    type: shell
+    repo_access: true
+    jump_only: true
+    max_visits: 400
+    timeout_sec: 1800
+    description: "develop stays red after 2 fixes: wait for a new commit on develop (at most 6 hours), then merge and test again; no new commit in time stops the run"
+    run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"; dec="$d/red-decision"; f=$(cat "$d/feature-branch" 2>/dev/null)
+      val() { sed -n "s/^$1=//p" "$dec" 2>/dev/null | head -1; }
+      pr=$(cat "$d/person-resume" 2>/dev/null)
+      if [ "$pr" != "$(val resume)" ]; then echo "resumed by a person: not waiting for a new commit on $dev, merging with the newest $dev now"; exit 0; fi
+      base=$(val wait_base); due=$(val wait_until)
+      if [ "$(val next)" = wait ] && [ -n "$base" ] && [ -n "$due" ]; then
+        node "$FACTORY_TOOLS/develop-move-wait.mjs" "$dev" "$base" "$due"; wcode=$?
+        case "$wcode" in
+          0) exit 0 ;;
+          3) echo "WAIT_AGAIN"; exit 0 ;;
+          4) ;;
+          *) echo "could not wait for a new commit on $dev (the wait tool failed with code $wcode). $dev was not changed, and the work is kept on $f. Resume this run at wait_develop_move (scf resume $FACTORY_RUN_ID --from wait_develop_move) to try again."; exit 1 ;;
+        esac
+      else
+        echo "no wait for $dev is recorded for this run, so there is nothing to wait for. $dev was not changed, and the work is kept on $f. Resume this run at merge_develop (scf resume $FACTORY_RUN_ID --from merge_develop) to merge and test again."; exit 1
+      fi
+      echo "The tests still fail on the merge with $dev after 2 fix attempts, and no new commit came on $dev in time (what was tried: 2 fix attempts, then a wait for a new commit). $dev was not changed, and the work is kept on $f. A resume by a person merges with the newest $dev, tests, and starts the count again."
+      exit 1
+    routes:
+      - if: ^WAIT_AGAIN\s*$
+        goto: wait_develop_move
+    on_success: merge_develop
   - id: fix_develop
     type: claude
     jump_only: true
     max_visits: 2
     resume: implement
     prompt: |-
+      The tests failed on the merge of your change with develop. The merge result is now on your feature branch
+      (develop itself is not changed; other runs may merge into it meanwhile). Fix the failing tests — in your code or
+      where it meets the work that landed on develop. Never weaken or delete tests. Do not commit: the Foundry commits
+      the fix on the feature branch, then merges it with the newest develop and tests again.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
+
+      Rules for tests (for every test runner):
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - A decision made by one step (a gate or a check) is tested by running just that step, with the repository's own helper for it if there is one, not by a whole pipeline run.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
+
+      {{steps.red_develop.output}}
+
+      The end of the test output:
+      {{steps.test_develop.output}}
+
+      A failed static check (type check, lint) counts as a failing test: fix what it reports.
+
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
+    on_success: commit_develop_fix
+    allow_commands:
+      - images
+      - project_scripts
+      - read_only
+  - id: fix_develop_extra
+    type: claude
+    model: claude-opus-5-5
+    effort: high
+    jump_only: true
+    max_visits: 1
+    max_budget_usd: 8
+    resume: fix_develop
+    prompt: |-
+      This is the last fix attempt. 2 fix attempts did not make the tests pass on the merge with develop, and develop has
+      moved since. Look at the failure again from the start; do not repeat the earlier attempts.
+
       The tests failed on the merge of your change with develop. The merge result is now on your feature branch
       (develop itself is not changed; other runs may merge into it meanwhile). Fix the failing tests — in your code or
       where it meets the work that landed on develop. Never weaken or delete tests. Do not commit: the Foundry commits

@@ -22,7 +22,7 @@ describe("agentQuickTests", () => {
   it("swaps before test_develop, also when the setting is missing", () => {
     expect(agentQuickTests(base)).toEqual({ cmd: "vitest quick", dir: "/w" });
   });
-  it.each(["fix_develop", "resolve_back", "fix_back"])("keeps full runs in %s", (stepId) => expect(note({ stepId })).toContain("after test_develop"));
+  it.each(["fix_develop", "fix_develop_extra", "resolve_back", "fix_back"])("keeps full runs in %s", (stepId) => expect(note({ stepId })).toContain("after test_develop"));
   it("keeps full runs once test_develop has run", () => expect(note({ stepId: "fix_tests", ranSteps: ["test_develop"] })).toContain("after test_develop"));
   it("says nothing in a flow without test_develop", () => expect(agentQuickTests({ ...base, flowStepIds: ["implement"] })).toBeUndefined());
   it.each(["no", " NO "])("is off with agent_quick_tests %j", (v) => expect(note({ vars: { quick_test_cmd: "x", agent_quick_tests: v } })).toContain("agent_quick_tests is off"));

@@ -49,6 +49,7 @@ describe("sendBackRounds", () => {
 
   it("counts the repair steps of the git flow as failing tests", () => {
     expect(sendBackRounds(run(["implement", "fix_chain", "fix_develop", "fix_back"]), [])).toMatchObject({ tests: 3 });
+    expect(sendBackRounds(run(["implement", "fix_develop", "fix_develop_extra"]), [])).toMatchObject({ tests: 2 });
   });
 
   it("does not count fix steps before the first build, and counts a replan after it", () => {

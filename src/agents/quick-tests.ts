@@ -6,7 +6,7 @@ import type { Scope } from "../engine/execute.js";
 // of a story is known here (flow, step, history, vars); the rules about the call itself are in tools/agent-bin/_quick.mjs.
 
 /** Agent steps that work on the merged develop: they keep full runs. */
-export const AFTER_DEVELOP_STEPS: ReadonlySet<string> = new Set(["fix_develop", "resolve_back", "fix_back"]);
+export const AFTER_DEVELOP_STEPS: ReadonlySet<string> = new Set(["fix_develop", "fix_develop_extra", "resolve_back", "fix_back"]);
 /** Written by issue-gitflow's feature_branch step in the run folder (scripts/build-flows.mjs). */
 export const HOTFIX_FILE = "hotfix";
 

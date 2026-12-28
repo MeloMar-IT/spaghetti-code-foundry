@@ -18,7 +18,7 @@ const objects = (list: unknown): EvidenceEvent[] => (Array.isArray(list) ? list.
 const FIX_TESTS = /^fix_tests(?:_\d+)?$/;
 const ADDRESS_REVIEW = /^address_review(?:_\d+)?$/;
 /** Steps that repair failed checks or tests after the build (assumed: the cause is "tests"). */
-const TEST_REPAIRS = new Set(["fix_fixed_tests", "fix_chain", "fix_develop", "fix_back"]);
+const TEST_REPAIRS = new Set(["fix_fixed_tests", "fix_chain", "fix_develop", "fix_develop_extra", "fix_back"]);
 
 function causeOfStep(name: string): RoundCause | undefined {
   if (FIX_TESTS.test(name) || TEST_REPAIRS.has(name)) return "tests";

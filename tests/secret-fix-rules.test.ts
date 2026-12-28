@@ -69,7 +69,7 @@ describe("the fixture rule", () => {
   const RULE = /never uses values shaped like secrets/;
   const prompt = (file: string, id: string) => String((parseFlow(readFileSync(resolve(file), "utf8")).steps.find((s) => s.id === id) as { prompt?: string }).prompt);
 
-  it.each(["implement", "fix_guard", "fix_findings", "fix_fixed_tests", "fix_develop", "fix_back"])("is in the %s prompt", (id) => {
+  it.each(["implement", "fix_guard", "fix_findings", "fix_fixed_tests", "fix_develop", "fix_develop_extra", "fix_back"])("is in the %s prompt", (id) => {
     expect(prompt("flows/issue-gitflow.yaml", id)).toMatch(RULE);
   });
 

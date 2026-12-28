@@ -93,6 +93,7 @@ import { gateCommands } from "../merge-scan-gate.js";
 import { ranInContainer } from "../containers/workspace-record-read.js";
 import { render } from "./template.js";
 import { isPersonActor, type OutputClassifier } from "./untrusted.js";
+import { notePersonResume } from "./person-resume.js";
 import { carryDepsInContainer, carryRunSkills, markPlanCheckFailed, PLAN_CHECK_STEP } from "./plan-carry.js";
 import { deliveryAfterStepInContainer } from "../delivery/write.js";
 import { FINAL_CAPTURE, recordWorkspace } from "../containers/workspace-record.js";
@@ -569,6 +570,9 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   summary.pid = process.pid;
   summary.stepStartedAt = undefined; // an old step time must not show on the resumed run
   summary.modelWait = undefined;
+  // A resume by a person gives red_develop a fresh count (#1972). The note is written before the run is saved: a crash between
+  // the two leaves the note, which the next start reads, so the reset is not lost. A failed note means no fresh count.
+  const noteFailed = notePersonResume(summary.runDir, summary.resumes ?? 0, opts.actor);
   claimRunStart(opts.runsDir, () => saveResumedRun(summary));
   if (retry) recordRepair(retryRepair({ runId: summary.runId, repo: summary.vars?.github_repo ?? "", issue: summary.vars?.issue ?? "", step: retry.step, attempt: retry.attempt, of: retry.of, at: retry.at }, !retryOver));
   dropRunEvidence(summary.runDir); // the run is no longer at the end its manifest describes
@@ -584,6 +588,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   }
   clearRiskyAttempt(summary.runDir);
   const resumeLog = liveLog(summary, opts);
+  if (noteFailed) resumeLog(`could not note the resume by a person (${noteFailed}): red_develop keeps its count`);
   if (restored) resumeLog(`the workspace of this run was removed to free disk space: it is made again${cloneFrom && cloneFrom !== from ? `, and the run goes back to step "${cloneFrom}" to clone the repository again` : ""}`);
   if (sourceFrom) resumeLog('this release build has no record of the commit it resolved (it was resolved by an older version): the run goes back to step "resolve"');
   const gone = opts.driver?.tookOver;
