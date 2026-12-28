@@ -2,6 +2,7 @@
 // Pure: tools/pr-review does the input and output around it. Agent text is untrusted: it is redacted and made safe before it reaches
 // GitHub, so it cannot plant a marker or a mention. The text of the pull request goes to the agents only as files, never into a prompt.
 import { extractJson, parseReview, safeBlock, type Finding, type Severity } from "./stories.js";
+import { kindMarker, kindOf, stripKindMarker, type LeftOut, type ReviewKind, type ThreadSignals } from "./acceptance.js";
 
 /** A full commit id. */
 export const SHA = /^[0-9a-f]{40}$/;
@@ -124,11 +125,18 @@ export type ChangedLines = Record<string, number[]>;
 export const reviewMarker = (runId: string, head: string): string => `<!-- claude-factory run=${runId} pr-review head=${head} -->`;
 const MARKER = /<!-- claude-factory run=[A-Za-z0-9._-]+ pr-review head=([0-9a-f]{40}) -->/g;
 
-export interface ReviewOfChange { body: string; commitId: string; login: string; id?: number }
+export interface ReviewOfChange {
+  body: string; commitId: string; login: string; id?: number;
+  /** GitHub says the account gh acts as wrote it (viewerDidAuthor); read only when no login is known. */
+  mine?: boolean;
+}
 
-/** A review of ours that can be trusted: by `login`, made for the commit its marker names. */
+/** Ours: by `login` when one is known; with no login (a GitHub App token), only what GitHub marks as written by the viewer. */
+const byUs = (login: string | undefined, author: string, mine: boolean | undefined): boolean => (login ? author === login : mine === true);
+
+/** A review of ours that can be trusted: by `login` (or, with no login, the viewer's own), made for the commit its marker names. */
 const isTrusted = (r: ReviewOfChange, login: string | undefined): boolean =>
-  !!login && r.login === login && SHA.test(String(r.commitId)) && [...String(r.body ?? "").matchAll(MARKER)].some((m) => m[1] === r.commitId);
+  byUs(login, r.login, r.mine) && SHA.test(String(r.commitId)) && [...String(r.body ?? "").matchAll(MARKER)].some((m) => m[1] === r.commitId);
 
 /** The commits of the trusted reviews, newest first (the list is oldest first), each once, at most `max`. */
 export function reviewedHeads(reviews: readonly ReviewOfChange[], login: string | undefined, max = MAX_REVIEWED_HEADS): string[] {
@@ -148,22 +156,24 @@ export function trustedReviewIds(reviews: readonly ReviewOfChange[], login: stri
 }
 
 /** A review thread as GitHub has it; only its first comment is read. */
-export interface ThreadOfChange { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number }
+export interface ThreadOfChange extends ThreadSignals { id: string; path: string; line: number; comments: number; author: string; body: string; reviewId: number;
+  /** GitHub says the account gh acts as wrote it (viewerDidAuthor); read only when no login is known. */
+  mine?: boolean;
+}
 /** An open comment of the Foundry as the agents see it. */
 export interface OpenComment { id: string; thread: string; path: string; line: number; outdated: boolean; text: string }
 
-/** Ours: unresolved, one comment (no reply), by `login`, in a trusted review. */
-export function isFoundryThread(t: ThreadOfChange, login: string, trusted: ReadonlySet<number>): boolean {
-  return !!login && !t.isResolved && t.comments === 1 && t.author === login && trusted.has(t.reviewId);
+/** Ours: unresolved, one comment (no reply), by `login` (or with no login, the viewer's own), in a trusted review. */
+export function isFoundryThread(t: ThreadOfChange, login: string | undefined, trusted: ReadonlySet<number>): boolean {
+  return byUs(login, t.author, t.mine) && !t.isResolved && t.comments === 1 && trusted.has(t.reviewId);
 }
 
 /** The Foundry's open comments as C1…Cn (at most 50). */
 export function openComments(threads: readonly ThreadOfChange[], login: string | undefined, trusted: ReadonlySet<number>): OpenComment[] {
-  if (!login) return [];
   const out: OpenComment[] = [];
   for (const t of threads) {
     if (out.length >= MAX_OPEN_COMMENTS) break;
-    if (isFoundryThread(t, login, trusted)) out.push({ id: `C${out.length + 1}`, thread: t.id, path: t.path, line: t.line, outdated: t.isOutdated, text: safeBlock(t.body, 1500) });
+    if (isFoundryThread(t, login, trusted)) out.push({ id: `C${out.length + 1}`, thread: t.id, path: t.path, line: t.line, outdated: t.isOutdated, text: safeBlock(stripKindMarker(t.body), 1500) });
   }
   return out;
 }
@@ -204,7 +214,7 @@ export function threadsToResolve(o: {
   claimed: readonly FixedClaim[];
   confirmed: readonly FixedClaim[];
   current: readonly ThreadOfChange[];
-  login: string;
+  login: string | undefined;
   trusted: ReadonlySet<number>;
 }): string[] {
   const claimed = new Set(o.claimed.map((c) => c.comment));
@@ -219,16 +229,16 @@ export function threadsToResolve(o: {
 }
 
 /**
- * Has this head already got a review of ours? Only a review by `login` (the account gh acts as), made for that very commit, whose body
- * holds the marker of that head counts. No known login: nothing counts.
+ * Has this head already got a review of ours? Only a review by `login` (the account gh acts as; with no login, one GitHub says the viewer
+ * wrote), made for that very commit, whose body holds the marker of that head counts. Neither known: nothing counts.
  */
 export function alreadyReviewed(reviews: readonly ReviewOfChange[], head: string, login: string | undefined): boolean {
   return trustedReviews(reviews, head, login).length > 0;
 }
 
 function trustedReviews(reviews: readonly ReviewOfChange[], head: string, login: string | undefined): ReviewOfChange[] {
-  if (!login || !SHA.test(head)) return [];
-  return reviews.filter((r) => r.login === login && r.commitId === head && [...String(r.body ?? "").matchAll(MARKER)].some((m) => m[1] === head));
+  if (!SHA.test(head)) return [];
+  return reviews.filter((r) => byUs(login, r.login, r.mine) && r.commitId === head && [...String(r.body ?? "").matchAll(MARKER)].some((m) => m[1] === head));
 }
 
 /** The commit status the merge check sets. */
@@ -297,7 +307,7 @@ export function outcomeStatus(c: SeverityCounts, failAt: Severity, url?: string)
   return status;
 }
 
-export interface LineComment { path: string; line: number; side: "RIGHT"; body: string }
+export interface LineComment { path: string; line: number; side: "RIGHT"; body: string; kind: ReviewKind }
 export interface PlannedReview { commitId: string; body: string; comments: LineComment[]; event: "COMMENT" }
 
 const REF = /^(.+):(\d+)(?:-(\d+))?$/;
@@ -321,7 +331,7 @@ function anchor(f: Finding, changed: ChangedLines): { path: string; line: number
   return undefined;
 }
 
-export interface PlanInput { findings: readonly Finding[]; answer: Pick<ConfirmAnswer, "confirmed" | "dropped">; since?: string; changed: ChangedLines; head: string; runId: string; pr: number }
+export interface PlanInput { findings: readonly Finding[]; answer: Pick<ConfirmAnswer, "confirmed" | "dropped">; since?: string; changed: ChangedLines; head: string; runId: string; pr: number; leftOut?: LeftOut }
 
 /** The review to post: line comments for confirmed findings on added lines, everything else in the body, the marker last. */
 export function planReview(i: PlanInput): PlannedReview {
@@ -333,7 +343,8 @@ export function planReview(i: PlanInput): PlannedReview {
   const rest: Finding[] = [];
   for (const f of picked) {
     const a = comments.length < MAX_COMMENTS ? anchor(f, i.changed) : undefined;
-    if (a) comments.push({ path: a.path, line: a.line, side: "RIGHT", body: `**${f.severity}** ${inline(f.title, 200)}\n\n${safeBlock(f.detail, 3000)}` });
+    const kind = kindOf(f.category);
+    if (a) comments.push({ path: a.path, line: a.line, side: "RIGHT", body: `**${f.severity}** ${inline(f.title, 200)}\n\n${safeBlock(f.detail, 3000)}\n\n${kindMarker(kind)}`, kind });
     else rest.push(f);
   }
   const lines: string[] = [];
@@ -349,6 +360,10 @@ export function planReview(i: PlanInput): PlannedReview {
         lines.push(`- **${f.severity}** ${inline(f.title, 200)}${refs ? ` (${refs})` : ""}`, ...safeBlock(f.detail, 2000).split("\n").map((l) => `  ${l}`));
       }
     }
+  }
+  if (i.leftOut && i.leftOut.count > 0) {
+    const n = i.leftOut.count;
+    lines.push("", `${n} confirmed finding${n === 1 ? " was" : "s were"} not posted: people on this repository rarely act on these kinds (${i.leftOut.kinds.join(", ")}).`);
   }
   const tail = `\n\n${countsMarker(confirmedCounts(i.findings, i.answer))}\n${reviewMarker(i.runId, i.head)}`;
   let body = lines.join("\n");

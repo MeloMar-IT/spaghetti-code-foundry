@@ -30,7 +30,7 @@ export const REMOTE_USAGE = `Commands that talk to a running Foundry (sign in fi
 export const LOCAL_WORDS = ["run", "resume", "approve", "reject", "eval", "clean", "flows", "blocks", "skills", "validate", "new", "ui", "serve", "user", "credential", "monitor", "evidence", "service", "watch", "analyst", "governor", "flaky", "limits", "blockage", "digest", "housekeeping", "watchdog", "test-step", "plugins"];
 
 /** The sub-commands the file commands take for a word that is also an area here: these are left to them. */
-export const LOCAL_ACTIONS: Record<string, string[]> = { monitor: ["on", "off", "status", "steps", "changes"], plugins: ["install", "check"] };
+export const LOCAL_ACTIONS: Record<string, string[]> = { monitor: ["on", "off", "status", "steps", "changes"], plugins: ["install", "check"], watchers: ["downgrade", "downgrade-undo"], workspaces: ["downgrade", "downgrade-undo"] };
 
 /** Words that run an action when none is given. */
 export const DEFAULT_ACTIONS: Record<string, string> = { plugins: "list", services: "list", connectors: "list" };
@@ -186,7 +186,7 @@ export async function remoteCommand(argv: string[], d: RemoteDeps): Promise<numb
       const local = LOCAL_WORDS.includes(word);
       const mine = LOCAL_ACTIONS[word] ?? [];
       // what the file command of the same word does is said too, so that neither side hides the other
-      const help = () => `${areaHelp(cmds, word)}${local ? `\n\nOn the files of this machine, without a server: ${mine.length ? mine.map((a) => `scf ${word} ${a}`).join(", ") : `scf ${word}`}` : ""}`;
+      const help = () => `${areaHelp(cmds, word)}${local || mine.length ? `\n\nOn the files of this machine, without a server: ${mine.length ? mine.map((a) => `scf ${word} ${a}`).join(", ") : `scf ${word}`}` : ""}`;
       if (action === "--help" || action === "help" || (!local && action === undefined)) return d.io.out(help()), 0;
       if (!local) return undefined;
       // A word the file commands also use. Without an action, or with one of their own, it is theirs.

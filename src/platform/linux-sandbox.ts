@@ -329,11 +329,12 @@ export function bwrapArgs(paths: SandboxPaths, real: Real = realpathSync, fs: Li
     }
   }
   // the request folders of the shell channels (#1876): the other steps' folders are hidden, this step's own stays writable
-  if (paths.platformRequests) {
-    const all = namedReal(paths.platformRequests.all, real);
+  for (const folder of [paths.platformRequests, paths.securityRequests]) {
+    if (!folder) continue;
+    const all = namedReal(folder.all, real);
     if ([...roots].some((r) => within(all, r))) {
       mounts.push({ flag: "--tmpfs", dest: all });
-      const own = paths.platformRequests.own ? namedReal(paths.platformRequests.own, real) : undefined;
+      const own = folder.own ? namedReal(folder.own, real) : undefined;
       // a mount point inside the sandbox: the step cannot rename or replace it
       if (own && fs.exists(own)) mounts.push({ flag: "--bind", src: own, dest: own });
     }
@@ -374,9 +375,10 @@ export function linuxProfile(paths: SandboxPaths, real: Real = realpathSync, fs:
     }
   }
   // the same for the request folders (#1876): a tmpfs hides them, so the folder is there before the step starts
-  if (fs === realFs && paths.platformRequests) {
+  for (const folder of [paths.platformRequests, paths.securityRequests]) {
+    if (fs !== realFs || !folder) continue;
     try {
-      mkdirSync(namedReal(paths.platformRequests.all, real), { recursive: true, mode: 0o700 });
+      mkdirSync(namedReal(folder.all, real), { recursive: true, mode: 0o700 });
     } catch {
       /* the mount then fails with bwrap's own message */
     }

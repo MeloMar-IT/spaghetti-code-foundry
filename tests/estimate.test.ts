@@ -380,6 +380,31 @@ describe("visits that ran test files alone are compared per file (#1659)", () =>
     expect(samples(missing).alone["b#1"]).toBeUndefined();
     expect(judged(missing)).toBeUndefined();
   });
+
+  describe("a visit with a file over its budget is the story's own time (#2015)", () => {
+    it("is not judged, while the same visit without `over` is slow", () => {
+      expect(judged(visit(200, { alone: 5, over: 1 }))).toBeUndefined();
+      expect(judged(visit(200, { alone: 5 }))!.slow).toBe(true);
+    });
+
+    it("is no sample for a file or a work time, but stays in the run estimate", () => {
+      const h = samples(visit(40, { alone: 4, over: 1 }));
+      expect(h.alone["b#1"]).toBeUndefined();
+      expect(h.work["b#1"]).toBeUndefined();
+      expect(h.ms["b#1"]).toEqual([40 * MIN]);
+    });
+
+    it("takes an invalid `over` count as none", () => {
+      for (const over of [0, -1, 2.5, Number.NaN, "x", null]) {
+        expect(samples(visit(40, { alone: 4, over })).alone["b#1"]).toHaveLength(1);
+        expect(judged(visit(200, { alone: 5, over }))!.slow).toBe(true);
+      }
+    });
+
+    it("is ignored for an agent visit", () => {
+      expect(samples(visit(40, { over: 1 }, { type: "claude" })).work["b#1"]).toEqual([40 * MIN]);
+    });
+  });
 });
 
 describe("agent steps are judged on their whole visit (#1592)", () => {

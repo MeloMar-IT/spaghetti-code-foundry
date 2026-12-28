@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
+import { ACCEPTED_PATH, acceptanceEntryRecord, acceptedFileContent } from "../src/merge-scan-gate.js";
 import { actorOf, isTestStep, RunRecorder, stepIdentity, targetModel } from "../src/evidence/record.js";
 import { EvidenceStream, evidenceEventId, hashPlainFile } from "../src/evidence/stream.js";
 import { sha256Hex } from "../src/evidence/identity.js";
@@ -10,6 +11,7 @@ import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
 import type { StepRecord } from "../src/engine/state.js";
 
 const USER = "0b8f6a0e-5a52-4a4e-9a57-0f2f3f1f7c11";
+const acceptance = (digit: string, at = "2026-01-31T12:00:00.000Z") => ({ fingerprint: digit.repeat(64), commit: "c".repeat(40), by: USER, at, reason: "checked by hand" });
 let tmp: string;
 let runDir: string;
 let said: string[];
@@ -267,9 +269,10 @@ describe("what the engine records", () => {
   });
 
   it("names the record the server wrote for an accepted finding at the next shell step, even when the gate still blocks (#1721)", () => {
-    const name = "acceptance-aaaaaaaaaaaaaaaa.json";
-    const text = "{\"reason\":\"checked\"}\n";
+    const entry = acceptance("1");
+    const { name, text } = acceptanceEntryRecord(entry);
     writeFileSync(join(runDir, "logs", name), text);
+    writeFileSync(join(runDir, ACCEPTED_PATH), acceptedFileContent([entry]));
     const r = new RunRecorder(stream(), runDir);
     r.stepEnded(rec({ id: "merge_scan_gate" }));
     const arts = (lines()[0] as { artifacts?: { kind: string; path: string; required: boolean; sha256: string }[] }).artifacts ?? [];
@@ -280,6 +283,53 @@ describe("what the engine records", () => {
     r.stepEnded(rec({ id: "merge_scan_gate", visit: 2 }));
     const again = (lines()[1] as { artifacts?: { path: string }[] }).artifacts ?? [];
     expect(again.filter((a) => a.path.startsWith("logs/acceptance-"))).toEqual([]);
+  });
+
+  describe("a record of the server that no list holds (#1897)", () => {
+    const named = (i: number) => ((lines()[i] as { artifacts?: { path: string }[] }).artifacts ?? []).map((a) => a.path).filter((p) => p.startsWith("logs/acceptance-"));
+    const writeRecord = (e: ReturnType<typeof acceptance>) => {
+      const { name, text } = acceptanceEntryRecord(e);
+      writeFileSync(join(runDir, "logs", name), text);
+      return `logs/${name}`;
+    };
+
+    it("does not name an orphan, at this or a later shell step, and names a backed one once", () => {
+      const orphan = writeRecord(acceptance("1"));
+      const r = new RunRecorder(stream(), runDir);
+      r.stepEnded(rec({ id: "merge_scan_gate" }));
+      r.stepEnded(rec({ id: "merge_scan_gate", visit: 2 }));
+      expect(named(0)).toEqual([]);
+      expect(named(1)).toEqual([]);
+      // a retry has a new time, so it is another record; once the list holds it, only that one is named
+      const second = acceptance("1", "2026-02-01T10:00:00.000Z");
+      const backed = writeRecord(second);
+      writeFileSync(join(runDir, ACCEPTED_PATH), acceptedFileContent([second]));
+      r.stepEnded(rec({ id: "merge_scan_gate", visit: 3 }));
+      r.stepEnded(rec({ id: "merge_scan_gate", visit: 4 }));
+      expect(named(2)).toEqual([backed]);
+      expect(named(2)).not.toContain(orphan);
+      expect(named(3)).toEqual([]);
+    });
+
+    it("names no server record when the list is missing or broken", () => {
+      writeRecord(acceptance("2"));
+      const r = new RunRecorder(stream(), runDir);
+      r.stepEnded(rec({ id: "merge_scan_gate" }));
+      writeFileSync(join(runDir, ACCEPTED_PATH), "{ not json");
+      r.stepEnded(rec({ id: "merge_scan_gate", visit: 2 }));
+      expect(named(0)).toEqual([]);
+      expect(named(1)).toEqual([]);
+    });
+
+    it("is decided by the text of the record, not only its name", () => {
+      const e = acceptance("3");
+      const { name } = acceptanceEntryRecord(e);
+      writeFileSync(join(runDir, "logs", name), `${JSON.stringify({ version: 1, ...e, reason: "other" })}\n`);
+      writeFileSync(join(runDir, ACCEPTED_PATH), acceptedFileContent([e]));
+      const r = new RunRecorder(stream(), runDir);
+      r.stepEnded(rec({ id: "merge_scan_gate" }));
+      expect(named(0)).toEqual([]);
+    });
   });
 
   it("leaves out what has no valid form instead of guessing", () => {

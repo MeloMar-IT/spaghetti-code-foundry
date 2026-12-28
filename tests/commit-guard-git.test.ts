@@ -63,6 +63,39 @@ describe("the commit guard tool with real git", () => {
     expect(exclude.filter((l) => l === "/.scf-tmp/")).toHaveLength(1);
   });
 
+  it("leaves out temporary folders that were staged before with git add -N or git add", () => {
+    const d = repo();
+    put(d, ".scf-tmp/a.txt");
+    git(d, "add", "-N", ".scf-tmp/a.txt");
+    put(d, "packages/new/.tmp/b.txt");
+    git(d, "add", "packages/new/.tmp/b.txt");
+    put(d, "packages/new/main.ts");
+    put(d, "src/new.ts");
+    const r = guard(d);
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).toContain("left out .scf-tmp/");
+    expect(r.out).toContain("left out packages/new/.tmp/");
+    expect(git(d, "ls-files").split("\n").filter((p) => p.includes(".scf-tmp/") || p.includes("/.tmp/"))).toEqual([]);
+    expect(staged(d)).toEqual(["packages/new/main.ts", "src/new.ts"]);
+    const exclude = readFileSync(join(d, ".git/info/exclude"), "utf8").split("\n");
+    expect(exclude.filter((l) => l === "/.scf-tmp/")).toHaveLength(1);
+    expect(exclude.filter((l) => l === "/packages/new/.tmp/")).toHaveLength(1);
+    expect(existsSync(join(d, ".git/info/exclude.lock"))).toBe(false);
+  });
+
+  it("still refuses a temporary folder a .gitignore negation keeps visible", () => {
+    const d = repo();
+    put(d, ".gitignore", "!/.scf-tmp/\n");
+    git(d, "add", ".gitignore");
+    git(d, "commit", "-q", "-m", "ignore");
+    put(d, ".scf-tmp/a.txt");
+    const r = guard(d);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("keeps visible");
+    expect(r.out).toContain(".gitignore");
+    expect(staged(d)).toEqual([]);
+  });
+
   it("refuses a nested repository without a commit, and stages nothing", () => {
     const d = repo();
     put(d, "src/new.ts");
@@ -72,6 +105,45 @@ describe("the commit guard tool with real git", () => {
     expect(r.out).toContain("vendor/lib is a nested git repository");
     expect(r.out).toContain("nothing was committed or pushed");
     expect(staged(d)).toEqual([]);
+  });
+
+  const ignoring = (rules: string): string => {
+    const d = repo();
+    put(d, ".gitignore", rules);
+    git(d, "add", ".gitignore");
+    git(d, "commit", "-q", "-m", "ignore");
+    return d;
+  };
+
+  it("does not stop on nested repositories inside a folder .gitignore ignores (dir/* form)", () => {
+    const d = ignoring("/.test-reports/*\n");
+    nested(d, ".test-reports/run-1/a/seed", true);
+    nested(d, ".test-reports/run-2/seed", false);
+    put(d, "src/new.ts");
+    const r = guard(d);
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).not.toContain("nested git repository");
+    expect(staged(d)).toEqual(["src/new.ts"]);
+  });
+
+  it("still refuses a nested repository that is not ignored", () => {
+    const d = ignoring("/.test-reports/*\n");
+    nested(d, ".test-reports/run-1/seed", true);
+    nested(d, "vendor/lib", true);
+    const r = guard(d);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("vendor/lib is a nested git repository");
+    expect(r.out).not.toContain(".test-reports");
+    expect(staged(d)).toEqual([]);
+  });
+
+  it("stages a visible file next to an ignored nested repository in the same folder", () => {
+    const d = ignoring("out/cache/*\n");
+    put(d, "out/a.txt");
+    nested(d, "out/cache/seed", true);
+    const r = guard(d);
+    expect(r.code, r.out).toBe(0);
+    expect(staged(d)).toEqual(["out/a.txt"]);
   });
 
   it("keeps what was staged before when it refuses a login file", () => {

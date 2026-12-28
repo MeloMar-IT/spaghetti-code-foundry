@@ -7,6 +7,8 @@ import { z } from "zod";
 import { clientOf } from "./audit-client.js";
 import { authLockHeld, dataHome, openAppendLocked, replaceFileLocked, StoreError, withAuthLock } from "./store.js";
 import { compareCodeUnits } from "../code-unit-order.js";
+import { auditCleanUp, auditLineWritten } from "../audit-sinks/contract.js";
+import type { RemovedLine } from "../audit-sinks/cursor.js";
 
 /**
  * The audit log: one JSON line per account change or event (a sign-in), in `audit.jsonl` (not `.json`, so the
@@ -16,13 +18,17 @@ import { compareCodeUnits } from "../code-unit-order.js";
  * A `service-line` detail holds text a service account wrote itself (#884): it is the program's claim, checked only for its
  * shape, and never a token. A `service-start`, `service-stop` or `service-refuse` line (#941) is written when a change to `services:`
  * in config.yaml is applied; its target is the service name and its detail a fixed sentence.
+ * A change the company directory makes through SCIM (#1709) has the actor `scim`; its lines never hold a user or group name.
+ * After an append the audit sinks of plugins (#1713) are told to read the log; that never fails or delays the write.
  */
 export const auditPath = () => join(dataHome(), "audit.jsonl");
 
 const Role = z.enum(["admin", "user"]);
 /** The actor of an automatic change made by the monitor (#647): not an account, so the audit shows it as `monitor`. */
 export const MONITOR_ACTOR = "monitor";
-const Base = { time: z.iso.datetime(), by: z.union([z.literal("cli"), z.uuid()]), userId: z.uuid() };
+/** The actor of a change the company directory made through SCIM (#1709): not an account, so the audit shows it as `scim`. */
+export const SCIM_ACTOR = "scim";
+const Base = { time: z.iso.datetime(), by: z.union([z.literal("cli"), z.literal(SCIM_ACTOR), z.uuid()]), userId: z.uuid() };
 
 /** Actions of an event line. Later parts add names here. */
 export const EVENT_ACTIONS = [
@@ -117,6 +123,10 @@ export const EVENT_ACTIONS = [
   "platform-login-change",
   "deploy-start",
   "preview-start",
+  "scim-token-set",
+  "scim-token-clear",
+  "scim-user-change",
+  "scim-group-change",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
 export const TARGET_MAX = 255;
@@ -126,7 +136,7 @@ const short = (max: number) => z.string().refine((s) => s.length >= 1 && s.lengt
 const EventSchema = z
   .object({
     time: z.iso.datetime(),
-    by: z.union([z.literal("cli"), z.literal("anonymous"), z.literal(MONITOR_ACTOR), z.uuid()]),
+    by: z.union([z.literal("cli"), z.literal("anonymous"), z.literal(MONITOR_ACTOR), z.literal(SCIM_ACTOR), z.uuid()]),
     action: z.enum(EVENT_ACTIONS),
     result: z.enum(["ok", "failed"]),
     userId: z.uuid().optional(),
@@ -170,8 +180,8 @@ export interface PreparedAudit {
  * Checks the entry and opens the log, so a log that cannot be written stops the action before it changes anything.
  * Only inside withAuthLock. Nothing is written until `write()`.
  */
-export function prepareAuditLocked(by: string, event: AuditEvent): PreparedAudit {
-  const entry = entryOf(by, event, new Date().toISOString());
+export function prepareAuditLocked(by: string, event: AuditEvent, time = new Date().toISOString()): PreparedAudit {
+  const entry = entryOf(by, event, time);
   const file = openAppendLocked(auditPath());
   return {
     write() {
@@ -183,6 +193,7 @@ export function prepareAuditLocked(by: string, event: AuditEvent): PreparedAudit
         }
         throw e;
       }
+      auditLineWritten(); // only after the append; it never throws, waits or logs
     },
     close: () => file.close(),
   };
@@ -206,6 +217,7 @@ export function prepareAuditBatchLocked(by: string, events: readonly AuditEvent[
           missed = true; // a cut-off line is ended before the next one, so the lines after it stay whole
         }
       }
+      auditLineWritten();
       if (missed) throw new StoreError("cannot-write", auditPath(), "could not be written; the account change was made but is not in the audit log");
     },
     close: () => file.close(),
@@ -449,46 +461,98 @@ export interface AuditSnapshot {
   records: AuditRecord[];
 }
 
+/** A read that stopped at a limit (its bytes or its time), not because the log is unreadable. */
+export class SnapshotIncomplete extends Error {
+  constructor(readonly reason: "bytes" | "deadline") {
+    super(`the audit log look stopped at its limit (${reason})`);
+    this.name = "SnapshotIncomplete";
+  }
+}
+
+/** The limits of a snapshot read: `maxBytes` is the most the read may take in (SnapshotIncomplete past it); `done` ends the read early. */
+export interface SnapshotLimit {
+  maxBytes?: number;
+  /** Stops the read when it fires (SnapshotIncomplete "deadline"), also while a read is still pending. */
+  signal?: AbortSignal;
+  /** Stops the read after the chunk in which a kept line satisfies it. The snapshot then holds the lines read so far. */
+  done?: (r: AuditRecord) => boolean;
+}
+
 /**
  * Reads the log without the lock, in chunks, so the event loop is not held by a large file. Only the whole lines are
  * kept: `at` is the end of the last one, and a line still being written is left for `tailAuditLocked`. A missing file
- * is an empty snapshot; one that cannot be read is a StoreError. `chunk` is for tests.
+ * is an empty snapshot; one that cannot be read, or one whose read goes past `limit.maxBytes`, is a StoreError. `chunk`
+ * is for tests.
  */
-export async function snapshotAudit(keep: (r: AuditRecord) => boolean, chunk = 64 * 1024): Promise<AuditSnapshot> {
+export async function snapshotAudit(keep: (r: AuditRecord) => boolean, chunk = 64 * 1024, limit?: SnapshotLimit): Promise<AuditSnapshot> {
   const file = auditPath();
   const unreadable = () => new StoreError("unreadable", file, "cannot be read");
-  // lstat: a dangling symlink is an unreadable entry, not a missing file
-  let st: Awaited<ReturnType<typeof lstat>>;
+  const signal = limit?.signal;
+  if (signal?.aborted) throw new SnapshotIncomplete("deadline");
+  // The abort settles the wait by itself: destroying an fs stream waits for a read the OS already started, so the
+  // deadline must not depend on it. The abandoned promise gets a catch, so a late failure is not unhandled.
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    if (!signal) return;
+    onAbort = () => reject(new SnapshotIncomplete("deadline"));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  aborted.catch(() => undefined);
+  const within = <T>(p: Promise<T>): Promise<T> => {
+    if (!signal) return p;
+    p.catch(() => undefined);
+    return Promise.race([p, aborted]);
+  };
   try {
-    st = await lstat(file);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ino: 0, at: 0, records: [] };
-    throw unreadable();
-  }
-  if (!st.isFile()) throw unreadable();
-  const records: AuditRecord[] = [];
-  let at = 0;
-  if (st.size > 0) {
-    const cutter = lineCutter();
-    const stream = createReadStream(file, { start: 0, end: st.size - 1, highWaterMark: chunk });
-    let pos = 0;
+    // lstat: a dangling symlink is an unreadable entry, not a missing file
+    let st: Awaited<ReturnType<typeof lstat>>;
     try {
-      for await (const data of stream as AsyncIterable<Buffer>) {
-        const nl = data.lastIndexOf(10);
-        if (nl !== -1) at = pos + nl + 1;
-        for (const line of cutter.push(data)) {
-          const r = recordOf(line);
-          if (r && keep(r)) records.push(r);
-        }
-        pos += data.length;
-      }
-    } catch {
+      st = await within(lstat(file));
+    } catch (e) {
+      if (e instanceof SnapshotIncomplete) throw e;
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ino: 0, at: 0, records: [] };
       throw unreadable();
-    } finally {
-      stream.destroy();
     }
+    if (!st.isFile()) throw unreadable();
+    const records: AuditRecord[] = [];
+    let at = 0;
+    if (st.size > 0) {
+      const cutter = lineCutter();
+      const stream = createReadStream(file, { start: 0, end: st.size - 1, highWaterMark: chunk });
+      stream.on("error", () => undefined); // the failure is seen through the iterator; a late one is not unhandled
+      const it = (stream as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
+      let pos = 0;
+      try {
+        for (;;) {
+          const next = await within(it.next());
+          if (next.done) break;
+          const data = next.value;
+          if (signal?.aborted) throw new SnapshotIncomplete("deadline");
+          const nl = data.lastIndexOf(10);
+          if (nl !== -1) at = pos + nl + 1;
+          let hit = false;
+          for (const line of cutter.push(data)) {
+            const r = recordOf(line);
+            if (r && keep(r)) {
+              records.push(r);
+              if (limit?.done?.(r)) hit = true;
+            }
+          }
+          pos += data.length;
+          if (hit) break; // what is needed is found: the rest of the log is not read
+          if (limit?.maxBytes !== undefined && pos > limit.maxBytes) throw new SnapshotIncomplete("bytes");
+        }
+      } catch (e) {
+        if (e instanceof SnapshotIncomplete) throw e;
+        throw unreadable();
+      } finally {
+        stream.destroy();
+      }
+    }
+    return { ino: st.ino, at, records };
+  } finally {
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
   }
-  return { ino: st.ino, at, records };
 }
 
 /** The most a tail may hold; a log that grew more is snapshotted again, so the lock is held only briefly. */
@@ -752,14 +816,21 @@ export function purgeAudit(
         }
       }
       if (!any) return 0;
-      let removed = 0;
-      replaceFileLocked(file, (write) => {
+      const removed: RemovedLine[] = [];
+      let replaced = () => {};
+      const fill = (write: (bytes: Uint8Array) => void) => {
+        let pos = 0;
         for (const p of pieces()) {
-          if (p.old) removed++;
+          if (p.old) removed.push({ start: pos, end: pos + p.bytes.length });
           else write(p.bytes);
+          pos += p.bytes.length;
         }
+      };
+      replaceFileLocked(file, fill, (tmp) => {
+        replaced = auditCleanUp(removed, tmp); // the audit sinks go on at the same line of the new file (#1713)
       });
-      return removed;
+      replaced();
+      return removed.length;
     } finally {
       closeSync(fd);
     }

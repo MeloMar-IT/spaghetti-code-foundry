@@ -37,6 +37,7 @@ const family = (issues: Fake[], issue: number, extra: Record<string, string> = {
   const r = spawnSync(process.execPath, [resolve("tools/split-family")], { encoding: "utf8", env: baseEnv(issues, issue, extra) });
   return { status: r.status, out: r.stdout, err: r.stderr, last: r.stdout.trim().split("\n").at(-1) };
 };
+const secondLast = (out: string) => out.trim().split("\n").at(-2);
 const part = (k: number, of: number, parent: number) => `Part ${k} of ${of} of #${parent} (x), split by Spaghetti Code Foundry.\n\nBody.`;
 const FAMILY_723: Fake[] = [
   { number: 721, state: "closed", title: "Original" },
@@ -61,6 +62,7 @@ describe("tools/split-family", () => {
     expect(r.status).toBe(0);
     const listed = [...r.out.matchAll(/^ {2}- #(\d+) /gm)].map((m) => Number(m[1]));
     expect(listed).toEqual([11, 14, 16]); // #18 is closed
+    expect(secondLast(r.out)).toBe("LOOKUP: ok");
     expect(r.last).toBe("FAMILY: open-parts");
     for (const [number, body] of bodies) {
       const rec = toRecord({ number, title: "t", body, state: "open", labels: [], created_at: "x" } as unknown as RestIssue, recordContext([]));
@@ -88,12 +90,14 @@ describe("tools/split-family", () => {
   it("says none for an issue with no Part line and no open parts", () => {
     const r = family([{ number: 5 }, { number: 6, body: part(1, 2, 7) }], 5);
     expect(r.status).toBe(0);
+    expect(secondLast(r.out)).toBe("LOOKUP: ok");
     expect(r.last).toBe("FAMILY: none");
   });
 
   it("shows the family of a split part", () => {
     const r = family(FAMILY_723, 723);
     expect(r.status).toBe(0);
+    expect(secondLast(r.out)).toBe("LOOKUP: ok");
     expect(r.last).toBe("FAMILY: part");
     const tree = r.out.split("\n").filter((l) => l.includes("- #"));
     expect(tree).toEqual([
@@ -127,6 +131,19 @@ describe("tools/split-family", () => {
     const r = family([{ number: 50, body: part(1, 2, 99) }], 50);
     expect(r.status).toBe(0);
     expect(r.out).toContain("- #99 (could not read it)");
+    expect(secondLast(r.out)).toBe("LOOKUP: incomplete #99");
+    expect(r.last).toBe("FAMILY: part");
+  });
+
+  it("a readable parent titled like the unread note is not unread", () => {
+    const r = family([{ number: 4, state: "closed", title: "Original (could not read it)" }, { number: 5, body: part(1, 2, 4) }], 5);
+    expect(secondLast(r.out)).toBe("LOOKUP: ok");
+    expect(r.last).toBe("FAMILY: part");
+  });
+
+  it("reports an unreadable grandparent as incomplete", () => {
+    const r = family([{ number: 20, body: part(1, 2, 99) }, { number: 30, body: part(1, 2, 20) }], 30);
+    expect(secondLast(r.out)).toBe("LOOKUP: incomplete #99");
     expect(r.last).toBe("FAMILY: part");
   });
 
@@ -221,6 +238,7 @@ describe.each(["issue-deliver", "issue-gitflow"])("%s split_gate", (flow) => {
     const r = exec(flow, "split_gate", FAMILY_723, 723, { FACTORY_OUT_PLAN: GATE_PLAN });
     expect(r.out).toContain("GATE: yes");
     expect(r.log).toContain("### Earlier splits of this issue");
+    expect(r.log).not.toContain("LOOKUP:");
     expect(r.log).toContain("  - #723 Issue 723 (open) ← this issue");
     expect(r.log).toContain("**Recommendation:**");
     expect(r.log).toContain("✋ **You decide** (this issue is itself a part of an earlier split).");

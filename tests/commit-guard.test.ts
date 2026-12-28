@@ -1,8 +1,10 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import {
+  addExcludeLine, REAL_EXCLUDE_IO, writeAll, type ExcludeIo,
   excludeLine, guardLines, isLoginFile, isTempFolderName, judgeStaged, rootTempFolderOf, stageWork, tempFolderOf, withExcludeLine,
   type StageFs, type SyncGit,
 } from "../src/commit-guard.js";
@@ -31,6 +33,9 @@ class FakeWorkspace {
   gitmodulesBroken = false;
   /** Folders a project .gitignore negation keeps visible. */
   negated = new Set<string>();
+  /** Folders a project ignore rule (such as `dir/*`) ignores; `add -A` skips them. */
+  ignored = new Set<string>();
+  checkIgnoreFails = false;
   excludeLines: string[] = [];
   calls: string[] = [];
 
@@ -79,7 +84,12 @@ class FakeWorkspace {
 
   private excluded(path: string): boolean {
     // an anchored line "/a/b/" hides everything under a/b/
+    if (this.underIgnored(path.replace(/\/$/, ""))) return true;
     return this.excludeLines.some((l) => path.startsWith(l.slice(1)));
+  }
+
+  private underIgnored(path: string): boolean {
+    return [...this.ignored].some((i) => path === i || path.startsWith(`${i}/`));
   }
 
   private run(args: string[], env?: Readonly<Record<string, string>>): Result {
@@ -101,7 +111,12 @@ class FakeWorkspace {
         if (a.includes("-s")) return ok(records(idx));
         return ok([...this.untracked.keys()].filter((p) => spec.some((s) => s === "." || p.startsWith(s))).map((p) => `${p}\0`).join(""));
       case "check-ignore": {
+        if (this.checkIgnoreFails) return fail(128);
         const target = (a.at(-1) ?? "").replace(/\/$/, "");
+        if (this.underIgnored(target)) return ok();
+        // real git without --no-index skips a pathspec that matches an index entry: "not ignored"
+        const inIndex = [...idx.keys()].some((p) => p === target || p.startsWith(`${target}/`));
+        if (!a.includes("--no-index") && inIndex) return fail(1);
         if (!this.excludeLines.includes(`/${target}/`)) return fail(1);
         if (this.negated.has(target)) return { status: 1, stdout: `.gitignore:2:!${target}/\t${target}/\n`, stderr: "" };
         return ok(`.git/info/exclude:1:/${target}/\t${target}/\n`);
@@ -237,6 +252,23 @@ describe("stageWork through a fake git and a fake exclude file", () => {
     expect(stagedPaths(f)).toEqual(["src/a.ts", "src/new.ts"]);
   });
 
+  it("keeps the index as it was when the exclude file cannot be locked, and names the lock", () => {
+    const f = FakeWorkspace.withHead();
+    f.index.set(".scf-tmp/private-data.txt", "100644");
+    f.index.set("src/new.ts", "100644");
+    const before = [...f.index.entries()];
+    const fs: StageFs = {
+      ...f.fs,
+      appendExclude: () => {
+        throw new Error("another commit guard holds .git/info/exclude.lock: run again when it has ended");
+      },
+    };
+    expect(() => stageWork(f.git, "/fake/workspace", [], fs)).toThrow(/exclude\.lock/);
+    expect([...f.index.entries()]).toEqual(before);
+    expect(f.excludeLines).toEqual([]);
+    expect(f.unlockCalls).toBe(1);
+  });
+
   it("takes a temporary folder out of the index when it was staged with git add -N", () => {
     const f = FakeWorkspace.withHead();
     f.index.set(".scf-tmp/private-data.txt", "100644");
@@ -245,6 +277,17 @@ describe("stageWork through a fake git and a fake exclude file", () => {
     expect(r.ok).toBe(true);
     expect(r.lines.join("\n")).toContain("left out .scf-tmp/");
     expect(stagedPaths(f)).toEqual(["src/a.ts", "src/new.ts"]);
+    expect(f.calls).toContain("check-ignore --no-index -q -- .scf-tmp/");
+  });
+
+  it("leaves out a hidden temporary folder below the root that was staged with git add", () => {
+    const f = FakeWorkspace.withHead();
+    f.index.set("packages/new/.tmp/b.txt", "100644");
+    f.untracked.set("packages/new/main.ts", "100644");
+    const r = stage(f);
+    expect(r.ok).toBe(true);
+    expect(f.excludeLines).toEqual(["/packages/new/.tmp/"]);
+    expect(stagedPaths(f)).toEqual(["packages/new/main.ts", "src/a.ts"]);
   });
 
   it("leaves a hidden temporary folder out below the root, also inside a folder that is new", () => {
@@ -275,6 +318,57 @@ describe("stageWork through a fake git and a fake exclude file", () => {
     expect(r.lines.at(-1)).toBe("commit guard: nothing was committed or pushed");
     expect(didAdd(f)).toBe(false);
     expect(stagedPaths(f)).toEqual(["src/a.ts"]);
+  });
+
+  it("does not refuse a nested repository in a folder a .gitignore rule ignores", () => {
+    const f = FakeWorkspace.withHead();
+    f.untracked.set("src/new.ts", "100644");
+    f.untracked.set(".test-reports/r/seed/", GITLINK);
+    f.nestedDirs.add(".test-reports/r/seed");
+    f.ignored.add(".test-reports");
+    const r = stage(f);
+    expect(r.ok).toBe(true);
+    expect(r.lines.join("\n")).not.toContain("nested git repository");
+    expect(didAdd(f)).toBe(true);
+    expect(stagedPaths(f)).toEqual(["src/a.ts", "src/new.ts"]);
+  });
+
+  it("still refuses a nested repository next to an ignored one", () => {
+    const f = FakeWorkspace.withHead();
+    f.untracked.set(".test-reports/r/seed/", GITLINK);
+    f.untracked.set("vendor/lib/", GITLINK);
+    f.nestedDirs.add(".test-reports/r/seed");
+    f.nestedDirs.add("vendor/lib");
+    f.ignored.add(".test-reports");
+    const r = stage(f);
+    expect(r.ok).toBe(false);
+    expect(r.lines.join("\n")).toContain("vendor/lib is a nested git repository");
+    expect(r.lines.join("\n")).not.toContain(".test-reports");
+    expect(didAdd(f)).toBe(false);
+    expect(stagedPaths(f)).toEqual(["src/a.ts"]);
+  });
+
+  it("refuses an ignored nested repository that HEAD tracks files in", () => {
+    const f = FakeWorkspace.withHead();
+    f.head.set("out/seed/f.txt", "100644");
+    f.index = new Map(f.head);
+    f.untracked.set("out/seed/", GITLINK);
+    f.nestedDirs.add("out/seed");
+    f.ignored.add("out");
+    const r = stage(f);
+    expect(r.ok).toBe(false);
+    expect(r.lines.join("\n")).toContain("out/seed is a nested git repository");
+  });
+
+  it("stops without staging when check-ignore fails", () => {
+    const f = FakeWorkspace.withHead();
+    f.untracked.set("vendor/lib/", GITLINK);
+    f.nestedDirs.add("vendor/lib");
+    f.checkIgnoreFails = true;
+    expect(() => stage(f)).toThrow(/check-ignore/);
+    expect(didAdd(f)).toBe(false);
+    expect(stagedPaths(f)).toEqual(["src/a.ts"]);
+    expect(f.unlockCalls).toBe(1);
   });
 
   it("refuses a gitlink that replaces a tracked file, when no check before the add saw it", () => {
@@ -368,6 +462,116 @@ describe("stageWork through a fake git and a fake exclude file", () => {
     expect(r.ok).toBe(true);
     expect(stagedPaths(f)).toEqual(["src/a.ts", "src/tmp/helper.ts", "tmp/.gitkeep", "tmp/data.json"]);
     expect(f.excludeLines).toEqual([]);
+  });
+});
+
+describe("writing the exclude file", () => {
+  const made: string[] = [];
+  afterAll(() => {
+    for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+  const tmp = (): string => {
+    const d = mkdtempSync(join(tmpdir(), "commit-guard-exclude-"));
+    made.push(d);
+    return d;
+  };
+  const noWait: ExcludeIo = { write: REAL_EXCLUDE_IO.write, sleep: () => undefined };
+  const enospc = () => Object.assign(new Error("no space"), { code: "ENOSPC" });
+
+  it("writes every byte over short writes, and throws on a write of 0 bytes", () => {
+    const got: number[] = [];
+    const data = Buffer.from("abcdefgh");
+    writeAll(1, data, (_fd, d, o, l) => {
+      const n = Math.min(3, l);
+      got.push(...d.subarray(o, o + n));
+      return n;
+    });
+    expect(Buffer.from(got).toString()).toBe("abcdefgh");
+    expect(() => writeAll(1, data, () => 0)).toThrow(/0 bytes/);
+    expect(() => writeAll(1, data, () => { throw enospc(); })).toThrow(/no space/);
+  });
+
+  it("creates the file and folder, adds the line once, and leaves no lock", () => {
+    const f = join(tmp(), "info/exclude");
+    addExcludeLine(f, "/.scf-tmp/");
+    expect(readFileSync(f, "utf8")).toBe("/.scf-tmp/\n");
+    addExcludeLine(f, "/.scf-tmp/");
+    expect(readFileSync(f, "utf8")).toBe("/.scf-tmp/\n");
+    expect(existsSync(`${f}.lock`)).toBe(false);
+  });
+
+  it("keeps existing bytes (also non-UTF-8) and mode, and adds the line on a new line", () => {
+    const f = join(tmp(), "exclude");
+    const old = Buffer.concat([Buffer.from("# comment\n/caf"), Buffer.from([0xe9, 0xff]), Buffer.from("/")]);
+    writeFileSync(f, old, { mode: 0o600 });
+    addExcludeLine(f, "/x/");
+    expect(readFileSync(f).equals(Buffer.concat([old, Buffer.from("\n/x/\n")]))).toBe(true);
+    expect(statSync(f).mode & 0o777).toBe(0o600);
+  });
+
+  it("keeps the old file and removes its lock when the write fails halfway", () => {
+    const f = join(tmp(), "exclude");
+    writeFileSync(f, "# old\n");
+    const io: ExcludeIo = {
+      write: (fd, d, o, l) => {
+        REAL_EXCLUDE_IO.write(fd, d, o, Math.floor(l / 2));
+        throw enospc();
+      },
+      sleep: () => undefined,
+    };
+    expect(() => addExcludeLine(f, "/x/", io)).toThrow(/no space/);
+    expect(readFileSync(f, "utf8")).toBe("# old\n");
+    expect(existsSync(`${f}.lock`)).toBe(false);
+    addExcludeLine(f, "/x/", noWait);
+    expect(readFileSync(f, "utf8")).toBe("# old\n/x/\n");
+  });
+
+  it("keeps the old file when the rename fails (the exclude path is a folder)", () => {
+    const f = join(tmp(), "exclude");
+    mkdirSync(f);
+    expect(() => addExcludeLine(f, "/x/", noWait)).toThrow();
+    expect(statSync(f).isDirectory()).toBe(true);
+    expect(existsSync(`${f}.lock`)).toBe(false);
+  });
+
+  it("waits a bounded number of times for a lock someone else holds, and leaves it alone", () => {
+    const f = join(tmp(), "exclude");
+    writeFileSync(f, "# old\n");
+    writeFileSync(`${f}.lock`, "foreign");
+    let sleeps = 0;
+    const io: ExcludeIo = { write: REAL_EXCLUDE_IO.write, sleep: () => { sleeps += 1; } };
+    expect(() => addExcludeLine(f, "/x/", io)).toThrow(/exclude\.lock/);
+    expect(sleeps).toBeGreaterThan(0);
+    expect(sleeps).toBeLessThanOrEqual(40);
+    expect(readFileSync(`${f}.lock`, "utf8")).toBe("foreign");
+    expect(readFileSync(f, "utf8")).toBe("# old\n");
+  });
+
+  it("adds the line when the lock goes away during the wait", () => {
+    const f = join(tmp(), "exclude");
+    writeFileSync(`${f}.lock`, "");
+    let sleeps = 0;
+    const io: ExcludeIo = {
+      write: REAL_EXCLUDE_IO.write,
+      sleep: () => {
+        sleeps += 1;
+        if (sleeps === 2) rmSync(`${f}.lock`);
+      },
+    };
+    addExcludeLine(f, "/x/", io);
+    expect(sleeps).toBe(2);
+    expect(readFileSync(f, "utf8")).toBe("/x/\n");
+  });
+
+  it("refuses a symlinked exclude file and a pipe, and writes nothing", () => {
+    const d = tmp();
+    const target = join(d, "target");
+    writeFileSync(target, "keep\n");
+    const link = join(d, "exclude");
+    symlinkSync(target, link);
+    expect(() => addExcludeLine(link, "/x/", noWait)).toThrow();
+    expect(readFileSync(target, "utf8")).toBe("keep\n");
+    expect(existsSync(`${link}.lock`)).toBe(false);
   });
 });
 

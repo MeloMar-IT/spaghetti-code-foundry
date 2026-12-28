@@ -173,6 +173,15 @@ describe("health(): plugins", () => {
   });
 });
 
+describe("health(): plugin connectors (#1941)", () => {
+  it("lists a plugin connector whose plugin is not loaded", () => {
+    const c = ctxOf({ config: { connectors: [{ id: "docs", title: "Docs", transport: { type: "plugin", plugin: "docs.mjs" }, hosts: [], tools: [{ name: "docs/search", access: "read" }] }] } });
+    const h = health(c);
+    expect(h.pluginProblems?.[0]?.reason).toContain('no loaded plugin is named "docs.mjs"');
+    expect(h.ok).toBe(false);
+  });
+});
+
 describe("health(): skills", () => {
   const dirs: string[] = [];
   afterEach(() => {

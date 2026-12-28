@@ -194,6 +194,33 @@ describe("the options of mergeChange (#1876)", () => {
   });
 });
 
+describe("the options of checks, reviews and comment (#1968)", () => {
+  it("does not call the plugin for a signal that is already aborted, and cancels a pending call at once", async () => {
+    const never = vi.fn(() => new Promise<never>(() => undefined));
+    supply({ ...fakeCodePlatform().platform, checks: never, reviews: never, comment: never });
+    const h = suppliedCodePlatform("fake")!;
+    const done = new AbortController();
+    done.abort();
+    for (const call of [() => h.checks("acme/app", "feat/x", { signal: done.signal }), () => h.reviews("acme/app", 1, { signal: done.signal }), () => h.comment("acme/app", 1, "x", { signal: done.signal })]) {
+      expect((await rejection(call())).message).toContain("cancelled");
+    }
+    expect(never).not.toHaveBeenCalled();
+    const ac = new AbortController();
+    const pending = rejection(h.checks("acme/app", "feat/x", { signal: ac.signal }));
+    await vi.waitFor(() => expect(never).toHaveBeenCalledTimes(1));
+    ac.abort();
+    expect((await pending).message).toContain("was cancelled");
+  });
+  it("shortens the deadline with timeoutMs", async () => {
+    const never = () => new Promise<never>(() => undefined);
+    supply({ ...fakeCodePlatform().platform, checks: never, reviews: never, comment: never });
+    const h = suppliedCodePlatform("fake")!;
+    for (const call of [() => h.checks("acme/app", "feat/x", { timeoutMs: 20 }), () => h.reviews("acme/app", 1, { timeoutMs: 20 }), () => h.comment("acme/app", 1, "x", { timeoutMs: 20 })]) {
+      expect((await rejection(call())).message).toContain("did not answer");
+    }
+  });
+});
+
 describe("the options of openChange (#1875)", () => {
   const ok = { id: 1, url: "https://code.example/c" };
   it("does not call the plugin when the passed signal is already aborted", async () => {

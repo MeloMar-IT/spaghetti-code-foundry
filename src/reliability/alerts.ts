@@ -104,8 +104,11 @@ export function dependencyAlert(d: { id: string; name: string; reason: string; f
 
 // ---- what was sent, and what is still being sent
 
-/** A delivery is tried this often, the first time included; then the alert counts as sent. */
+/** A delivery is tried this often, the first time included; then the alert is kept as failed. */
 export const MAX_ATTEMPTS = 3;
+/** The wait after the first attempt; each next wait is 5 times longer (1 min, then 5 min). */
+export const RETRY_BASE_MS = 60_000;
+export const retryDelayMs = (attempts: number): number => RETRY_BASE_MS * 5 ** (attempts - 1);
 
 /** An alert that not every channel got yet. */
 export interface PendingAlert {
@@ -116,41 +119,68 @@ export interface PendingAlert {
   attempts: number;
   /** The channels that got it: they are not used again for this alert. */
   done: string[];
+  /** The earliest time of the next attempt (backoff). Not set: due now. */
+  next?: string;
 }
 
+/** An alert that not every channel got after its last attempt. A person can send it again (`scf alerts retry`). */
+export interface FailedAlert extends Omit<PendingAlert, "next"> { failedAt: string }
+
 /**
- * What was sent is in `reliability-alerts.json`, in the form of every older build. What is still being sent is in its own file
- * (`pendingFile`): an older build never reads or writes it, so its saves cannot drop an unfinished delivery. A record of an older
- * build has no pending alerts.
+ * Four files. What was sent is in `reliability-alerts.json`, in the form of every older build, with built-in keys only. The plugin
+ * keys, the pending alerts and the failed alerts each have their own file: an older build never reads or writes them, so its saves
+ * cannot drop a plugin key, an unfinished delivery or a failed alert. `plugin` numbers the plugin keys in the order they were seen
+ * (`next` is the next number), so a changed clock cannot change which key is forgotten.
  */
-export interface AlertRecord { version: 1; sent: Record<string, string>; pending: Record<string, PendingAlert> }
+export interface AlertRecord {
+  version: 1;
+  sent: Record<string, string>;
+  plugin: Record<string, number>;
+  next: number;
+  pending: Record<string, PendingAlert>;
+  failed: Record<string, FailedAlert>;
+}
 /** `reliability-alerts-pending.json` next to `reliability-alerts.json`. */
 export const pendingFile = (file: string): string => file.replace(/\.json$/, "-pending.json");
+export const pluginFile = (file: string): string => file.replace(/\.json$/, "-plugin.json");
+export const failedFile = (file: string): string => file.replace(/\.json$/, "-failed.json");
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const isTime = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 function pendingOf(key: string, v: unknown): PendingAlert | undefined {
   if (!isObject(v) || !isObject(v.alert) || !isTime(v.at) || !Number.isInteger(v.attempts) || !Array.isArray(v.done)) return undefined;
   const a = v.alert;
   if (a.key !== key || typeof a.kind !== "string" || typeof a.title !== "string" || typeof a.text !== "string") return undefined;
   if (!v.done.every((c): c is string => typeof c === "string")) return undefined;
-  return { alert: { key, kind: a.kind as AlertKind, title: a.title, text: a.text }, at: v.at, attempts: v.attempts as number, done: v.done };
+  if (v.next !== undefined && !isTime(v.next)) return undefined;
+  return { alert: { key, kind: a.kind as AlertKind, title: a.title, text: a.text }, at: v.at, attempts: v.attempts as number, done: v.done, ...(v.next !== undefined ? { next: v.next } : {}) };
 }
 
-/**
- * The `name` entries of one record file. A file that is not there is empty. Anything else is thrown (a read failure, text that is
- * not this record, one entry that is not valid), so a change never replaces a file it did not fully read.
- */
-function readPart<T>(file: string, name: "sent" | "pending", entry: (key: string, v: unknown) => T | undefined): Record<string, T> {
+function failedOf(key: string, v: unknown): FailedAlert | undefined {
+  const p = pendingOf(key, v);
+  if (!p || !isObject(v) || !isTime(v.failedAt)) return undefined;
+  const { next: _next, ...rest } = p;
+  return { ...rest, failedAt: v.failedAt };
+}
+
+/** The parsed file, or undefined when it is not there. Anything else is thrown, so a change never replaces a file it did not read. */
+function readJson(file: string): unknown {
   let text: string;
   try {
     text = readFileSync(file, "utf8");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw e;
   }
-  const j: unknown = JSON.parse(text);
+  return JSON.parse(text);
+}
+
+/** The `name` entries of one record file; a file that is not there is empty. One entry that is not valid is thrown. */
+function readPart<T>(file: string, name: "sent" | "pending" | "failed", entry: (key: string, v: unknown) => T | undefined): Record<string, T> {
+  const j = readJson(file);
+  if (j === undefined) return {};
   const part = isObject(j) && j.version === 1 ? j[name] : undefined;
   if (!isObject(part)) throw new Error("not an alert record");
   const out: Record<string, T> = {};
@@ -162,48 +192,133 @@ function readPart<T>(file: string, name: "sent" | "pending", entry: (key: string
   return out;
 }
 
-/** Both files. Throws when one of them is there and cannot be read as a record. */
+const isPluginKey = (k: string): boolean => k.startsWith(PLUGIN_KEY_PREFIX);
+
+/** `isSent` and `markSent` hide that plugin keys have their own numbered list. */
+const isSent = (rec: AlertRecord, key: string): boolean => (isPluginKey(key) ? rec.plugin[key] !== undefined : rec.sent[key] !== undefined);
+function markSent(rec: AlertRecord, key: string, at: string): void {
+  if (isPluginKey(key)) rec.plugin[key] = rec.next++;
+  else rec.sent[key] = at;
+}
+const forget = (rec: AlertRecord, key: string): void => {
+  delete rec.sent[key];
+  delete rec.plugin[key];
+};
+
+/** What each file held when it was read, so a save writes the plugin and failed files only when they changed. */
+const loaded = new WeakMap<AlertRecord, { plugin: string; failed: string }>();
+
+/** All files. Throws when one of them is there and cannot be read as a record. */
 function loadRecord(file: string): AlertRecord {
   const sent = readPart(file, "sent", (_, v) => (isTime(v) ? v : undefined));
-  const pending = readPart(pendingFile(file), "pending", pendingOf);
-  // a pending alert that is also recorded as sent is done (a save that stopped between the two files)
-  for (const k of Object.keys(pending)) if (sent[k] !== undefined) delete pending[k];
-  return { version: 1, sent, pending };
+  const pj = readJson(pluginFile(file));
+  const plugin: Record<string, number> = {};
+  let next = 0;
+  if (pj !== undefined) {
+    if (!isObject(pj) || pj.version !== 1 || !isObject(pj.sent) || !isCount(pj.next)) throw new Error("not an alert record");
+    for (const [k, v] of Object.entries(pj.sent)) {
+      if (!isCount(v)) throw new Error("not an alert record");
+      plugin[k] = v;
+    }
+    next = pj.next;
+  }
+  const rec: AlertRecord = { version: 1, sent, plugin, next, pending: readPart(pendingFile(file), "pending", pendingOf), failed: readPart(failedFile(file), "failed", failedOf) };
+  loaded.set(rec, { plugin: pluginBody(rec) ?? "", failed: failedBody(rec) ?? "" });
+  // plugin keys that a build without the plugin file wrote into the main file move over, oldest first
+  const moved = Object.entries(sent).filter(([k]) => isPluginKey(k)).sort((a, b) => Date.parse(a[1]) - Date.parse(b[1]));
+  for (const [k] of moved) {
+    delete sent[k];
+    if (rec.plugin[k] === undefined) rec.plugin[k] = rec.next++;
+  }
+  rec.next = Math.max(rec.next, ...Object.values(rec.plugin).map((n) => n + 1));
+  // a failed alert is sent and not pending, also when a change stopped between two files
+  for (const [k, f] of Object.entries(rec.failed)) {
+    delete rec.pending[k];
+    if (!isSent(rec, k)) markSent(rec, k, f.at);
+  }
+  // a pending alert that is also recorded as sent is done (a save that stopped between the files)
+  for (const k of Object.keys(rec.pending)) if (isSent(rec, k)) delete rec.pending[k];
+  return rec;
 }
+
+const emptyRecord = (): AlertRecord => ({ version: 1, sent: {}, plugin: {}, next: 0, pending: {}, failed: {} });
 
 /** The record for a plain look; empty when it cannot be read. Never saved. */
 export function readAlerts(file: string): AlertRecord {
   try {
     return loadRecord(file);
   } catch {
-    return { version: 1, sent: {}, pending: {} };
+    return emptyRecord();
   }
+}
+
+/**
+ * The pending alerts that are due at `now`, or undefined when the record cannot be read: that is not "nothing is pending", and the
+ * caller says so. Without a lock; the delivery itself starts under the lock.
+ */
+export function pendingAlerts(file: string, now: Date): Alert[] | undefined {
+  try {
+    return Object.values(loadRecord(file).pending).filter((p) => isDue(p, now.getTime())).map((p) => p.alert);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The failed alerts, oldest first. Throws when the record cannot be read, so a caller can say so. */
+export function failedAlerts(file: string): FailedAlert[] {
+  return Object.values(loadRecord(file).failed);
 }
 
 /** `dependency|<id>|` for the key of a dependency alert: what the keys of all its down periods start with. */
 const dependencyGroup = (key: string): string | undefined => (key.startsWith("dependency|") ? key.slice(0, key.lastIndexOf("|") + 1) : undefined);
 
-function saveAlerts(file: string, rec: AlertRecord): void {
+/** The plugin file: the plugin keys that were seen last, by their number; null when there are none. */
+function pluginBody(rec: AlertRecord): string | null {
+  const kept = Object.entries(rec.plugin).sort((a, b) => b[1] - a[1]).slice(0, MAX_REMEMBERED_PLUGIN);
+  return kept.length ? JSON.stringify({ version: 1, next: rec.next, sent: Object.fromEntries(kept) }) : null;
+}
+const failedBody = (rec: AlertRecord): string | null => (Object.keys(rec.failed).length ? JSON.stringify({ version: 1, failed: rec.failed }) : null);
+
+/** The main file, in the form of every older build: built-in keys only, the newest 300; dependency keys are always kept. */
+function mainBody(rec: AlertRecord): string {
   const entries = Object.entries(rec.sent);
-  const newest = (list: [string, string][], max: number) => list.sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, max);
-  const others = newest(entries.filter(([k]) => !dependencyGroup(k) && !k.startsWith(PLUGIN_KEY_PREFIX)), MAX_REMEMBERED);
-  const plugin = newest(entries.filter(([k]) => k.startsWith(PLUGIN_KEY_PREFIX)), MAX_REMEMBERED_PLUGIN);
-  const kept = [...entries.filter(([k]) => dependencyGroup(k)), ...others, ...plugin];
+  const others = entries.filter(([k]) => !dependencyGroup(k)).sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, MAX_REMEMBERED);
+  return JSON.stringify({ version: 1, sent: Object.fromEntries([...entries.filter(([k]) => dependencyGroup(k)), ...others]) });
+}
+
+/**
+ * How a change is saved. The order is what a stop between two files leaves behind:
+ * - normal: plugin keys, built-in keys, pending, failed. A key is sent before it stops being pending.
+ * - fail: the failed alert first. The payload is then on disk before the alert counts as sent, and a stop in between leaves it pending.
+ * A manual retry uses the normal order: a stop after the key left `sent` but before `failed` changed still reads as failed.
+ */
+type Change = boolean | "fail";
+
+function saveAlerts(file: string, rec: AlertRecord, how: Change): void {
   const tmp = `${file}.${process.pid}.tmp`;
-  const write = (to: string, body: object) => {
+  const put = (to: string, body: string | null) => {
     try {
+      if (body === null) return void rmSync(to, { force: true });
       // flushed before the rename: a power cut must not leave an empty record, which would stop every alert
-      writeFileSync(tmp, JSON.stringify(body), { mode: 0o600, flush: true });
+      writeFileSync(tmp, body, { mode: 0o600, flush: true });
       renameSync(tmp, to);
     } catch (e) {
       rmSync(tmp, { force: true });
       throw e;
     }
   };
-  // what was sent first: a save that stops between the two files leaves an alert in both, which reads as sent
-  write(file, { version: 1, sent: Object.fromEntries(kept) });
-  if (Object.keys(rec.pending).length) write(pendingFile(file), { version: 1, pending: rec.pending });
-  else rmSync(pendingFile(file), { force: true });
+  const before = loaded.get(rec);
+  const changedOnly = (to: string, body: string | null, was: string | undefined) => {
+    if ((body ?? "") !== was) put(to, body);
+  };
+  const steps = [
+    () => changedOnly(pluginFile(file), pluginBody(rec), before?.plugin),
+    () => put(file, mainBody(rec)),
+    () => put(pendingFile(file), Object.keys(rec.pending).length ? JSON.stringify({ version: 1, pending: rec.pending }) : null),
+    () => changedOnly(failedFile(file), failedBody(rec), before?.failed),
+  ];
+  const order = how === "fail" ? [3, 0, 1, 2] : [0, 1, 2, 3];
+  for (const i of order) steps[i]?.();
 }
 
 /** How long a change waits for another server on the same data folder. */
@@ -213,7 +328,7 @@ const LOCK_WAIT_MS = 1000;
  * Reads the record, changes it and saves it when `change` says so, under a lock so two servers never save over each other.
  * False when it could not be read, locked or saved. Never throws.
  */
-function update(file: string, change: (rec: AlertRecord) => boolean): boolean {
+function update(file: string, change: (rec: AlertRecord) => Change): boolean {
   const lock = `${file}.lock`;
   try {
     mkdirSync(dirname(file), { recursive: true });
@@ -222,7 +337,8 @@ function update(file: string, change: (rec: AlertRecord) => boolean): boolean {
     if (!acquireLock(lock, LOCK_WAIT_MS)) return false;
     try {
       const rec = loadRecord(file);
-      if (change(rec)) saveAlerts(file, rec);
+      const how = change(rec);
+      if (how) saveAlerts(file, rec, how);
       return true;
     } finally {
       releaseLock(lock);
@@ -241,10 +357,11 @@ export function queueAlerts(file: string, alerts: readonly Alert[], now: Date): 
   const saved = update(file, (rec) => {
     let changed = false;
     for (const a of alerts) {
-      if (rec.sent[a.key] !== undefined) {
-        // a plugin alert that still fires is seen as newest, so the record forgets it only after 1000 other plugin keys were seen since
-        if (a.key.startsWith(PLUGIN_KEY_PREFIX)) {
-          rec.sent[a.key] = now.toISOString();
+      if (isSent(rec, a.key)) {
+        // a plugin alert that still fires is seen again: it gets the next number, so the record forgets it only after 1000 other
+        // plugin keys were seen since. The number counts observations, not time: a changed clock cannot reorder them.
+        if (isPluginKey(a.key)) {
+          rec.plugin[a.key] = rec.next++;
           changed = true;
         }
         continue;
@@ -262,23 +379,79 @@ export function queueAlerts(file: string, alerts: readonly Alert[], now: Date): 
   return saved ? [...keys] : undefined;
 }
 
+/** Whether a pending alert may be tried at `nowMs`. A wait that ends more than the longest backoff ahead is a changed clock: it counts as over. */
+function isDue(p: PendingAlert, nowMs: number): boolean {
+  if (p.next === undefined) return true;
+  const at = Date.parse(p.next);
+  return nowMs >= at || at - nowMs > retryDelayMs(MAX_ATTEMPTS - 1);
+}
+
 /**
- * Counts an attempt for a pending alert and saves that, before it is sent. Undefined when there is nothing to send: it is not
- * pending, its attempts are used up (it then counts as sent), or the record cannot be written.
+ * The alert moves from pending to sent and failed. A failed alert is never dropped by a limit or a newer period: it stays until a
+ * person retries it (`scf alerts retry`), so its payload is not lost.
  */
-export function startDelivery(file: string, key: string): PendingAlert | undefined {
-  let out: PendingAlert | undefined;
+function failIn(rec: AlertRecord, p: PendingAlert, now: Date): void {
+  const { next: _next, ...rest } = p;
+  rec.failed[p.alert.key] = { ...rest, failedAt: now.toISOString() };
+  markSent(rec, p.alert.key, p.at);
+  delete rec.pending[p.alert.key];
+}
+
+/** Attempts used up, and the owner of the last one is done with it (or gone): the caller decides between sent and failed. */
+export interface ExhaustedDelivery { exhausted: PendingAlert }
+
+/**
+ * Counts an attempt for a pending alert and saves that, before it is sent, and sets the earliest time of the next attempt (the last
+ * attempt has no next one). The caller holds the delivery (`claimDelivery`). Undefined when there is nothing to send: it is not
+ * pending or its wait is not over. `{ exhausted }`: the attempts are used up; nothing was changed, and the caller settles the alert
+ * (every channel got it) or fails it (`failAlert`). "error": the record cannot be read or written.
+ */
+export function startDelivery(file: string, key: string, now: Date = new Date()): PendingAlert | ExhaustedDelivery | "error" | undefined {
+  let out: PendingAlert | ExhaustedDelivery | undefined;
   const saved = update(file, (rec) => {
     const p = rec.pending[key];
     if (!p) return false;
     if (p.attempts >= MAX_ATTEMPTS) {
-      rec.sent[key] = p.at;
-      delete rec.pending[key];
-      return true;
+      out = { exhausted: p };
+      return false;
     }
+    if (!isDue(p, now.getTime())) return false;
     p.attempts++;
+    if (p.attempts >= MAX_ATTEMPTS) delete p.next;
+    else p.next = new Date(now.getTime() + retryDelayMs(p.attempts)).toISOString();
     out = p;
     return true;
+  });
+  return saved ? out : "error";
+}
+
+/** After the last attempt: the alert is kept as failed, with the channels that got it. False when the record could not be written. Never throws. */
+export function failAlert(file: string, key: string, now: Date = new Date()): boolean {
+  return update(file, (rec) => {
+    const p = rec.pending[key];
+    if (!p) return false;
+    failIn(rec, p, now);
+    return "fail";
+  });
+}
+
+/**
+ * Failed alerts become pending again, with no attempts and the channels that got them kept. The keys that were queued again; undefined
+ * when the record cannot be read or written. Never throws.
+ */
+export function retryFailed(file: string, which: readonly string[] | "all", now: Date = new Date()): string[] | undefined {
+  const out: string[] = [];
+  const saved = update(file, (rec) => {
+    for (const k of which === "all" ? Object.keys(rec.failed) : which) {
+      const f = rec.failed[k];
+      if (!f) continue;
+      delete rec.failed[k];
+      forget(rec, k);
+      const { failedAt: _failedAt, ...rest } = f;
+      rec.pending[k] = { ...rest, attempts: 0, at: now.toISOString() };
+      out.push(k);
+    }
+    return out.length > 0;
   });
   return saved ? out : undefined;
 }
@@ -300,7 +473,7 @@ export function settleAlerts(file: string, keys: readonly string[]): boolean {
     for (const k of keys) {
       const p = rec.pending[k];
       if (!p) continue;
-      rec.sent[k] = p.at;
+      markSent(rec, k, p.at);
       delete rec.pending[k];
       changed = true;
     }
@@ -314,6 +487,7 @@ export function releaseDelivery(file: string, key: string): boolean {
     const p = rec.pending[key];
     if (!p || p.attempts < 1) return false;
     p.attempts--;
+    delete p.next; // the cut attempt did not count, so it is not waited for
     return true;
   });
 }

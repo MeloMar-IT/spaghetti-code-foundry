@@ -184,10 +184,10 @@ export function withRepoSignIn(reporter: Pick<Reporter, "report" | "storyNow">, 
     }
   };
   return {
-    async report(input, now, save) {
+    async report(input, now, save, used) {
       const s = await session();
       if (!s.session) return { findings: input, actions: [], notes: [`No bug story can be written: ${s.why}`], made: 0 };
-      return withGhEnv(s.session, () => reporter.report(input, now, save));
+      return withGhEnv(s.session, () => reporter.report(input, now, save, used));
     },
     async storyNow(input, fingerprint, now, by, save) {
       const s = await session();

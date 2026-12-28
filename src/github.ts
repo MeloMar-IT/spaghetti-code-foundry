@@ -33,6 +33,14 @@ const sessions = new AsyncLocalStorage<GhSession | undefined>();
 /** Runs `fn` (and everything it starts: timers, promises) with this identity for every `gh` call. `undefined` is the host login. */
 export const withGhEnv = <T>(session: GhSession | undefined, fn: () => T): T => sessions.run(session, fn);
 
+const stops = new AsyncLocalStorage<AbortSignal | undefined>();
+
+/**
+ * Runs `fn` with a stop signal: a `gh` call with a time limit is killed (with its process group) when the signal fires, rejects
+ * with `killed: true` after the process has ended, and is not tried again. No call starts once the signal has fired.
+ */
+export const withGhSignal = <T>(signal: AbortSignal | undefined, fn: () => T): T => stops.run(signal, fn);
+
 /** The identity of the running code, if a repository's. */
 export const currentGhSession = (): GhSession | undefined => sessions.getStore();
 
@@ -78,16 +86,45 @@ function scrub(e: unknown, token: string): unknown {
 export async function gh(args: string[], env?: NodeJS.ProcessEnv, timeoutMs?: number, input?: string): Promise<string> {
   const delays = ghReadOnly(args, input) ? ghRetryDelays() : [];
   const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
+  const stop = stops.getStore();
   for (let attempt = 0; ; attempt++) {
     try {
-      return await ghOnce(args, env, deadline === undefined ? undefined : Math.max(1, deadline - Date.now()), input);
+      // no process starts once the stop signal has fired or the time is used up
+      if (stop?.aborted) throw stoppedError();
+      let left: number | undefined;
+      if (deadline !== undefined) {
+        left = deadline - Date.now();
+        if (left <= 0) throw Object.assign(new Error(`gh: timeout — the call was stopped after ${Math.round((timeoutMs ?? 0) / 1000)} s`), { killed: true });
+      }
+      return await ghOnce(args, env, left, input);
     } catch (e) {
       const wait = delays[attempt];
       if (wait === undefined || !retryableGhError(e)) throw e;
       if (deadline !== undefined && Date.now() + wait >= deadline) throw e; // no time left for another try
-      await new Promise((r) => setTimeout(r, wait));
+      await pause(wait, stop);
     }
   }
+}
+
+function stoppedError(): Error {
+  return Object.assign(new Error("gh: the call was stopped"), { killed: true, code: "ABORT_ERR" });
+}
+
+/** Waits `ms`; ends early when the signal fires. The timer and the listener are always removed. */
+function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 /** What GitHub says about who may read a repository. Only a confirmed private one is `private`; every doubt is `unknown`. */
@@ -116,7 +153,7 @@ async function ghOnce(args: string[], env?: NodeJS.ProcessEnv, timeoutMs?: numbe
   const token = !env ? session?.env?.GH_TOKEN : undefined;
   try {
     // A time limit has to end the whole process tree, which execFile cannot do.
-    if (timeoutMs !== undefined) return await ghTimed(bin, args, childEnv(env, session), timeoutMs, input);
+    if (timeoutMs !== undefined) return await ghTimed(bin, args, childEnv(env, session), timeoutMs, input, stops.getStore());
     const p = exec(bin, args, { maxBuffer: 20_000_000, env: childEnv(env, session) });
     if (input !== undefined) {
       p.child.stdin?.on("error", () => {}); // gh may exit before it reads everything; its exit code tells
@@ -497,16 +534,18 @@ export async function listOpenIssuesByLabelPages(repo: string, label: string, o:
 }
 
 /** Pages of the issue list for a query (without page=): pull requests left out. `check` runs on every element first, the sentinel page too. */
-async function pagedIssues(repo: string, query: string, o: { pages: number; timeoutMs?: number }, check?: (v: unknown) => void): Promise<{ issues: RestIssue[]; cut: boolean }> {
+async function pagedIssues(repo: string, query: string, o: { pages: number; fromPage?: number; pulls?: boolean; timeoutMs?: number }, check?: (v: unknown) => void): Promise<{ issues: RestIssue[]; cut: boolean }> {
   if (!Number.isInteger(o.pages) || o.pages < 1) throw new Error("pages must be a whole number of 1 or more");
+  const from = o.fromPage ?? 1;
+  if (!Number.isInteger(from) || from < 1) throw new Error("fromPage must be a whole number of 1 or more");
   const readPage = (page: number) => readIssuePage(repo, query, page, o.timeoutMs, check);
   const issues: RestIssue[] = [];
-  for (let p = 1; p <= o.pages; p++) {
+  for (let p = from; p < from + o.pages; p++) {
     const list = await readPage(p);
-    issues.push(...list.filter((i) => !i.pull_request));
+    issues.push(...(o.pulls ? list : list.filter((i) => !i.pull_request)));
     if (list.length < 100) return { issues, cut: false };
   }
-  return { issues, cut: (await readPage(o.pages + 1)).length > 0 };
+  return { issues, cut: (await readPage(from + o.pages)).length > 0 };
 }
 
 /** The open issues (not pull requests), oldest number first, 100 per call, at most `pages` pages. `cut`: there are more. */
@@ -531,8 +570,11 @@ function checkIssue(v: unknown): void {
   if (!ok) throw new Error("GitHub gave an issue that is not well formed");
 }
 
-/** All issues (not pull requests), open and closed, newest first, 100 per call, at most `pages` pages. `cut`: there are more. Throws on an answer that is not a list of well-formed issues. */
-export async function listAllIssues(repo: string, o: { pages: number; timeoutMs?: number }): Promise<{ issues: RestIssue[]; cut: boolean }> {
+/**
+ * All issues (not pull requests, unless `pulls`), open and closed, newest first, 100 per call, `pages` pages from `fromPage` (default 1).
+ * `cut`: there are more after the last page read. Throws on an answer that is not a list of well-formed issues.
+ */
+export async function listAllIssues(repo: string, o: { pages: number; fromPage?: number; pulls?: boolean; timeoutMs?: number }): Promise<{ issues: RestIssue[]; cut: boolean }> {
   const r = await pagedIssues(repo, "state=all&per_page=100&sort=created&direction=desc", o, checkIssue);
   const seen = new Set<number>();
   return { issues: r.issues.filter((i) => !seen.has(i.number) && !!seen.add(i.number)), cut: r.cut };

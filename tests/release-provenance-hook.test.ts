@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { clearPublishingMarker, releaseProvenanceAfterStep, RUN_PROVENANCE_SOURCE, type ProvenanceInput } from "../src/engine/release-provenance.js";
+import { clearPublishingMarker, releaseProvenanceAfterStep, releaseSourceRestart, RUN_PROVENANCE_SOURCE, type ProvenanceInput } from "../src/engine/release-provenance.js";
 import type { ReleaseTransport } from "../src/containers/release-copy.js";
 import { publicKeyLine } from "../src/delivery/sshsig.js";
 import { loadFlow } from "../src/flow/load.js";
@@ -45,6 +45,34 @@ const put = (rel: string, text: string): void => {
   mkdirSync(join(out(), rel, ".."), { recursive: true });
   writeFileSync(join(out(), rel), text);
 };
+
+describe("releaseSourceRestart (#1832)", () => {
+  const restart = (over: Partial<Parameters<typeof releaseSourceRestart>[0]> = {}) => releaseSourceRestart({ flow: "release-build", flowDef, runDir, from: "build", ...over });
+
+  it("sends an old run (no source record) back to resolve, also with a folder that holds no source", async () => {
+    expect(restart()).toBe("resolve");
+    mkdirSync(join(runDir, "provenance"), { recursive: true });
+    writeFileSync(join(runDir, "provenance", "stories.json"), "{}");
+    expect(restart()).toBe("resolve");
+  });
+
+  it("does nothing once resolve has recorded the source", async () => {
+    await resolve();
+    expect(restart()).toBeUndefined();
+  });
+
+  it("does nothing for other start steps, another flow, a changed flow and no flow", () => {
+    for (const from of ["upload", "resolve", "clone"]) expect(restart({ from })).toBeUndefined();
+    expect(restart({ flow: "other" })).toBeUndefined();
+    expect(restart({ shipped: () => false })).toBeUndefined();
+    expect(restart({ flowDef: undefined })).toBeUndefined();
+  });
+
+  it("treats a plain file in place of the folder as missing", () => {
+    writeFileSync(join(runDir, "provenance"), "x");
+    expect(restart()).toBe("resolve");
+  });
+});
 
 describe("resolve", () => {
   it("records the source in the server-only folder", async () => {

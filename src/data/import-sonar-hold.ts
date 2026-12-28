@@ -166,12 +166,13 @@ export function settleCopiedSigning(files: ReadonlyMap<string, CopiedFile>, hold
     if (!data) return [];
     return [{ path: SIGNING, bytes: Buffer.from(jsonFileText(data)), mode: signing?.mode ?? 0o600, mtime: Math.trunc(o.now / 1000) }];
   };
-  const setAside = (outcome: "left" | "broken", map: SigningMap | undefined): CopiedSigning => {
+  const setAside = (outcome: "left" | "broken", map: SigningMap | undefined, conflicts?: string[]): CopiedSigning => {
     const path = signingUnresolvedName(o.id);
+    const note = conflicts?.length ? "; the allowed signers did not agree, so only the signers in every state were kept" : "";
     return {
       outcome,
       files: [...(map ? fileOf(map) : kept), { ...pending, path }],
-      check: `an unfinished change of the signing settings in the bundle did not match its files; it is kept as ${path}`,
+      check: `an unfinished change of the signing settings in the bundle did not match its files; it is kept as ${path}${note}`,
     };
   };
 
@@ -182,7 +183,7 @@ export function settleCopiedSigning(files: ReadonlyMap<string, CopiedFile>, hold
   if (!current) return setAside("left", undefined);
   const named = p.copyOf === "after" ? p.reposFileAfter : p.copyOf === "before" ? p.reposFileBefore : undefined;
   const s = settlePendingSigning(p, current, { sha: reposSha ?? sha256(""), file: named ?? "not known" });
-  if (s.outcome !== "completed" && s.outcome !== "undone") return setAside("left", s.map);
+  if (s.outcome !== "completed" && s.outcome !== "undone") return setAside("left", s.map, s.conflicts);
 
   const out: CopiedSigning = { outcome: s.outcome, files: fileOf(s.map) };
   if (s.hold) {

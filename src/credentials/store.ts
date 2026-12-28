@@ -362,6 +362,20 @@ export interface Removed {
   oldKeysLeft: number;
 }
 
+/** A retry still cleans old keys that could not be removed before; writes only when something changed. */
+function cleanRetired(file: CredFile): { keyId: string | null; oldKeysLeft: number } {
+  if (!file.retiredKeyIds.length) return { keyId: file.keyId, oldKeysLeft: 0 };
+  const retired = dropRetired(file.retiredKeyIds);
+  if (retired.length !== file.retiredKeyIds.length) writeFile({ ...file, retiredKeyIds: retired });
+  return { keyId: file.keyId, oldKeysLeft: retired.length };
+}
+
+/** Retries the removal of old keys, without removing a credential. Only inside withAuthLock. */
+export function cleanRetiredKeysLocked(): { keyId: string | null; oldKeysLeft: number } {
+  if (!authLockHeld()) throw new Error("cleanRetiredKeysLocked must run inside withAuthLock");
+  return cleanRetired(read());
+}
+
 /**
  * Removes one credential (`id`) or all of a user's, then replaces the key so older copies of the file are useless.
  * Only inside withAuthLock. With no file nothing is created.
@@ -370,13 +384,7 @@ export function removeCredentialsLocked(userId: string, id?: string): Removed {
   if (!authLockHeld()) throw new Error("removeCredentialsLocked must run inside withAuthLock");
   const file = read();
   const gone = file.credentials.filter((c) => c.userId === userId && (id === undefined || c.id === id));
-  if (!gone.length) {
-    // nothing to remove, but a retry still cleans old keys that could not be removed before
-    if (!file.retiredKeyIds.length) return { removed: 0, keyId: file.keyId, oldKeysLeft: 0 };
-    const retired = dropRetired(file.retiredKeyIds);
-    if (retired.length !== file.retiredKeyIds.length) writeFile({ ...file, retiredKeyIds: retired });
-    return { removed: 0, keyId: file.keyId, oldKeysLeft: retired.length };
-  }
+  if (!gone.length) return { removed: 0, ...cleanRetired(file) };
   const keep = file.credentials.filter((c) => !gone.includes(c));
   if (file.keyId && keep.length && findKey(file.keyId) === undefined) {
     // the key was removed by hand: nothing left can be read, so only the entries go

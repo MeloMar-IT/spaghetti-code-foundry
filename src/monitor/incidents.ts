@@ -13,6 +13,8 @@ import type { LiveRed } from "../red-base.js";
 import { TEST_TRIES, type UpdateState } from "../self-update-state.js";
 import { ownerRepo, when } from "./detectors.js";
 import type { Finding } from "./findings.js";
+import type { ProductFaultFacts } from "./postmortem.js";
+import { cleanFaultFacts, cleanLogin } from "./record-fields.js";
 import type { RepairEntry } from "./repair-log.js";
 
 export const INCIDENT_KINDS = ["self-update", "red-branch", "release", "failed-runs", "watchdog-restart", "budget", "restore-drill", "product-fault"] as const;
@@ -43,11 +45,22 @@ export interface Incident {
   seenAt: string; summary: string; evidence: IncidentEvidence;
   /** The written postmortem (postmortem-check.ts). With it, the incident is never written up again. */
   postmortem?: PostmortemRef;
+  /** A product fault only (#1921): its facts as they were when the incident ended. The postmortem is written from this copy. */
+  faultFacts?: ProductFaultFacts;
+  /** A product fault only (#1921): the incident ended, but its facts could not be copied yet. The end is kept (so a later recurrence is a new episode); the copy is retried at each check and the postmortem waits. */
+  factsPending?: true;
   /** When writing the postmortem failed last. */
   writeTriedAt?: string;
   /** A red branch only: the start of the red streak each source (`base`, `ci:<workflow>`, `findings`) was last seen with (#1328). */
   streaks?: Record<string, string>;
 }
+/**
+ * Where the search for a product fault's gap stories stopped (#2003). The issue list is newest first. `top`: the newest creation time
+ * read so far. `next`: the last page read (the next check reads it again, so the boundary is found). `boundary`: the last issue of
+ * that page; without it in the next batch the list moved too much and the search starts again. `head`: the last issue of the newest
+ * page when it was read; it tells that the newest page still reaches back when many issues share one time.
+ */
+export interface GapScan { repo: string; top: string; next: number; boundary: { number: number; created_at: string }; head?: { number: number; created_at: string } }
 export interface PostmortemRef {
   /** The file name in the postmortems folder. */
   file: string;
@@ -57,7 +70,9 @@ export interface PostmortemRef {
   issue?: number;
   url?: string;
   /** An issue may have been made in `repo`: it is searched before anything is made. */
-  attempt?: { repo: string; at: string; pages: number };
+  attempt?: { repo: string; at: string; pages: number; /** The login of the account that made the issue (#1921), in lower case. */ by?: string };
+  /** A product fault: where the search for its gap stories goes on at the next check (#2003). */
+  gapScan?: GapScan;
   /** When filing the issue was tried last without success. */
   triedAt?: string;
   /** The gaps the incident shows, each with its story (gap-stories.ts). */
@@ -66,6 +81,8 @@ export interface PostmortemRef {
   gapsListed?: true;
   /** When the work on the gaps failed last. */
   gapsTriedAt?: string;
+  /** Since when a run record that the gap stories need is missing (#1973). Older versions leave it out. */
+  runsMissingSince?: string;
 }
 export const GAP_KINDS = ["detector", "chain-test", "retry", "cause-test", "early-signal"] as const;
 export type GapKind = (typeof GAP_KINDS)[number];
@@ -81,6 +98,8 @@ export interface GapRef {
   held?: true;
   /** A story may have been made: it is searched for before another is made. */
   attempt?: true;
+  /** The login of the account that makes the story (#1921), saved with `attempt`. */
+  by?: string;
 }
 /** How far the runs of one release workflow have been read. */
 export interface WorkflowProgress {
@@ -208,6 +227,7 @@ const cleanGaps = (v: unknown): GapRef[] | undefined => {
     const repo = text(g.repo);
     const url = text(g.url);
     const ok = issue !== undefined && issue > 0 && repo !== undefined;
+    const by = cleanLogin(g.by);
     return [{
       kind: g.kind as GapKind,
       ...(ok ? { repo, issue } : {}),
@@ -215,9 +235,23 @@ const cleanGaps = (v: unknown): GapRef[] | undefined => {
       ...(ok && g.covered === true ? { covered: true as const } : {}),
       ...(ok && g.held === true ? { held: true as const } : {}),
       ...(g.attempt === true ? { attempt: true as const } : {}),
+      ...(g.attempt === true && by ? { by } : {}),
     }];
   }).slice(0, GAP_KINDS.length);
   return out.length ? out : undefined;
+};
+
+const cleanGapScan = (v: unknown): GapScan | undefined => {
+  if (!isObject(v) || typeof v.repo !== "string" || v.repo === "" || !isTime(v.top)) return undefined;
+  const next = int(v.next);
+  const b = v.boundary;
+  if (next === undefined || next < 1 || !isObject(b)) return undefined;
+  const number = int(b.number);
+  if (number === undefined || number < 1 || !isTime(b.created_at)) return undefined;
+  const h = v.head;
+  const hn = isObject(h) ? int(h.number) : undefined;
+  const head = isObject(h) && hn !== undefined && hn >= 1 && isTime(h.created_at) ? { number: hn, created_at: h.created_at } : undefined;
+  return { repo: v.repo, top: v.top, next, boundary: { number, created_at: b.created_at }, ...(head ? { head } : {}) };
 };
 
 const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
@@ -227,18 +261,22 @@ const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
   const url = text(v.url);
   const a = isObject(v.attempt) ? v.attempt : undefined;
   const pages = int(a?.pages);
-  const attempt = a && typeof a.repo === "string" && isTime(a.at) && pages !== undefined && pages >= 1 ? { repo: a.repo, at: a.at, pages } : undefined;
+  const by = cleanLogin(a?.by);
+  const attempt = a && typeof a.repo === "string" && isTime(a.at) && pages !== undefined && pages >= 1 ? { repo: a.repo, at: a.at, pages, ...(by ? { by } : {}) } : undefined;
   const gaps = cleanGaps(v.gaps);
+  const gapScan = cleanGapScan(v.gapScan);
   return {
     file: v.file, at: v.at,
     ...(repo !== undefined ? { repo } : {}),
     ...(issue !== undefined && issue > 0 ? { issue } : {}),
     ...(url !== undefined ? { url } : {}),
     ...(attempt ? { attempt } : {}),
+    ...(gapScan ? { gapScan } : {}),
     ...(isTime(v.triedAt) ? { triedAt: v.triedAt } : {}),
     ...(gaps ? { gaps } : {}),
     ...(v.gapsListed === true ? { gapsListed: true as const } : {}),
     ...(isTime(v.gapsTriedAt) ? { gapsTriedAt: v.gapsTriedAt } : {}),
+    ...(isTime(v.runsMissingSince) ? { runsMissingSince: v.runsMissingSince } : {}),
   };
 };
 
@@ -252,12 +290,14 @@ const cleanStreaks = (v: unknown): Record<string, string> | undefined => {
 };
 
 const cleanRecord = (i: Incident): Incident => {
-  const { postmortem, writeTriedAt, streaks, ...rest } = i;
+  const { postmortem, writeTriedAt, streaks, faultFacts, factsPending, ...rest } = i;
   const ref = cleanPostmortem(postmortem);
   const kept = cleanStreaks(streaks);
+  const facts = i.kind === "product-fault" ? cleanFaultFacts(faultFacts) : undefined;
+  const pending = i.kind === "product-fault" && factsPending === true && !facts;
   return {
     ...rest, evidence: cleanEvidence(i.evidence), ...(ref ? { postmortem: ref } : {}), ...(isTime(writeTriedAt) ? { writeTriedAt } : {}),
-    ...(kept ? { streaks: kept } : {}),
+    ...(kept ? { streaks: kept } : {}), ...(facts ? { faultFacts: facts } : {}), ...(pending ? { factsPending: true as const } : {}),
   };
 };
 

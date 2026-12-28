@@ -240,6 +240,8 @@ const EXAMPLES: Record<string, Example> = {
   "GET next": no("next", 200),
   "GET health": no("health", 200),
   "GET live": { path: "live", user: 200, admin: 200 },
+  "GET identity/start": { path: "identity/start", user: 404, admin: 404 },
+  "GET identity/callback": { path: "identity/callback", user: 404, admin: 404 },
   "POST forgot-password": { path: "forgot-password", body: { email: "nobody@example.invalid" }, user: 404, admin: 404 },
   "GET governor": no("governor", 200),
   "GET board": no("board", 200),
@@ -295,6 +297,8 @@ const EXAMPLES: Record<string, Example> = {
   "PUT roles/:name": no("roles/nope", 404, { permissions: [] }),
   "DELETE roles/:name": no("roles/nope", 404),
   "PUT users/:id/grants": no(`users/${UNKNOWN}/grants`, 404, { grants: [] }),
+  "GET users/jira-accounts": no("users/jira-accounts", 200),
+  "PUT users/:id/jira-account": no(`users/${UNKNOWN}/jira-account`, 404, { accountId: null }),
   "GET users/platform-logins": no("users/platform-logins", 200),
   "PUT users/:id/platform-login": no(`users/${UNKNOWN}/platform-login`, 404, { login: null }),
   "GET service-accounts": no("service-accounts", 200),
@@ -321,10 +325,25 @@ const EXAMPLES: Record<string, Example> = {
   "POST repos/:id/publish-remote": no(`repos/${UNKNOWN}/publish-remote`, 404, {}),
   "POST repos/:id/test": { path: `repos/${UNKNOWN}/test`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ready": { path: `repos/${UNKNOWN}/ready`, user: 404, admin: 404 },
+  "GET repos/:id/review-acceptance": { path: `repos/${UNKNOWN}/review-acceptance`, user: 404, admin: 404 },
+  "PUT repos/:id/review-acceptance": { path: `repos/${UNKNOWN}/review-acceptance`, body: { drop: false }, user: 404, admin: 404 },
   "GET repos/:id/epics": { path: `repos/${UNKNOWN}/epics`, user: 404, admin: 404 },
   "GET repos/:id/epics/:issue": { path: `repos/${UNKNOWN}/epics/1`, user: 404, admin: 404 },
   "GET campaigns": { path: "campaigns", user: 200, admin: 200 },
   "POST product-signals/:owner/:name": { path: "product-signals/acme/app", body: {}, user: 401, admin: 401 },
+  // SCIM (#1709): no session and no token here, so every call is the same 401
+  "GET scim/v2/Users": { path: "scim/v2/Users", user: 401, admin: 401 },
+  "POST scim/v2/Users": { path: "scim/v2/Users", body: {}, user: 401, admin: 401 },
+  "GET scim/v2/Users/:id": { path: `scim/v2/Users/${UNKNOWN}`, user: 401, admin: 401 },
+  "PUT scim/v2/Users/:id": { path: `scim/v2/Users/${UNKNOWN}`, body: {}, user: 401, admin: 401 },
+  "PATCH scim/v2/Users/:id": { path: `scim/v2/Users/${UNKNOWN}`, body: {}, user: 401, admin: 401 },
+  "DELETE scim/v2/Users/:id": { path: `scim/v2/Users/${UNKNOWN}`, user: 401, admin: 401 },
+  "GET scim/v2/Groups": { path: "scim/v2/Groups", user: 401, admin: 401 },
+  "POST scim/v2/Groups": { path: "scim/v2/Groups", body: {}, user: 401, admin: 401 },
+  "GET scim/v2/Groups/:id": { path: `scim/v2/Groups/${UNKNOWN}`, user: 401, admin: 401 },
+  "PUT scim/v2/Groups/:id": { path: `scim/v2/Groups/${UNKNOWN}`, body: {}, user: 401, admin: 401 },
+  "PATCH scim/v2/Groups/:id": { path: `scim/v2/Groups/${UNKNOWN}`, body: {}, user: 401, admin: 401 },
+  "DELETE scim/v2/Groups/:id": { path: `scim/v2/Groups/${UNKNOWN}`, user: 401, admin: 401 },
   "POST webhooks/:id": { path: `webhooks/${"0".repeat(24)}`, body: {}, user: 401, admin: 401 },
   "GET admin/webhooks": no("admin/webhooks", 200),
   "POST admin/webhooks": no("admin/webhooks", 400, {}),
@@ -562,6 +581,9 @@ describe("the table", () => {
       expect(neverGranted(rule.path)).toBe(true);
       expect(serviceAllows({ scope: [`GET ${rule.path}`, "class:secret"] }, rule)).toBe(false);
     }
+    // the directory's routes (#1709) are in the table and no service account can hold them
+    expect(findRule("PATCH", ["scim", "v2", "Users", "x"])?.path).toBe("scim/v2/Users/:id");
+    expect(neverGranted("scim/v2/Users")).toBe(true);
     expect(findRule("GET", ["refinement", "backlog"])?.path).toBe("refinement/backlog");
     expect(findRule("GET", ["changes"])?.path).toBe("changes");
     expect(findRule("GET", ["changes", "a"])?.path).toBe("changes/:id");

@@ -184,9 +184,9 @@ describe("plugin alerts (#1774)", () => {
     const file = alertsFile(dir);
     claimAlerts(file, [mk("plugin|fake|a1")], NOW);
     // the alert still fires on every sweep, so each sweep sees it again
-    for (let i = 0; i < 110; i++) claimAlerts(file, [mk("plugin|fake|a1"), ...Array.from({ length: 10 }, (_, j) => mk(`plugin|fake|k${i}-${j}`))], at(i + 1));
+    for (let i = 0; i < 11; i++) claimAlerts(file, [mk("plugin|fake|a1"), ...Array.from({ length: 100 }, (_, j) => mk(`plugin|fake|k${i}-${j}`))], at(i + 1));
     expect(claimAlerts(file, [mk("plugin|fake|a1")], at(2000))).toEqual([]);
-    expect(Object.keys(readAlerts(file).sent)).toContain("plugin|fake|a1");
+    expect(Object.keys(readAlerts(file).plugin)).toContain("plugin|fake|a1");
   });
 
   it("kills a notify command that hangs, and the processes it started (a real shell command)", async () => {
@@ -322,13 +322,13 @@ describe("plugin alerts (#1774)", () => {
   it("a record that cannot be written leaves the alert pending, never sent", () => {
     const file = alertsFile(dir);
     queueAlerts(file, [mk("plugin|fake|a1")], NOW);
-    startDelivery(file, "plugin|fake|a1");
+    startDelivery(file, "plugin|fake|a1", NOW);
     // a folder where the temporary file goes: no save works
     mkdirSync(`${file}.${process.pid}.tmp`);
     expect(settleAlerts(file, ["plugin|fake|a1"])).toBe(false);
     expect(releaseDelivery(file, "plugin|fake|a1")).toBe(false);
     expect(markDelivered(file, "plugin|fake|a1", "slack")).toBe(false);
-    expect(startDelivery(file, "plugin|fake|a1")).toBeUndefined();
+    expect(startDelivery(file, "plugin|fake|a1", at(3600))).toBe("error");
     expect(queueAlerts(file, [mk("plugin|fake|a2")], NOW)).toBeUndefined();
     expect(readAlerts(file)).toMatchObject({ sent: {}, pending: { "plugin|fake|a1": { attempts: 1, done: [] } } });
   });
@@ -342,7 +342,7 @@ describe("plugin alerts (#1774)", () => {
     // a folder where the file is: reading it fails with something other than "not there"
     mkdirSync(pending);
     expect(queueAlerts(file, [mk("plugin|fake|a2")], NOW)).toBeUndefined();
-    expect(startDelivery(file, "plugin|fake|a1")).toBeUndefined();
+    expect(startDelivery(file, "plugin|fake|a1")).toBe("error");
     rmSync(pending, { recursive: true });
     renameSync(kept, pending);
     // nothing was lost: the first alert is still pending, and the second can be queued now
@@ -367,7 +367,7 @@ describe("plugin alerts (#1774)", () => {
     const both = () => [file, pendingFile(file)].map((f) => readFileSync(f, "utf8"));
     const before = both();
     expect(queueAlerts(file, [mk("plugin|fake|a2")], NOW)).toBeUndefined();
-    expect(startDelivery(file, "plugin|fake|a1")).toBeUndefined();
+    expect(startDelivery(file, "plugin|fake|a1")).toBe("error");
     expect(settleAlerts(file, ["plugin|fake|a1"])).toBe(false);
     expect(both()).toEqual(before);
   });
@@ -394,7 +394,7 @@ describe("plugin alerts (#1774)", () => {
     // left by an earlier process with the pid of this one
     mkdirSync(lock);
     writeFileSync(join(lock, "pid"), String(process.pid));
-    expect(startDelivery(file, "plugin|fake|a1")?.attempts).toBe(1);
+    expect(startDelivery(file, "plugin|fake|a1", NOW)).toMatchObject({ attempts: 1 });
   });
 
   it("reads a record that stopped between its two files as sent", () => {
@@ -407,17 +407,21 @@ describe("plugin alerts (#1774)", () => {
 
   it("keeps the newest 300 built-in keys, whatever the plugin keys do", () => {
     const file = alertsFile(dir);
-    for (let i = 0; i < 350; i++) claimAlerts(file, [mk(`budget|r${i}|s`, "budget")], at(i + 1));
-    expect(Object.keys(readAlerts(file).sent).filter((k) => k.startsWith("budget|"))).toHaveLength(300);
+    // 350 built-in keys in 7 batches, each batch newer than the one before, with plugin keys in between
+    for (let i = 0; i < 7; i++) claimAlerts(file, [mk(`plugin|fake|p${i}`), ...Array.from({ length: 50 }, (_, j) => mk(`budget|r${i}-${j}|s`, "budget"))], at(i + 1));
+    const kept = Object.keys(readAlerts(file).sent).filter((k) => k.startsWith("budget|"));
+    expect(kept).toHaveLength(300);
+    expect(kept.filter((k) => k.startsWith("budget|r0-"))).toEqual([]);
   });
 
   it("keeps the newest 1000 plugin keys apart from the built-in ones", () => {
     const file = alertsFile(dir);
     claimAlerts(file, [mk("budget|keep|s", "budget")], NOW);
     claimAlerts(file, Array.from({ length: 1005 }, (_, i) => mk(`plugin|fake|k${i}`)), at(1));
-    const keys = Object.keys(readAlerts(file).sent);
-    expect(keys.filter((k) => k.startsWith("plugin|"))).toHaveLength(1000);
-    expect(keys).toContain("budget|keep|s");
+    const rec = readAlerts(file);
+    expect(Object.keys(rec.plugin)).toHaveLength(1000);
+    expect(Object.keys(rec.sent).filter((k) => k.startsWith("plugin|"))).toEqual([]);
+    expect(Object.keys(rec.sent)).toContain("budget|keep|s");
   });
 
   it("logs the kind and key of an urgent plugin alert, not its text", async () => {
@@ -426,7 +430,9 @@ describe("plugin alerts (#1774)", () => {
     const ctx = { config: () => ({ notify: { macos: false, successes: false, throttle_minutes: 5 }, server: {} }), notices: { record: (r: { text: string }[]) => notices.push(...r) }, diagLog: (l: string) => logs.push(l) } as unknown as ApiContext;
     const text = "token=fake-secret-value-for-test";
     expect(await sendAlerts(ctx, [{ key: "plugin|fake|a1", kind: "plugin", title: "fake · t", text }], NOW)).toBe(1);
-    expect(logs.join("\n")).toContain("urgent alert (plugin): plugin|fake|a1");
+    // the key of a plugin alert is the plugin's own text: the log has the plugin's name and a fingerprint of the key
+    expect(logs.join("\n")).toMatch(/urgent alert \(plugin\): plugin\|fake\|#[0-9a-f]{12}/);
+    expect(logs.join("\n")).not.toContain("plugin|fake|a1");
     expect(logs.join("\n")).not.toContain("fake-secret-value-for-test");
     expect(notices).toHaveLength(1);
   });
@@ -472,7 +478,7 @@ describe("unfinished deliveries", () => {
   beforeEach(() => { notices.length = 0; });
   const record = () => readAlerts(alertsFile(dir));
 
-  it("sends again after a restart when the outcome could not be saved", async () => {
+  it("records a success it could not save later, without sending that channel again", async () => {
     const tmp = `${alertsFile(dir)}.${process.pid}.tmp`;
     // the disk fills while the alert is on its way
     onPost = () => mkdirSync(tmp);
@@ -482,7 +488,7 @@ describe("unfinished deliveries", () => {
     rmSync(tmp, { recursive: true });
     onPost = () => {};
     expect(await resumeAlerts(ctx())).toBe(1);
-    expect(posts).toBe(2);
+    expect(posts).toBe(1);
     expect(notices).toHaveLength(1);
     expect(Object.keys(record().sent)).toEqual([a.key]);
     expect(record().pending).toEqual({});
@@ -503,13 +509,16 @@ describe("unfinished deliveries", () => {
     expect(Object.keys(record().sent)).toEqual([a.key]);
   });
 
-  it("gives up after 3 attempts, a failing command included", async () => {
+  it("keeps the alert as failed after 3 attempts, a failing command included", async () => {
     slackOk = false;
+    const minutes = (n: number) => new Date(NOW.getTime() + n * 60_000);
     await sendAlerts(ctx("exit 1"), [a], NOW);
-    for (let i = 0; i < 4; i++) await resumeAlerts(ctx("exit 1"));
+    // the backoff: 1 minute after the first attempt, 5 minutes after the second; later calls find nothing to send
+    for (const m of [0.5, 2, 3, 8, 20, 40]) await resumeAlerts(ctx("exit 1"), undefined, minutes(m));
     expect(posts).toBe(3);
     expect(Object.keys(record().sent)).toEqual([a.key]);
     expect(record().pending).toEqual({});
+    expect(record().failed[a.key]).toMatchObject({ attempts: 3, done: ["notices"] });
   });
 
   it("does not send an alert twice at the same time", async () => {

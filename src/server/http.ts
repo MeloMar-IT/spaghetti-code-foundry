@@ -79,11 +79,45 @@ export function redactedCsvLine(cells: string[], r: Redactor): string {
 
 const CSV_FLUSH = 64 * 1024;
 
+/** Longest wait (ms) for a full CSV response to drain before it is destroyed. */
+export const CSV_WRITE_TIMEOUT_MS = 30_000;
+
+export interface SendCsvOptions {
+  /** Longest wait for a full response to drain; a stalled response is destroyed. */
+  writeTimeoutMs?: number;
+}
+
+/** Waits for the first of `drain`, `close` or the deadline. Listeners and timer are removed on every path. */
+function waitForDrain(res: ServerResponse, ms: number): Promise<"drain" | "close" | "timeout"> {
+  return new Promise((resolve) => {
+    const settle = (outcome: "drain" | "close" | "timeout") => {
+      clearTimeout(timer);
+      res.off("drain", onDrain);
+      res.off("close", onClose);
+      resolve(outcome);
+    };
+    const onDrain = () => settle("drain");
+    const onClose = () => settle("close");
+    const timer = setTimeout(() => settle("timeout"), ms);
+    res.once("drain", onDrain);
+    res.once("close", onClose);
+  });
+}
+
 /**
  * Answers with a CSV download, written in pieces as the rows come. Every cell passes the same redaction as `send`;
- * when the store cannot be read nothing is shown (fail closed).
+ * when the store cannot be read nothing is shown (fail closed). A client that stops reading for `writeTimeoutMs`
+ * (default `CSV_WRITE_TIMEOUT_MS`) is cut: the response is destroyed and no more rows are read.
  */
-export async function sendCsv(res: ServerResponse, filename: string, header: string[], rows: AsyncIterable<string[]>): Promise<void> {
+export async function sendCsv(
+  res: ServerResponse,
+  filename: string,
+  header: string[],
+  rows: AsyncIterable<string[]>,
+  opts?: SendCsvOptions,
+): Promise<void> {
+  const wanted = opts?.writeTimeoutMs;
+  const ms = wanted !== undefined && Number.isFinite(wanted) && wanted > 0 ? wanted : CSV_WRITE_TIMEOUT_MS;
   const r = liveRedactor();
   if (r === BLOCKED) {
     cannotRead(res);
@@ -102,15 +136,7 @@ export async function sendCsv(res: ServerResponse, filename: string, header: str
       });
     }
     if (!res.write(buf)) {
-      await new Promise<void>((done) => {
-        const end = () => {
-          res.off("drain", end);
-          res.off("close", end);
-          done();
-        };
-        res.once("drain", end);
-        res.once("close", end);
-      });
+      if (!res.destroyed && (await waitForDrain(res, ms)) === "timeout") res.destroy();
     }
     buf = "";
   };
@@ -118,10 +144,13 @@ export async function sendCsv(res: ServerResponse, filename: string, header: str
     for await (const row of rows) {
       if (res.destroyed) return;
       buf += redactedCsvLine(row, liveRedactor());
-      if (buf.length >= CSV_FLUSH) await flush();
+      if (buf.length >= CSV_FLUSH) {
+        await flush();
+        if (res.destroyed) return;
+      }
     }
     await flush();
-    res.end();
+    if (!res.destroyed) res.end();
   } catch (e) {
     if (started) res.destroy();
     throw e;

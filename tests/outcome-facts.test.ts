@@ -382,5 +382,186 @@ describe("files", () => {
       const got = await new OutcomeFactsCache().collect(runs, new Map([[d1, "u"], [d2, "u"]]), NOW);
       expect([...got.keys()]).toEqual(["a"]);
     });
+
+    describe("failed reads and deadlines (#1784)", () => {
+      const clockAt = () => {
+        const c = { now: 1_000_000 };
+        return { c, clock: () => c.now };
+      };
+
+      it("reads again after the retry time with the same updatedAt, and waits 30 s, 60 s, 120 s, capped", async () => {
+        const d = folder("retry", delivered());
+        const { c: time, clock } = clockAt();
+        let reads = 0;
+        let failing = 3;
+        const reader: typeof readEvidenceEvents = (dir, id, take, max) => {
+          reads++;
+          if (failing-- > 0) return Promise.resolve("refused");
+          return readEvidenceEvents(dir, id, take, max);
+        };
+        const cache = new OutcomeFactsCache({ reader, clock, retryMaxMs: 100_000 });
+        const r = ended(d);
+        expect((await cache.get(r, "u", NOW))?.evidence.read).toBe(false);
+        time.now += 29_999;
+        await cache.get(r, "u", NOW);
+        expect(reads).toBe(1);
+        time.now += 1; // 30 s
+        expect((await cache.get(r, "u", NOW))?.evidence.read).toBe(false);
+        expect(reads).toBe(2);
+        time.now += 59_999;
+        await cache.get(r, "u", NOW);
+        expect(reads).toBe(2);
+        time.now += 1; // 60 s
+        expect((await cache.get(r, "u", NOW))?.evidence.read).toBe(false);
+        expect(reads).toBe(3);
+        time.now += 99_999; // 120 s would be next, the cap is 100 s
+        await cache.get(r, "u", NOW);
+        expect(reads).toBe(3);
+        time.now += 1;
+        expect((await cache.get(r, "u", NOW))?.evidence.read).toBe(true);
+        expect(reads).toBe(4);
+        time.now += 10_000_000; // a success is kept for good
+        await cache.get(r, "u", NOW);
+        expect(reads).toBe(4);
+      });
+
+      it("reads a file that shows up after a missing one", async () => {
+        const d = folder("late", delivered());
+        rmSync(file(d));
+        const { c: time, clock } = clockAt();
+        const cache = new OutcomeFactsCache({ clock });
+        const r = ended(d);
+        expect((await cache.get(r, "u", NOW))?.evidence.stream).toBe(false);
+        writeFileSync(file(d), delivered());
+        time.now += 30_000;
+        expect(await cache.get(r, "u", NOW)).toMatchObject({ delivered: true, evidence: { stream: true, read: true } });
+      });
+
+      // Only the deadline timers are faked: the reads themselves are real file reads, and setImmediate stays real.
+      const fakeDeadlines = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+      it("stops a read that passes its deadline, frees the entry and starts no second read of the folder until it settles", async () => {
+        fakeDeadlines();
+        try {
+          const d = folder("stall", delivered());
+          const { c: time, clock } = clockAt();
+          let release!: () => void;
+          const gate = new Promise<void>((res) => (release = res));
+          let reads = 0;
+          let signal: AbortSignal | undefined;
+          const reader: typeof readEvidenceEvents = async (dir, id, take, max, stats, sig) => {
+            reads++;
+            if (reads === 1) {
+              signal = sig;
+              await gate;
+              return "refused";
+            }
+            return readEvidenceEvents(dir, id, take, max);
+          };
+          const cache = new OutcomeFactsCache({ reader, clock, readDeadlineMs: 20 });
+          const r = ended(d);
+          const both = Promise.all([cache.get(r, "u", NOW), cache.get(r, "u", NOW)]);
+          await vi.advanceTimersByTimeAsync(20);
+          const [x, y] = await both;
+          expect(x).toMatchObject({ evidence: { stream: true, read: false } });
+          expect(y).toEqual(x);
+          expect(signal?.aborted).toBe(true);
+          expect(reads).toBe(1);
+          // the retry is due, and a new version arrives, but the first read has not settled
+          time.now += 30_000;
+          expect((await cache.get(r, "u", NOW))?.evidence.read).toBe(false);
+          expect((await cache.get(r, "u2", NOW))?.evidence.read).toBe(false);
+          expect(reads).toBe(1);
+          release();
+          await gate;
+          await new Promise<void>((res) => setImmediate(res));
+          expect((await cache.get(r, "u", NOW))?.evidence.read).toBe(true);
+          expect(reads).toBe(2);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("returns unreadable facts when the file check of the folder stalls", async () => {
+        fakeDeadlines();
+        try {
+          const d = folder("meta", delivered());
+          // the reader answers at once, so only the file check is left on the deadline
+          const cache = new OutcomeFactsCache({ reader: async () => "read", readDeadlineMs: 20 });
+          (cache as unknown as { filesOf: () => Promise<never> }).filesOf = () => new Promise<never>(() => {});
+          const got = cache.get(ended(d), "u", NOW);
+          await vi.advanceTimersByTimeAsync(20);
+          expect(await got).toMatchObject({ evidence: { stream: true, read: false, manifest: false } });
+          // a second call does not start another stalled check
+          expect((await cache.get(ended(d), "u", NOW))?.evidence.read).toBe(false);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("ignores a reader that fails after the deadline", async () => {
+        fakeDeadlines();
+        try {
+          const d = folder("late-fail", delivered());
+          let fail!: () => void;
+          const gate = new Promise<void>((_, rej) => (fail = () => rej(new Error("late"))));
+          const reader: typeof readEvidenceEvents = async () => {
+            await gate;
+            return "read";
+          };
+          const cache = new OutcomeFactsCache({ reader, readDeadlineMs: 20 });
+          const got = cache.get(ended(d), "u", NOW);
+          await vi.advanceTimersByTimeAsync(20);
+          expect((await got)?.evidence.read).toBe(false);
+          fail();
+          await new Promise<void>((res) => setImmediate(res));
+          expect((await cache.get(ended(d), "u", NOW))?.evidence.read).toBe(false);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("counts the rounds of a real evidence file, where a step was killed between its save and its end event", async () => {
+        // history: implement and a fix_tests record saved without its end event; the run resumed from review_1 and completed
+        const evs = [
+          ev("run.queued", 0),
+          ev("step.started", 1, { step: step("implement") }),
+          ev("step.completed", 2, { step: step("implement"), durationMs: 1, artifacts: [] }),
+          ev("step.started", 3, { step: step("fix_tests") }),
+          ev("run.resumed", 4, { from: "review_1", by: { kind: "system" } }),
+          ev("run.completed", 5),
+        ];
+        const d = folder("chain", lines(...evs));
+        const r = ended(d, {
+          history: [
+            { id: "implement", type: "claude", visit: 1, ok: true, output: "" },
+            { id: "fix_tests", type: "claude", visit: 1, ok: true, output: "" },
+          ],
+          resumes: 1,
+        } as Partial<RunSummary>);
+        const facts = await new OutcomeFactsCache().get(r, "u1", NOW);
+        expect(facts?.evidence.read).toBe(true);
+        expect(facts?.rounds).toMatchObject({ tests: 1, other: 1 });
+      });
+    });
+
+    describe("readEvidenceEvents with a signal", () => {
+      it("refuses an aborted signal, and stops during the read and can read again", async () => {
+        const d = folder("sig", lines(...Array.from({ length: 600 }, (_, i) => ev("run.queued", i))));
+        const aborted = new AbortController();
+        aborted.abort();
+        expect(await readEvidenceEvents(d, "r1", () => {}, undefined, undefined, aborted.signal)).toBe("refused");
+        const ac = new AbortController();
+        let seen = 0;
+        const status = await readEvidenceEvents(d, "r1", () => {
+          if (++seen === 5) ac.abort();
+        }, undefined, undefined, ac.signal);
+        expect(status).toBe("refused");
+        expect(seen).toBeLessThan(600);
+        let all = 0;
+        expect(await readEvidenceEvents(d, "r1", () => void all++)).toBe("read");
+        expect(all).toBe(600);
+      });
+    });
   });
 });

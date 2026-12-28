@@ -1,16 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
-import { checkFixCommands, FIX_LOOKUPS_PER_CHECK, type FixCheckDeps } from "../src/queue/pr-fix-watch.js";
-import type { ReviewCandidate, ReviewHistoryEntry } from "../src/queue/pr-review-watch.js";
+import { checkFixCommands, FIX_LOOKUPS_PER_CHECK } from "../src/queue/pr-fix-watch.js";
+import type { ReviewHistoryEntry } from "../src/queue/pr-review-watch.js";
 import { interruptedLockKey } from "../src/queue/interrupted-runs.js";
 import {
   doneReply, failedReply, fixMarker, fixMarks, fixSource, fixTask, foundryBranchReply, forkReply, isFoundryReview, noChangeReply, parseFixCommand,
   parseFixSource, queuedReply, reviewCommentFacts, type ReviewCommentFacts,
 } from "../src/review/pr-fix.js";
-import { hasPrReviewMarker, reviewMarker } from "../src/review/pull-request.js";
-
-const HEAD = "a".repeat(40);
-const ME = "foundry-owner";
-const REVIEW_BODY = `Foundry review\n\n${reviewMarker("r-0", HEAD)}`;
+import { hasPrReviewMarker } from "../src/review/pull-request.js";
+import { cmd, HEAD, ME, pr, raw, REVIEW_BODY, rig, root } from "./helpers/pr-fix-rig.js";
 
 describe("parseFixCommand", () => {
   it("accepts /fix with a note, in any case, after blank and quoted lines", () => {
@@ -32,11 +29,6 @@ describe("parseFixCommand", () => {
     expect(parseFixCommand(" \t".repeat(100_000))).toBeUndefined();
     expect(Date.now() - t).toBeLessThan(2000);
   });
-});
-
-const raw = (o: Record<string, unknown> = {}) => ({
-  id: 10, body: "text", pull_request_url: "https://api.github.com/repos/acme/app/pulls/7", user: { login: "bob", type: "User" },
-  created_at: "2026-12-22T10:00:00Z", pull_request_review_id: 5, path: "src/a.ts", line: 3, diff_hunk: "@@ -1 +1 @@", ...o,
 });
 
 describe("reviewCommentFacts", () => {
@@ -113,47 +105,6 @@ describe("the text of a failed run", () => {
 });
 
 // ── checkFixCommands, with stubs for the store, the permission lookup and the queue ──
-const pr = (o: Partial<ReviewCandidate> = {}): ReviewCandidate => ({
-  number: 7, headRefName: "feature/x", headRefOid: HEAD, isDraft: false, fork: false, labels: [], author: "alice", bot: false, releasePr: false, ...o,
-});
-const root = raw({ id: 100, user: { login: ME, type: "User" }, body: "finding" });
-const cmd = (o: Record<string, unknown> = {}) => raw({ id: 200, in_reply_to_id: 100, body: "/fix", user: { login: "bob", type: "User" }, ...o });
-
-interface Rig { d: FixCheckDeps; queued: string[]; replies: string[]; acts: string[]; writerCalls: string[]; history: ReviewHistoryEntry[]; locked: Set<string> }
-function rig(comments: unknown[], o: { writer?: (l: string) => Promise<boolean>; prs?: ReviewCandidate[]; review?: { body: string; login: string }; limit?: string; alive?: () => boolean; deadlineMs?: number; login?: string; maxPerTick?: number; extra?: Partial<FixCheckDeps> } = {}): Rig {
-  const r: Rig = { queued: [], replies: [], acts: [], writerCalls: [], history: [], locked: new Set(), d: undefined as unknown as FixCheckDeps };
-  r.d = {
-    repo: "acme/app", maxPerTick: o.maxPerTick ?? 5, now: Date.parse("2026-12-23T10:00:00Z"), openPrs: o.prs ?? [pr()],
-    history: () => r.history,
-    store: {
-      stepLogin: async () => o.login ?? ME,
-      recentReviewComments: async () => ({ entries: [...comments, ...r.replies.map((body, i) => ({ ...raw({ id: 5000 + i, in_reply_to_id: 100, body, user: { login: ME, type: "User" } }) }))], more: false }),
-      reviewComment: async (id: number) => comments.find((c) => (c as { id: number }).id === id),
-      changeReviewById: async () => o.review ?? { body: REVIEW_BODY, login: ME },
-      replyToReviewComment: async (_pr: number, _id: number, body: string) => {
-        r.replies.push(body);
-        return { id: 1, url: "" };
-      },
-    },
-    writer: async (l) => {
-      r.writerCalls.push(l);
-      return (o.writer ?? (async () => true))(l);
-    },
-    limitReason: () => o.limit,
-    isLocked: (k) => r.locked.has(k),
-    queueFix: (_p, _root, c) => {
-      const id = `run-${c.id}`;
-      r.queued.push(id);
-      r.history.push({ runId: id, source: fixSource("w1", 7, c.id), startedAt: "", status: "queued" });
-      return id;
-    },
-    act: (m) => r.acts.push(m), actOnce: (m) => { if (!r.acts.includes(m)) r.acts.push(m); },
-    ignored: new Set(), reported: new Set(), runLink: () => undefined, alive: o.alive ?? (() => true),
-    ...(o.deadlineMs ? { deadlineMs: o.deadlineMs } : {}), ...o.extra,
-  };
-  return r;
-}
-
 describe("checkFixCommands", () => {
   it("queues one run and posts one queued reply for a writer's /fix on a Foundry comment", async () => {
     const r = rig([root, cmd()]);

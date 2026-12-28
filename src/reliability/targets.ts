@@ -27,7 +27,7 @@ export interface ReliabilitySettings {
   health_up: number;
   /** A release counts as installed in time within this many hours of when the self-update first saw it. */
   release_hours: number;
-  /** A fault counts as found in time within this many minutes of its first evidence. */
+  /** A fault counts as found in time within this many minutes of when it could first be found. */
   found_minutes: number;
 }
 export const DEFAULT_SETTINGS: ReliabilitySettings = { stories_unaided: 0.9, release_installed: 0.95, branches_green: 0.99, fault_found: 0.9, health_up: 0.995, release_hours: 24, found_minutes: 60 };
@@ -62,8 +62,8 @@ export const TARGET_DEFINITIONS: readonly TargetDefinition[] = [
   },
   {
     id: "fault_found", label: "Fault found in time", counts: "faults", setting: "reliability.fault_found", owner: "admin",
-    definition: "The share of faults that the monitor found within the limit (60 minutes by default) of their first evidence. The first evidence is the earliest time the monitor noted for the fault; the finding is the check that first saw it.",
-    exclusions: "Faults with no time of evidence. Faults found before this measure began.",
+    definition: "The share of faults that the monitor found within the limit (60 minutes by default) of when it could first be found: when its detector's limit was passed, the N-th event happened or the event that makes it a fault happened, else its newest evidence. The finding is the check that first saw it.",
+    exclusions: "Faults with no such time, among them faults found before this measure changed (#1989).",
   },
   {
     id: "health_up", label: "Server answers its health route", counts: "minutes", setting: "reliability.health_up", owner: "admin",
@@ -115,7 +115,7 @@ export interface ReliabilityInput {
   facts: ReadonlyMap<string, OutcomeFacts>;
   releases: readonly ReleaseRecord[];
   incidents: readonly Pick<Incident, "kind" | "start" | "end">[];
-  findings: readonly Pick<Finding, "firstSeen" | "evidenceAt">[];
+  findings: readonly Pick<Finding, "firstSeen" | "detectableAt">[];
   up: UpRecord;
 }
 
@@ -162,18 +162,18 @@ export function releaseEvents(releases: readonly ReleaseRecord[], now: Date, lim
   return { events, leftOut };
 }
 
-/** The faults with a time of first evidence, good when found within the limit. */
+/** The faults with a time from when they could first be found (#1989), good when found within the limit. */
 export function faultEvents(findings: ReliabilityInput["findings"], limitMs: number): Counted {
   const events: Event[] = [];
   let leftOut = 0;
   for (const f of findings) {
     const found = stamp(f.firstSeen);
-    const evidence = stamp(f.evidenceAt);
-    if (!Number.isFinite(found) || !Number.isFinite(evidence)) {
+    const detectable = stamp(f.detectableAt);
+    if (!Number.isFinite(found) || !Number.isFinite(detectable)) {
       leftOut++;
       continue;
     }
-    events.push({ at: found, good: Math.max(0, found - evidence) <= limitMs });
+    events.push({ at: found, good: Math.max(0, found - detectable) <= limitMs });
   }
   return { events, leftOut };
 }

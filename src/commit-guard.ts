@@ -3,7 +3,8 @@
 // is refused. The rules are pure functions; stageWork drives git through an injected `SyncGit` and the file work through `StageFs`.
 // The tool is tools/commit-guard.mjs.
 import {
-  closeSync, constants, copyFileSync, type Dirent, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync,
+  closeSync, constants, copyFileSync, type Dirent, fchmodSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync,
+  rmSync, writeSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
@@ -156,7 +157,7 @@ export interface StageFs {
   discardCopy(copy: string): void;
   /** Gives the lock back. Only while the guard still owns it: after publishIndex the lock may be another command's. */
   unlockIndex(indexFile: string): void;
-  /** Adds the line to the exclude file, once. */
+  /** Adds the line to the exclude file, once, replacing the file in one step. */
   appendExclude(file: string, line: string): void;
   /** The directories among `dirs` (relative to `cwd`, a trailing slash allowed) that hold their own `.git`, not counting `skip`. */
   nestedRepos(cwd: string, dirs: readonly string[], skip: ReadonlySet<string>): string[];
@@ -193,9 +194,17 @@ function headModes(git: SyncGit): Map<string, string> {
   return parseModes(must(git, ["ls-tree", "-r", "-z", "HEAD"]));
 }
 
-/** Untracked entries under the paths, directories with a trailing slash. */
+/** True when the ignore rules ignore the folder (exit 0), false when not (exit 1); any other status throws. */
+function ignoredFolder(git: SyncGit, rel: string): boolean {
+  const r = git(["check-ignore", "--no-index", "-q", "--", `${rel}/`]);
+  if (r.status === 0) return true;
+  if (r.status === 1) return false;
+  throw new Error(`git check-ignore failed: ${(r.stderr.split("\n")[0] ?? "").slice(0, 200)}`);
+}
+
+/** Untracked entries under the paths, directories with a trailing slash; folders whose content is all ignored are left out. */
 function untracked(git: SyncGit, paths: readonly string[]): string[] {
-  const out = must(git, [LITERAL, "ls-files", "-o", "--exclude-standard", "--directory", "-z", "--", ...paths]);
+  const out = must(git, [LITERAL, "ls-files", "-o", "--exclude-standard", "--directory", "--no-empty-directory", "-z", "--", ...paths]);
   return out.split("\0").filter((s) => s !== "");
 }
 
@@ -220,6 +229,109 @@ function addedEntries(index: ReadonlyMap<string, string>, head: ReadonlyMap<stri
     else if (mode === GITLINK && headMode !== GITLINK) out.push({ path, mode, headMode });
   }
   return out.sort((a, b) => byCodeUnit(a.path, b.path));
+}
+
+/** The writes and waits of addExcludeLine, injectable for tests. */
+export interface ExcludeIo {
+  write(fd: number, data: Uint8Array, offset: number, length: number): number;
+  sleep(ms: number): void;
+}
+
+export const REAL_EXCLUDE_IO: ExcludeIo = {
+  write: (fd, data, offset, length) => writeSync(fd, data, offset, length),
+  sleep: (ms) => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  },
+};
+
+const EXCLUDE_LOCK_TRIES = 40;
+const EXCLUDE_LOCK_WAIT_MS = 25;
+
+/** Writes all of data; loops over short writes; a write of 0 bytes throws. */
+export function writeAll(fd: number, data: Uint8Array, write: ExcludeIo["write"]): void {
+  let done = 0;
+  while (done < data.length) {
+    const n = write(fd, data, done, data.length - done);
+    if (n <= 0) throw new Error("the exclude file could not be written (0 bytes written)");
+    done += n;
+  }
+}
+
+function errorCode(e: unknown): string | undefined {
+  return e instanceof Error && "code" in e && typeof e.code === "string" ? e.code : undefined;
+}
+
+/** Takes `<file>.lock` (created exclusively), retrying a bounded time while another writer holds it. Returns the open descriptor. */
+function takeExcludeLock(lock: string, io: ExcludeIo): number {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o644);
+    } catch (e) {
+      if (errorCode(e) !== "EEXIST") throw e;
+      if (attempt >= EXCLUDE_LOCK_TRIES) {
+        throw new Error(
+          `another commit guard holds ${lock}: run again when it has ended (remove the file if no commit guard runs)`,
+          { cause: e },
+        );
+      }
+      io.sleep(EXCLUDE_LOCK_WAIT_MS);
+    }
+  }
+}
+
+/** The bytes and mode of the exclude file ("" and 0644 when it does not exist). Never follows a link, never blocks on a pipe. */
+function readExclude(file: string): { bytes: Buffer; mode: number } {
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (e) {
+    if (errorCode(e) === "ENOENT") return { bytes: Buffer.alloc(0), mode: 0o644 };
+    throw e;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error("the exclude file is not a regular file");
+    return { bytes: readFileSync(fd), mode: st.mode & 0o777 };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Adds the line to the exclude file once: under `<file>.lock`, the old bytes plus the line are written, fsynced and renamed into place.
+ * The old file survives every failure; the lock file is removed again. (Cooperating writers use the same lock; an older guard that
+ * appends without it is not excluded.)
+ */
+export function addExcludeLine(file: string, line: string, io: ExcludeIo = REAL_EXCLUDE_IO): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const lock = `${file}.lock`;
+  let fd: number | undefined = takeExcludeLock(lock, io);
+  try {
+    const { bytes, mode } = readExclude(file);
+    const add = withExcludeLine(bytes.toString("utf8"), line);
+    if (add === undefined) {
+      closeSync(fd);
+      fd = undefined;
+      rmSync(lock, { force: true });
+      return;
+    }
+    writeAll(fd, Buffer.concat([bytes, Buffer.from(add)]), io.write);
+    fchmodSync(fd, mode);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(lock, file);
+  } catch (e) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // already closed or unusable: the lock file is removed below
+      }
+    }
+    rmSync(lock, { force: true });
+    throw e;
+  }
 }
 
 /** The real file work: exclude file opened without following links, nested repositories found on disk. */
@@ -254,15 +366,7 @@ export const REAL_STAGE_FS: StageFs = {
     rmSync(`${indexFile}.lock`, { force: true });
   },
   appendExclude(file: string, line: string): void {
-    mkdirSync(dirname(file), { recursive: true });
-    const fd = openSync(file, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o644);
-    try {
-      if (!fstatSync(fd).isFile()) throw new Error("the exclude file is not a regular file");
-      const add = withExcludeLine(readFileSync(fd, "utf8"), line);
-      if (add !== undefined) writeSync(fd, add);
-    } finally {
-      closeSync(fd);
-    }
+    addExcludeLine(file, line);
   },
   nestedRepos(cwd: string, dirs: readonly string[], skip: ReadonlySet<string>): string[] {
     const found = new Set<string>();
@@ -355,9 +459,10 @@ function stageInto(git: SyncGit, cwd: string, scope: readonly string[], fs: Stag
       continue;
     }
     fs.appendExclude(excludeFile, line);
-    // check-ignore -q exits 0 only when the folder is ignored; a project negation makes it visible again
-    if (git(["check-ignore", "-q", "--", `${folder}/`]).status !== 0) {
-      const why = git(["check-ignore", "-v", "--", `${folder}/`]).stdout.split("\n")[0]?.replace("\t", " ");
+    // check-ignore -q exits 0 only when the folder is ignored; a project negation makes it visible again.
+    // --no-index: a folder staged before (git add -N) is judged by the rules alone
+    if (git(["check-ignore", "--no-index", "-q", "--", `${folder}/`]).status !== 0) {
+      const why = git(["check-ignore", "--no-index", "-v", "--", `${folder}/`]).stdout.split("\n")[0]?.replace("\t", " ");
       refused.push({ path: folder, kind: "not-ignored", detail: why });
       leftOut.delete(folder);
     }
@@ -366,7 +471,13 @@ function stageInto(git: SyncGit, cwd: string, scope: readonly string[], fs: Stag
   // 3. a nested repository that is not left out, also one without a commit (checked before `git add` can unpack it)
   const underLeftOut = (e: string): boolean => [...leftOut].some((f) => e === `${f}/` || e.startsWith(`${f}/`));
   const dirs = dirEntries.filter((e) => e.endsWith("/") && !underLeftOut(e));
-  for (const rel of fs.nestedRepos(cwd, dirs, leftOut)) refused.push({ path: rel, kind: "nested-repository" });
+  // A nested repository in an ignored folder is never added, so it does not stop the commit, unless HEAD or the index
+  // has paths there. A failing check-ignore throws here, before anything is staged.
+  const trackedAt = (rel: string): boolean => [...head.keys(), ...index.keys()].some((p) => p === rel || p.startsWith(`${rel}/`));
+  for (const rel of fs.nestedRepos(cwd, dirs, leftOut)) {
+    if (ignoredFolder(git, rel) && !trackedAt(rel)) continue;
+    refused.push({ path: rel, kind: "nested-repository" });
+  }
   if (refused.length > 0) return refuse(leftOut, refused);
 
   // 4. the left-out folders leave the index (an earlier `git add -N` may have put them there), then stage the rest

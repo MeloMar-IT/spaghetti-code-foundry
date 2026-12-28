@@ -15,6 +15,7 @@ import { collectNames } from "../monitor/clean.js";
 import type { DetectorInput, ErrorBudgetReading, LogLine } from "../monitor/detectors.js";
 import { redBranchSources } from "../monitor/incident-check.js";
 import { describeEntry, loadGuard, reachesActivity, storiesVerdict, writeLog } from "../monitor/guard.js";
+import { recordStoryMade, storyCounter } from "../monitor/story-ledger.js";
 import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
@@ -38,7 +39,7 @@ import { investigateFinding } from "../monitor/investigate.js";
 import { investigateOpenFaults } from "../product-faults/investigate.js";
 import { faultHotfixPolicy } from "../product-faults/hotfix.js";
 import { labelNames } from "./status-labels.js";
-import { fileFaultStories } from "../product-faults/stories.js";
+import { fileFaultStories, pendingFaultStories } from "../product-faults/stories.js";
 import { checkFaultFixes } from "../product-faults/verify.js";
 import { faultPostmortemFacts, readFaultIncidentInputs } from "../product-faults/incidents.js";
 import { redactText } from "../credentials/redact.js";
@@ -367,8 +368,9 @@ export class WatcherManager {
       self: this.self ? { repo: this.self.repo, contains: (c) => selfContains(c), changed: (c) => changedFiles(c, selfDir()) } : undefined,
       reporter: identity ? withRepoSignIn(reporter, identity, (m) => this.o.log(`[${cfg.id}] ${m}`)) : reporter,
       ...(process.env.FACTORY_NO_MONITOR_MODEL ? {} : {
-        productFaults: async (now: Date, left: number) => {
+        productFaults: async (now: Date, left: number, investigations: number) => {
           const n = await investigateOpenFaults(now, {
+            max: investigations,
             config: this.o.config,
             names: (t) => collectNames(t, this.o.config()),
             runsDir: this.o.runsDir,
@@ -392,7 +394,7 @@ export class WatcherManager {
             },
             act: (m) => monitor.act(m),
             log: (m) => this.o.log(`[${cfg.id}] ${m}`),
-            record: (e, at) => writeLog(e, { ...(at ? { now: at } : {}), onError: (m) => this.o.log(`[${cfg.id}] ${m}`) }),
+            record: (e, at) => recordStoryMade(e, { ...(at ? { at } : {}), onLogError: (m) => this.o.log(`[${cfg.id}] ${m}`) }),
             budget: { left: () => Math.max(0, calls), spend: (c) => { calls -= c; } },
             guardOptions: { patterns: this.o.config().help.sensitive_patterns ?? [] },
           });
@@ -464,6 +466,8 @@ export class WatcherManager {
 
   /** What writes bug stories, for the monitor and the self-update. `target` replaces `monitor.report_to`. */
   private makeReporter(id: string, act: (msg: string) => void, target?: string): Reporter {
+    const onError = (m: string): void => this.o.log(`[${id}] ${m}`);
+    const counter = storyCounter(onError);
     return new Reporter({
       config: () => ({ ...this.o.config().monitor, ...(target ? { report_to: target } : {}) }),
       buildLabel: (r) => buildLabelFor(this.o.config().watchers, r),
@@ -472,11 +476,15 @@ export class WatcherManager {
       rateLimit: () => this.rate,
       guard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
       mutes: (now) => activeMutes(loadGuard(), now),
+      reserve: counter.reserve,
+      release: counter.release,
       record: (e) => {
-        writeLog(e, { onError: (m) => this.o.log(`[${id}] ${m}`) });
+        if (e.event === "story-made") counter.made(e);
+        else writeLog(e, { onError });
         if (reachesActivity(e)) act(describeEntry(e));
       },
       log: this.o.log,
+      pendingFaults: () => pendingFaultStories(),
       ...(process.env.FACTORY_NO_MONITOR_MODEL ? {} : {
         investigate: (f, target, now) => investigateFinding(f, target, now, {
           config: this.o.config,

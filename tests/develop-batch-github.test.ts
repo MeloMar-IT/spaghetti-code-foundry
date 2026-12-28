@@ -5,6 +5,8 @@ import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone, type StepHarnessResult } from "../src/flow/step-harness.js";
+// @ts-expect-error a tool without types
+import { noteGithubTry } from "../tools/batch-limits.mjs";
 
 // The wiring of the batch search on GitHub (#1864), in the real flow steps. The decisions (limits, counts, the held line)
 // are unit tests in develop-batch-limits.test.ts. Here the engine's helper is played by answerGithub(): it writes the files that
@@ -64,6 +66,8 @@ describe("the batch search uses GitHub for each test run", () => {
     writeFileSync(join(dir(run), "github-tests.json"), JSON.stringify(result));
     if (mode === "answer") {
       mkdirSync(join(dir(run), "github-answers"), { recursive: true });
+      // The real helper writes one ledger line for each try it sends; a commit that already has an answer is not sent again.
+      if (!existsSync(join(dir(run), "github-answers", `${sha}.json`))) noteGithubTry(dir(run), sha, Date.now());
       writeFileSync(join(dir(run), "github-answers", `${sha}.json`), JSON.stringify(result));
     }
   };
@@ -180,6 +184,17 @@ describe("the batch search uses GitHub for each test run", () => {
     expect(second.output).toContain("GitHub gave no result for this commit");
     expect(second.exitCode, second.output + second.stderr).toBe(0);
     expect(suites()).toHaveLength(1);
+  });
+
+  it("test_develop counts both full runs of the batch loop before they start, and tells the watchdog where to count a rerun", () => {
+    const step = flow.steps.find((x) => x.id === "test_develop");
+    const text = step?.type === "shell" ? step.run : "";
+    const loop = text.split("  # A signed batch is not merged here")[0] ?? "";
+    const times = (where: string, what: string) => where.split(what).length - 1;
+    for (const what of ['develop-batch.mjs" ran ', 'FACTORY_BATCH_RUN_DIR="{{run.dir}}" FACTORY_TEST_SLOT_KIND=']) {
+      expect(times(loop, what), what).toBe(2);
+      expect(times(text, what), what).toBe(2); // none outside the loop
+    }
   });
 
   it("the flow allows one visit for each GitHub test of the search", () => {

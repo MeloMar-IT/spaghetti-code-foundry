@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { knownWorkspace } from "../workspaces/index.js";
 import { prepareAuditBatchLocked, prepareAuditLocked, type AuditEvent, type PreparedAudit } from "./audit.js";
+import { replayGrantLinesLocked } from "./grant-lines.js";
 import { readIntents, saveIntentsLocked, type Intent } from "./role-audit.js";
 import { setRoleAuditSettler } from "./role-pending.js";
 import { getRepo } from "./repos.js";
@@ -212,29 +213,34 @@ function stateMatches(e: Intent["expect"]): boolean {
 }
 
 /**
- * Writes the audit lines of changes that were saved without their line (a stop between the two), then drops them. An intent
- * whose change never happened is dropped without a line. One that cannot be written or checked now is kept. Only inside
- * withAuthLock. Returns how many are still pending.
+ * Writes the audit lines of role and grant changes that were saved without their line (a stop between the two), then drops them.
+ * An intent whose change never happened is dropped without a line. One that cannot be written or checked now is kept; a change
+ * that happened and is kept is marked committed, so no later state can drop it. Then the owed group lines are written (#1847).
+ * Only inside withAuthLock. Returns how many are still pending.
  */
 export function replayAuditsLocked(): number {
   const pending = readIntents();
-  if (!pending.length) return 0;
   const kept: Intent[] = [];
   for (const intent of pending) {
     let batch: PreparedAudit | undefined;
+    let proven = false; // an unmarked intent whose state matches: the change happened
     try {
-      if (intent.committed !== true && !stateMatches(intent.expect)) continue;
+      if (intent.committed !== true) {
+        if (!stateMatches(intent.expect)) continue;
+        proven = true;
+      }
       const detail = intent.detail === undefined ? {} : { detail: intent.detail };
       batch = prepareAuditBatchLocked(intent.by, [{ action: intent.action, result: "ok", target: intent.target, ...detail }], intent.time);
       batch.write();
     } catch {
-      kept.push(intent); // not lost: tried again at the next start or change
+      // not lost: tried again at the next start or change. A proven intent is kept as committed.
+      kept.push(proven ? { ...intent, committed: true as const } : intent);
     } finally {
       batch?.close();
     }
   }
-  saveIntentsLocked(kept);
-  return kept.length;
+  if (pending.length) saveIntentsLocked(kept);
+  return kept.length + replayGrantLinesLocked().left;
 }
 
 // deleteUser() writes the pending lines first: deleting the account would take away the state they are checked against
@@ -251,6 +257,9 @@ function settlePendingLocked(): void {
 /** Replays the pending audit lines at the start of the server. Takes the lock itself. Never throws. */
 export function replayRoleAudits(log?: (message: string) => void): void {
   try {
+    // one call writes a limited number of group lines; at the start of the server, go on while that helps (the lock is free in between)
+    let more = true;
+    while (more) more = withAuthLock(() => replayGrantLinesLocked()).more;
     const left = withAuthLock(() => replayAuditsLocked());
     if (left) log?.(`roles: ${left} audit line(s) still pending`);
   } catch {
@@ -376,7 +385,7 @@ export function deleteRole(name: string, opts: ChangeOptions = {}): void {
 }
 
 const grantKey = (g: Grant): string => `${g.role}|${repoGrant(g) ? `repo:${g.repo}` : `workspace:${g.workspace}`}`;
-const grantText = (g: Grant): string => `${g.role}@${repoGrant(g) ? `repo:${g.repo}` : `workspace:${g.workspace}`}`;
+export const grantText = (g: Grant): string => `${g.role}@${repoGrant(g) ? `repo:${g.repo}` : `workspace:${g.workspace}`}`;
 
 /**
  * Replaces the grants of one person (an empty list removes them). Every grant names `user` or an existing custom role, and a

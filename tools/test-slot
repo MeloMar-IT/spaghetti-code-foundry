@@ -36,7 +36,7 @@
 //      FACTORY_TEST_SLOT_WAIT_DIR (a folder of the step: each wait for a slot is recorded there as <startMs>-<pid>.wait, touched
 //        at least every 5 s while it lasts and renamed to .done when it ends, so the step's time limit can leave the wait out;
 //        a folder that cannot be written changes nothing),
-//      FACTORY_TEST_SLOT_KIND (set by a test step: "full", "below" or "alone" (one test file, by the time budget); the command
+//      FACTORY_TEST_SLOT_KIND (set by a test step: "full", "below" or "alone" (one test file: the time budget or the risky check); the command
 //        does not get the variable). When the command starts, one line with that word ("full" for an agent's full run) is added
 //        to <FACTORY_TEST_SLOT_WAIT_DIR>/test-runs;
 //        nothing for a command that cannot start, a narrow agent run or a test-slot inside another one. When the line cannot
