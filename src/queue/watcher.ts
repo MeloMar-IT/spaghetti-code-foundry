@@ -70,7 +70,7 @@ import { suppliedWorkSource } from "../work-sources/contract.js";
 import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
 import { fixSource } from "../review/pr-fix.js";
 import { PostResumeStarts, postResumesFile } from "./pr-review-resumes.js";
-import { MAX_POST_RESUME_STARTS, POST_STEP, keepPostResumeCount, pullsToLookUp, type CountedRun, type OpenHeads, budgetStoppedReview, failedRunsForHead, postAttempts, postRecovery, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
+import { MAX_POST_RESUME_STARTS, POST_STEP, postResumeCountFate, pullsToLookUp, type CountedRun, type OpenHeads, budgetStoppedReview, failedRunsForHead, postAttempts, postRecovery, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
 import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
@@ -3663,6 +3663,8 @@ export class Watcher {
   // (The list is read in pages of 100, at most REVIEW_PAGES of them, every check: a check costs that many calls at most.
   // A longer list is read in windows: the next check starts where this one stopped, and after the end at page 1.)
   private reviewPage = 1;
+  // the last pull request number a check looked up alone; the next check goes on after it. Kept in memory: 0 after a restart.
+  private lookupAfter = 0;
   private resumedBudgetStops = new Set<string>();
 
   /** The reviews of this watcher that a global or owner daily budget stopped, oldest first, for pull requests in `listed`. */
@@ -3692,7 +3694,9 @@ export class Watcher {
   private async lookUpPulls(open: OpenHeads, sources: (string | undefined)[]): Promise<void> {
     const look = this.store.changeForFix;
     if (!look) return;
-    await Promise.all(pullsToLookUp(sources, this.cfg.id, open).map(async (pr) => {
+    const picked = pullsToLookUp(sources, this.cfg.id, open, this.lookupAfter);
+    this.lookupAfter = picked.at(-1) ?? 0; // moves on whether the lookups succeed or fail (#2052)
+    await Promise.all(picked.map(async (pr) => {
       try {
         const v = await look.call(this.store, pr, 30_000);
         if (v.state === "OPEN") open.heads.set(pr, v.headRefOid);
@@ -3733,7 +3737,7 @@ export class Watcher {
     }
     const history = this.runHistory(`watcher ${this.cfg.id} pr #`);
     const today = reviewsToday(history, this.cfg.id);
-    // a count goes only when its run is confirmed no longer a recovery target (see keepPostResumeCount); an unknown run keeps it
+    // a count goes only when its run is confirmed no longer a recovery target (see postResumeCountFate); a count whose pull request may come back is parked, an unknown run keeps it
     const sch = this.d.scheduler;
     if (this.postResumes?.memoryOnly) this.postResumes = undefined; // read again: the file may be repaired or removed (#2051)
     const counts = this.postResumeStore();
@@ -3748,7 +3752,7 @@ export class Watcher {
     counts.retain((id) => {
       const b = briefOf.get(id);
       const run: CountedRun = { busy: sch.isActive(id) || sch.isQueued(id), ...(b ? { brief: b } : { place: runPlace(this.d.runsDir, id) }) };
-      return keepPostResumeCount(run, { watcherId: this.cfg.id, repo: this.repo, open });
+      return postResumeCountFate(run, { watcherId: this.cfg.id, repo: this.repo, open });
     });
     let started = 0; // all runs and resumes queued by this check (max_per_tick)
     let fresh = 0; // new reviews only (max_reviews_per_day); a resume is not a new review

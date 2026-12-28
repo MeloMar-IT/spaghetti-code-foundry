@@ -1,8 +1,8 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
-import { PostResumeStarts, postResumesFile } from "../src/queue/pr-review-resumes.js";
+import { PostResumeStarts, parkedCountsFile, postResumesFile } from "../src/queue/pr-review-resumes.js";
 import { reviewSource } from "../src/queue/pr-review-watch.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
@@ -44,6 +44,19 @@ const countOf = (): number => {
   const store = new PostResumeStarts(postResumesFile("uc"));
   store.load();
   return store.starts("uc-1", 1);
+};
+
+const savedIds = (): { entries: string[]; parked: string[] } => {
+  const main = JSON.parse(readFileSync(postResumesFile("uc"), "utf8")) as { entries: { runId: string }[] };
+  const side = existsSync(parkedCountsFile(postResumesFile("uc")))
+    ? (JSON.parse(readFileSync(parkedCountsFile(postResumesFile("uc")), "utf8")) as { parked: { runId: string }[] })
+    : { parked: [] };
+  return { entries: main.entries.map((e) => e.runId), parked: side.parked.map((e) => e.runId) };
+};
+// removes both files of the store of this watcher, so one case never sees the counts of another
+const clearCounts = (): void => {
+  rmSync(postResumesFile("uc"), { force: true });
+  rmSync(parkedCountsFile(postResumesFile("uc")), { force: true });
 };
 
 describe("resume counts at a check of the watcher", () => {
@@ -91,7 +104,7 @@ describe("resume counts at a check of the watcher", () => {
 
   it("looks a counted pull request up when the open list is incomplete: a failed look keeps the count, a closed one drops it", async () => {
     writeFileSync(join(gh.tmp, "runs", "uc-1", "run.json"), runJson("failed"));
-    rmSync(postResumesFile("uc"), { force: true }); // a count left by an earlier case or attempt would add up
+    clearCounts(); // a count left by an earlier case or attempt would add up
     const seed = new PostResumeStarts(postResumesFile("uc"));
     seed.load();
     expect(seed.record("uc-1", 1, new Date())).toBe(true);
@@ -115,19 +128,57 @@ describe("resume counts at a check of the watcher", () => {
       await scheduler.idle();
       expect(countOf()).toBe(1);
 
-      // the look answers closed: the count goes
+      // the look answers closed: the count leaves the active slots but is kept (parked), so a reopened pull request gets no fresh starts
       process.env.FAKE_GH_PR_FIX_VIEW = JSON.stringify({ number: 8, state: "CLOSED", headRefName: "feature/8", headRefOid: sha("c"), baseRefName: "main", isCrossRepository: true, title: "" });
-      // (a slow machine may give a check up: check again, a few times, until the count has gone)
-      for (let i = 0; i < 4 && countOf() !== 0; i++) {
+      // (a slow machine may give a check up: check again, a few times, until the count is parked)
+      for (let i = 0; i < 4 && savedIds().entries.includes("uc-1"); i++) {
         await w.tick();
         await scheduler.idle();
       }
-      expect(countOf(), `${w.status.lastError ?? ""}\n${lines.join("\n")}`).toBe(0);
+      expect(savedIds().entries, `${w.status.lastError ?? ""}\n${lines.join("\n")}`).not.toContain("uc-1");
+      expect(savedIds().parked).toContain("uc-1");
+      expect(countOf()).toBe(1);
       expect(scheduler.queue().pending).toHaveLength(0);
     } finally {
       delete process.env.FAKE_GH_PR_FIX_VIEW;
       if (pulls === undefined) delete process.env.FAKE_GH_PULLS;
       else process.env.FAKE_GH_PULLS = pulls;
+    }
+  });
+
+  it("a head that moves away and comes back does not give a failed run fresh starts", async () => {
+    writeFileSync(join(gh.tmp, "runs", "uc-1", "run.json"), runJson("failed"));
+    clearCounts();
+    const seed = new PostResumeStarts(postResumesFile("uc"));
+    seed.load();
+    expect(seed.record("uc-1", 1, new Date())).toBe(true);
+    expect(seed.record("uc-1", 1, new Date())).toBe(true);
+    const pulls = process.env.FAKE_GH_PULLS;
+    const pull = (head: string) => JSON.stringify({
+      "acme/app": [{
+        number: 8, draft: true, body: "", labels: [], user: { login: "alice", type: "User" },
+        head: { ref: "feature/8", sha: head, repo: { full_name: "acme/app" } },
+      }],
+    });
+    const w = new Watcher(WatcherSchema.parse({ id: "uc", github_repo: "acme/app", source: "pr-review" }), {
+      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => undefined,
+    });
+    try {
+      process.env.FAKE_GH_PULLS = pull(sha("e")); // the head moved away
+      await w.tick();
+      await scheduler.idle();
+      expect(savedIds().parked).toContain("uc-1");
+      expect(savedIds().entries).not.toContain("uc-1");
+      expect(countOf()).toBe(2);
+      process.env.FAKE_GH_PULLS = pull(sha("c")); // and came back
+      await w.tick();
+      await scheduler.idle();
+      expect(countOf()).toBe(2);
+      expect(scheduler.queue().pending).toHaveLength(0);
+    } finally {
+      if (pulls === undefined) delete process.env.FAKE_GH_PULLS;
+      else process.env.FAKE_GH_PULLS = pulls;
+      clearCounts();
     }
   });
 });
