@@ -285,7 +285,7 @@ describe("the wiring of the generated flow", () => {
     expect(edges(flow, "findings_list").sort((a, b) => a.localeCompare(b))).toEqual(["docs", "fail", "rule_fix"]);
     expect(edges(flow, "rule_fix").sort((a, b) => a.localeCompare(b))).toEqual(["docs", "fail", "fix_findings"]);
     expect(stepOf(flow, "rule_fix")).toMatchObject({ jump_only: true, max_visits: 1 });
-    expect(ids(flow).filter((id) => /^(fix_|address_)/.test(id) && id !== "fix_findings" && !["fix_guard", "fix_chain", "address_reliability", "fix_tests_3", "fix_fixed_tests", "fix_develop", "fix_back", "fix_scan_gate"].includes(id))).toEqual([]);
+    expect(ids(flow).filter((id) => /^(fix_|address_)/.test(id) && id !== "fix_findings" && !["fix_guard", "fix_chain", "address_reliability", "fix_tests_3", "fix_fixed_tests", "fix_develop", "fix_develop_extra", "fix_back", "fix_scan_gate"].includes(id))).toEqual([]);
   });
 
   it("only the end of the confirm pass leads back to the fix step", () => {

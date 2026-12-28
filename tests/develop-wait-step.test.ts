@@ -3,7 +3,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rm
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { waitsForTurn } from "../src/engine/execute.js";
+import { takesAppPlaceFirst, waitsForTurn } from "../src/engine/execute.js";
 import { parseFlow } from "../src/flow/load.js";
 import type { ShellStep } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
@@ -34,8 +34,16 @@ describe("the steps of the wait", () => {
   it("takes no place for heavy steps only for the waits of the built-in flow", () => {
     const at = { depth: 0, flow };
     for (const [merge, wait] of PAIRS) expect([waitsForTurn({ id: wait }, at), waitsForTurn({ id: merge }, at)]).toEqual([true, false]);
+    expect(waitsForTurn({ id: "wait_develop_move" }, at)).toBe(true);
     expect(waitsForTurn({ id: "wait_develop" }, { depth: 1, flow })).toBe(false);
     expect(waitsForTurn({ id: "wait_develop" }, { depth: 0, flow: { ...flow, name: "my-own" } })).toBe(false);
+  });
+
+  it("a turn wait with an App's token takes no place for heavy steps before it runs (#1972); a merge with one does", () => {
+    const at = { depth: 0, flow };
+    expect(takesAppPlaceFirst({ id: "wait_develop_move" }, at, true)).toBe(false);
+    expect(takesAppPlaceFirst({ id: "merge_develop" }, at, true)).toBe(true);
+    expect(takesAppPlaceFirst({ id: "merge_develop" }, at, false)).toBe(false);
   });
 });
 

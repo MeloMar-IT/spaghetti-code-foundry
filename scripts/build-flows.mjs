@@ -169,7 +169,7 @@ const RETIRED = new Set(["chore", "ci-fix", "github-auto", "github-issue", "gith
 
 // Steps of the code flows that may run image tools and the repository's own build and test scripts (allow_commands),
 // and that say so when a refused command stops them (the engine then stops the run once and names the command).
-const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_security", "fix_tests_security", "fix_fixed_tests", "address_review_1", "address_review_2", "fix_findings", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"]);
+const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_security", "fix_tests_security", "fix_fixed_tests", "address_review_1", "address_review_2", "fix_findings", "resolve_conflicts", "resolve_back", "fix_develop", "fix_develop_extra", "fix_back"]);
 // The allow_commands sets of those steps. The block "What the coding agents may run" names the same sets.
 const CODE_STEP_SETS = ["images", "project_scripts", "read_only"];
 const ALLOW_COMMAND_FLOWS = new Set(["issue-gitflow", "issue-code-daily", "pr-fix"]);
@@ -897,11 +897,13 @@ const planTools = (catalogue) =>
   catalogue
     ? { skills: "catalog", allowed_tools: ["Read", "Glob", "Grep"] }
     : { allowed_tools: ["Read", "Glob", "Grep", "Bash(git log*)", "Bash(git show*)", "Bash(git grep*)", "Bash(ls*)"] };
+// The planner's model: the plan step, and the last fix of a red merge with develop (fix_develop_extra, #1972).
+const PLANNER_MODEL = "claude-opus-5-5";
 const planPhase = (post, { risk = false, split = false, sized = false, reviseAbove = false, catalogue = false } = {}) => [
     {
       id: "plan",
       type: "claude",
-      model: "claude-opus-5-5",
+      model: PLANNER_MODEL,
       // high for every plan; a plan that turns out risky is revised at xhigh (revise_plan)
       effort: "high",
       permission_mode: "dontAsk",
@@ -3382,8 +3384,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     type: "shell",
     repo_access: true,
     sign: true,
-    // 1 merge, 2 tests again, 2 fixes, some re-merges because develop moved, and one more visit for each wait (wait_develop).
-    max_visits: 20,
+    // 1 merge, 2 tests again, 2 fixes, the wait and the last fix (#1972), some re-merges because develop moved, and one more visit for each wait (wait_develop).
+    max_visits: 24,
     timeout_sec: 3600,
     description: "Merge the feature branch into develop (one merge at a time); conflicts go to an agent",
     run: [
@@ -3746,14 +3748,17 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // merge commit (red-decision), before anything else happens, so a step that is run again after an interruption
   // reads it instead of counting again. Every line of the failing-test summary starts with "| " (see
   // tools/failing-tests.mjs): the engine matches routes against whole lines, and a test log may print "RETEST".
+  // After 2 fixes (#1972): a third red waits for a new commit on develop (wait_develop_move), and a red after that gets one last fix
+  // (fix_develop_extra). Both happen once; the stages are in red-decision (extra=wait, extra=fix). A resume by a person (the engine
+  // writes person-resume) starts the count again.
   const redDevelop = {
     id: "red_develop", on_failure: "fail",
     type: "shell",
     sign: true,
     repo_access: true,
     jump_only: true,
-    max_visits: 6,
-    description: "The merge with develop fails the tests: give up develop, move the merge result onto the feature branch, then fix there (or test again when the tests did not finish)",
+    max_visits: 8,
+    description: "The merge with develop fails the tests: give up develop, move the merge result onto the feature branch, then fix there (or test again when the tests did not finish; after 2 fixes wait for a new commit on develop and try one last fix)",
     run: [
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"; dec="$d/red-decision"; f=$(cat "$d/feature-branch" 2>/dev/null)',
       '# A release that fails leaves develop held: stop here, before any fixer runs (this step runs again on a resume).',
@@ -3774,15 +3779,30 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'fi',
       'val() { sed -n "s/^$1=//p" "$dec" 2>/dev/null | head -1; }',
       '# 1. The decision: made once for the merge commit that was tested, reused on a second run of this step.',
+      '# A resume by a person (the engine writes person-resume) starts the count again: the decision keeps the value it was made under.',
+      'pr=$(cat "$d/person-resume" 2>/dev/null)',
       'on=$(git rev-parse --abbrev-ref HEAD); key=""; [ "$on" = "$dev" ] && key=$(git rev-parse HEAD)',
-      'if [ -s "$dec" ] && { [ -z "$key" ] || [ "$key" = "$(val key)" ]; }; then :',
+      'if [ -s "$dec" ] && { [ -z "$key" ] || [ "$key" = "$(val key)" ]; } && [ "$pr" = "$(val resume)" ]; then :',
       'else',
-      '  [ -n "$key" ] || { giveup; echo "the merge result is not in the workspace any more (not on $dev)"; exit 1; }',
-      '  r=$(val retests); r=${r:-0}; x=$(val fixes); x=${x:-0}',
+      '  r=$(val retests); r=${r:-0}; x=$(val fixes); x=${x:-0}; e=$(val extra)',
       '  unf=0; printf \'%s\\n\' "$FACTORY_OUT_TEST_DEVELOP" | grep -q \'^=== summary ===$\' || unf=1',
+      '  fresh=""; if [ "$pr" != "$(val resume)" ]; then r=0; x=0; e=""; fresh=1; fi',
+      '  # The merge is already on the feature branch: the new count is for the commit that was tested before.',
+      '  if [ -z "$key" ] && [ -n "$fresh" ]; then key=$(val key); unf=$(val unfinished); unf=${unf:-0}; fi',
+      '  [ -n "$key" ] || { giveup; echo "the merge result is not in the workspace any more (not on $dev)"; exit 1; }',
+      '  wb=""; wu=""',
       '  if [ "$unf" = 1 ]; then if [ "$r" -lt 2 ]; then next=retest; r=$((r + 1)); n=$r; else next=stop; n=$r; fi',
-      '  else if [ "$x" -lt 2 ]; then next=fix; x=$((x + 1)); n=$x; else next=stop; n=$x; fi; fi',
-      '  printf \'key=%s\\nnext=%s\\nunfinished=%s\\nn=%s\\nretests=%s\\nfixes=%s\\n\' "$key" "$next" "$unf" "$n" "$r" "$x" > "$dec.tmp" && mv -f "$dec.tmp" "$dec" || { echo "cannot write the decision"; exit 1; }',
+      '  elif [ "$x" -lt 2 ]; then next=fix; x=$((x + 1)); n=$x',
+      '  elif [ -z "$e" ]; then',
+      '    # After the 2 fixes: wait (once) for a new commit on develop. The deadline is kept in the decision, so a restart does not move it.',
+      '    next=wait; e=wait; n=$x; lim=${FACTORY_DEVELOP_MOVE_MAX_SEC:-21600}',
+      '    case "$lim" in ""|*[!0-9]*) lim=21600 ;; esac',
+      '    [ "${#lim}" -le 9 ] || lim=21600',
+      '    wb=$(cat "$d/develop-before" 2>/dev/null); wu=$(( $(date +%s) + lim ))',
+      '    [ -n "$wb" ] || { giveup; echo "cannot wait for a new commit on $dev: the commit the merge was made on is not recorded"; exit 1; }',
+      '  elif [ "$e" = wait ]; then next=extra; e=fix; n=$x',
+      '  else next=stop; n=$x; fi',
+      '  printf \'key=%s\\nnext=%s\\nunfinished=%s\\nn=%s\\nretests=%s\\nfixes=%s\\nextra=%s\\nwait_base=%s\\nwait_until=%s\\nresume=%s\\n\' "$key" "$next" "$unf" "$n" "$r" "$x" "$e" "$wb" "$wu" "$pr" > "$dec.tmp" && mv -f "$dec.tmp" "$dec" || { echo "cannot write the decision"; exit 1; }',
       'fi',
       'next=$(val next); unf=$(val unfinished); n=$(val n)',
       'flag=""; [ "$unf" = 1 ] && flag="--unfinished"',
@@ -3800,33 +3820,93 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'case "$next" in',
       '  retest) echo "the tests on the merge with $dev did not finish — merging with the newest $dev and testing again, without an agent turn (test again $n of 2)"; echo "RETEST"; exit 0;;',
       '  fix) echo "fix attempt $n of 2, on $f"; exit 0;;',
+      '  wait) wu=$(val wait_until); case "$wu" in ""|*[!0-9]*) wu=0 ;; esac',
+      '    echo "2 fix attempts did not make the tests pass: waiting for a new commit on $dev (at most $(( (wu - $(date +%s) + 59) / 60 )) minutes), then merging and testing again; if the tests still fail, one more fix attempt with the planner\'s model"',
+      '    echo "WAIT_DEVELOP_MOVE"; exit 0;;',
+      '  extra) echo "one more fix attempt (the last), with the planner\'s model, on $f"; echo "FIX_EXTRA"; exit 0;;',
       'esac',
       'if [ "$unf" = 1 ]; then echo "The tests on the merge with $dev did not finish, also after testing again 2 times: the machine is too busy, or a test hangs. $dev was not changed, and the work is kept on $f."',
+      'elif [ "$(val extra)" = fix ]; then echo "The tests still fail on the merge with $dev after 2 fix attempts, a wait for a new commit on $dev and one more fix attempt with the planner\'s model (the failing tests are above). $dev was not changed, and the work is kept on $f. A resume by a person starts the count again."',
       'else echo "The tests still fail on the merge with $dev after 2 fix attempts (the failing tests are above). $dev was not changed, and the work is kept on $f."; fi',
       'exit 1',
     ].join("\n"),
-    routes: [{ if: "^RETEST\\s*$", goto: "merge_develop" }],
+    routes: [{ if: "^RETEST\\s*$", goto: "merge_develop" }, { if: "^WAIT_DEVELOP_MOVE\\s*$", goto: "wait_develop_move" }, { if: "^FIX_EXTRA\\s*$", goto: "fix_develop_extra" }],
     on_success: "fix_develop",
   };
+  // After 2 fixes and one more red (#1972): wait, in visits of at most 25 minutes (the token of a step with repository access lives
+  // one hour, and a step quiet for 30 minutes counts as stuck), for a commit on develop that the last red merge was not made on.
+  // The deadline is in red-decision, so a restart or a new visit keeps it. A resume by a person skips the wait (new count).
+  const waitDevelopMove = {
+    id: "wait_develop_move", on_failure: "fail",
+    type: "shell",
+    repo_access: true,
+    jump_only: true,
+    // One visit for each 25 minutes of the deadline (15 for the default), and many more when a short visit time is set.
+    max_visits: 400,
+    timeout_sec: 1800,
+    description: "develop stays red after 2 fixes: wait for a new commit on develop (at most 6 hours), then merge and test again; no new commit in time stops the run",
+    run: [
+      'dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"; dec="$d/red-decision"; f=$(cat "$d/feature-branch" 2>/dev/null)',
+      'val() { sed -n "s/^$1=//p" "$dec" 2>/dev/null | head -1; }',
+      'pr=$(cat "$d/person-resume" 2>/dev/null)',
+      'if [ "$pr" != "$(val resume)" ]; then echo "resumed by a person: not waiting for a new commit on $dev, merging with the newest $dev now"; exit 0; fi',
+      'base=$(val wait_base); due=$(val wait_until)',
+      'if [ "$(val next)" = wait ] && [ -n "$base" ] && [ -n "$due" ]; then',
+      '  node "$FACTORY_TOOLS/develop-move-wait.mjs" "$dev" "$base" "$due"; wcode=$?',
+      '  case "$wcode" in',
+      '    0) exit 0 ;;',
+      '    3) echo "WAIT_AGAIN"; exit 0 ;;',
+      '    4) ;;',
+      '    *) echo "could not wait for a new commit on $dev (the wait tool failed with code $wcode). $dev was not changed, and the work is kept on $f. Resume this run at wait_develop_move (scf resume $FACTORY_RUN_ID --from wait_develop_move) to try again."; exit 1 ;;',
+      '  esac',
+      'else',
+      '  echo "no wait for $dev is recorded for this run, so there is nothing to wait for. $dev was not changed, and the work is kept on $f. Resume this run at merge_develop (scf resume $FACTORY_RUN_ID --from merge_develop) to merge and test again."; exit 1',
+      'fi',
+      'echo "The tests still fail on the merge with $dev after 2 fix attempts, and no new commit came on $dev in time (what was tried: 2 fix attempts, then a wait for a new commit). $dev was not changed, and the work is kept on $f. A resume by a person merges with the newest $dev, tests, and starts the count again."',
+      'exit 1',
+    ].join("\n"),
+    routes: [{ if: "^WAIT_AGAIN\\s*$", goto: "wait_develop_move" }],
+    on_success: "merge_develop",
+  };
+  // The lines the two fixes of a red merge with develop share, so that they cannot drift apart.
+  const FIX_DEVELOP_LINES = [
+    "The tests failed on the merge of your change with develop. The merge result is now on your feature branch",
+    "(develop itself is not changed; other runs may merge into it meanwhile). Fix the failing tests — in your code or",
+    "where it meets the work that landed on develop. Never weaken or delete tests. Do not commit: the Foundry commits",
+    "the fix on the feature branch, then merges it with the newest develop and tests again.",
+    FIXTURE_RULE,
+    "",
+    TEST_RULES,
+    "",
+    "{{steps.red_develop.output}}",
+    "",
+    "The end of the test output:",
+    "{{steps.test_develop.output}}",
+  ];
   const fixDevelop = {
     id: "fix_develop",
     type: "claude",
     jump_only: true,
     max_visits: 2,
     resume: "implement",
+    prompt: FIX_DEVELOP_LINES.join("\n"),
+    on_success: "commit_develop_fix",
+  };
+  // The last try (#1972): after 2 fixes and a wait for a new commit on develop, the planner's model looks again. Once per run.
+  const fixDevelopExtra = {
+    id: "fix_develop_extra",
+    type: "claude",
+    model: PLANNER_MODEL,
+    effort: "high",
+    jump_only: true,
+    max_visits: 1,
+    max_budget_usd: 8,
+    resume: "fix_develop",
     prompt: [
-      "The tests failed on the merge of your change with develop. The merge result is now on your feature branch",
-      "(develop itself is not changed; other runs may merge into it meanwhile). Fix the failing tests — in your code or",
-      "where it meets the work that landed on develop. Never weaken or delete tests. Do not commit: the Foundry commits",
-      "the fix on the feature branch, then merges it with the newest develop and tests again.",
-      FIXTURE_RULE,
+      "This is the last fix attempt. 2 fix attempts did not make the tests pass on the merge with develop, and develop has",
+      "moved since. Look at the failure again from the start; do not repeat the earlier attempts.",
       "",
-      TEST_RULES,
-      "",
-      "{{steps.red_develop.output}}",
-      "",
-      "The end of the test output:",
-      "{{steps.test_develop.output}}",
+      ...FIX_DEVELOP_LINES,
     ].join("\n"),
     on_success: "commit_develop_fix",
   };
@@ -4411,7 +4491,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     testDevelop,
     signRebuild,
     redDevelop,
+    waitDevelopMove,
     fixDevelop,
+    fixDevelopExtra,
     commitDevelopFix,
     fixScanGate,
     riskyGateDevelop,
@@ -4429,7 +4511,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   gitflowSteps.find((x) => x.id === "risk_gate").on_success = "close_parts";
   gitflowSteps.find((x) => x.id === "approve_plan").on_success = "close_parts";
   for (const id of ["plan", "revise_plan"]) gitflowSteps.find((x) => x.id === id).max_budget_usd = 8;
-  for (const x of gitflowSteps) if (["merge_develop", "resolve_conflicts", "finish_merge", "test_develop", "red_develop", "fix_develop", "commit_develop_fix"].includes(x.id)) x.jump_only = true;
+  for (const x of gitflowSteps) if (["merge_develop", "resolve_conflicts", "finish_merge", "test_develop", "red_develop", "wait_develop_move", "fix_develop", "fix_develop_extra", "commit_develop_fix"].includes(x.id)) x.jump_only = true;
   // A local project has no pull request: the review reads the commits already on the feature branch as well as the pending changes.
   for (const x of gitflowSteps) {
     if (x.id !== "review_1" && x.id !== "review_2" && x.id !== "security_review" && x.id !== "reliability_review") continue;
@@ -4478,7 +4560,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     else if (x.id === "fix_tests_3") gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE + " " + SCAN_NOTE + " " + DEPS_NOTE) };
     else if (x.id === "fix_findings") gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_STATIC_NOTE, FIX_STATIC_NOTE + " " + SCAN_NOTE + " " + DEPS_NOTE) };
     else if (x.id === "fix_fixed_tests") gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE + " " + DEPS_NOTE };
-    else if (["fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
+    else if (["fix_develop", "fix_develop_extra", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
   }
   // Fast scanners (#1717): after the tests of a story test step passed. The ids and the limit are fixed text of this generator;
   // the commands are only in $FACTORY_VAR_SCAN_CMDS, never in the script. The subshell catches every exit of the script, so a

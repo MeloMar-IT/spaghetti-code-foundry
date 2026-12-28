@@ -2656,7 +2656,11 @@ flowchart LR
   and only then is the lock released. `fix_develop` and `commit_develop_fix` work on the feature
   branch, which is pushed before `merge_develop` runs again. A written decision (`red-decision`,
   one per tested merge commit) counts the test runs and the fixes, so a repeated step reads it
-  instead of counting again. `merge_develop` shows the wait as `area_lock` with the `@develop`
+  instead of counting again. After the 2 fixes, the next red goes to `wait_develop_move` (#1972), which
+  polls the remote `develop` (`tools/develop-move-wait.mjs`) in visits of at most 25 minutes until a new
+  commit or the saved deadline, then `merge_develop` runs again; one last fix (`fix_develop_extra`, the planner's
+  model) follows a red after that. A resume by a person writes the `person-resume` note (`src/engine/person-resume.ts`),
+  and the decision reads it to start the count again. `merge_develop` shows the wait as `area_lock` with the `@develop`
   holder, which the UI words as "waiting for develop". The hotfix path (`merge_back`, `fix_back`)
   keeps the lock through its fixes: there is no feature branch to carry the fix.
 - **Affected tests** (`quick_test_cmd: auto`, `tools/affected-tests.mjs`). Before the merge, a story

@@ -8,7 +8,7 @@ const FLOWS = ["issue-gitflow", "issue-code-daily"];
 const FIXES = ["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_review_1", "address_review_2"];
 const GITFLOW_FIXES = ["fix_tests_3", "fix_chain", "address_reliability", "fix_findings"];
 const WRITERS = ["implement", "review_1", "review_2"];
-const MERGE_FIXES = ["fix_develop", "fix_back"];
+const MERGE_FIXES = ["fix_develop", "fix_develop_extra", "fix_back"];
 const stepsOf = (flow: string) => [...(flow === "issue-gitflow" ? GITFLOW_FIXES : FIXES), ...WRITERS, ...(flow === "issue-gitflow" ? MERGE_FIXES : [])];
 const HEAD = "Rules for tests (for every test runner):";
 

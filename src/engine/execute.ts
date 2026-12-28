@@ -618,8 +618,8 @@ async function runParallel<T>(branches: (() => Promise<T>)[], oneByOne: boolean)
 
 const heavyLimit = (engine: Engine) => ({ slots: heavySteps, limit: engine.config.containers.heavy_steps });
 
-/** The built-in steps that only wait for the merge turn (#1590). */
-const TURN_WAITS: ReadonlySet<string> = new Set(["wait_develop", "wait_back"]);
+/** The built-in steps that only wait: for the merge turn (#1590), or for develop to move (#1972). */
+const TURN_WAITS: ReadonlySet<string> = new Set(["wait_develop", "wait_back", "wait_develop_move"]);
 
 /**
  * A step that only waits for the merge turn takes no place for heavy steps: the run that holds the turn may need that very
@@ -627,6 +627,14 @@ const TURN_WAITS: ReadonlySet<string> = new Set(["wait_develop", "wait_back"]);
  */
 export function waitsForTurn(step: Pick<Step, "id">, scope: Pick<Scope, "depth" | "flow">): boolean {
   return scope.depth === 0 && scope.flow.name === "issue-gitflow" && TURN_WAITS.has(step.id);
+}
+
+/**
+ * A shell step in a run container whose token is an App's takes a place for heavy steps before it runs (the token lives one
+ * hour). A turn wait takes none, here as in executeStep's other path (#1972).
+ */
+export function takesAppPlaceFirst(step: Pick<Step, "id">, scope: Pick<Scope, "depth" | "flow">, appToken: boolean): boolean {
+  return appToken && !waitsForTurn(step, scope);
 }
 
 /**
@@ -648,7 +656,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // First, before this step takes a place for heavy steps: the helper is a step of its own that needs one too.
       if (!placed && step.github_tests) await githubTestsBefore(step, scope, engine, logFile, meter);
       // The App's token lives one hour from when it is made: a step that gets one waits for its place for heavy steps first.
-      if (!placed && engine.container && !wantsReleaseSignIn(step, scope.depth, scope.flow.name, ctx.vars) && stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars)?.kind === "app") {
+      const appToken = !placed && engine.container !== undefined && !wantsReleaseSignIn(step, scope.depth, scope.flow.name, ctx.vars) && stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars)?.kind === "app";
+      if (takesAppPlaceFirst(step, scope, appToken)) {
         // While it waits, the run is not held by a restart (safe-restart reads isPlaceWaiting); once the place is granted the step is held again.
         const runId = engine.summary.runId;
         const cancelled = (): StepResult => ({ ok: false, output: "", error: "cancelled" });
