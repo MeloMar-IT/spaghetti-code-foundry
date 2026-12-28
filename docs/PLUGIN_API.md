@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.13`):
+The public names are (plugin API `0.14`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.13"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.14"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -81,7 +81,8 @@ for sign-in at another site (see [Redirect sign-in](#redirect-sign-in)); the bui
 (`plugins/oidc`, #1706) uses it. Version `0.12` also added `api.directory(directory)`, a directory that checks
 a user name and password for sign-in and says which groups the person is in (see [Directory](#directory)).
 Version `0.13` added `api.connector(server)`, a read-only connector a
-plugin supplies (see [Connectors](#connectors)).
+plugin supplies (see [Connectors](#connectors)). Version `0.14` added `api.auditSink(sink)` (see
+[Audit sinks](#audit-sinks)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -105,12 +106,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.13") throw new Error("needs plugin API 0.13");
+  if (api.version !== "0.14") throw new Error("needs plugin API 0.14");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.13"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.14"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -198,7 +199,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.13"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.14"` in this release.
 
 ## Usage events
 
@@ -1063,7 +1064,7 @@ export function register(api) {
 - A second call, a call after `register(api)` ended, or an invalid connector stops the start, with the
   plugin named in the message.
 - Two plugins that supply the same name: the first keeps it, and the second is listed as a plugin problem.
-- `api.version` is `"0.13"` in this release. A step that names the connector reaches `call()` through the
+- `api.version` is `"0.14"` in this release. A step that names the connector reaches `call()` through the
   run's broker and a per-run endpoint on 127.0.0.1 (#1942, see [Approved connectors](USER_GUIDE.md#approved-connectors)).
   A step whose plugin is not loaded, or which offers none of its read tools, is refused with `[connector-plugin]`.
   The health page lists a config entry whose plugin is missing, supplies another name, or does not offer its tool.
@@ -1088,6 +1089,53 @@ export function register(api) {
 Options: `site` (an `https` address of a public host, or plain `http` for `localhost`, `127.x.x.x` or `[::1]`; no
 user, query or fragment) and `token_secret` (the name of a stored token, sent as a bearer token). Its tools are
 `search` and `read_page` (both `read`). Read it as a model for a read-only connector.
+
+## Audit sinks
+
+`api.auditSink(sink)` supplies a sink that gets each line of the audit log (`audit.jsonl`) after it is
+written (#1713, part 12 of 12 of #1631). It is the way to send the audit log to a SIEM. The bundled
+`plugins/siem-https` plugin is an example; it posts NDJSON over HTTPS. Detect it with
+`typeof api.auditSink === "function"`.
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.auditSink({
+    name: "my-siem",
+    // lines are the exact JSON texts of the audit lines, in file order.
+    send(lines, signal) {
+      return postLines(lines, signal); // true when delivered
+    },
+  });
+}
+```
+
+- **Once, while `register(api)` runs.** A second call, or a call after `register(api)` has ended, is an
+  error. An invalid sink (no `name` or `send`, or a name that is not one to forty lower-case letters,
+  digits or dashes starting with a letter) stops the start with a message that names the plugin.
+- **The lines.** `send(lines, signal)` gets a batch of up to 100 lines or 256 KiB, as the JSON text of each
+  line. The order is the order of the file. A line longer than 256 KiB is never sent; it is counted as
+  dropped.
+- **The answer.** `send` answers `true` (delivered) or `false`, directly or as a promise. Anything else,
+  a throw, or a timeout counts as not delivered. The batch is then tried again after 1 second, and the
+  wait doubles up to 60 seconds. The place moves on only after `true`.
+- **Deadline.** Each send has 10 seconds. The `signal` is aborted at the deadline and when the plugin is
+  disposed, so pass it to your HTTP call.
+- **Never blocking.** The audit write does not wait for a sink, and a sink cannot fail a write. Only the
+  running server sends; a command that only loads the plugins sends nothing.
+- **At least once.** A line can arrive twice, for example after a restart or a crash before the place was
+  saved. Make the receiving side tolerate a repeat, for example with the line's `time` and `action`.
+- **Lines removed first.** When the audit clean-up (`audit.retention_days`) removes lines before the sink
+  sent them, they are not delivered. They are counted, and the problem list shows the count.
+- **Place.** Each sink keeps its place in `audit-sink-<name>.json` in the data folder. The file holds a
+  position and counts, never line text.
+- **Problems.** A problem is listed in fixed words (for example, a send that keeps failing, or lines
+  dropped). The text of your error is not passed on. The list is in `scf plugins` and `GET /api/plugins`.
+- **Names.** A name that another plugin already supplies is not used; the first one stays and the problem
+  list says which plugin holds it.
+- **Removal.** When the plugin is disposed, its sink stops and its pending sends are aborted.
+- **No contract tests yet.** Unlike work sources and notice channels, this point has no contract test
+  suite in the package. Test your sink against a fake receiver on this computer.
 
 ## Semantic versioning
 

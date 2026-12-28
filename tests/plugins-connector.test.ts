@@ -39,10 +39,10 @@ describe("api.connector", () => {
     expect(suppliedPluginConnectors()).toEqual([]);
   });
 
-  it("reports the api version 0.13", async () => {
+  it("reports the api version 0.14", async () => {
     let version = "";
     await load([(api) => { version = api.version; }]);
-    expect(version).toBe("0.13");
+    expect(version).toBe("0.14");
   });
 
   it("stops the start for a second call, also when the plugin catches the error", async () => {

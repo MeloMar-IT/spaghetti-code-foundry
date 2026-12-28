@@ -1,0 +1,12 @@
+{
+  "name": "@melomar-it/scf-plugin-siem-https",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Sends the audit log to a SIEM over HTTPS for the Spaghetti Code Foundry (plugin API 0.12 or later)",
+  "license": "FSL-1.1-MIT",
+  "exports": "./siem-plugin.js",
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -252,6 +252,7 @@ const MACHINE: CatalogueItem[] = [
   tree("machine", "self-update-stage", "the build of a new version"),
   tree("machine", "containers", "the run container service: its socket and start-up lock (this computer only)"),
   tree("machine", "test-slot-waits", "runs waiting for a test slot"),
+  item("state", "audit-sink-*.json", "how far each audit sink of a plugin has read the audit log, and how many lines it missed (never the text of a line)", VERSIONED),
   item("state", "home-watch.json", "which runs of each repository changed the Keychain or the home folder", VERSIONED),
   tree("lock", "home-watch.lock", "lock for changing the home-watch state"),
   item("machine", "memory-growth.json", "memory measurements of the server"),
