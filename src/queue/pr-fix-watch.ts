@@ -10,7 +10,7 @@ import {
 } from "../review/pr-fix.js";
 import type { StoryStore } from "../stories/store.js";
 import { FIX_MAX_PENDING, type FixBacklog } from "./pr-fix-backlog.js";
-import { FIX_CALL_TIMEOUT_MS, FIX_PR_PAGES, firstLine, GaveUp, isGone, reportFailures, scanThread, threadPageMs, type Call, type ThreadMarks } from "./pr-fix-thread.js";
+import { FIX_CALL_TIMEOUT_MS, FIX_PR_PAGES, firstLine, GaveUp, isGone, reportFailures, scanThread, threadMinPageMs, threadPageMs, type Call, type ThreadMarks } from "./pr-fix-thread.js";
 import { reviewCandidate, type ReviewCandidate, type ReviewHistoryEntry } from "./pr-review-watch.js";
 
 export { FIX_CALL_TIMEOUT_MS, FIX_PR_CHUNKS, FIX_PR_PAGES, FIX_REPORT_READS_PER_CHECK } from "./pr-fix-thread.js";
@@ -119,7 +119,7 @@ export async function checkFixCommands(d: FixCheckDeps): Promise<void> {
     return r;
   };
   try {
-    await run(d, call, readCall, readTime, alive, { timeLeft, pageMs: threadPageMs(total) });
+    await run(d, call, readCall, readTime, alive, { timeLeft, pageMs: threadPageMs(total), minPageMs: threadMinPageMs(total) });
   } catch (e) {
     if (!(e instanceof GaveUp)) throw e;
   } finally {
@@ -133,7 +133,7 @@ export async function checkFixCommands(d: FixCheckDeps): Promise<void> {
   }
 }
 
-async function run(d: FixCheckDeps, call: Call, readCall: Call, readTime: () => boolean, alive: () => boolean, time: { timeLeft: () => number; pageMs: number }): Promise<void> {
+async function run(d: FixCheckDeps, call: Call, readCall: Call, readTime: () => boolean, alive: () => boolean, time: { timeLeft: () => number; pageMs: number; minPageMs: number }): Promise<void> {
   const t = FIX_CALL_TIMEOUT_MS;
   const login = (await call(() => d.store.stepLogin(t))).trim();
   if (!login) return d.actOnce("fix commands are not looked for: the account gh acts as is not known");
@@ -190,7 +190,7 @@ async function run(d: FixCheckDeps, call: Call, readCall: Call, readTime: () => 
     const hit = reuse ? finished.get(pr) : undefined;
     if (hit) return hit;
     // the comments a thread read finds are enrolled here, not only by the listing or the sweep: `add` leaves out the ones already seen
-    const m = await scanThread(pr, { backlog: b, login, call, read: (n, page, pages) => d.store.changeReviewComments(n, pages, Math.min(t, time.pageMs), page), add: (entries) => { const fresh = add(entries); enrol(fresh, false); return fresh; }, failed: (msg) => d.actOnce(msg), timeLeft: time.timeLeft, pageMs: time.pageMs, onTimeShort: () => { owedReads.add(d.repo); } });
+    const m = await scanThread(pr, { backlog: b, login, call, read: (n, page, pages, ms) => d.store.changeReviewComments(n, pages, Math.min(t, time.pageMs, ms), page), minPageMs: time.minPageMs, add: (entries) => { const fresh = add(entries); enrol(fresh, false); return fresh; }, failed: (msg) => d.actOnce(msg), timeLeft: time.timeLeft, pageMs: time.pageMs, onTimeShort: () => { owedReads.add(d.repo); } });
     if (m?.complete) finished.set(pr, m);
     return m;
   };

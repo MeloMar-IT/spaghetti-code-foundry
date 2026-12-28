@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emptyBacklog, FIX_MAX_SCANS } from "../src/queue/pr-fix-backlog.js";
-import { scanThread, threadPageMs, type ThreadDeps } from "../src/queue/pr-fix-thread.js";
+import { scanThread, threadMinPageMs, threadPageMs, type ThreadDeps } from "../src/queue/pr-fix-thread.js";
 import { checkFixCommands } from "../src/queue/pr-fix-watch.js";
 import { cmd, ME, NOW, pr, raw, root, rig } from "./helpers/pr-fix-rig.js";
 
@@ -13,6 +13,14 @@ const chat = (id: number, o: Record<string, unknown> = {}) => raw({ id, in_reply
 /** A thread of 20 comments (the root, the command, 18 chats), one to a page. */
 const longThread = () => [root, cmd(), ...Array.from({ length: 18 }, (_, i) => chat(900 + i))];
 const failedRun = { runId: "run-200", source: "watcher w1 pr-fix #7 command 200", startedAt: "", status: "failed" as const };
+
+describe("threadMinPageMs", () => {
+  it("is a third of the page time, at least 1", () => {
+    expect(threadMinPageMs(60_000)).toBe(5_000);
+    expect(threadMinPageMs(100)).toBe(8);
+    expect(threadMinPageMs(1)).toBe(1);
+  });
+});
 
 describe("threadPageMs", () => {
   it("is the call timeout, or a quarter of a short deadline", () => {
@@ -33,6 +41,28 @@ describe("scanThread and the time left", () => {
   });
   const saved = { page: 13, last: 1011, commands: [200], runs: ["run-9"] };
 
+  it("shares the time left out over the page requests of a resumed read", async () => {
+    const asked: number[] = [];
+    const timeouts: number[] = [];
+    const t = deps(thread(14), asked, { timeLeft: () => 29_999, minPageMs: 5_000 });
+    const inner = t.read;
+    t.read = (p, page, pages, ms) => { timeouts.push(ms); return inner(p, page, pages, ms); };
+    t.backlog.scans.set(7, { ...saved });
+    const r = await scanThread(7, t);
+    expect(asked).toEqual([12, 14]);
+    expect(timeouts).toEqual([14_999, 15_000]);
+    expect(r?.complete).toBe(true);
+  });
+  it("stops a resumed read below the minimum per page, calls onTimeShort and keeps the place", async () => {
+    const asked: number[] = [];
+    let short = 0;
+    const t = deps(thread(14), asked, { timeLeft: () => 9_999, minPageMs: 5_000, onTimeShort: () => { short++; } });
+    t.backlog.scans.set(7, { ...saved });
+    await scanThread(7, t);
+    expect(asked).toEqual([]);
+    expect(short).toBe(1);
+    expect(t.backlog.scans.get(7)).toEqual(saved);
+  });
   it("does not start a resumed read when the time left fits one page request only, and keeps the place", async () => {
     const asked: number[] = [];
     const t = deps(thread(14), asked, { timeLeft: () => 20_000 });
@@ -83,7 +113,7 @@ describe("the /fix check and thread reads", () => {
       return inner(p, pages, t, from);
     };
     const login = r.d.store.stepLogin;
-    r.d.store.stepLogin = () => new Promise<string>((resolve) => setTimeout(() => resolve(ME), 55)); // 45 ms are left, 50 are needed
+    r.d.store.stepLogin = () => new Promise<string>((resolve) => setTimeout(() => resolve(ME), 90)); // 10 ms are left, 16 are needed (2 * the minimum of 8)
     const first = checkFixCommands(r.d);
     await vi.advanceTimersByTimeAsync(200);
     await first;
@@ -96,6 +126,77 @@ describe("the /fix check and thread reads", () => {
     await second;
     expect(froms[0]).toBe(12);
     expect(r.backlog.scans.get(7)?.page ?? 99).toBeGreaterThan(13);
+  });
+
+  it("a resumed read moves on at every check when 30,001 ms are used before it, while reads stay slow", async () => {
+    vi.useFakeTimers();
+    const thread = [root, cmd(), ...Array.from({ length: 38 }, (_, i) => chat(900 + i))];
+    const r = rig([root, cmd()], { prs: [], window: { entries: [], more: false }, pageSize: 1, prComments: () => thread });
+    r.history.push(failedRun);
+    r.backlog.scans.set(7, { page: 13, last: 909, commands: [], runs: [] });
+    const froms: number[] = [];
+    const timeouts: number[] = [];
+    const inner = r.d.store.changeReviewComments;
+    r.d.store.changeReviewComments = async (p, pages, t, from) => {
+      froms.push(from ?? 1);
+      timeouts.push(t);
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      return inner(p, pages, t, from);
+    };
+    r.d.store.stepLogin = () => new Promise<string>((resolve) => setTimeout(() => resolve(ME), 30_001));
+    const pages: number[] = [];
+    for (let n = 0; n < 3; n++) {
+      const check = checkFixCommands(r.d);
+      await vi.advanceTimersByTimeAsync(61_000);
+      await check;
+      pages.push(r.backlog.scans.get(7)?.page ?? 99);
+    }
+    expect(froms[0]).toBe(12);
+    expect(timeouts[0]).toBeGreaterThanOrEqual(5_000);
+    expect(timeouts[0]).toBeLessThan(15_000);
+    expect(Math.max(...timeouts)).toBeLessThanOrEqual(15_000);
+    expect(pages[0]).toBeGreaterThan(13);
+    expect(pages[1]).toBeGreaterThan(pages[0] ?? 0);
+    expect(r.backlog.scans.has(7)).toBe(false);
+    expect(r.d.reported.has("run-200")).toBe(true);
+  });
+
+  it("a shortened page budget that a healthy 12 s page misses does not starve the failure report: a later check reads it with the full budget", async () => {
+    vi.useFakeTimers();
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const thread = [root, cmd(), ...Array.from({ length: 18 }, (_, i) => chat(900 + i))];
+    const r = rig([root, cmd()], { window: { entries: [], more: false }, pageSize: 1, prComments: () => thread });
+    // the discovery takes 40 s of the 60 s deadline, so the read gets 10 s per page request at first
+    r.d.store.recentReviewComments = () => new Promise((resolve) => setTimeout(() => resolve({ entries: [], more: false }), 40_000));
+    r.history.push(failedRun);
+    r.backlog.scans.set(7, { page: 13, last: 909, commands: [], runs: [] });
+    const timeouts: number[] = [];
+    const pages: number[] = [];
+    const inner = r.d.store.changeReviewComments;
+    // the store answers each page request within its own timeout: a page that takes 12 s fails when it gets less
+    r.d.store.changeReviewComments = async (n, count, t, from = 1) => {
+      timeouts.push(t);
+      for (let i = 0; i < count; i++) {
+        if (12_000 > t) {
+          await sleep(t);
+          throw new Error("gh: request timed out");
+        }
+        await sleep(12_000);
+      }
+      return inner(n, count, t, from);
+    };
+    for (let n = 0; n < 10 && !r.d.reported.has("run-200"); n++) {
+      const check = checkFixCommands(r.d);
+      await vi.advanceTimersByTimeAsync(61_000);
+      await check;
+      pages.push(r.backlog.scans.get(7)?.page ?? 99);
+    }
+    expect(timeouts[0]).toBeLessThan(12_000); // the first read is shortened, and its page misses the budget
+    expect(timeouts).toContain(15_000); // a later check gave the read its full page budget
+    expect(Math.max(...timeouts)).toBeLessThanOrEqual(15_000);
+    expect(pages[0]).toBe(13); // the first check made no progress
+    expect(pages.some((p) => p > 13)).toBe(true);
+    expect(r.d.reported.has("run-200")).toBe(true);
   });
 
   it("a failure report of a long thread gets a place when FIX_MAX_SCANS saved reads belong to nothing", async () => {
@@ -121,8 +222,8 @@ describe("the /fix check and thread reads", () => {
   it("keeps advancing a saved read under repeated busy checks: a check that skipped it reads the reports first", async () => {
     vi.useFakeTimers();
     const r = rig([root, cmd()], { window: { entries: [], more: false }, pageSize: 1, prComments: () => longThread(), deadlineMs: 100 });
-    // the discovery of each check takes 60 ms of the 100 ms deadline: a resumed read (two pages, 50 ms) fits only when it goes first
-    r.d.store.recentReviewComments = () => new Promise((resolve) => setTimeout(() => resolve({ entries: [], more: false }), 60));
+    // the discovery of each check takes 90 ms of the 100 ms deadline: a resumed read (two pages, at least 16 ms) fits only when it goes first
+    r.d.store.recentReviewComments = () => new Promise((resolve) => setTimeout(() => resolve({ entries: [], more: false }), 90));
     r.history.push(failedRun);
     r.backlog.scans.set(7, { page: 13, last: 909, commands: [], runs: [] });
     const first = checkFixCommands(r.d);
@@ -144,7 +245,7 @@ describe("the /fix check and thread reads", () => {
     // the saved place is page 13: the resumed read reaches the command only when it comes after that place
     const thread = [root, cmd(), ...Array.from({ length: 18 }, (_, i) => chat(900 + i)), later];
     const r = rig(thread, { window: { entries: [], more: false }, pageSize: 1, prComments: () => thread, deadlineMs: 100 });
-    r.d.store.recentReviewComments = () => new Promise((resolve) => setTimeout(() => resolve({ entries: [], more: false }), 60));
+    r.d.store.recentReviewComments = () => new Promise((resolve) => setTimeout(() => resolve({ entries: [], more: false }), 90));
     r.history.push(failedRun);
     r.backlog.scans.set(7, { page: 13, last: 909, commands: [], runs: [] });
     const first = checkFixCommands(r.d); // the resumed read is short of time: skipped, the next check reads first
@@ -160,7 +261,7 @@ describe("the /fix check and thread reads", () => {
   it("starts the saved read of a refusal first, when an earlier check skipped it for lack of time", async () => {
     vi.useFakeTimers();
     const r = rig([root, cmd()], { prs: [pr({ fork: true })], window: { entries: [], more: false }, pageSize: 1, prComments: () => longThread(), deadlineMs: 100 });
-    r.d.store.recentReviewComments = () => new Promise((resolve) => setTimeout(() => resolve({ entries: [root, cmd()], more: false }), 60));
+    r.d.store.recentReviewComments = () => new Promise((resolve) => setTimeout(() => resolve({ entries: [root, cmd()], more: false }), 90));
     r.backlog.scans.set(7, { page: 13, last: 909, commands: [], runs: [] });
     const refusals = () => r.replies.filter((t) => t.includes("command=200 refused"));
     const first = checkFixCommands(r.d); // the command of a fork is refused only after its whole thread is read: the read is short of time

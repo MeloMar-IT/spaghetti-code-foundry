@@ -33,8 +33,8 @@ export interface ThreadDeps {
   backlog: FixBacklog;
   login: string;
   call: Call;
-  /** `pages` pages of the thread from `page` on, in one call. */
-  read: (pr: number, page: number, pages: number) => Promise<{ entries: unknown[]; more: boolean }>;
+  /** `pages` pages of the thread from `page` on, in one call; `timeoutMs` is the time for each page request. */
+  read: (pr: number, page: number, pages: number, timeoutMs: number) => Promise<{ entries: unknown[]; more: boolean }>;
   /** Puts the entries into the facts of the check. */
   add: (entries: readonly unknown[]) => ReviewCommentFacts[];
   failed: (msg: string) => void;
@@ -42,19 +42,25 @@ export interface ThreadDeps {
   timeLeft?: () => number;
   /** The time kept for one page request (default FIX_CALL_TIMEOUT_MS). */
   pageMs?: number;
-  /** Called when a read is not started for lack of time: the next check then reads the failure reports first. */
+  /** The least time a page request may get before a call is started (default `pageMs`). */
+  minPageMs?: number;
+  /** Called when a read is not started for lack of time, or fails with a shortened page budget: the next check then reads the failure reports first. */
   onTimeShort?: () => void;
 }
 
 /** The time kept for one page request of a thread read: the call timeout, or less when the check has a short deadline. */
 export const threadPageMs = (deadlineMs: number): number => Math.min(FIX_CALL_TIMEOUT_MS, Math.floor(deadlineMs / 4));
 
+/** The least time a page request needs before a read is started: a third of `threadPageMs`. */
+export const threadMinPageMs = (deadlineMs: number): number => Math.max(1, Math.floor(threadPageMs(deadlineMs) / 3));
+
 /**
  * Reads the thread of a pull request on from its saved place (up to FIX_PR_PAGES * FIX_PR_CHUNKS calls in one check).
  * A resumed read takes the last page read before together with the next one, in one call, and that page must still hold the last comment
  * read: when it does not (comments were deleted, so pages moved), the read starts over, because a marker may have moved to a page already passed.
  * So every successful call moves the read on, also when a check has time for only one. A read error returns undefined, the place kept.
- * With `timeLeft`, a call is started only when time is left for all its page requests (`pages * pageMs`); otherwise the read stops, place kept.
+ * With `timeLeft`, a call is started only when each of its page requests can get at least `minPageMs` before the deadline;
+ * each gets the time left shared out, at most `pageMs`. Otherwise the read stops, place kept.
  */
 export async function scanThread(pr: number, t: ThreadDeps): Promise<ThreadMarks | undefined> {
   const scans = t.backlog.scans;
@@ -67,15 +73,21 @@ export async function scanThread(pr: number, t: ThreadDeps): Promise<ThreadMarks
   const runs = new Set<string>(saved?.runs ?? []);
   let last = saved?.last;
   let more = true;
+  // a call given less than the full page time that fails: the next check reads this thread first, with its full time
+  let shortened = false;
   try {
     for (let n = 0; more && n < FIX_PR_PAGES * FIX_PR_CHUNKS; n++) {
       const pages = verify !== undefined ? 2 : 1;
-      // a call whose pages cannot all be answered before the deadline would spend the time and move nothing on: stop, the place is kept
-      if (t.timeLeft && t.timeLeft() < pages * (t.pageMs ?? FIX_CALL_TIMEOUT_MS)) {
+      // each page request gets the time left shared out (at most pageMs); when that is below the minimum, stop, the place is kept
+      const full = t.pageMs ?? FIX_CALL_TIMEOUT_MS;
+      const least = Math.min(full, t.minPageMs ?? full);
+      const each = t.timeLeft ? Math.min(full, Math.floor(t.timeLeft() / pages)) : full;
+      if (each < least) {
         t.onTimeShort?.();
         break;
       }
-      const r = await t.call(() => t.read(pr, from, pages));
+      shortened = each < full;
+      const r = await t.call(() => t.read(pr, from, pages, each));
       const facts = r.entries.flatMap((e) => reviewCommentFacts(e) ?? []);
       if (verify !== undefined && !facts.some((f) => f.id === verify)) { // the pages moved: start over
         commands.clear();
@@ -99,6 +111,8 @@ export async function scanThread(pr: number, t: ThreadDeps): Promise<ThreadMarks
   } catch (e) {
     if (e instanceof GaveUp) throw e;
     t.failed(`the review comments of pull request #${pr} could not be read: ${firstLine(e)}`);
+    // a timeout that came from the shortened budget must not starve the thread: the next check reads it first, with the full budget
+    if (shortened) t.onTimeShort?.();
     return undefined;
   }
   if (!more) scans.delete(pr);
