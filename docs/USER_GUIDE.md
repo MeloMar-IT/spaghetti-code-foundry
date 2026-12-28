@@ -4658,8 +4658,9 @@ watchers:
   adds or removes an assignee. A check reads at most 100 open tickets, oldest first; when all of them already
   have a run, it reads more, up to 800. When the first 800 all have a run or cannot start, the next check goes
   on from the last ticket it read, one page of up to 800 at a time, so tickets beyond the 800th are reached in
-  time. That place is kept in memory: a restart starts again at the oldest ticket. A ticket that cannot start
-  is skipped for that check and does not hold back the tickets after it.
+  time. That place is kept in memory: a restart starts again at the oldest ticket. A failed or repeated check
+  keeps the place too, so a Jira error in the middle of a busy day does not send the watcher back to the first
+  800 tickets. A ticket that cannot start is skipped for that check and does not hold back the tickets after it.
 - **A ticket that cannot be read.** A failed read puts that ticket on a wait: 1 minute after the first failure,
   doubling each time, up to 1 hour. The wait is counted from when the read fails. After 3 failed reads in one
   check, the tickets that failed in earlier checks wait for a later check, so healthy tickets after them still
