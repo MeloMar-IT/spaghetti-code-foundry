@@ -56,7 +56,7 @@ function world(o: { issues?: FakeIssue[]; transitions?: typeof TRANSITIONS; wrap
       state.runs.push({ runId: id, watcherId: "w1", ticketId: x.ticketId, status: "queued", archived: false, interrupted: false });
       return id;
     },
-    posts: new JiraPostLog(join(dir, "posts.json")), seen: new Map(), retry: new Map(),
+    posts: new JiraPostLog(join(dir, "posts.json")), seen: new Map(), retry: new Map(), readRetry: new Map(), discovery: {},
     act: (m) => acts.push(m), actOnce: (m) => { if (!acts.includes(m)) acts.push(m); },
     runLink: () => undefined, alive: () => true, now: () => Date.now(),
     ...over,
@@ -436,12 +436,14 @@ describe("recovery and fairness", () => {
     expect(w.state.started.map((s) => s.ticketId)).toEqual([50, 101, 102]);
   });
 
-  it("says once that later tickets wait when the deepest list has nothing to start", async () => {
+  it("says nothing and keeps no cursor when the deepest list is the whole list and has nothing to start", async () => {
     const w = world({ issues: full(JIRA_LIST_MAX) });
     done(w, JIRA_LIST_MAX);
-    await checkJira(w.deps());
+    const d = w.deps();
+    await checkJira(d);
     expect(w.state.started).toEqual([]);
-    expect(w.acts.filter((a) => a.includes("later tickets wait"))).toHaveLength(1);
+    expect(w.acts.filter((a) => a.includes("later tickets wait"))).toHaveLength(0);
+    expect(d.discovery.after).toBeUndefined();
   });
 
   it("gives a healthy run the posting allowance before runs that failed", async () => {
@@ -499,6 +501,8 @@ describe("recovery and fairness", () => {
     expect(w.acts.some((a) => a.includes("did not move")), "label only").toBe(true);
     expect(d.posts.has("r1", "started:transition"), "label only").toBe(false);
     expect(w.comments()).toHaveLength(1);
+    expect(w.fake.issues[0]!.labels, "label removed").not.toContain("wip-label");
+    expect(w.fake.issues[0]!.status, "status not moved").toBe("To Do");
   });
 
   it("starts the healthy tickets when one cannot be read, and reports the failure", async () => {

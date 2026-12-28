@@ -532,7 +532,7 @@ The source has seven functions. Each may return a value or a promise.
 
 | Function | Arguments | Answer |
 |---|---|---|
-| `listOpen` | `status` (a status name), `limit` (1 to 1000), `signal` | an array of open items with that status; more than `limit` are cut to `limit` |
+| `listOpen` | `status` (a status name), `limit` (1 to 1000), `signal`, and optionally `after` (a cursor, see below) | an array of open items with that status; more than `limit` are cut to `limit`. With `after`, only the items after the cursor |
 | `read` | `id`, `signal` | `{ item, comments }`, or `null` when there is no such item |
 | `postComment` | `id`, `body`, `signal` | `{ id }`: the id of the new comment (a string) |
 | `editComment` | `id`, `commentId`, `body`, `signal` | anything; the answer is not read |
@@ -540,6 +540,11 @@ The source has seven functions. Each may return a value or a promise.
 | `removeStatus` | `id`, `status`, `signal` | anything; the answer is not read |
 | `isClosed` | `id`, `signal` | `true` or `false` |
 
+- **Cursor.** `after` is `{ createdAt, ids }`: the creation time of the last item the Foundry took, and the ids
+  (up to 1000 positive whole numbers) of the items already taken at exactly that time. An item is after the
+  cursor when its time is later, or equal with an id that is not in `ids`. A plugin that gets a cursor answers
+  only the items after it, oldest first. A malformed cursor is refused before the plugin is called. A plugin
+  may ignore `after` and answer the oldest items as before; the Jira watcher then logs that later tickets wait.
 - **Item.** `id` (a positive whole number, unique in the source), `title` (1 to 1000 characters),
   `body` (text, at most 100000 characters), `statuses` (up to 100 names), `state` (`"open"` or
   `"closed"`; `listOpen` only accepts `"open"`), and optional `createdAt` and `updatedAt` (dates).

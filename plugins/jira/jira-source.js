@@ -6,6 +6,8 @@ const MAX_ANSWER = 10 * 1024 * 1024;
 const MAX_TEXT = 100_000;
 const PAGE = 100;
 const MAX_COMMENTS = 5000;
+/** The most search pages one listOpen call reads (with a cursor, the tickets before it are read and left out). */
+export const MAX_SCAN_PAGES = 10;
 const FIELDS = ["summary", "labels", "status", "created", "updated", "assignee"];
 /** A status name `assignee:<accountId>`: the issues assigned to that Jira account (listed by JQL, never added or removed). */
 const ASSIGNEE = /^assignee:([A-Za-z0-9:_-]{1,90})$/;
@@ -153,25 +155,77 @@ export function createJiraSource(opts, deps) {
 
   const path = (id) => `/issue/${encodeURIComponent(String(id))}`;
 
-  async function listOpen(status, limit, signal) {
+  /**
+   * Where a cursor listing went on, keyed by the id of the last ticket it answered: the Jira page token to go on from there, or
+   * null when the list ended there. The next check with that cursor resumes here, so a dense day is not read again from its start.
+   */
+  const resume = new Map();
+  const RESUME_MAX = 16;
+  const remember = (last, token) => {
+    if (resume.size >= RESUME_MAX) resume.delete(resume.keys().next().value);
+    resume.set(last.id, { at: Date.parse(last.createdAt), token });
+  };
+
+  /** `after`: { createdAt, ids } — only the items after that place (a later time, or the same time with an id not in `ids`). */
+  async function listOpen(status, limit, signal, after) {
     const who = ASSIGNEE.exec(status);
     const clause = who ? `assignee = ${jqlQuote(who[1])}` : configured(status) ? `status = ${jqlQuote(status)}` : `labels = ${jqlQuote(status)}`;
-    const jql = `(${base}) AND ${clause} AND statusCategory != Done AND status != ${jqlQuote(opts.done)} ORDER BY created ASC`;
+    let since = "";
+    let afterAt = 0;
+    let taken = new Set();
+    let resumeAt;
+    if (after !== undefined) {
+      afterAt = typeof after?.createdAt === "string" && after.createdAt.length <= 40 ? Date.parse(after.createdAt) : Number.NaN;
+      const ok = Array.isArray(after?.ids) && after.ids.length <= 1000 && after.ids.every((x) => Number.isSafeInteger(x) && x >= 1);
+      if (!Number.isFinite(afterAt) || !ok) throw new Error("the cursor is not valid");
+      taken = new Set(after.ids);
+      // one day of slack: Jira reads a date in the time zone of the user
+      since = ` AND created >= ${jqlQuote(new Date(afterAt - 86_400_000).toISOString().slice(0, 10))}`;
+      const hit = after.ids.map((id) => resume.get(id)).find((e) => e !== undefined && e.at === afterAt);
+      if (hit) {
+        for (const id of after.ids) if (resume.get(id) === hit) resume.delete(id);
+        if (hit.token === null) return [];
+        resumeAt = hit.token;
+      }
+    }
+    const jql = `(${base}) AND ${clause} AND statusCategory != Done AND status != ${jqlQuote(opts.done)}${since} ORDER BY created ASC`;
+    const isAfter = (it) => {
+      if (after === undefined) return true;
+      const t = it.createdAt === undefined ? Number.NaN : Date.parse(it.createdAt);
+      return t > afterAt || (t === afterAt && !taken.has(it.id));
+    };
     const api = begin(signal);
     const items = [];
-    let next;
+    let next = resumeAt;
+    let pages = 0;
+    let capped = false;
+    let cut = false; // the limit stopped a page before its last ticket: the page token is then past tickets not answered
     do {
       if (signal.aborted) throw abortReason(signal);
-      const page = await api.read("/search/jql", "POST", { jql, fields: FIELDS, maxResults: Math.min(PAGE, limit - items.length), ...(next ? { nextPageToken: next } : {}) });
+      if (after !== undefined && pages === MAX_SCAN_PAGES) {
+        capped = true; // this call has read its share: the rest is read at the next check, from the place kept below
+        break;
+      }
+      pages++;
+      const page = await api.read("/search/jql", "POST", { jql, fields: FIELDS, maxResults: after === undefined ? Math.min(PAGE, limit - items.length) : PAGE, ...(next ? { nextPageToken: next } : {}) });
       const issues = page?.issues;
       if (!Array.isArray(issues)) throw badAnswer();
       for (const issue of issues) {
         const it = itemOf(issue);
         if (!it) throw badAnswer();
-        if (it.state === "open" && items.length < limit) items.push(it);
+        if (it.state !== "open" || !isAfter(it)) continue;
+        if (items.length >= limit) {
+          cut = true;
+          break;
+        }
+        items.push(it);
       }
       next = typeof page.nextPageToken === "string" && page.isLast !== true ? page.nextPageToken : undefined;
-    } while (next && items.length < limit);
+    } while (next && items.length < limit && !cut);
+    // nothing answered before the cap: the tickets before the cursor fill more pages than one call reads (no place to go on from)
+    if (capped && items.length === 0) throw new Error("Jira has too many issues before the cursor to find the next ones");
+    // the place after the last ticket answered: the next check with the cursor of that ticket goes on from here (not after a cut page)
+    if (after !== undefined && items.length > 0 && !cut) remember(items[items.length - 1], next ?? null);
     return items;
   }
 
