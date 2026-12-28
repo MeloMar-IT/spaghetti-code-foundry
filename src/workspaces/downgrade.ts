@@ -61,6 +61,8 @@ export interface WorkspacesDowngradeDeps {
   write?: (text: string) => boolean;
   /** Flushes a file and its folder to disk; throws when that cannot be confirmed. */
   flush?: (path: string) => void;
+  /** Flushes a folder after a removal; throws when that cannot be confirmed. */
+  flushDir?: (dir: string) => void;
 }
 
 /** Flushes a file to disk. */
@@ -221,7 +223,7 @@ export function prepareWorkspacesDowngrade(deps: WorkspacesDowngradeDeps = {}): 
  * Puts the saved rules back. Nothing is overwritten: an entry is skipped, and stays in the side file, when its workspace is not in
  * config.yaml any more or has other rules now. Entries leave the side file only when config.yaml is confirmed on disk.
  */
-export function undoWorkspacesDowngrade(deps: Pick<WorkspacesDowngradeDeps, "read" | "write" | "flush"> = {}): WorkspacesUndoResult {
+export function undoWorkspacesDowngrade(deps: Pick<WorkspacesDowngradeDeps, "read" | "write" | "flush" | "flushDir"> = {}): WorkspacesUndoResult {
   const read = deps.read ?? (() => readConfigText());
   const write = deps.write ?? ((t: string) => writeConfigFile(CONFIG_PATH(), t));
   const flush = deps.flush ?? flushPath;
@@ -267,7 +269,7 @@ export function undoWorkspacesDowngrade(deps: Pick<WorkspacesDowngradeDeps, "rea
     }
     result.restored = [...already, ...placed];
     if (!result.durable) return result; // the saved entries stay until a run can confirm config.yaml
-    if (keep.length !== side.rules.length || !keep.length) settleSide(side, keep, flush);
+    if (keep.length !== side.rules.length || !keep.length) settleSide(side, keep, flush, deps.flushDir ?? syncFolder);
     return result;
   });
 }
@@ -314,7 +316,7 @@ export async function workspacesCommand(args: { positionals: string[]; values: R
 
   if (sub === "downgrade") {
     const r = prepareWorkspacesDowngrade();
-    if (r.plugins) io.out("config.yaml loads plugins: if one supplies the workspaces, make its list() leave out review_rules before you go back (see PLUGIN_API.md, Workspaces)");
+    if (r.plugins) io.out("config.yaml loads plugins: if one supplies the workspaces, make its list() leave out review_rules before you go back (see PLUGIN_API.md, Workspaces, \"Going back to an older version\")");
     for (const id of r.taken) io.out(`took out review_rules of the workspace ${id}`);
     if (!r.durable) {
       io.out(`config.yaml: ${CONFIG_NOT_DURABLE}. The saved rules are kept; run the command again to confirm it.`);
