@@ -44,6 +44,13 @@ export function checkedConnectorIds(x: unknown): string[] | undefined {
   return parsed.success && parsed.data.length > 0 ? [...parsed.data] : undefined;
 }
 
+/** The text of a workspace's review rules (#1733): at most 8000 characters, no control characters except tab and line ends. */
+export const ReviewRulesTextSchema = z
+  .string()
+  .max(8000)
+  // eslint-disable-next-line no-control-regex
+  .refine((v) => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(v), { message: "no control characters" });
+
 export const WorkspaceSchema = z
   .object({
     id: z
@@ -67,12 +74,7 @@ export const WorkspaceSchema = z
     /** Connectors (#1739) the steps of this workspace may use, when they name them. Default: none. */
     connectors: ConnectorIdListSchema.default([]),
     /** The team's review rules for the pr-review flow (#1733): text, at most 8000 characters, no control characters except tab and line ends. */
-    review_rules: z
-      .string()
-      .max(8000)
-      // eslint-disable-next-line no-control-regex
-      .refine((v) => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(v), { message: "no control characters" })
-      .optional(),
+    review_rules: ReviewRulesTextSchema.optional(),
   })
   .strict();
 

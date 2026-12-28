@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -53,7 +53,8 @@ describe("the place of a bug story in the day limit", () => {
   let onCreate: () => void;
   let log: string[];
 
-  const cfg = () => ConfigSchema.parse({ monitor: { report_to: TARGET, report_limits: { per_day: 1, per_check: 1 } } }).monitor;
+  let perDay = 1;
+  const cfg = () => ConfigSchema.parse({ monitor: { report_to: TARGET, report_limits: { per_day: perDay, per_check: 1 } } }).monitor;
   /** A Reporter that counts the way the server does. A new one stands for a restarted server. */
   const reporter = (over: Partial<ConstructorParameters<typeof Reporter>[0]> = {}) => {
     const counter = storyCounter((m) => log.push(m), { waitMs: 0 });
@@ -71,6 +72,7 @@ describe("the place of a bug story in the day limit", () => {
     issues = [];
     onCreate = () => {};
     log = [];
+    perDay = 1;
     store.fake = {
       listByLabel: () => Promise.resolve([...issues]),
       get: (n: number) => Promise.resolve(issues.find((i) => i.number === n)),
@@ -130,6 +132,49 @@ describe("the place of a bug story in the day limit", () => {
     expect(issues).toHaveLength(1);
     expect(places()).toHaveLength(1);
     expect(countMade(DAY)).toBe(1);
+  });
+
+  it("a story whose count and log line were both lost is settled by the findings file (#2021)", async () => {
+    perDay = 2;
+    await report([finding("a")], reporter({ record: () => {} }), (fs) => saveFindings(fs));
+    expect(issues).toHaveLength(1);
+    expect(readFindings().findings[0]!.report?.reservation).toMatch(/^rs-/);
+    expect(places()).toHaveLength(1);
+    expect(countMade(DAY)).toBe(1);
+    expect(places()).toEqual([]);
+    expect(ids()).toEqual([storyMadeId(TARGET, 101)]);
+    await report([finding("b")]);
+    expect(issues).toHaveLength(2);
+  });
+
+  it("with the production recorder, a count and a log write that both fail are settled by the findings file (#2021)", async () => {
+    perDay = 2;
+    onCreate = () => {
+      holdLock(); // the count cannot be written
+      writeFileSync(logFile(), "", { mode: 0o400 }); // a read-only log: the line cannot be appended
+    };
+    await report([finding("a")], reporter(), (fs) => saveFindings(fs));
+    expect(issues).toHaveLength(1);
+    expect(log.join("\n")).toContain("could not be counted");
+    freeLock();
+    chmodSync(logFile(), 0o600);
+    rmSync(logFile(), { force: true });
+    onCreate = () => {};
+    expect(places()).toHaveLength(1);
+    expect(countMade(DAY)).toBe(1);
+    expect(places()).toEqual([]);
+    expect(ids()).toEqual([storyMadeId(TARGET, 101)]);
+    await report([finding("b")]);
+    expect(issues).toHaveLength(2);
+  });
+
+  it("the same through storyNow (#2021)", async () => {
+    perDay = 2;
+    const r = await reporter({ record: () => {} }).storyNow([finding("a")], "restart-loop|a", NOW, "admin-1", (f) => saveFindings([f]));
+    expect(r).toMatchObject({ ok: true, made: true });
+    expect(readFindings().findings[0]!.report?.reservation).toMatch(/^rs-/);
+    expect(countMade(DAY)).toBe(1);
+    expect(places()).toEqual([]);
   });
 
   it("is given back only when GitHub refused the story", async () => {

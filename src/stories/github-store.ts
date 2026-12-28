@@ -262,7 +262,7 @@ export class GitHubStore implements StoryStore {
   listOpen(o: { pages: number; timeoutMs?: number }) {
     return github.listOpenIssues(this.repo, o);
   }
-  listAll(o: { pages: number; timeoutMs?: number }) {
+  listAll(o: { pages: number; fromPage?: number; pulls?: boolean; timeoutMs?: number }) {
     return github.listAllIssues(this.repo, o);
   }
   listNewest(timeoutMs?: number): Promise<RestIssue[]> {

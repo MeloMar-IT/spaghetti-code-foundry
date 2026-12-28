@@ -291,6 +291,7 @@ export function register(api) {
 - A `list()` that throws, returns a promise or returns a list that is not valid puts every account in
   `default`. The reason is reported once, in the problem list.
 - A plugin that does not supply the list leaves `config.yaml` in charge.
+- **Team review rules.** A `review_rules` text in the list is read as the team's rules, as in `config.yaml`. `scf workspaces downgrade` does not change a plugin's list, and the side file it writes is not read for a plugin's list. Before you start a version from before team review rules (#1733), make the plugin's `list()` leave out `review_rules`; the USER_GUIDE chapter on Workspaces ("Going back to an older version") has the steps.
 
 ## Checks before a run or a step
 

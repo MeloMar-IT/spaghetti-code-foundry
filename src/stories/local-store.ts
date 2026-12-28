@@ -151,10 +151,14 @@ export class LocalStore implements StoryStore {
     const list = this.open();
     return { issues: list.slice(0, o.pages * 100).map(toRest), cut: list.length > o.pages * 100 };
   }
-  async listAll(o: { pages: number }): Promise<{ issues: RestIssue[]; cut: boolean }> {
+  async listAll(o: { pages: number; fromPage?: number }): Promise<{ issues: RestIssue[]; cut: boolean }> {
     pageCount(o.pages, "pages");
+    const from = o.fromPage ?? 1;
+    pageCount(from, "fromPage");
     const list = this.all().sort(desc);
-    return { issues: list.slice(0, o.pages * 100).map(toRest), cut: list.length > o.pages * 100 };
+    const start = (from - 1) * 100;
+    const end = start + o.pages * 100;
+    return { issues: list.slice(start, end).map(toRest), cut: list.length > end };
   }
   async listNewest(): Promise<RestIssue[]> {
     return (await this.listNewestCut()).issues;

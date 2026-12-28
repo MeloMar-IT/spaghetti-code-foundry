@@ -33,6 +33,9 @@ class FakeWorkspace {
   gitmodulesBroken = false;
   /** Folders a project .gitignore negation keeps visible. */
   negated = new Set<string>();
+  /** Folders a project ignore rule (such as `dir/*`) ignores; `add -A` skips them. */
+  ignored = new Set<string>();
+  checkIgnoreFails = false;
   excludeLines: string[] = [];
   calls: string[] = [];
 
@@ -81,7 +84,12 @@ class FakeWorkspace {
 
   private excluded(path: string): boolean {
     // an anchored line "/a/b/" hides everything under a/b/
+    if (this.underIgnored(path.replace(/\/$/, ""))) return true;
     return this.excludeLines.some((l) => path.startsWith(l.slice(1)));
+  }
+
+  private underIgnored(path: string): boolean {
+    return [...this.ignored].some((i) => path === i || path.startsWith(`${i}/`));
   }
 
   private run(args: string[], env?: Readonly<Record<string, string>>): Result {
@@ -103,7 +111,9 @@ class FakeWorkspace {
         if (a.includes("-s")) return ok(records(idx));
         return ok([...this.untracked.keys()].filter((p) => spec.some((s) => s === "." || p.startsWith(s))).map((p) => `${p}\0`).join(""));
       case "check-ignore": {
+        if (this.checkIgnoreFails) return fail(128);
         const target = (a.at(-1) ?? "").replace(/\/$/, "");
+        if (this.underIgnored(target)) return ok();
         // real git without --no-index skips a pathspec that matches an index entry: "not ignored"
         const inIndex = [...idx.keys()].some((p) => p === target || p.startsWith(`${target}/`));
         if (!a.includes("--no-index") && inIndex) return fail(1);
@@ -308,6 +318,57 @@ describe("stageWork through a fake git and a fake exclude file", () => {
     expect(r.lines.at(-1)).toBe("commit guard: nothing was committed or pushed");
     expect(didAdd(f)).toBe(false);
     expect(stagedPaths(f)).toEqual(["src/a.ts"]);
+  });
+
+  it("does not refuse a nested repository in a folder a .gitignore rule ignores", () => {
+    const f = FakeWorkspace.withHead();
+    f.untracked.set("src/new.ts", "100644");
+    f.untracked.set(".test-reports/r/seed/", GITLINK);
+    f.nestedDirs.add(".test-reports/r/seed");
+    f.ignored.add(".test-reports");
+    const r = stage(f);
+    expect(r.ok).toBe(true);
+    expect(r.lines.join("\n")).not.toContain("nested git repository");
+    expect(didAdd(f)).toBe(true);
+    expect(stagedPaths(f)).toEqual(["src/a.ts", "src/new.ts"]);
+  });
+
+  it("still refuses a nested repository next to an ignored one", () => {
+    const f = FakeWorkspace.withHead();
+    f.untracked.set(".test-reports/r/seed/", GITLINK);
+    f.untracked.set("vendor/lib/", GITLINK);
+    f.nestedDirs.add(".test-reports/r/seed");
+    f.nestedDirs.add("vendor/lib");
+    f.ignored.add(".test-reports");
+    const r = stage(f);
+    expect(r.ok).toBe(false);
+    expect(r.lines.join("\n")).toContain("vendor/lib is a nested git repository");
+    expect(r.lines.join("\n")).not.toContain(".test-reports");
+    expect(didAdd(f)).toBe(false);
+    expect(stagedPaths(f)).toEqual(["src/a.ts"]);
+  });
+
+  it("refuses an ignored nested repository that HEAD tracks files in", () => {
+    const f = FakeWorkspace.withHead();
+    f.head.set("out/seed/f.txt", "100644");
+    f.index = new Map(f.head);
+    f.untracked.set("out/seed/", GITLINK);
+    f.nestedDirs.add("out/seed");
+    f.ignored.add("out");
+    const r = stage(f);
+    expect(r.ok).toBe(false);
+    expect(r.lines.join("\n")).toContain("out/seed is a nested git repository");
+  });
+
+  it("stops without staging when check-ignore fails", () => {
+    const f = FakeWorkspace.withHead();
+    f.untracked.set("vendor/lib/", GITLINK);
+    f.nestedDirs.add("vendor/lib");
+    f.checkIgnoreFails = true;
+    expect(() => stage(f)).toThrow(/check-ignore/);
+    expect(didAdd(f)).toBe(false);
+    expect(stagedPaths(f)).toEqual(["src/a.ts"]);
+    expect(f.unlockCalls).toBe(1);
   });
 
   it("refuses a gitlink that replaces a tracked file, when no check before the add saw it", () => {

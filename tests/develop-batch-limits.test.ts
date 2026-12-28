@@ -120,6 +120,48 @@ describe("batch search: counting every test run", () => {
     expect(tally({ id: "r3", started: T0, ledgerBase: -4, runs: { github: "x", here: 2.5 } }, Number.NaN)).toMatchObject({ ledgerBase: 0, tests: 0 });
   });
 
+  it("tally: upgrade, rollback, upgrade keeps what an older version counted for GitHub", () => {
+    const save = (x: object) => JSON.parse(JSON.stringify(x));
+    let s = save(tally({ id: "r1", started: T0, runs: { github: 0, here: 0, reused: 0 }, ledgerBase: 0, ledgerTries: 0, tests: 0 }, 2));
+    expect(s).toMatchObject({ ledgerTries: 2, runs: { github: 2 } });
+    s.runs.github++; // an older version counts one GitHub run itself
+    s.tests++;
+    s = save(tally(s, 2));
+    expect(s).toMatchObject({ ledgerBase: 1, runs: { github: 3 }, tests: 3 });
+    s = save(tally(s, 3));
+    expect(s.runs.github).toBe(4);
+    expect(tally(save(s), 3).runs.github).toBe(4);
+  });
+
+  it("tally: a state without a valid `ledgerTries` keeps its saved count and counts new ledger tries on top", () => {
+    expect(tally({ ledgerBase: 0, runs: { github: 2 } }, 3).runs.github).toBe(5); // ASSUMED over-count, see tally()
+    const s = tally({ ledgerBase: 0, runs: { github: 5 } }, 2);
+    expect(s).toMatchObject({ ledgerBase: 5, ledgerTries: 2, runs: { github: 7 } });
+    for (const bad of [-1, "x", 2.5]) {
+      expect(tally({ ledgerBase: 0, ledgerTries: bad, runs: { github: 2 } }, 3).runs.github).toBe(5);
+    }
+  });
+
+  it("batchStop: a rolled-back state without `ledgerTries` cannot admit a thirteenth run", () => {
+    const d = tmp();
+    writeFileSync(join(d, "batch.json"), JSON.stringify({ started: T0, ledgerBase: 0, runs: { github: 11, here: 0 } }));
+    expect(batchStop(d, T0 + 1000)).toBe(""); // 11 counted: one more try is allowed
+    noteGithubTry(d, "a".repeat(40), T0 + 1);
+    expect(batchStop(d, T0 + 1000)).toContain("the search needed 12 test runs");
+    noteGithubTry(d, "b".repeat(40), T0 + 2); // the ledger grows, the file is not saved again
+    const s = JSON.parse(readFileSync(join(d, "batch.json"), "utf8"));
+    expect(tally(s, githubTries(d, T0)).tests).toBe(13); // 11 counted by the old version + 2 ledger tries
+    expect(batchStop(d, T0 + 1000)).toContain("the search needed 12 test runs");
+  });
+
+  it("batchStop: a rolled-back state stops at 12 runs", () => {
+    const d = tmp();
+    writeFileSync(join(d, "batch.json"), JSON.stringify({ started: T0, ledgerBase: 0, ledgerTries: 0, runs: { github: 11, here: 0 } }));
+    expect(batchStop(d, T0 + 1000)).toBe("");
+    noteGithubTry(d, "a".repeat(40), T0 + 1);
+    expect(batchStop(d, T0 + 1000)).toContain("the search needed 12 test runs");
+  });
+
   it("ranHere then the result counts a run here once; a result without `ran` counts once; github adds nothing", () => {
     const counted = countResult(ranHere({ id: "r1", started: T0 }), "here");
     expect(counted).toMatchObject({ tests: 1, runs: { here: 1 } });

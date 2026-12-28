@@ -1,28 +1,28 @@
 // Recovery of the postmortem issue and the gap stories of a product fault (#1921): the search that reads further at each check, the
 // facts copy used by the postmortem, and the account saved before an issue is made. In-process store, no network.
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { withGhEnv, type RestIssue } from "../src/github.js";
 import { NO_NAMES } from "../src/monitor/clean.js";
-import { gapPolicyFor } from "../src/monitor/gap-stories.js";
+import { fileGaps, gapPolicyFor, type GapContext } from "../src/monitor/gap-stories.js";
 import type { IncidentSources } from "../src/monitor/incident-check.js";
 import { readIncidents, saveIncidents, type Incident } from "../src/monitor/incidents.js";
 import { ownMarked, requiredLogin } from "../src/monitor/own-issues.js";
 import { checkPostmortems } from "../src/monitor/postmortem-check.js";
-import { postmortemHash, postmortemMarker, type ProductFaultFacts } from "../src/monitor/postmortem.js";
+import { postmortemFileName, postmortemHash, postmortemMarker, type ProductFaultFacts } from "../src/monitor/postmortem.js";
 
 const mem = vi.hoisted(() => {
   interface Rec {
     number: number; state: "open" | "closed"; state_reason: null; closed_at: null; title: string; body: string;
-    labels: { name: string }[]; html_url: string; created_at: string; user: { login: string };
+    labels: { name: string }[]; html_url: string; created_at: string; user: { login: string }; pull_request?: unknown;
   }
   const repos = new Map<string, Rec[]>();
   const author = { login: "foundry-bot" };
   const calls: { op: "create" | "label"; repo: string; title?: string; labels?: string[] }[] = [];
-  const pages: number[] = [];
-  const hooks: { onCreate?: (labels: string[]) => void; forceCut: boolean; loginCalls: number; loginFails: boolean } = { forceCut: false, loginCalls: 0, loginFails: false };
+  const reads: { fromPage: number; pages: number }[] = [];
+  const hooks: { onCreate?: (labels: string[]) => void; loginCalls: number; loginFails: boolean } = { loginCalls: 0, loginFails: false };
   const issues = (repo: string): Rec[] => {
     let list = repos.get(repo);
     if (!list) {
@@ -32,11 +32,13 @@ const mem = vi.hoisted(() => {
     return list;
   };
   const store = (repo: string) => ({
-    listAll: async (o: { pages: number }) => {
-      pages.push(o.pages);
-      const sorted = [...issues(repo)].sort((a, b) => b.number - a.number);
-      const cap = o.pages * 100;
-      return { issues: sorted.slice(0, cap), cut: hooks.forceCut || sorted.length > cap };
+    listAll: async (o: { pages: number; fromPage?: number; pulls?: boolean }) => {
+      const fromPage = o.fromPage ?? 1;
+      reads.push({ fromPage, pages: o.pages });
+      const sorted = [...issues(repo)].filter((x) => o.pulls || !x.pull_request).sort((a, b) => b.number - a.number);
+      const start = (fromPage - 1) * 100;
+      const end = start + o.pages * 100;
+      return { issues: sorted.slice(start, end), cut: sorted.length > end };
     },
     stepLogin: async () => {
       hooks.loginCalls++;
@@ -65,7 +67,7 @@ const mem = vi.hoisted(() => {
       return rec;
     },
   });
-  return { repos, calls, issues, store, author, pages, hooks };
+  return { repos, calls, issues, store, author, reads, hooks };
 });
 vi.mock("../src/stories/store.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/stories/store.js")>()),
@@ -99,10 +101,9 @@ describe("recovery of a product fault's postmortem", () => {
   beforeEach(() => {
     mem.repos.clear();
     mem.calls.length = 0;
-    mem.pages.length = 0;
+    mem.reads.length = 0;
     mem.author.login = "foundry-bot";
     mem.hooks.onCreate = undefined;
-    mem.hooks.forceCut = false;
     mem.hooks.loginCalls = 0;
     mem.hooks.loginFails = false;
     dir = mkdtempSync(join(tmpdir(), "pf-recovery-"));
@@ -136,19 +137,17 @@ describe("recovery of a product fault's postmortem", () => {
   const created = () => mem.calls.filter((c) => c.op === "create");
   const stories = () => created().filter((c) => c.labels?.includes("postmortem-gap"));
   const issueFile = () => readFileSync(join(sources.postmortemsDir!, readdirSync(sources.postmortemsDir!)[0]!), "utf8");
-  const filler = (n: number): void => {
+  const timeOf = (n: number, base = 999) => new Date(NOW.getTime() + (n - base) * 1000).toISOString();
+  /** Issues `from` … `from+n-1`: the time rises with the number, as in a real list. */
+  const filler = (n: number, from = 1000, pull = false): void => {
     for (let k = 0; k < n; k++) {
       mem.issues(REPO).push({
-        number: 1000 + k, state: "open", state_reason: null, closed_at: null, title: "other", body: "", labels: [], html_url: `https://example.invalid/${k}`,
-        created_at: ago(1), user: { login: "someone" },
+        number: from + k, state: "open", state_reason: null, closed_at: null, title: "other", body: "", labels: [], html_url: `https://example.invalid/${from + k}`,
+        created_at: timeOf(from + k), user: { login: "someone" }, ...(pull ? { pull_request: {} } : {}),
       });
     }
   };
-  /** The state after everything was made, then the early-signal story is lost: its gap has no story, and 600 newer issues hide the other. */
-  const lostStories = async (): Promise<void> => {
-    await run();
-    const lost = mem.issues(REPO).findIndex((x) => x.title.startsWith("Report this fault sooner"));
-    mem.issues(REPO).splice(lost, 1);
+  const forget = (): void => {
     edit((i) => {
       for (const g of i.postmortem!.gaps!) {
         delete g.issue;
@@ -157,45 +156,212 @@ describe("recovery of a product fault's postmortem", () => {
       }
       delete i.postmortem!.gapsListed;
     });
-    filler(600);
+  };
+  const drop = (start: string): void => {
+    mem.repos.set(REPO, mem.issues(REPO).filter((x) => !x.title.startsWith(start)));
+  };
+  const keep = (fn: (n: number) => boolean): void => {
+    mem.repos.set(REPO, mem.issues(REPO).filter((x) => fn(x.number)));
+  };
+  const clearReads = (): void => {
+    mem.reads.length = 0;
+  };
+  const CAUSE = "Add a test for the cause";
+  const EARLY = "Report this fault sooner";
+  const CAUSE_TITLE = "Add a test for the cause after: A serious product fault";
+  const EARLY_TITLE = "Report this fault sooner after: A serious product fault";
+  /** The state after everything was made, then the early-signal story is lost: its gap has no story, and `n` newer issues hide the other. */
+  const lostStories = async (n: number): Promise<void> => {
+    await run();
+    drop(EARLY);
+    forget();
+    filler(n);
     mem.calls.length = 0;
-    mem.pages.length = 0;
+    clearReads();
   };
 
-  it("a story hidden by newer issues is found at a later check, and the page count goes away", async () => {
-    await lostStories();
-    await run(later(1));
-    expect(created()).toEqual([]);
-    expect(ref().gapPages).toBe(10);
-    expect(ref().gapsTriedAt).toBeDefined();
-    expect(mem.pages).toEqual([5]);
-    await run(later(2));
-    expect(mem.pages.at(-1)).toBe(10);
-    // The story that was there is taken up; the one that was lost is made once.
-    expect(stories().map((s) => s.title)).toEqual(["Report this fault sooner after: A serious product fault"]);
-    expect(ref().gaps!.every((g) => g.issue !== undefined)).toBe(true);
+  it("a story behind 6,500 newer issues is found at a later check and made once, at the check that ends the search", async () => {
+    await lostStories(6500);
+    let done = 0;
+    while (!ref().gapsListed && done < 12) {
+      done++;
+      await run(later(done));
+      if (!ref().gapsListed) expect(stories()).toEqual([]);
+    }
+    expect(done).toBeGreaterThan(2);
     expect(ref().gapsListed).toBe(true);
-    expect(ref().gapPages).toBeUndefined();
+    expect(stories().map((s) => s.title)).toEqual([EARLY_TITLE]);
+    expect(ref().gaps!.every((g) => g.issue !== undefined)).toBe(true);
+    expect(mem.reads.some((r) => r.fromPage + r.pages - 1 > 64)).toBe(true);
+    expect(ref().gapScan).toBeUndefined();
   });
 
-  it("the search never reads more than 64 pages and says so", async () => {
-    await lostStories();
-    edit((i) => {
-      i.postmortem!.gapPages = 1000;
-    });
-    mem.hooks.forceCut = true;
+  it("reads 5 pages at the first check, then the newest page and 10 pages from the saved place", async () => {
+    await lostStories(2500);
     await run(later(1));
-    expect(mem.pages).toEqual([64]);
-    expect(ref().gapPages).toBe(64);
+    expect(mem.reads).toEqual([{ fromPage: 1, pages: 5 }]);
+    expect(ref().gapScan).toMatchObject({ repo: REPO, next: 5, boundary: { number: 3000 } });
+    expect(ref().gapsTriedAt).toBeDefined();
+    expect(logs.join("\n")).toContain("not every issue was searched yet");
+    clearReads();
+    await run(later(2));
+    expect(mem.reads).toEqual([{ fromPage: 1, pages: 1 }, { fromPage: 5, pages: 10 }]);
+    clearReads();
+    await run(later(3));
+    expect(mem.reads).toEqual([{ fromPage: 1, pages: 1 }, { fromPage: 14, pages: 10 }]);
     expect(created()).toEqual([]);
-    expect(logs.join("\n")).toContain("too many issues to search");
   });
 
-  it("the page count doubles at each check up to the limit", async () => {
-    await lostStories();
-    mem.hooks.forceCut = true;
-    for (let n = 0; n < 6; n++) await run(later(n + 1));
-    expect(mem.pages).toEqual([5, 10, 20, 40, 64, 64]);
+  it("more than 100 new issues start the search again from page 1", async () => {
+    await lostStories(2500);
+    await run(later(1));
+    filler(150, 5000);
+    clearReads();
+    await run(later(2));
+    expect(mem.reads).toEqual([{ fromPage: 1, pages: 1 }, { fromPage: 1, pages: 5 }]);
+    expect(ref().gapScan!.top).toBe(timeOf(5149));
+  });
+
+  it("a saved last issue that is not in the batch starts the search again from page 1", async () => {
+    await lostStories(2500);
+    await run(later(1));
+    keep((n) => n < 3350);
+    clearReads();
+    await run(later(2));
+    expect(mem.reads).toEqual([{ fromPage: 1, pages: 1 }, { fromPage: 5, pages: 10 }, { fromPage: 1, pages: 5 }]);
+  });
+
+  it("a lost or foreign scan starts from page 1 without a newest-page read", async () => {
+    await lostStories(2500);
+    await run(later(1));
+    edit((i) => {
+      delete i.postmortem!.gapScan;
+    });
+    clearReads();
+    await run(later(2));
+    expect(mem.reads).toEqual([{ fromPage: 1, pages: 5 }]);
+    edit((i) => {
+      i.postmortem!.gapScan!.repo = "acme/other";
+    });
+    clearReads();
+    await run(later(3));
+    expect(mem.reads).toEqual([{ fromPage: 1, pages: 5 }]);
+  });
+
+  it("a newest page of issues that all share one time does not restart the search for ever", async () => {
+    await lostStories(0);
+    for (let k = 0; k < 1400; k++) {
+      mem.issues(REPO).push({
+        number: 1000 + k, state: "open", state_reason: null, closed_at: null, title: "other", body: "", labels: [], html_url: `https://example.invalid/${k}`,
+        created_at: timeOf(5000), user: { login: "someone" },
+      });
+    }
+    await run(later(1));
+    expect(ref().gapScan?.next).toBe(5);
+    clearReads();
+    await run(later(2));
+    expect(mem.reads).toEqual([{ fromPage: 1, pages: 1 }, { fromPage: 5, pages: 10 }]);
+    expect(ref().gapScan?.next).toBe(14);
+  });
+
+  it("a story in a batch that cannot be used for going on is still taken up", async () => {
+    await run();
+    drop(CAUSE);
+    const early = mem.issues(REPO).find((x) => x.title.startsWith(EARLY))!;
+    filler(1000);
+    // The early-signal story is number 1300: page 7 at first, page 6 once the 150 newest are gone, so the restart (pages 1-5) misses it.
+    keep((n) => n !== 1300);
+    early.number = 1300;
+    early.created_at = timeOf(1300);
+    forget();
+    mem.calls.length = 0;
+    await run(later(1));
+    expect(ref().gapScan?.boundary.number).toBe(1500);
+    // 150 issues are gone ahead: the saved last issue moves to page 4, so the batch of pages 5-14 is not used to go on.
+    keep((n) => n < 1850);
+    clearReads();
+    await run(later(2));
+    expect(mem.reads).toEqual([{ fromPage: 1, pages: 1 }, { fromPage: 5, pages: 10 }, { fromPage: 1, pages: 5 }]);
+    expect(ref().gaps![1]).toMatchObject({ kind: "early-signal", issue: 1300 });
+    expect(created()).toEqual([]);
+    expect(ref().gapScan).toBeDefined();
+  });
+
+  it("a pull request on the newest page causes no restart, and a copied marker in one is never taken up", async () => {
+    await run();
+    const body = mem.issues(REPO).find((x) => x.title.startsWith(CAUSE))!.body;
+    drop(CAUSE);
+    drop(EARLY);
+    forget();
+    filler(700);
+    filler(100, 2000, true);
+    const pr = mem.issues(REPO).find((x) => x.number === 2000)!;
+    pr.body = body;
+    pr.user = { login: "foundry-bot" };
+    mem.calls.length = 0;
+    clearReads();
+    await run(later(1));
+    expect(created()).toEqual([]);
+    clearReads();
+    await run(later(2));
+    expect(mem.reads).toEqual([{ fromPage: 1, pages: 1 }, { fromPage: 5, pages: 10 }]);
+    expect(stories().map((s) => s.title).sort((a, b) => a.localeCompare(b))).toEqual([CAUSE_TITLE, EARLY_TITLE]);
+    expect(ref().gaps!.some((g) => g.issue === 2000)).toBe(false);
+  });
+
+  it("a story found while another is still missing is taken up at once; only the missing one is made later", async () => {
+    await run();
+    drop(CAUSE);
+    const early = mem.issues(REPO).find((x) => x.title.startsWith(EARLY))!;
+    early.number = 5000;
+    early.created_at = timeOf(5000);
+    forget();
+    filler(700);
+    mem.calls.length = 0;
+    await run(later(1));
+    expect(created()).toEqual([]);
+    expect(ref().gaps![1]).toMatchObject({ kind: "early-signal", issue: 5000 });
+    expect(ref().gaps![0]!.issue).toBeUndefined();
+    expect(ref().gapScan).toBeDefined();
+    await run(later(2));
+    expect(stories().map((s) => s.title)).toEqual([CAUSE_TITLE]);
+    expect(ref().gapScan).toBeUndefined();
+    expect(ref().gapsListed).toBe(true);
+  });
+
+  it("30 issues deleted ahead of the saved place do not hide the story just past it, and nothing is made twice", async () => {
+    await run();
+    drop(CAUSE);
+    const early = mem.issues(REPO).find((x) => x.title.startsWith(EARLY))!;
+    filler(1200);
+    keep((n) => n !== 1695);
+    early.number = 1695;
+    early.created_at = timeOf(1695);
+    forget();
+    mem.calls.length = 0;
+    await run(later(1));
+    expect(ref().gapScan?.boundary.number).toBe(1700);
+    keep((n) => n < 1800 || n > 1829);
+    await run(later(2));
+    expect(ref().gaps![1]).toMatchObject({ kind: "early-signal", issue: 1695 });
+    expect(stories().map((s) => s.title)).toEqual([CAUSE_TITLE]);
+    expect(ref().gapsListed).toBe(true);
+  });
+
+  it("when the save before a create fails, nothing is made and the error is thrown", async () => {
+    const i = incident();
+    i.postmortem = { file: postmortemFileName(i)!, at: NOW.toISOString(), repo: REPO, issue: 5 };
+    // The postmortem file is read before the stories are searched.
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, i.postmortem.file), "# Postmortem\n");
+    const c: GapContext = {
+      now: NOW, dir, target: REPO, policy: () => gapPolicyFor("delivery-handoff", "build"), timeoutMs: 1000, act: () => {},
+      issueBody: async () => "",
+      save: () => {
+        if (i.postmortem!.gaps!.some((g) => g.attempt)) throw new Error("disk full");
+      },
+    };
+    await expect(fileGaps(c, i)).rejects.toThrow("disk full");
     expect(created()).toEqual([]);
   });
 

@@ -22,7 +22,7 @@ import { NewerAccountFieldsSchema, holdsAccessFields, holdsNewerFields, readUser
  */
 
 /** The account fields release-2026-12-21 does not know. A new account field goes here too (a test checks it). */
-export const NEWER_ACCOUNT_FIELDS = ["grants", "groupAccess", "handGrants", "owedAudit", "jiraAccountId"] as const;
+export const NEWER_ACCOUNT_FIELDS = ["grants", "groupAccess", "handGrants", "owedAudit", "jiraAccountId", "scim"] as const;
 
 export const downgradePath = usersDowngradePath;
 
@@ -90,11 +90,12 @@ const fieldsOf = (u: Newer): Newer => ({
   ...(u.handGrants !== undefined ? { handGrants: u.handGrants } : {}),
   ...(u.owedAudit !== undefined ? { owedAudit: u.owedAudit } : {}),
   ...(u.jiraAccountId !== undefined ? { jiraAccountId: u.jiraAccountId } : {}),
+  ...(u.scim !== undefined ? { scim: u.scim } : {}),
 });
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 function stripped(u: User): User {
-  const { grants: _grants, groupAccess: _groupAccess, handGrants: _handGrants, owedAudit: _owedAudit, jiraAccountId: _jiraAccountId, ...rest } = u;
+  const { grants: _grants, groupAccess: _groupAccess, handGrants: _handGrants, owedAudit: _owedAudit, jiraAccountId: _jiraAccountId, scim: _scim, ...rest } = u;
   return rest;
 }
 

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -22,6 +22,7 @@ const ERRORS = "[high] the handler swallows an error";
 const DAY = 86_400_000;
 const KEY = repoKey("acme/app");
 
+let realGit: string;
 let root: string, template: string, flow: Flow;
 let tmp: string, work: string, remote: string, data: string, log: string;
 let outputs: Map<string, string>;
@@ -38,6 +39,13 @@ beforeAll(() => {
   mkdirSync(join(root, "bin"));
   symlinkSync(resolve("tests/fixtures/fake-gh.sh"), join(root, "bin", "gh"));
   chmodSync(resolve("tests/fixtures/fake-gh.sh"), 0o755);
+  // a git that logs its first argument and fails the ones named in GIT_FAIL; used by scanTool
+  realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  expect(realGit).not.toBe("");
+  mkdirSync(join(root, "gitlog"));
+  const wrapper = join(root, "gitlog", "git");
+  writeFileSync(wrapper, '#!/bin/sh\nprintf \'%s\\n\' "$1" >> "$GIT_CALLS"\ncase " $GIT_FAIL " in *" $1 "*) exit 1 ;; esac\nexec "$REAL_GIT" "$@"\n');
+  chmodSync(wrapper, 0o755);
 });
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 beforeEach(() => {
@@ -247,6 +255,80 @@ describe("the proposal branches are scanned in a bounded batch", () => {
     const r = await step("review_learn");
     expect(r.output).toMatch(/^REVIEW LEARN: nothing — the proposal branches could not be checked\nREVIEW LEARN: error — send-back-rules\/scan-[0-9a-f]{16}\.json cannot be read/);
     expect(readFileSync(file, "utf8")).toBe("{ not json");
+  });
+});
+
+/** `review-learn scan` run directly, with a git wrapper on PATH that logs the first argument of every call (and can fail some). */
+function scanTool(run: string, failing?: string): { status: number | null; stdout: string; calls: string[] } {
+  const runDir = join(data, "runs", run);
+  mkdirSync(runFolder(run), { recursive: true });
+  writeFileSync(join(runFolder(run), "remote-proposals.txt"), git(work, "ls-remote", "origin", "refs/heads/review-rules/proposal-*") + "\n");
+  const calls = join(tmp, "git-calls.log");
+  const r = spawnSync("node", [tool(), "scan", runDir], {
+    cwd: work,
+    encoding: "utf8",
+    timeout: 60_000,
+    env: { ...process.env, FACTORY_VAR_GITHUB_REPO: "acme/app", PATH: `${join(root, "gitlog")}:${process.env.PATH ?? ""}`, GIT_CALLS: calls, GIT_FAIL: failing ?? "", REAL_GIT: realGit },
+  });
+  // a timeout or a signal is a failure of the test, never a result
+  expect(r.error).toBeUndefined();
+  expect(r.signal).toBeNull();
+  return { status: r.status, stdout: r.stdout, calls: existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter((l) => l !== "") : [] };
+}
+const ids = (n: number) => Array.from({ length: n }, (_, i) => `y${String(i + 1).padStart(2, "0")}`);
+const scanLines = (out: string) => out.split("\n").filter((l) => l.startsWith("REVIEW SCAN: "));
+/** One commit on develop that holds the marker of each id. */
+function markersOnDevelop(list: string[]) {
+  git(work, ...IDENTITY, "commit", "-q", "--allow-empty", "-m", `Review: merged\n\n${list.map((id) => `<!-- ${markerText(id)} -->`).join("\n")}`);
+  git(work, "push", "-q", "origin", "develop");
+  git(work, "fetch", "-q", "origin");
+}
+
+describe("the scan stays bounded and reports unreadable runs (#2023)", () => {
+  it("starts at most 3 git processes for 30 branches and names 10", () => {
+    pushProposals(...ids(30));
+    git(work, "fetch", "-q", "origin");
+    const r = scanTool("r1");
+    expect(r.status).toBe(0);
+    expect(r.calls.length).toBeLessThanOrEqual(3);
+    expect(r.calls.every((c) => ["log", "cat-file", "rev-list"].includes(c))).toBe(true);
+    expect(scanLines(r.stdout)).toHaveLength(10);
+    expect(r.stdout).toContain("REVIEW SCAN MORE: 20");
+  });
+  it("saves the settled tips, so a second scan starts no git process", () => {
+    pushProposals(...ids(30));
+    markersOnDevelop(ids(30));
+    const first = scanTool("r1");
+    expect(first.status).toBe(0);
+    expect(scanLines(first.stdout)).toEqual([]);
+    const state = scanProgress();
+    expect(state?.branches).toHaveLength(30);
+    expect(state?.branches.every((b) => b.settled !== undefined)).toBe(true);
+    rmSync(join(tmp, "git-calls.log"), { force: true });
+    const second = scanTool("r2");
+    expect(second.status).toBe(0);
+    expect(second.calls).toEqual([]);
+    expect(scanLines(second.stdout)).toEqual([]);
+  });
+  it("settles nothing when the bulk git passes fail, and still exits 0", () => {
+    pushProposals(...ids(30));
+    markersOnDevelop(ids(30));
+    const r = scanTool("r1", "log cat-file");
+    expect(r.status).toBe(0);
+    expect(scanLines(r.stdout)).toHaveLength(10);
+    expect(r.stdout).toContain("REVIEW SCAN MORE: 20");
+    expect(scanProgress()?.branches.some((b) => b.settled !== undefined)).toBe(false);
+  });
+  it("stops with an error and keeps the file when a listed run's review-learn is a plain file (ENOTDIR)", () => {
+    mkdirSync(join(data, "runs", "y01"), { recursive: true });
+    writeFileSync(join(data, "runs", "y01", "review-learn"), "not a folder");
+    pushProposals("y01");
+    git(work, "fetch", "-q", "origin");
+    const r = scanTool("r1");
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("REVIEW LEARN: error — y01/review-learn/pending.json cannot be read (ENOTDIR)");
+    expect(readFileSync(join(data, "runs", "y01", "review-learn"), "utf8")).toBe("not a folder");
+    expect(existsSync(join(data, RULES_DIR, scanFile(KEY)))).toBe(false);
   });
 });
 
