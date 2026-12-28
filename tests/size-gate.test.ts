@@ -1,8 +1,11 @@
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfigSchema } from "../src/config.js";
+import { runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
+import type { Flow, ShellStep } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { flowPath } from "./helpers/fake-github.js";
 
@@ -222,21 +225,61 @@ describe("size_gate: the room of a split part", () => {
     }
   });
 
+  // The real size_gate and risk_gate steps of issue-gitflow, run by the real engine (runFlow). Only gh is fake.
+  const realShell = (id: string): ShellStep => {
+    const s = flow().steps.find((x) => x.id === id);
+    if (s?.type !== "shell") throw new Error(`${id} is not a shell step`);
+    return s;
+  };
+  const stub = (id: string) => ({ id, type: "shell", jump_only: true, run: `echo ${id}`, on_success: "end" });
+  const runChain = async (planText: string, name: string) => {
+    const chain: Flow = parseFlow(JSON.stringify({
+      name: "chain-size", workspace: "empty", vars: flow().vars, defaults: { timeout_sec: 20 },
+      steps: [
+        { id: "plan", type: "shell", run: "printf '%s\\n' \"$FACTORY_VAR_PLAN_TEXT\"" },
+        realShell("size_gate"), stub("force_split"), realShell("risk_gate"),
+        stub("plan_rewrite"), stub("approve_plan"), stub("close_parts"),
+      ],
+    }));
+    const log = join(home, `gh-${name}.log`); // one log for each scenario: fake gh appends
+    vi.unstubAllEnvs();
+    for (const [k, v] of Object.entries({ FAKE_GH_LOG: log, FACTORY_GH_RETRY_MS: "0", PATH: `${join(home, "bin")}${delimiter}${process.env.PATH ?? ""}`, ...PART })) vi.stubEnv(k, v);
+    const ctl = new AbortController();
+    // Abort well before the test deadline (30 s), so runFlow has ended before Vitest tears the folders down.
+    const timer = setTimeout(() => ctl.abort(), 15_000);
+    try {
+      const s = await runFlow(chain, {
+        task: "t", repo: home, runsDir: join(home, `runs-${name}`), signal: ctl.signal,
+        config: ConfigSchema.parse({ isolate_agents: false, protected_branches: [] }),
+        vars: { plan_text: planText, issue: "5", github_repo: "acme/app", max_files: "15", max_code_lines: "800", risk_threshold: "75" },
+      });
+      let ghLog = "";
+      try {
+        ghLog = readFileSync(log, "utf8");
+      } catch {
+        // gh was never called
+      }
+      return { s, ghLog, ids: s.history.map((h) => h.id), out: (id: string) => s.history.find((h) => h.id === id)?.output ?? "" };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   it("chain: a split part inside the room goes through size_gate to risk_gate and the plan comment", async () => {
-    const step = flow().steps.find((s) => s.id === "size_gate");
-    if (!step || step.type !== "shell") throw new Error("size_gate is not a shell step");
-    // The runner's routing rule (src/engine/runner.ts): the first route whose `if` matches the output, as a multi-line regex.
-    const routeOf = (out: string) => step.routes?.find((x) => new RegExp(x.if, "m").test(out))?.goto;
-    const p = plan("SIZE: 18 files, 1000 lines", "RISK_SCORE: 10", "RISK_REASON: low");
-    const r = await size(p, { gh: PART });
-    expect(routeOf(r.stdout)).toBeUndefined();
-    expect(step.on_success).toBe("risk_gate");
-    const risk = await exec("risk_gate", { outputs: [["plan", p], ["size_gate", r.stdout]], vars: { risk_threshold: "75" }, gh: PART });
-    expect(risk.ghLog).toContain(`**Size:** ${ROOM} (at most 25% over: 18 files, 1000 lines) — built as one change`);
-    expect(risk.stdout).toContain("GATE: no");
-    const outside = await size(plan("SIZE: 19 files, 100 lines"), { gh: PART });
-    expect(routeOf(outside.stdout)).toBe("force_split");
-  });
+    const inside = await runChain(plan("SIZE: 18 files, 1000 lines", "RISK_SCORE: 10", "RISK_REASON: low"), "inside");
+    expect(inside.s.status).toBe("succeeded");
+    expect(inside.ids).toEqual(["plan", "size_gate", "risk_gate", "close_parts"]);
+    expect(inside.out("size_gate")).toContain("SIZE: room");
+    expect(inside.out("risk_gate")).toContain("GATE: no");
+    expect(inside.ghLog).toContain(`**Size:** ${ROOM} (at most 25% over: 18 files, 1000 lines) — built as one change`);
+  }, 30_000);
+
+  it("chain: a split part outside the room goes from size_gate to force_split, with no size note", async () => {
+    const outside = await runChain(plan("SIZE: 19 files, 100 lines", "RISK_SCORE: 10", "RISK_REASON: low"), "outside");
+    expect(outside.ids).toEqual(["plan", "size_gate", "force_split"]);
+    expect(outside.out("size_gate")).toContain("SIZE: over");
+    expect(outside.ghLog).not.toContain("**Size:**");
+  }, 30_000);
 
   it("keeps the limit for a Part line written by someone without write access, or when that cannot be checked", async () => {
     const forged = await size(plan("SIZE: 17 files, 100 lines"), { gh: { ...PART, FAKE_GH_ISSUE_AUTHOR: "mallory", FAKE_GH_READONLY: "mallory" } });
