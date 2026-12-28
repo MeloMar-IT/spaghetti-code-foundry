@@ -4,7 +4,7 @@ import { localWatcherProblem } from "../src/repos/watchers.js";
 import { DEFAULT_FLOWS, loadWatcherFlow } from "../src/queue/watcher.js";
 import { PROJECT_BUDGET_REASON, USER_BUDGET_REASON, isDailyBudgetStop } from "../src/engine/state.js";
 import {
-  MAX_REVIEW_PAGE, budgetStoppedReview, failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, nextReviewPage, parseReviewSource, resumeKey, reviewCandidate, reviewLimitReason,
+  MAX_POST_RESUME_STARTS, MAX_REVIEW_PAGE, postRecovery, budgetStoppedReview, failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, nextReviewPage, parseReviewSource, resumeKey, reviewCandidate, reviewLimitReason,
   reviewListComplete, reviewSource, reviewsToResume, reviewsToday, shouldReview,
   type ReviewCandidate, type ReviewHistoryEntry, type StoppedReview, type StoppedRunFacts,
 } from "../src/queue/pr-review-watch.js";
@@ -230,6 +230,22 @@ describe("budget-stopped reviews", () => {
     expect(reviewListComplete(1, false)).toBe(true);
     expect(reviewListComplete(11, false)).toBe(false);
     expect(reviewListComplete(1, true)).toBe(false);
+  });
+});
+
+describe("postRecovery", () => {
+  const rec = (...ids: string[]) => ids.map((id) => ({ id }));
+  const base = { status: "failed", flowDef: {}, state: {} };
+  it("resumes a failed run with one posting record while starts are left, then leaves it to a person", () => {
+    const run = { ...base, history: rec("review", "post_review") };
+    expect([0, 1, 2].map((s) => postRecovery(run, s))).toEqual(["resume", "resume", "resume"]);
+    expect(postRecovery(run, MAX_POST_RESUME_STARTS)).toBe("exhausted");
+  });
+  it("only holds a run that cannot be resumed at the posting step", () => {
+    expect(postRecovery({ ...base, history: rec("post_review", "post_review") }, 0)).toBe("hold");
+    expect(postRecovery({ ...base, history: rec("review") }, 0)).toBe("hold");
+    expect(postRecovery({ ...base, status: "succeeded", history: rec("post_review") }, 0)).toBe("hold");
+    expect(postRecovery({ status: "failed", history: rec("post_review") }, 0)).toBe("hold");
   });
 });
 

@@ -106,6 +106,18 @@ export function resumeAtPost(run: { status: string; history?: readonly { id: str
   return n >= 1 && n < MAX_ATTEMPTS_PER_HEAD;
 }
 
+/** At most this many starts of a resume at the posting step for one run and posting count (a start that never reaches the step leaves no record). */
+export const MAX_POST_RESUME_STARTS = 3;
+
+/** What to do with a failed run of a head: resume it at the posting step, leave it to a person (starts used up), or only hold the head. */
+export function postRecovery(
+  run: { status: string; history?: readonly { id: string }[]; flowDef?: unknown; state?: unknown },
+  starts: number,
+): "resume" | "exhausted" | "hold" {
+  if (!resumeAtPost(run)) return "hold";
+  return starts < MAX_POST_RESUME_STARTS ? "resume" : "exhausted";
+}
+
 /** How many records of the posting step a run has (each time it reached that step). */
 export function postAttempts(run: { history?: readonly { id: string }[] }): number {
   return (run.history ?? []).filter((h) => h.id === POST_STEP).length;

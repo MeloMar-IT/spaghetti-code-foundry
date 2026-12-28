@@ -69,7 +69,8 @@ import { JIRA_SOURCE_NAME, JiraPostLog, type JiraDiscovery, checkJira, jiraLockK
 import { suppliedWorkSource } from "../work-sources/contract.js";
 import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
 import { fixSource } from "../review/pr-fix.js";
-import { MAX_ATTEMPTS_PER_HEAD, POST_STEP, budgetStoppedReview, failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
+import { PostResumeStarts, postResumesFile } from "./pr-review-resumes.js";
+import { MAX_POST_RESUME_STARTS, POST_STEP, budgetStoppedReview, failedRunsForHead, postAttempts, postRecovery, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
 import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
@@ -3616,17 +3617,27 @@ export class Watcher {
   }
 
   /**
-   * Resumes this process queued at a posting step, per run id. A resume that never starts leaves no record, so it is
-   * counted here (not persisted: a restart gives the run new tries).
+   * Starts of a resume at a posting step, per run id and posting count, kept on disk. A resume that never starts leaves
+   * no record, so it is counted here. A start is saved before it is queued: if the process stops in between, that start
+   * stays used (the safe side: the limit is never exceeded).
    */
-  private postResumeTries = new Map<string, number>();
+  private postResumes?: PostResumeStarts;
+  private postResumeStore(): PostResumeStarts {
+    if (!this.postResumes) {
+      this.postResumes = new PostResumeStarts(postResumesFile(this.cfg.id));
+      this.postResumes.load();
+      const problem = this.postResumes.problem;
+      if (problem && !this.status.lastActions.some((a) => a.endsWith(problem))) this.act(problem);
+    }
+    return this.postResumes;
+  }
 
   /**
    * For the newest failed run of this head: `resume` when it goes on at its posting step now, and `hold` when it reached
    * that step at all. A held head gets no fresh run: a fresh run would stop at ALREADY_REVIEWED and record success
    * while the fixed comments stay open.
    */
-  private postRecoveryFor(history: ReviewHistoryEntry[], pr: { number: number; headRefOid: string }): { resume?: RunSummary; hold: boolean } {
+  private postRecoveryFor(history: ReviewHistoryEntry[], pr: { number: number; headRefOid: string }): { resume?: RunSummary; posts?: number; starts?: number; hold: boolean; exhausted?: string } {
     try {
       const sch = this.d.scheduler;
       const id = failedRunsForHead(history, this.cfg.id, pr.number, pr.headRefOid)[0];
@@ -3634,7 +3645,13 @@ export class Watcher {
       const run = sch.get(id);
       if (!run || run.archivedAt || flowRetired(run) || run.vars?.github_repo !== this.repo) return { hold: false };
       if (sch.isActive(id) || sch.isQueued(id) || postAttempts(run) === 0) return { hold: false };
-      if (resumeAtPost(run) && (this.postResumeTries.get(id) ?? 0) < MAX_ATTEMPTS_PER_HEAD) return { resume: run, hold: true };
+      const counts = this.postResumeStore();
+      if (counts.memoryOnly) return { hold: true }; // the count cannot be trusted across a restart: no resume (no fresh run either)
+      const posts = postAttempts(run);
+      const starts = counts.starts(id, posts);
+      const what = postRecovery(run, starts);
+      if (what === "resume") return { resume: run, posts, starts, hold: true };
+      if (what === "exhausted") return { hold: true, exhausted: id };
       return { hold: true };
     } catch (e) {
       this.d.log(`[${this.cfg.id}] ! could not look at a failed review run of PR #${pr.number}: ${errorLine((e as Error).message)}`);
@@ -3698,6 +3715,10 @@ export class Watcher {
     }
     const history = this.runHistory(`watcher ${this.cfg.id} pr #`);
     const today = reviewsToday(history, this.cfg.id);
+    // a count is kept while its run is failed (still a recovery target) or still queued or running; a finished run's count goes
+    const sch = this.d.scheduler;
+    const statusOf = new Map(sch.briefs().map((b) => [b.runId, b.status as string]));
+    this.postResumeStore().retain((id) => statusOf.get(id) === "failed" || sch.isActive(id) || sch.isQueued(id));
     let started = 0; // all runs and resumes queued by this check (max_per_tick)
     let fresh = 0; // new reviews only (max_reviews_per_day); a resume is not a new review
     let freshStopped = false;
@@ -3705,6 +3726,10 @@ export class Watcher {
       if (resumed + started >= this.cfg.max_per_tick) break;
       const recovery = this.postRecoveryFor(history, pr);
       const resume = recovery.resume;
+      if (recovery.exhausted) {
+        const msg = `PR #${pr.number} head ${pr.headRefOid.slice(0, 12)} → review run ${recovery.exhausted} could not be resumed at ${POST_STEP} after ${MAX_POST_RESUME_STARTS} starts; it is left to a person`;
+        if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+      }
       const verdict = shouldReview(pr, { excludeLabels: this.cfg.exclude_labels, headNeedsRun: !!resume || (!recovery.hold && headNeedsRun(history, this.cfg.id, pr.number, pr.headRefOid)) });
       if (!verdict.review) continue;
       if (freshStopped && !resume) continue;
@@ -3723,15 +3748,25 @@ export class Watcher {
       const { flow } = loadFlow(this.flowName(), this.d.repo);
       if (refusalFor(this.refusals(), this.repo, flow.name)) continue; // it would be refused again (#922)
       if (resume) {
+        const counts = this.postResumeStore();
+        const posts = recovery.posts ?? postAttempts(resume);
+        const starts = recovery.starts ?? 0;
+        // the start is saved before it is queued; when it cannot be saved nothing is queued
+        if (!counts.record(resume.runId, posts, new Date())) {
+          const msg = `PR #${pr.number}: review run ${resume.runId} was not resumed: ${counts.problem ?? "its count of starts cannot be saved"}`;
+          if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+          continue;
+        }
         try {
           this.queue({ kind: "resume", runId: resume.runId, from: POST_STEP }, { lockKey, source: reviewSource(this.cfg.id, pr.number, pr.headRefOid) });
         } catch (e) {
+          // the queue may have kept the job before it failed to save it: then the start is used
+          if (!sch.isQueued(resume.runId) && !sch.isActive(resume.runId)) counts.undo(resume.runId, posts);
           const msg = `PR #${pr.number}: review run ${resume.runId} could not be resumed at ${POST_STEP}: ${errorLine((e as Error).message)}`;
           if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
           continue;
         }
-        this.postResumeTries.set(resume.runId, (this.postResumeTries.get(resume.runId) ?? 0) + 1);
-        this.act(`PR #${pr.number} head ${pr.headRefOid.slice(0, 12)} → review run ${resume.runId} goes on at ${POST_STEP} (its posting step failed)`);
+        this.act(`PR #${pr.number} head ${pr.headRefOid.slice(0, 12)} → review run ${resume.runId} goes on at ${POST_STEP} (its posting step failed; start ${starts + 1} of ${MAX_POST_RESUME_STARTS})`);
         started++;
         continue;
       }
