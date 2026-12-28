@@ -3539,13 +3539,15 @@ steps:
 
       Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.
       Stay with the conflicts: work only on the files that `git diff --name-only --diff-filter=U` lists, and on staged files that still hold a conflict marker, an opening `<<<<<<< ` or a closing `>>>>>>> ` (`grep -lE "^(<<<<<<< |>>>>>>> )"` over `git diff --cached --name-only`; the merge check rejects both). In these files work only on the conflicting parts. The one exception: after a conflict in flows/, blocks/ or scripts/build-flows.mjs, run `npm run flows` and stage its output. The issue above is context: do not build, finish or improve it here.
-      Find the conflicts with Grep (the pattern `^(<<<<<<< |>>>>>>> )`, with line numbers) and read a large file only around them (Read with offset and limit), not as a whole. Change a conflicting part with Edit; do not rewrite a whole file with Write, except for the regeneration above.
+      Find the conflicts with Grep (the pattern `^(<<<<<<< |>>>>>>> )`, with line numbers) and read a large file only around them (Read with offset and limit), not as a whole.
+      Do not retype a conflicting part that becomes one side as it is, or both sides one after the other (each side added its own lines): run `conflict-pick list <file>` to see the revision and the numbered parts, then `conflict-pick <file> <numbers|all> ours|theirs|both <revision>` (list again before each pick: the numbers change after a pick; ours: the lines after `<<<<<<<`, the branch checked out; theirs: the lines before `>>>>>>>`, the branch merged in; both: ours, then theirs). When both sides hold the same work (the same fix made twice), keep one side whole instead of blending them. If `conflict-pick` is not found, use Edit.
+      Change a part that needs lines of both sides with Edit; do not rewrite a whole file with Write, except for the regeneration above.
       Do not run the whole test suite and do not fix tests or code outside the conflicts: the next steps test the merge, and a fix step repairs what fails. Check a resolved file at most with the build and its own test file.
       If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
       Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run
       git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).
       A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.
-      Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
+      Change files with the Edit and Write tools, not with a script or sed; the one exception is `conflict-pick` above. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
@@ -3562,6 +3564,7 @@ steps:
       - Bash(git show*)
       - Bash(npm run flows)
       - Bash(npm ci)
+      - Bash(conflict-pick *)
     on_success: finish_merge
     on_no_result: check_merge
     allow_commands:
@@ -4566,13 +4569,15 @@ steps:
 
       Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.
       Stay with the conflicts: work only on the files that `git diff --name-only --diff-filter=U` lists, and on staged files that still hold a conflict marker, an opening `<<<<<<< ` or a closing `>>>>>>> ` (`grep -lE "^(<<<<<<< |>>>>>>> )"` over `git diff --cached --name-only`; the merge check rejects both). In these files work only on the conflicting parts. The one exception: after a conflict in flows/, blocks/ or scripts/build-flows.mjs, run `npm run flows` and stage its output. The issue above is context: do not build, finish or improve it here.
-      Find the conflicts with Grep (the pattern `^(<<<<<<< |>>>>>>> )`, with line numbers) and read a large file only around them (Read with offset and limit), not as a whole. Change a conflicting part with Edit; do not rewrite a whole file with Write, except for the regeneration above.
+      Find the conflicts with Grep (the pattern `^(<<<<<<< |>>>>>>> )`, with line numbers) and read a large file only around them (Read with offset and limit), not as a whole.
+      Do not retype a conflicting part that becomes one side as it is, or both sides one after the other (each side added its own lines): run `conflict-pick list <file>` to see the revision and the numbered parts, then `conflict-pick <file> <numbers|all> ours|theirs|both <revision>` (list again before each pick: the numbers change after a pick; ours: the lines after `<<<<<<<`, the branch checked out; theirs: the lines before `>>>>>>>`, the branch merged in; both: ours, then theirs). When both sides hold the same work (the same fix made twice), keep one side whole instead of blending them. If `conflict-pick` is not found, use Edit.
+      Change a part that needs lines of both sides with Edit; do not rewrite a whole file with Write, except for the regeneration above.
       Do not run the whole test suite and do not fix tests or code outside the conflicts: the next steps test the merge, and a fix step repairs what fails. Check a resolved file at most with the build and its own test file.
       If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
       Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run
       git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).
       A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.
-      Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
+      Change files with the Edit and Write tools, not with a script or sed; the one exception is `conflict-pick` above. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
@@ -4589,6 +4594,7 @@ steps:
       - Bash(git show*)
       - Bash(npm run flows)
       - Bash(npm ci)
+      - Bash(conflict-pick *)
     on_success: finish_back
     on_no_result: check_merge_back
     allow_commands:

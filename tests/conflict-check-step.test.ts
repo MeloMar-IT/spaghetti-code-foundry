@@ -39,6 +39,23 @@ describe("check_merge", () => {
   });
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
+  it("passes a real conflict that conflict-pick resolved, staged, through the merge check", () => {
+    conflict();
+    const wrapper = resolve("tools/agent-bin/conflict-pick");
+    const list = spawnSync("sh", [wrapper, "list", "a.txt"], { cwd: work, encoding: "utf8", env });
+    expect(list.status, list.stderr).toBe(0);
+    const rev = /^revision ([0-9a-f]{16})$/m.exec(list.stdout)?.[1];
+    expect(rev, list.stdout).toBeDefined();
+    const pick = spawnSync("sh", [wrapper, "a.txt", "all", "both", rev ?? ""], { cwd: work, encoding: "utf8", env });
+    expect(pick.status, pick.stdout + pick.stderr).toBe(0);
+    expect(readFileSync(join(work, "a.txt"), "utf8")).toBe("develop\nfeature\n");
+    git("add", "a.txt");
+    const r = check();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/^MERGE_CHECKED:/m);
+    expect(out("rev-parse", "HEAD^2")).toBe(out("rev-parse", "feature/6-x"));
+  });
+
   it("commits a resolved and staged merge, and schedules the static checks", () => {
     conflict();
     write("a.txt", "develop\nfeature\n"); git("add", "a.txt");
@@ -222,6 +239,17 @@ describe("the conflict prompts", () => {
   it("keep the build and test hints", () => {
     for (const id of ids) {
       for (const text of ["npm run flows", "npm test -- <file>", "npm run build"]) expect(prompt(id)).toContain(text);
+    }
+  });
+
+  it("tell both steps to pick a side with conflict-pick, and to fall back to Edit", () => {
+    for (const id of ids) {
+      const p = prompt(id);
+      for (const text of ["conflict-pick list <file>", "ours|theirs|both", "keep one side whole", "If `conflict-pick` is not found, use Edit", "the one exception is `conflict-pick` above"]) {
+        expect(p, `${id}: ${text}`).toContain(text);
+      }
+      const step = flow.steps.find((s) => s.id === id);
+      expect(step?.type === "claude" ? step.allowed_tools : [], id).toContain("Bash(conflict-pick *)");
     }
   });
 
