@@ -128,9 +128,20 @@ export function githubTries(dir, since) {
 /** The current counts: GitHub = the baseline of the batch plus the ledger; tests = GitHub + here. */
 export function tally(s, tries) {
   counts(s);
+  const saved = count(s.runs.github), now = count(tries);
   // A state saved by an older version has no baseline: what it had counted for GitHub becomes it.
-  if (!Number.isSafeInteger(s.ledgerBase) || s.ledgerBase < 0) s.ledgerBase = count(s.runs.github);
-  s.runs.github = s.ledgerBase + count(tries);
+  if (!Number.isSafeInteger(s.ledgerBase) || s.ledgerBase < 0) s.ledgerBase = saved;
+  else {
+    // `ledgerTries` = ledger tries the last count already included. Whatever is above base + that was added by an
+    // older writer (a rollback): it moves into the baseline.
+    // ASSUMED: without a valid `ledgerTries` (a state saved before it, or a writer that did not update it) the saved
+    // count is taken as holding no ledger tries. This over-counts, so the limits stop earlier, but a read-only check
+    // (`batchStop`) that never saves cannot undercount a rolled-back state, however often it reads the same file.
+    const seen = Number.isSafeInteger(s.ledgerTries) && s.ledgerTries >= 0 ? s.ledgerTries : 0;
+    s.ledgerBase += Math.max(0, saved - s.ledgerBase - seen);
+  }
+  s.ledgerTries = now;
+  s.runs.github = s.ledgerBase + now;
   s.runs.here = count(s.runs.here);
   s.tests = s.runs.github + s.runs.here;
   return s;

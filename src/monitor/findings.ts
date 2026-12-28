@@ -78,8 +78,14 @@ export interface EarlierStory {
   clockWhy?: "update" | "restart" | "waited";
 }
 
+/** The id of a place held before a story is made (#2001). */
+export const RESERVATION_RE = /^rs-[0-9a-f]{24}$/;
+const goodReservation = (v: unknown): v is string => typeof v === "string" && RESERVATION_RE.test(v);
+
 /** The bug story written for a finding (see report.ts). Times are ISO text. */
 export interface StoryRef {
+  /** The place this story held in monitor-stories.json (rs-<24 hex>) until the count took it (#2001, #2021); the count settles it when it takes the story from this file. */
+  reservation?: string;
   /** owner/repo the story lives in. */
   repo: string;
   issue: number;
@@ -387,21 +393,24 @@ const validReport = (r: unknown): r is StoryRef => {
 };
 /** A story reference without malformed fields of a shared story: the reference itself stays. */
 function tidyReport(r: StoryRef): StoryRef {
-  const { cause, shares, noNote, attempt, changed, ...rest } = r;
+  const { cause, shares, noNote, attempt, changed, reservation, ...rest } = r;
   const text = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 1000;
   const tried = tidyAttempt(attempt);
   const files = tidyChanged(changed);
-  return { ...rest, ...(text(cause) ? { cause } : {}), ...(text(shares) ? { shares } : {}), ...(noNote === true ? { noNote } : {}), ...(tried ? { attempt: tried } : {}), ...(files ? { changed: files } : {}) };
+  return { ...rest, ...(goodReservation(reservation) ? { reservation } : {}), ...(text(cause) ? { cause } : {}), ...(text(shares) ? { shares } : {}), ...(noNote === true ? { noNote } : {}), ...(tried ? { attempt: tried } : {}), ...(files ? { changed: files } : {}) };
 }
 /**
- * A report that fails the full check, reduced to what the count needs (#2001): the repository, the issue and the time it was made. The
+ * A report that fails the full check, reduced to what the count needs (#2001): the repository, the issue, the time it was made and the place it held. The
  * link is only for display (missing: empty). Nothing else is kept, so no half fix state is left. Undefined when the count fields are bad.
  */
 function coreReport(r: unknown): StoryRef | undefined {
   if (!r || typeof r !== "object") return undefined;
-  const { repo, issue, url, at, seen } = r as Record<string, unknown>;
+  const { repo, issue, url, at, seen, reservation } = r as Record<string, unknown>;
   if (typeof repo !== "string" || typeof issue !== "number" || !Number.isSafeInteger(issue) || issue < 1 || !isTime(at)) return undefined;
-  return { repo, issue, url: typeof url === "string" ? url : "", at, seen: typeof seen === "number" && Number.isFinite(seen) ? seen : 0 };
+  return {
+    repo, issue, url: typeof url === "string" ? url : "", at, seen: typeof seen === "number" && Number.isFinite(seen) ? seen : 0,
+    ...(goodReservation(reservation) ? { reservation } : {}),
+  };
 }
 const shortText = (t: unknown): t is string => typeof t === "string" && t.length > 0 && t.length <= 300;
 /** What a story tried, with only well-formed texts; undefined when none is left. */

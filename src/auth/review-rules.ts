@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { loadConfig } from "../config.js";
 import { DEFAULT_WORKSPACE, suppliedWorkspaces, validWorkspaceId, type Workspace } from "../workspaces/list.js";
+import { savedTeamRuleIds } from "../workspaces/downgrade.js";
 import { findLocalRepo, getRepo, listAllRepos, type RepoRecord } from "./repos.js";
 import { isLocalRepoName } from "./local-name.js";
 import { RepoError, githubNameOf } from "./repo-url.js";
@@ -116,12 +117,16 @@ export function repoReviewRulesFor(githubRepo: string | undefined, owner: string
 interface TeamDeps {
   supplied: typeof suppliedWorkspaces;
   load: () => { workspaces: readonly Workspace[] };
+  /** The workspaces whose rules `scf workspaces downgrade` saved aside (#2011). Default: the side file. */
+  saved?: () => ReadonlySet<string>;
 }
-const TEAM_DEPS: TeamDeps = { supplied: suppliedWorkspaces, load: loadConfig };
+const TEAM_DEPS: TeamDeps = { supplied: suppliedWorkspaces, load: loadConfig, saved: savedTeamRuleIds };
 
 /**
  * The team's rules: the `review_rules` of the run's workspace. "default" and an unknown id have none. Not `currentWorkspaces()`:
- * that reads a failed load as an empty list, which would hide a broken config as "no rules". Never throws.
+ * that reads a failed load as an empty list, which would hide a broken config as "no rules". While the rules of a workspace are
+ * saved aside (`scf workspaces downgrade`) and config.yaml has none, the answer is `error` (the run stops), and so it is when the
+ * side file cannot be read. A plugin's list does not use the side file. Never throws.
  */
 export function teamReviewRules(workspace: string | undefined, deps: TeamDeps = TEAM_DEPS): RulesLookup {
   if (!validWorkspaceId(workspace) || workspace === DEFAULT_WORKSPACE) return {};
@@ -135,7 +140,9 @@ export function teamReviewRules(workspace: string | undefined, deps: TeamDeps = 
       list = deps.load().workspaces;
     }
     const text = list.find((w) => w.id === workspace)?.review_rules;
-    return text ? { text } : {};
+    if (text) return { text };
+    if (!supplied && (deps.saved ?? savedTeamRuleIds)().has(workspace)) return { error: true };
+    return {};
   } catch {
     return { error: true };
   }

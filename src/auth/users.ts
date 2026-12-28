@@ -184,6 +184,12 @@ const UserSchema = z
       .optional(),
     /** Only a person: the Jira account id an admin mapped to it (#1947). Written only when set. */
     jiraAccountId: z.string().regex(WORK_AUTHOR_ID_RE).optional(),
+    /**
+     * Only a provider account the company directory changed through SCIM (#1709). `change`: the id of its latest change, so a cut-off
+     * change is known to have reached this file or not. `blocked`: the directory made the block that stands now; every other change of
+     * the status removes it in the same write.
+     */
+    scim: z.object({ change: z.uuid(), blocked: z.literal(true).optional() }).strict().optional(),
   })
   .strict();
 
@@ -223,6 +229,7 @@ const FileSchema = z
       if (u.source === "provider" && (u.passwordHash !== undefined || u.passwordLink)) ctx.addIssue({ code: "custom", message: "provider with password", path: ["users", i, "source"] });
       if (u.workspace !== undefined && u.source !== "provider") ctx.addIssue({ code: "custom", message: "workspace without provider", path: ["users", i, "workspace"] });
       if ((u.groupAccess !== undefined || u.handGrants !== undefined) && u.source !== "provider") ctx.addIssue({ code: "custom", message: "group access without provider", path: ["users", i, "groupAccess"] });
+      if (u.scim !== undefined && u.source !== "provider") ctx.addIssue({ code: "custom", message: "scim without provider", path: ["users", i, "scim"] });
       if (u.handGrants !== undefined && u.groupAccess === undefined) ctx.addIssue({ code: "custom", message: "hand grants without group access", path: ["users", i, "handGrants"] });
       if (u.passwordLink) {
         if (links.has(u.passwordLink.id)) ctx.addIssue({ code: "custom", message: "duplicate", path: ["users", i, "passwordLink", "id"] });
@@ -242,8 +249,8 @@ const FileSchema = z
   });
 
 export type User = z.infer<typeof UserSchema>;
-/** The account fields that only newer versions know (grants, group access, hand grants, Jira account); see users-downgrade.ts. */
-export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true, owedAudit: true, jiraAccountId: true });
+/** The account fields that only newer versions know (grants, group access, hand grants, SCIM state, Jira account); see users-downgrade.ts. */
+export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true, owedAudit: true, scim: true, jiraAccountId: true });
 /** Every key of an account record. */
 export const ACCOUNT_FIELDS: readonly string[] = Object.keys(UserSchema.shape);
 /** Why `file` is not a valid users.json, or undefined. */
@@ -251,7 +258,7 @@ export function usersFileProblem(file: unknown): string | undefined {
   const r = FileSchema.safeParse(file);
   return r.success ? undefined : (r.error.issues[0]?.message ?? "not valid");
 }
-export type PublicUser = Omit<User, "passwordHash" | "passwordLink" | "token" | "owedAudit">;
+export type PublicUser = Omit<User, "passwordHash" | "passwordLink" | "token" | "owedAudit" | "scim">;
 export type UsersFile = z.infer<typeof FileSchema>;
 
 const read = (): UsersFile => readJsonFile(usersPath(), FileSchema, { version: 1, users: [] });
@@ -259,11 +266,14 @@ export const readUsersFile = read;
 /** The sidecar of `scf user downgrade` (users-downgrade.ts): present while users.json is prepared for an older version. */
 export const usersDowngradePath = (): string => join(dataHome(), "users-downgrade.json");
 
-/** True for an account that holds a newer field that gives or narrows access (not only a Jira account id, which changes no access). */
-export const holdsAccessFields = (u: Pick<User, "grants" | "groupAccess" | "handGrants" | "owedAudit">): boolean =>
-  u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.owedAudit !== undefined;
+/**
+ * True for an account that holds a newer field that gives or narrows access, or the SCIM state of the directory (not only a Jira
+ * account id, which changes no access).
+ */
+export const holdsAccessFields = (u: Pick<User, "grants" | "groupAccess" | "handGrants" | "owedAudit" | "scim">): boolean =>
+  u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.owedAudit !== undefined || u.scim !== undefined;
 
-/** True for an account that holds a field the older version does not know (grants, group access, hand grants, Jira account). */
+/** True for an account that holds a field the older version does not know (grants, group access, hand grants, owed audit lines, SCIM state, Jira account). */
 export const holdsNewerFields = (u: User): boolean => holdsAccessFields(u) || u.jiraAccountId !== undefined;
 
 /**
@@ -300,7 +310,7 @@ export const isBreakGlass = (u: User): boolean =>
   u.breakGlass === true && u.source !== "provider" && u.role === "admin" && u.status === "active" && u.passwordHash !== undefined;
 
 export function publicUser(u: User): PublicUser {
-  const { passwordHash: _hash, passwordLink: _link, token: _token, owedAudit: _owed, ...rest } = u;
+  const { passwordHash: _hash, passwordLink: _link, token: _token, owedAudit: _owed, scim: _scim, ...rest } = u;
   return rest;
 }
 
@@ -833,10 +843,13 @@ export async function setStatus(id: string, status: "active" | "blocked", opts: 
   return change(
     id,
     (u, all) => {
-      if (u.status === status && !stopWork) return undefined;
+      // blocking an account the directory blocked is a change too: the block becomes the caller's (#1709)
+      if (u.status === status && !stopWork && !(status === "blocked" && u.scim?.blocked)) return undefined;
       if (status === "blocked" && isLastAdmin(all, u)) throw new UserError("last-admin", LAST_ADMIN);
-      const { stopWork: _old, ...rest } = u;
-      const next: User = stopWork ? { ...rest, status, stopWork: randomUUID() } : { ...rest, status };
+      const { stopWork: _old, scim, ...rest } = u;
+      // the block is no longer the directory's (#1709): it may not undo what is decided here
+      const kept = scim ? { ...rest, scim: { change: scim.change } } : rest;
+      const next: User = stopWork ? { ...kept, status, stopWork: randomUUID() } : { ...kept, status };
       return { next, event: status === "blocked" ? { action: "block", stopWork } : { action: "unblock" } };
     },
     { endSessions: status === "blocked", by: opts.by },
@@ -1010,6 +1023,15 @@ export interface DeletedUser {
 
 export const AI_ASSIGNMENT_NOT_AUDITED = "the removal of its AI account assignment is not in the audit log";
 
+const beforeDelete: Array<() => void> = [];
+/**
+ * `settle` runs under the lock before an account is deleted, and may throw to stop the delete. SCIM (scim-store.ts) writes the audit
+ * lines it owes this way (#1709); it registers itself, so that users.ts does not import it (a cycle).
+ */
+export function onBeforeDeleteLocked(settle: () => void): void {
+  if (!beforeDelete.includes(settle)) beforeDelete.push(settle);
+}
+
 /**
  * Deletes an account. Order: limits override, repositories (with their watchers, one audit line each), refinement sessions and Ask Foundry conversations, sessions, then credentials (with a new key), then users.json, then the AI account assignment, so every partial state is
  * safe and a second run finishes the job. The last admin that is not blocked cannot be deleted.
@@ -1024,6 +1046,8 @@ export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
     if (settleRoleAuditsLocked() > 0) {
       throw new UserError("changed", "a role or grant change still waits for its audit line; try again when the audit log can be written");
     }
+    // The account also shows that a change of the directory was made (#1709): its lines are written first too. A failure stops the delete.
+    for (const settle of beforeDelete) settle();
     return audited(opts.by, { action: "delete", userId: id }, () => {
       // A refinements.json that cannot be read stops the delete before anything changes; then the repository list
       // (a repos.json that cannot be read stops it too), then the refinement sessions.
