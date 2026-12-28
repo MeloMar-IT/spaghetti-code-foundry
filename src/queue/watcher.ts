@@ -3694,7 +3694,7 @@ export class Watcher {
     if (!look) return;
     await Promise.all(pullsToLookUp(sources, this.cfg.id, open).map(async (pr) => {
       try {
-        const v = await look.call(this.store, pr, 10_000);
+        const v = await look.call(this.store, pr, 30_000);
         if (v.state === "OPEN") open.heads.set(pr, v.headRefOid);
         else if (v.state === "CLOSED" || v.state === "MERGED") open.closed.add(pr);
       } catch (e) {

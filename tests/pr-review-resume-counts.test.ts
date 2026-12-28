@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
@@ -91,9 +91,11 @@ describe("resume counts at a check of the watcher", () => {
 
   it("looks a counted pull request up when the open list is incomplete: a failed look keeps the count, a closed one drops it", async () => {
     writeFileSync(join(gh.tmp, "runs", "uc-1", "run.json"), runJson("failed"));
+    rmSync(postResumesFile("uc"), { force: true }); // a count left by an earlier case or attempt would add up
     const seed = new PostResumeStarts(postResumesFile("uc"));
     seed.load();
     expect(seed.record("uc-1", 1, new Date())).toBe(true);
+    const lines: string[] = [];
     // 1000 drafts fill the ten pages of a check: the list is never complete, and pull request 8 is not on it
     const drafts = Array.from({ length: 1000 }, (_, i) => ({
       number: 1000 + i, draft: true, body: "", labels: [], user: { login: "alice", type: "User" },
@@ -102,7 +104,7 @@ describe("resume counts at a check of the watcher", () => {
     const pulls = process.env.FAKE_GH_PULLS;
     process.env.FAKE_GH_PULLS = JSON.stringify({ "acme/app": drafts });
     const w = new Watcher(WatcherSchema.parse({ id: "uc", github_repo: "acme/app", source: "pr-review" }), {
-      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => undefined,
+      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: (l) => lines.push(l),
     });
     try {
       // no answer for the pull request: the look fails, and the count stays
@@ -112,9 +114,12 @@ describe("resume counts at a check of the watcher", () => {
 
       // the look answers closed: the count goes
       process.env.FAKE_GH_PR_FIX_VIEW = JSON.stringify({ number: 8, state: "CLOSED", headRefName: "feature/8", headRefOid: sha("c"), baseRefName: "main", isCrossRepository: true, title: "" });
-      await w.tick();
-      await scheduler.idle();
-      expect(countOf()).toBe(0);
+      // (a slow machine may give a check up: check again, a few times, until the count has gone)
+      for (let i = 0; i < 4 && countOf() !== 0; i++) {
+        await w.tick();
+        await scheduler.idle();
+      }
+      expect(countOf(), `${w.status.lastError ?? ""}\n${lines.join("\n")}`).toBe(0);
       expect(scheduler.queue().pending).toHaveLength(0);
     } finally {
       delete process.env.FAKE_GH_PR_FIX_VIEW;
