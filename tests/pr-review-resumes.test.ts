@@ -2,8 +2,9 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { POST_RESUMES_MAX_ENTRIES, PostResumeStarts } from "../src/queue/pr-review-resumes.js";
-import { MAX_POST_RESUME_STARTS } from "../src/queue/pr-review-watch.js";
+import { z } from "zod";
+import { POST_RESUMES_MAX_ENTRIES, POST_RESUMES_MAX_PARKED, PostResumeStarts, parkedCountsFile } from "../src/queue/pr-review-resumes.js";
+import { MAX_POST_RESUME_STARTS, postRecovery } from "../src/queue/pr-review-watch.js";
 
 const dirs: string[] = [];
 const tmp = () => {
@@ -117,8 +118,154 @@ describe("PostResumeStarts", () => {
     s.record("run-1", 1, at(1));
     rmSync(file);
     mkdirSync(file); // the file is now a folder: the save fails
-    s.retain(() => false);
+    s.retain(() => "drop");
     expect(s.starts("run-1", 1)).toBe(1);
+  });
+
+  describe("parked counts (#2052)", () => {
+    const recordN = (s: PostResumeStarts, id: string, n: number) => {
+      for (let i = 0; i < n; i++) s.record(id, 1, at(i));
+    };
+    const failedRun = { status: "failed", history: [{ id: "post_review" }], flowDef: {}, state: {} };
+
+    it("a parked count still answers, in this instance and after a reload, and keeps the run exhausted", () => {
+      const file = join(tmp(), "r", "w.json");
+      const s = open(file);
+      recordN(s, "run-1", MAX_POST_RESUME_STARTS);
+      s.retain(() => "park");
+      expect(s.starts("run-1", 1)).toBe(MAX_POST_RESUME_STARTS);
+      expect(s.runIds()).toEqual([]);
+      const again = open(file);
+      expect(again.starts("run-1", 1)).toBe(MAX_POST_RESUME_STARTS);
+      expect(postRecovery(failedRun, again.starts("run-1", 1))).toBe("exhausted");
+      const data = JSON.parse(readFileSync(file, "utf8")) as { entries: unknown[] };
+      expect(data.entries).toEqual([]);
+      const parkedData = JSON.parse(readFileSync(parkedCountsFile(file), "utf8")) as { parked: { runId: string }[] };
+      expect(parkedData.parked.map((e) => e.runId)).toEqual(["run-1"]);
+    });
+
+    it("a parked run that is resumed again moves back to the active list and keeps its starts", () => {
+      const file = join(tmp(), "r", "w.json");
+      const s = open(file);
+      recordN(s, "run-1", 2);
+      s.retain(() => "park");
+      expect(s.record("run-1", 1, at(9))).toBe(true);
+      expect(s.starts("run-1", 1)).toBe(3);
+      expect(s.runIds()).toEqual(["run-1"]);
+      expect(Object.keys(JSON.parse(readFileSync(file, "utf8")) as object)).toEqual(["version", "entries"]);
+    });
+
+    it("parked counts take no active slot", () => {
+      const s = open(join(tmp(), "r", "w.json"));
+      for (let i = 0; i < POST_RESUMES_MAX_ENTRIES; i++) s.record(`run-${i}`, 1, at(i));
+      expect(s.record("new", 1, at(9000))).toBe(false);
+      s.retain(() => "park");
+      expect(s.record("new", 1, at(9001))).toBe(true);
+      expect(s.starts("run-0", 1)).toBe(1);
+    });
+
+    it("only a drop deletes a parked count; keep and park leave it", () => {
+      const file = join(tmp(), "r", "w.json");
+      const s = open(file);
+      s.record("run-1", 1, at(1));
+      s.retain(() => "park");
+      s.retain(() => "keep");
+      s.retain(() => "park");
+      expect(open(file).starts("run-1", 1)).toBe(1);
+      s.retain(() => "drop");
+      expect(s.starts("run-1", 1)).toBe(0);
+      const again = open(file);
+      expect(again.starts("run-1", 1)).toBe(0);
+      expect(Object.keys(JSON.parse(readFileSync(file, "utf8")) as object)).toEqual(["version", "entries"]);
+    });
+
+    it("a count is never evicted to make room: a full parked list leaves the next count active", () => {
+      const file = join(tmp(), "w.json");
+      const parked = Array.from({ length: POST_RESUMES_MAX_PARKED }, (_, i) => ({ runId: `old-${i}`, posts: 1, starts: 3, at: "2026-12-01T00:00:00Z" }));
+      writeFileSync(parkedCountsFile(file), JSON.stringify({ version: 1, parked }));
+      const s = open(file);
+      expect(s.memoryOnly).toBe(false);
+      s.record("run-1", 1, at(1));
+      s.retain(() => "park");
+      expect(s.runIds()).toEqual(["run-1"]);
+      expect(s.starts("old-0", 1)).toBe(3);
+      expect(s.starts(`old-${POST_RESUMES_MAX_PARKED - 1}`, 1)).toBe(3);
+    });
+
+    it("a failed save of a park leaves the count active with the same starts", () => {
+      const dir = tmp();
+      const file = join(dir, "w.json");
+      const s = open(file);
+      recordN(s, "run-1", 2);
+      rmSync(file);
+      mkdirSync(file); // the save fails
+      s.retain(() => "park");
+      expect(s.runIds()).toEqual(["run-1"]);
+      expect(s.starts("run-1", 1)).toBe(2);
+    });
+
+    it("parked counts sit in their own file: the main file stays version 1 with its entries, which the previous version's schema reads", () => {
+      const file = join(tmp(), "r", "w.json");
+      const s = open(file);
+      s.record("run-1", 1, at(1));
+      s.record("run-2", 1, at(2));
+      s.retain((id) => (id === "run-1" ? "park" : "keep"));
+      const text = readFileSync(file, "utf8");
+      expect(JSON.parse(text)).toEqual({ version: 1, entries: [expect.objectContaining({ runId: "run-2" })] });
+      // the schema of the previous version: it reads this file (and ignores the parked counts, which it never sees)
+      const PreviousSchema = z.object({ version: z.literal(1), entries: z.array(z.object({ runId: z.string() })).max(500) });
+      expect(PreviousSchema.safeParse(JSON.parse(text)).success).toBe(true);
+      expect(JSON.parse(readFileSync(parkedCountsFile(file), "utf8"))).toEqual({ version: 1, parked: [expect.objectContaining({ runId: "run-1" })] });
+      // a previous version writes the main file over: the parked count is in its own file, so the next reader still finds it
+      writeFileSync(file, JSON.stringify({ version: 1, entries: [] }));
+      expect(open(file).starts("run-1", 1)).toBe(1);
+    });
+
+    it("a malformed parked file makes the store memory only and keeps the bytes; a duplicate id prefers the active count", () => {
+      const dir = tmp();
+      const bad = join(dir, "bad.json");
+      const text = JSON.stringify({ version: 1, parked: [{ runId: "../x", posts: 1, starts: 1, at: "2026-12-01T00:00:00Z" }] });
+      writeFileSync(parkedCountsFile(bad), text);
+      const b = open(bad);
+      expect(b.memoryOnly).toBe(true);
+      expect(readFileSync(parkedCountsFile(bad), "utf8")).toBe(text);
+      const dup = join(dir, "dup.json");
+      const row = (starts: number) => ({ runId: "run-1", posts: 1, starts, at: "2026-12-01T00:00:00Z" });
+      writeFileSync(dup, JSON.stringify({ version: 1, entries: [row(1)] }));
+      writeFileSync(parkedCountsFile(dup), JSON.stringify({ version: 1, parked: [row(3)] }));
+      expect(open(dup).starts("run-1", 1)).toBe(3);
+    });
+
+    it("an upgrade after the previous version recorded a start on a parked run keeps the exhaustion, not the smaller active count", () => {
+      const file = join(tmp(), "w.json");
+      const s = open(file);
+      recordN(s, "run-1", MAX_POST_RESUME_STARTS);
+      s.retain(() => "park");
+      // the previous version cannot see the parked count: it counts a start from zero and saves the main file
+      writeFileSync(file, JSON.stringify({ version: 1, entries: [{ runId: "run-1", posts: 1, starts: 1, at: "2026-12-30T00:00:00Z" }] }));
+      const upgraded = open(file);
+      expect(upgraded.starts("run-1", 1)).toBe(MAX_POST_RESUME_STARTS);
+      expect(postRecovery(failedRun, upgraded.starts("run-1", 1))).toBe("exhausted");
+    });
+
+    it("a second write that fails after the main file is saved: the start counts (record is true) and a reload keeps it", () => {
+      const file = join(tmp(), "r", "w.json");
+      const s = open(file);
+      recordN(s, "run-1", 2);
+      s.retain(() => "park"); // now the parked file exists
+      expect(s.record("run-1", 1, at(7))).toBe(true);
+      // the parked file cannot be replaced now: the write of the parked file fails after the main file was saved
+      rmSync(parkedCountsFile(file));
+      mkdirSync(parkedCountsFile(file));
+      expect(s.record("run-1", 1, at(8))).toBe(true);
+      expect(s.problem).toMatch(/parked counts/);
+      expect(s.starts("run-1", 1)).toBe(4);
+      rmSync(parkedCountsFile(file), { recursive: true, force: true });
+      const reloaded = open(file);
+      expect(reloaded.memoryOnly).toBe(false);
+      expect(reloaded.starts("run-1", 1)).toBe(4);
+      expect(reloaded.runIds()).toEqual(["run-1"]);
+    });
   });
 
   it("cycling beyond the cap never resets a count: the run beyond it is refused and the others keep theirs", () => {
@@ -145,7 +292,7 @@ describe("PostResumeStarts", () => {
     s.record("exhausted", 1, at(2));
     s.record("exhausted", 1, at(3));
     s.record("exhausted", 1, at(4));
-    s.retain((id) => id !== "finished");
+    s.retain((id) => (id === "finished" ? "drop" : "keep"));
     expect(s.starts("finished", 1)).toBe(0);
     expect(s.starts("exhausted", 1)).toBe(MAX_POST_RESUME_STARTS);
     const again = open(file);

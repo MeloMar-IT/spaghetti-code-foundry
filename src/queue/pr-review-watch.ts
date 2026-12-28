@@ -202,38 +202,44 @@ export const PULL_LOOKUPS_PER_CHECK = 10;
 
 /**
  * The pull requests of counted runs (their sources; busy runs left out by the caller) that the open list does not settle:
- * none when the list is complete, else at most PULL_LOOKUPS_PER_CHECK, in the order given (#2051).
+ * none when the list is complete, else at most PULL_LOOKUPS_PER_CHECK. They are taken in ascending order starting after
+ * `after` (the last number the previous check picked) and wrapping around, so every one is looked up in time even when
+ * some lookups keep failing (#2052).
  */
-export function pullsToLookUp(sources: readonly (string | undefined)[], watcherId: string, open: OpenHeads): number[] {
+export function pullsToLookUp(sources: readonly (string | undefined)[], watcherId: string, open: OpenHeads, after: number): number[] {
   if (open.complete) return [];
-  const out = new Set<number>();
+  const unique = new Set<number>();
   for (const source of sources) {
-    if (out.size >= PULL_LOOKUPS_PER_CHECK) break;
     const parsed = parseReviewSource(source, watcherId);
-    if (parsed && !open.heads.has(parsed.pr) && !open.closed.has(parsed.pr)) out.add(parsed.pr);
+    if (parsed && !open.heads.has(parsed.pr) && !open.closed.has(parsed.pr)) unique.add(parsed.pr);
   }
-  return [...out];
+  const nums = [...unique].sort((a, b) => a - b);
+  return [...nums.filter((n) => n > after), ...nums.filter((n) => n <= after)].slice(0, PULL_LOOKUPS_PER_CHECK);
 }
 
+/** What happens to the count of a run: it stays, it is parked (kept apart, for a pull request that may come back), or it is dropped. */
+export type CountFate = "keep" | "park" | "drop";
+
 /**
- * Whether the count of resume starts of a run stays. It goes only when the run is confirmed no longer a recovery
- * target; anything unknown (no run file readable, missing identification) keeps it (#2051).
+ * What to do with the count of resume starts of a run. It is dropped only when the run can never be a recovery target again.
+ * It is parked when it can be one again if its pull request comes back (another head, closed, or missing from a complete
+ * list): a head that returns or a reopened pull request must not get fresh starts. Anything unknown keeps it (#2051, #2052).
  */
-export function keepPostResumeCount(run: CountedRun, o: { watcherId: string; repo: string; open: OpenHeads }): boolean {
-  if (run.busy) return true;
+export function postResumeCountFate(run: CountedRun, o: { watcherId: string; repo: string; open: OpenHeads }): CountFate {
+  if (run.busy) return "keep";
   const b = run.brief;
-  if (!b) return run.place !== "archive" && run.place !== "absent";
-  if (b.archived) return false;
-  if (b.status === "succeeded" || b.status === "cancelled") return false;
+  if (!b) return run.place !== "archive" && run.place !== "absent" ? "keep" : "drop";
+  if (b.archived) return "drop";
+  if (b.status === "succeeded" || b.status === "cancelled") return "drop";
   // a damaged but readable file without this metadata is unknown, not ineligible
-  if (b.githubRepo === undefined || b.source === undefined) return true;
-  if (b.githubRepo !== o.repo) return false;
+  if (b.githubRepo === undefined || b.source === undefined) return "keep";
+  if (b.githubRepo !== o.repo) return "drop";
   const parsed = parseReviewSource(b.source, o.watcherId);
-  if (!parsed) return false;
+  if (!parsed) return "drop";
   const head = o.open.heads.get(parsed.pr);
-  if (head !== undefined) return head === parsed.head;
-  if (o.open.closed.has(parsed.pr)) return false;
-  return !o.open.complete;
+  if (head !== undefined) return head === parsed.head ? "keep" : "park";
+  if (o.open.closed.has(parsed.pr)) return "park";
+  return o.open.complete ? "park" : "keep";
 }
 
 /** What a stopped run's file says that decides a resume. */
