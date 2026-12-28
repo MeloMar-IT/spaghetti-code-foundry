@@ -38,13 +38,23 @@ export interface ThreadDeps {
   /** Puts the entries into the facts of the check. */
   add: (entries: readonly unknown[]) => ReviewCommentFacts[];
   failed: (msg: string) => void;
+  /** Milliseconds left before the check gives up; unset means no limit. */
+  timeLeft?: () => number;
+  /** The time kept for one page request (default FIX_CALL_TIMEOUT_MS). */
+  pageMs?: number;
+  /** Called when a read is not started for lack of time: the next check then reads the failure reports first. */
+  onTimeShort?: () => void;
 }
+
+/** The time kept for one page request of a thread read: the call timeout, or less when the check has a short deadline. */
+export const threadPageMs = (deadlineMs: number): number => Math.min(FIX_CALL_TIMEOUT_MS, Math.floor(deadlineMs / 4));
 
 /**
  * Reads the thread of a pull request on from its saved place (up to FIX_PR_PAGES * FIX_PR_CHUNKS calls in one check).
  * A resumed read takes the last page read before together with the next one, in one call, and that page must still hold the last comment
  * read: when it does not (comments were deleted, so pages moved), the read starts over, because a marker may have moved to a page already passed.
  * So every successful call moves the read on, also when a check has time for only one. A read error returns undefined, the place kept.
+ * With `timeLeft`, a call is started only when time is left for all its page requests (`pages * pageMs`); otherwise the read stops, place kept.
  */
 export async function scanThread(pr: number, t: ThreadDeps): Promise<ThreadMarks | undefined> {
   const scans = t.backlog.scans;
@@ -60,6 +70,11 @@ export async function scanThread(pr: number, t: ThreadDeps): Promise<ThreadMarks
   try {
     for (let n = 0; more && n < FIX_PR_PAGES * FIX_PR_CHUNKS; n++) {
       const pages = verify !== undefined ? 2 : 1;
+      // a call whose pages cannot all be answered before the deadline would spend the time and move nothing on: stop, the place is kept
+      if (t.timeLeft && t.timeLeft() < pages * (t.pageMs ?? FIX_CALL_TIMEOUT_MS)) {
+        t.onTimeShort?.();
+        break;
+      }
       const r = await t.call(() => t.read(pr, from, pages));
       const facts = r.entries.flatMap((e) => reviewCommentFacts(e) ?? []);
       if (verify !== undefined && !facts.some((f) => f.id === verify)) { // the pages moved: start over
