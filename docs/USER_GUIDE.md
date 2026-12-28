@@ -6344,6 +6344,12 @@ flowchart LR
   marked done. These environment settings change the times:
   `FACTORY_DEVELOP_SETTLE_SEC` (default `120`), `FACTORY_DEVELOP_QUIET_MAX_SEC` (default `1800`, at most
   `2100`) and `FACTORY_DEVELOP_QUIET_POLL_SEC` (default `15`).
+- **The conflict agent keeps whole parts with `conflict-pick`.** When a conflict is one side, or both
+  sides, of a block, the agent (`resolve_conflicts`, or `resolve_back` in a hotfix) keeps that side with
+  the `conflict-pick` tool instead of retyping it. The tool lists the numbered blocks of a file, then
+  keeps the chosen side (`ours`, `theirs` or `both`) of the chosen blocks. It refuses, and leaves the file
+  unchanged, on a malformed marker, a stale revision, a symlink, a path outside the workspace or a file
+  over 20 MB. The agent uses Edit for parts that need lines from both sides.
 - **The conflict agent ends without a result.** The agent that resolves a merge conflict
   (`resolve_conflicts`, or `resolve_back` in a hotfix) may finish its files and still end with no
   result event, or run out of time. The run then does not stop at once: a check step looks at the
