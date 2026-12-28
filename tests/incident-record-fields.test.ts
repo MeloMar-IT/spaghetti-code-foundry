@@ -67,7 +67,7 @@ describe("the file", () => {
   it("the new fields survive a save and a read, and the main file never holds the copy", () => {
     const full = record({
       faultFacts: facts(),
-      postmortem: { file: "p.md", at: T, gapPages: 10, attempt: { repo: "acme/shop", at: T, pages: 2, by: "foundry-bot" }, gaps: [{ kind: "cause-test", attempt: true, by: "foundry-bot" }] },
+      postmortem: { file: "p.md", at: T, gapScan: { repo: "acme/shop", top: T, next: 5, boundary: { number: 7, created_at: T }, head: { number: 9, created_at: T } }, attempt: { repo: "acme/shop", at: T, pages: 2, by: "foundry-bot" }, gaps: [{ kind: "cause-test", attempt: true, by: "foundry-bot" }] },
     });
     saveIncidents({ version: 1, incidents: [full] }, file);
     expect(readIncidents(file).file.incidents).toEqual([full]);
@@ -78,14 +78,26 @@ describe("the file", () => {
   it("a damaged value is dropped and the rest of the record is kept", () => {
     const bad = record({
       faultFacts: { ...facts(), count: -5 },
-      postmortem: { file: "p.md", at: T, gapPages: 0, gaps: [{ kind: "cause-test", by: "foundry-bot" }, { kind: "retry", attempt: true, by: "a b" }] },
+      postmortem: { file: "p.md", at: T, gapScan: { repo: "acme/shop", top: T, next: 0, boundary: { number: 7, created_at: T } }, gaps: [{ kind: "cause-test", by: "foundry-bot" }, { kind: "retry", attempt: true, by: "a b" }] },
     });
     saveIncidents({ version: 1, incidents: [bad] }, file);
     const [got] = readIncidents(file).file.incidents;
     expect(got?.faultFacts).toBeUndefined();
-    expect(got?.postmortem?.gapPages).toBeUndefined();
+    expect(got?.postmortem?.gapScan).toBeUndefined();
     expect(got?.postmortem?.gaps).toEqual([{ kind: "cause-test" }, { kind: "retry", attempt: true }]);
     expect(got?.summary).toBe("s");
+  });
+
+  it("a scan whose boundary has no time is dropped, a bad head is dropped alone, and a legacy page count is dropped", () => {
+    const scan = { repo: "acme/shop", top: T, next: 5, boundary: { number: 7, created_at: T } };
+    const noTime = record({ postmortem: { file: "p.md", at: T, gapScan: { ...scan, boundary: { number: 7 } } as never } });
+    const badHead = record({ postmortem: { file: "p.md", at: T, gapScan: { ...scan, head: { number: 0, created_at: T } } as never } });
+    const legacy = record({ postmortem: { file: "p.md", at: T, gapPages: 10 } as never });
+    saveIncidents({ version: 1, incidents: [{ ...noTime, id: "aaaaaaaaaaaa" }, { ...badHead, id: "bbbbbbbbbbbb" }, { ...legacy, id: "cccccccccccc" }] }, file);
+    const [a, b, c] = readIncidents(file).file.incidents;
+    expect(a?.postmortem).toEqual({ file: "p.md", at: T });
+    expect(b?.postmortem?.gapScan).toEqual(scan);
+    expect(c?.postmortem).toEqual({ file: "p.md", at: T });
   });
 });
 

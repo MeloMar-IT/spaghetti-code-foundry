@@ -18,7 +18,8 @@
 // comment names every open part, a second run does nothing.
 // Env (also): FACTORY_VAR_TRIGGER_LABEL, FACTORY_RUN_ID, FACTORY_FIRST_INFO, FACTORY_WORKING_LABELS.
 // Output: lines for each action, last line `CLOSE_PARTS: none | already done | closed #a #b; left open #c`.
-// Output: a Markdown tree of the family (original → parts → this issue), last line `FAMILY: none | part | open-parts`.
+// Output: a Markdown tree of the family (original → parts → this issue), then `LOOKUP: ok | incomplete #n [#m …]`
+// (incomplete: those issues of the Part chain could not be read), last line `FAMILY: none | part | open-parts`.
 //   part       this issue is itself a part of a split (also through closed parents)
 //   open-parts open issues name this issue as the original of a split
 // Exit 1 (message on stderr) when the issue or the open list can't be read, or when the open list is full
@@ -441,4 +442,7 @@ if (family === "none") {
   console.log(lines.join("\n"));
   for (const n of notes) console.log(n);
 }
+// The lookup status: which issues of the Part chain could not be read. Decided here, not from the titles in the tree.
+const unread = chain.filter((e) => !e.issue).map((e) => `#${e.number}`);
+console.log(unread.length ? `LOOKUP: incomplete ${unread.join(" ")}` : "LOOKUP: ok");
 console.log(`FAMILY: ${family}`);

@@ -412,7 +412,7 @@ describe("buildStory of an error-budget-low finding", () => {
     stories_unaided: ["`storyEvents` in `src/reliability/targets.ts`"],
     release_installed: ["`releaseEvents`", "`src/reliability/record.ts`"],
     branches_green: ["`redIntervals`", "`src/monitor/incidents.ts`"],
-    fault_found: ["`faultEvents`", "`firstEvidence`"],
+    fault_found: ["`faultEvents`", "`detectableTime`"],
     health_up: ["`upMinutes`"],
   };
 
@@ -462,7 +462,7 @@ describe("buildStory of an error-budget-low finding", () => {
     };
     const text = buildStory(budget("error-budget-low|acme/app|fault_found"), { lines: undefined, builtinSteps: steps, buildable }).body;
     expect(text).toContain("Target: Fault found in time (`fault_found`)");
-    expect(text).toContain("`firstEvidence`");
+    expect(text).toContain("`detectableTime`");
     expect(text).not.toContain("acme/app");
   });
 });

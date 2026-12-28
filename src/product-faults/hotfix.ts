@@ -79,6 +79,17 @@ export function storyLabels(entry: FaultStory | undefined, buildLabel: string): 
   return { labels: [buildLabel], held: false, decided: false };
 }
 
+/**
+ * Does a saved decision still fit the hotfix path of the flow now (#1866)? A decline always does; an approval only while its label is one of
+ * `hotfixLabels` (GapPolicy.hotfix: the flow's hotfix labels while the path is on), trimmed and in any letter case, as the flow matches them.
+ */
+export function decisionFits(decision: FaultStory["hotfix"] | undefined, hotfixLabels: readonly string[] | undefined): boolean {
+  if (decision?.decision !== "approve") return true;
+  const label = decision.label?.trim().toLowerCase();
+  if (!label) return false;
+  return (hotfixLabels ?? []).some((l) => l.trim().toLowerCase() === label);
+}
+
 export type FaultHotfixAction = "urgent" | "approve" | "decline";
 const AUDIT: Record<FaultHotfixAction, "fault-urgent" | "hotfix-approve" | "hotfix-decline"> = { urgent: "fault-urgent", approve: "hotfix-approve", decline: "hotfix-decline" };
 

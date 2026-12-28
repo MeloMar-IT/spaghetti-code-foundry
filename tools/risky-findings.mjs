@@ -46,7 +46,7 @@
 // loaded exits 1, and the flow then makes no follow-up story (#1830). The commands record, gate, posted, comment, asked, reread,
 // pass-over and follow-up exit 1, because they decide what is asked, posted and filed.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -209,19 +209,51 @@ function load(runDir) {
     if (a) state.answered = a;
     else throw bad("answered is malformed");
   }
+  if (hasControl(j)) {
+    try {
+      guardFromOlder(runDir); // best effort: covers a record saved before the guard existed; a read never fails because of it
+    } catch {
+      // the guard is only a protection
+    }
+  }
   return state;
+}
+
+// Every older version saves through `${FILE}.tmp`; a folder there makes its save fail (EISDIR), so it cannot drop the owner's state (#1839).
+const LEGACY_TMP = `${FILE}.tmp`;
+const CONTROL_KEYS = ["question", "asked", "answered", "fixRounds"];
+const hasControl = (o) => CONTROL_KEYS.some((k) => o[k] !== undefined);
+
+/** Makes the folder that stops older versions from writing the record. A file an older writer left there is removed first. */
+function guardFromOlder(runDir) {
+  const g = join(runDir, LEGACY_TMP);
+  try {
+    if (!lstatSync(g).isDirectory()) rmSync(g, { force: true });
+  } catch (e) {
+    if (e?.code !== "ENOENT") throw e;
+  }
+  mkdirSync(g, { recursive: true });
+  // A file inside, so a backup (which keeps files, not empty folders) restores the guard with the record.
+  writeFileSync(join(g, "keep"), "Stops older versions from overwriting reliability-findings.json (#1839).\n");
 }
 
 function save(runDir, state) {
   const file = join(runDir, FILE);
-  writeFileSync(`${file}.tmp`, JSON.stringify(state, null, 2) + "\n");
-  renameSync(`${file}.tmp`, file);
+  if (hasControl(state)) guardFromOlder(runDir);
+  writeFileSync(`${file}.new`, JSON.stringify(state, null, 2) + "\n");
+  renameSync(`${file}.new`, file);
+}
+
+/** True when the environment names a review the ledger has not recorded yet. */
+function isNewReview(state, env) {
+  const n = Number(env.FACTORY_RAN_RELIABILITY_REVIEW);
+  return Number.isInteger(n) && n > state.reviews;
 }
 
 /** Adds the newest review as a round. Returns true when the state changed (the caller saves). */
 function add(state, env) {
   const n = Number(env.FACTORY_RAN_RELIABILITY_REVIEW);
-  if (!Number.isInteger(n) || n <= state.reviews) return false;
+  if (!isNewReview(state, env)) return false;
   state.rounds.push({ review: n, findings: parseFindings(env.FACTORY_OUT_RELIABILITY_REVIEW) });
   state.reviews = n;
   assignIds(state.rounds);
@@ -468,8 +500,22 @@ export function createStory({ title, body }, timeoutSec = CREATE_TIMEOUT_SEC) {
 }
 
 /**
+ * Publishes only a text that settle wrote for the stored ledger (#1960): a script saved before #1830 runs `follow-up` even after a failed
+ * `settle`, which must not publish an old text. Throws when the ledger is behind the environment or the text is not what the ledger produces.
+ */
+function checkPending(state, text, env) {
+  if (isNewReview(state, env)) {
+    throw new Error(`the newest review (${Number(env.FACTORY_RAN_RELIABILITY_REVIEW)}) is not recorded in ${FILE}: settle did not finish, so no follow-up story is made`);
+  }
+  const expected = followupText(state, env);
+  if (expected === undefined || text !== `${expected}\n`) {
+    throw new Error(`${FOLLOWUP} does not match the findings in ${FILE}: settle did not finish, so no follow-up story is made from it`);
+  }
+}
+
+/**
  * `follow-up`: the run's one follow-up story, from reliability-followup.md. A story an earlier try made is found again by its marker.
- * Any failure: exit 1, the pending file stays.
+ * The text is published only when it matches the current ledger (#1960). Any failure: exit 1, the pending file stays.
  */
 function followUpCommand(dir) {
   const state = load(dir);
@@ -486,6 +532,7 @@ function followUpCommand(dir) {
     throw e;
   }
   if (!text.trim()) return;
+  checkPending(state, text, process.env);
   if (!runIdOk()) throw new Error("FACTORY_RUN_ID is not set");
   const nl = text.indexOf("\n");
   const title = (nl < 0 ? text : text.slice(0, nl)).trim();

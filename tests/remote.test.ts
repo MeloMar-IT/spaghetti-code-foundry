@@ -75,7 +75,7 @@ describe("the command table", () => {
 
   it("leaves the words of the file commands alone", () => {
     // these file commands take sub-commands of their own; an API command with the same name would hide them
-    const taken: Record<string, string[]> = { monitor: ["on", "off", "status"], user: ["create", "list", "password", "role", "block", "unblock", "delete"], credential: ["rotate-key", "check"], skills: ["pin", "unpin"], service: ["install", "uninstall", "status"] };
+    const taken: Record<string, string[]> = { monitor: ["on", "off", "status"], user: ["create", "list", "password", "role", "block", "unblock", "delete"], credential: ["rotate-key", "check"], skills: ["pin", "unpin"], service: ["install", "uninstall", "status"], watchers: ["downgrade", "downgrade-undo"], workspaces: ["downgrade", "downgrade-undo"] };
     const clash = ALL.filter((c) => taken[c.area]?.includes(c.action)).map((c) => `${c.area} ${c.action}`);
     expect(clash).toEqual([]);
     for (const helper of ["analyst", "governor", "flaky", "limits", "blockage", "digest", "run", "resume", "approve", "reject", "clean", "serve", "ui", "test-step"]) expect(ALL.some((c) => c.area === helper)).toBe(false);
@@ -523,6 +523,14 @@ describe("what the security review found", () => {
     expect(await w.scf(["blocks", "--repo", "."])).toMatchObject({ code: undefined, out: "" });
     for (const own of ["on", "off", "status"]) expect(await w.scf(["monitor", own])).toMatchObject({ code: undefined, out: "", err: "" });
     for (const area of ["flows", "blocks", "monitor"]) expect((await w.scf([area, "--help"])).out).toContain(`scf ${area} — commands:`);
+    // `scf watchers` stays the server's area; the two file commands are left to their own code, and the help names them
+    const io = { isTTY: false, ask: async () => "", askHidden: async () => "", readStdinLine: async () => undefined, out: () => {}, err: () => {} };
+    expect(await remoteCommand(["watchers", "downgrade"], { io })).toBeUndefined();
+    expect(await remoteCommand(["watchers", "downgrade-undo", "--discard", "x"], { io })).toBeUndefined();
+    const help = (await w.scf(["watchers", "--help"])).out;
+    expect(help).toContain("scf watchers — commands:");
+    expect(help).toContain("scf watchers downgrade, scf watchers downgrade-undo");
+    expect((await w.scf(["watchers"])).out).toContain("scf watchers — commands:");
   });
 
   it("15: gives up after a time, and does not wait for a stream that never ends", async () => {

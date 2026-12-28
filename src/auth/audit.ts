@@ -7,6 +7,8 @@ import { z } from "zod";
 import { clientOf } from "./audit-client.js";
 import { authLockHeld, dataHome, openAppendLocked, replaceFileLocked, StoreError, withAuthLock } from "./store.js";
 import { compareCodeUnits } from "../code-unit-order.js";
+import { auditCleanUp, auditLineWritten } from "../audit-sinks/contract.js";
+import type { RemovedLine } from "../audit-sinks/cursor.js";
 
 /**
  * The audit log: one JSON line per account change or event (a sign-in), in `audit.jsonl` (not `.json`, so the
@@ -16,13 +18,17 @@ import { compareCodeUnits } from "../code-unit-order.js";
  * A `service-line` detail holds text a service account wrote itself (#884): it is the program's claim, checked only for its
  * shape, and never a token. A `service-start`, `service-stop` or `service-refuse` line (#941) is written when a change to `services:`
  * in config.yaml is applied; its target is the service name and its detail a fixed sentence.
+ * A change the company directory makes through SCIM (#1709) has the actor `scim`; its lines never hold a user or group name.
+ * After an append the audit sinks of plugins (#1713) are told to read the log; that never fails or delays the write.
  */
 export const auditPath = () => join(dataHome(), "audit.jsonl");
 
 const Role = z.enum(["admin", "user"]);
 /** The actor of an automatic change made by the monitor (#647): not an account, so the audit shows it as `monitor`. */
 export const MONITOR_ACTOR = "monitor";
-const Base = { time: z.iso.datetime(), by: z.union([z.literal("cli"), z.uuid()]), userId: z.uuid() };
+/** The actor of a change the company directory made through SCIM (#1709): not an account, so the audit shows it as `scim`. */
+export const SCIM_ACTOR = "scim";
+const Base = { time: z.iso.datetime(), by: z.union([z.literal("cli"), z.literal(SCIM_ACTOR), z.uuid()]), userId: z.uuid() };
 
 /** Actions of an event line. Later parts add names here. */
 export const EVENT_ACTIONS = [
@@ -117,6 +123,10 @@ export const EVENT_ACTIONS = [
   "platform-login-change",
   "deploy-start",
   "preview-start",
+  "scim-token-set",
+  "scim-token-clear",
+  "scim-user-change",
+  "scim-group-change",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
 export const TARGET_MAX = 255;
@@ -126,7 +136,7 @@ const short = (max: number) => z.string().refine((s) => s.length >= 1 && s.lengt
 const EventSchema = z
   .object({
     time: z.iso.datetime(),
-    by: z.union([z.literal("cli"), z.literal("anonymous"), z.literal(MONITOR_ACTOR), z.uuid()]),
+    by: z.union([z.literal("cli"), z.literal("anonymous"), z.literal(MONITOR_ACTOR), z.literal(SCIM_ACTOR), z.uuid()]),
     action: z.enum(EVENT_ACTIONS),
     result: z.enum(["ok", "failed"]),
     userId: z.uuid().optional(),
@@ -183,6 +193,7 @@ export function prepareAuditLocked(by: string, event: AuditEvent, time = new Dat
         }
         throw e;
       }
+      auditLineWritten(); // only after the append; it never throws, waits or logs
     },
     close: () => file.close(),
   };
@@ -206,6 +217,7 @@ export function prepareAuditBatchLocked(by: string, events: readonly AuditEvent[
           missed = true; // a cut-off line is ended before the next one, so the lines after it stay whole
         }
       }
+      auditLineWritten();
       if (missed) throw new StoreError("cannot-write", auditPath(), "could not be written; the account change was made but is not in the audit log");
     },
     close: () => file.close(),
@@ -804,14 +816,21 @@ export function purgeAudit(
         }
       }
       if (!any) return 0;
-      let removed = 0;
-      replaceFileLocked(file, (write) => {
+      const removed: RemovedLine[] = [];
+      let replaced = () => {};
+      const fill = (write: (bytes: Uint8Array) => void) => {
+        let pos = 0;
         for (const p of pieces()) {
-          if (p.old) removed++;
+          if (p.old) removed.push({ start: pos, end: pos + p.bytes.length });
           else write(p.bytes);
+          pos += p.bytes.length;
         }
+      };
+      replaceFileLocked(file, fill, (tmp) => {
+        replaced = auditCleanUp(removed, tmp); // the audit sinks go on at the same line of the new file (#1713)
       });
-      return removed;
+      replaced();
+      return removed.length;
     } finally {
       closeSync(fd);
     }

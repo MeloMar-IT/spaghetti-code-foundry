@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { findingsFile } from "../src/monitor/findings.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
-import type { Verdict } from "../src/monitor/guard.js";
+import { writeLog, type LogEntry, type Verdict } from "../src/monitor/guard.js";
 import { countMade, readLedger, recordStoryMade, storyMadeId } from "../src/monitor/story-ledger.js";
 import type { RestIssue } from "../src/github.js";
 import { mergeAlert, type FaultInvestigation, type ProductFault } from "../src/product-faults/model.js";
@@ -30,6 +31,7 @@ let dir: string;
 let file: string;
 let ledger: string;
 let log: string;
+let findings: string;
 let logs: string[];
 let left: number;
 
@@ -38,6 +40,7 @@ beforeEach(() => {
   file = join(dir, "product-faults.json");
   ledger = join(dir, "monitor-stories.json");
   log = join(dir, "monitor-log.jsonl");
+  findings = join(dir, "monitor-findings.json");
   logs = [];
   left = 6;
 });
@@ -97,7 +100,7 @@ function deps(over: Partial<FaultStoryDeps> = {}, s = memStore()): FaultStoryDep
     record: (e, at) => recordStoryMade(e, { at: at ?? NOW, now: NOW, file: ledger, logFile: log }),
     budget: { left: () => left, spend: (n) => { left -= n; } },
     file, lock: (fn) => fn(), clean: CLEAN, store: () => s.store, visibility: async () => "private",
-    ledgerFile: ledger, logFiles: [log], ...over,
+    ledgerFile: ledger, logFiles: [log], findingsFile: findings, ...over,
   };
 }
 const run = (over: Partial<FaultStoryDeps> = {}, s = memStore()) => fileFaultStories(NOW, deps(over, s));
@@ -180,7 +183,150 @@ describe("the count of the stories made", () => {
   });
 });
 
+/** A Reporter story made today that only the findings file has. */
+const reporterStory = () => writeFileSync(findings, JSON.stringify({ version: 1, findings: [{
+  detector: "monitor", fingerprint: "fp", severity: "minor", summary: "s", firstSeen: NOW.toISOString(), lastSeen: NOW.toISOString(), count: 1, gone: false, evidence: {},
+  report: { repo: REPO, issue: 7, url: "https://example.invalid/7", at: "2026-01-10T03:00:00.000Z", seen: 1 },
+}] }));
+
+describe("stories of the Reporter in the findings file (#1985)", () => {
+  it("counts it against the daily limit, so no product-fault story is made", async () => {
+    const f = fault(1);
+    write(f);
+    reporterStory();
+    const s = memStore();
+    expect(await run({ config: () => cfg({ per_day: 1, per_check: 3 }) }, s)).toEqual({ made: 0, taken: 0 });
+    expect(s.created).toHaveLength(0);
+    expect(problemOf(f)).toBe(faultLimitNote(1, 3));
+  });
+
+  it("leaves room when the limit is 2: one story is made and the count file has both", async () => {
+    write(fault(1));
+    reporterStory();
+    const s = memStore();
+    expect((await run({ config: () => cfg({ per_day: 2, per_check: 3 }) }, s)).made).toBe(1);
+    const r = readLedger(ledger);
+    expect(r.ok && r.entries).toHaveLength(2);
+  });
+
+  it("a story whose count write failed is kept by its log line; the limit counts it once the count file is repaired", async () => {
+    // The chain of the Reporter's record with real files: the count write fails (the count file is broken), the log line is written as
+    // the watcher's fallback does, and the next counts read it from the log.
+    const f = fault(1);
+    write(f);
+    const AT = new Date("2026-01-10T03:00:00.000Z");
+    const e: LogEntry = { event: "story-made", detector: "monitor", repo: REPO, issue: 7, id: storyMadeId(REPO, 7) };
+    writeFileSync(ledger, "{ broken");
+    expect(() => recordStoryMade(e, { at: AT, now: NOW, file: ledger, logFile: log })).toThrow();
+    writeLog(e, { now: AT, file: log });
+    const s = memStore();
+    expect(await run({ config: () => cfg({ per_day: 1, per_check: 3 }) }, s)).toEqual({ made: 0, taken: 0 });
+    expect(problemOf(f)).toBe(FAULT_PROBLEM_COUNT);
+    expect(readFileSync(ledger, "utf8")).toBe("{ broken");
+    writeFileSync(ledger, JSON.stringify({ version: 1, entries: [] }));
+    expect(await run({ config: () => cfg({ per_day: 1, per_check: 3 }) }, s)).toEqual({ made: 0, taken: 0 });
+    expect(problemOf(f)).toBe(faultLimitNote(1, 3));
+    expect(s.created).toHaveLength(0);
+    expect(countMade(new Date("2026-01-10T00:00:00.000Z"), { file: ledger, logFiles: [log], now: NOW })).toBe(1);
+  });
+
+  it("makes no story and says so when the findings file cannot be read", async () => {
+    const f = fault(1);
+    write(f);
+    writeFileSync(findings, "{ broken");
+    const s = memStore();
+    expect(await run({}, s)).toEqual({ made: 0, taken: 0 });
+    expect(problemOf(f)).toBe(FAULT_PROBLEM_COUNT);
+    expect(readFileSync(findings, "utf8")).toBe("{ broken");
+  });
+});
+
+describe("one count of the day limit for both writers (#1990)", () => {
+  const todayRef = { repo: "acme/app", issue: 7, at: NOW.toISOString() };
+
+  it("finding 1: a never-tried fault does not take the place of a pending create whose story exists", async () => {
+    const a = fault(1);
+    const b = fault(2);
+    write(a, b);
+    saveFaultStory(a.id, () => ({ at: NOW.toISOString(), pending: { at: NOW.toISOString() }, tried: "2026-01-10T10:00:00.000Z" }), NOW, file);
+    const s = memStore();
+    s.issues.push(markedIssue(a, 101));
+    left = 20;
+    expect(await run({ config: () => cfg({ per_day: 1, per_check: 3 }) }, s)).toEqual({ made: 1, taken: 1 });
+    expect(s.created).toHaveLength(0);
+    expect(stories().get(a.id)?.issue).toBe(101);
+    expect(stories().get(a.id)?.pending).toBeUndefined();
+    expect(problemOf(b)).toBe(faultLimitNote(1, 3));
+    expect(stories().get(b.id)?.tried).toBeUndefined();
+    left = 20;
+    await run({ config: () => cfg({ per_day: 1, per_check: 3 }) }, s);
+    expect(s.created).toHaveLength(0);
+  });
+
+  it("counts a Reporter story that only its finding still refers to", async () => {
+    const f = fault(1);
+    write(f);
+    const s = memStore();
+    await run({ config: () => cfg({ per_day: 1, per_check: 3 }), reported: () => [todayRef] }, s);
+    expect(s.created).toHaveLength(0);
+    expect(problemOf(f)).toBe(faultLimitNote(1, 3));
+  });
+
+  it("makes no story when the Reporter's references cannot be read", async () => {
+    const f = fault(1);
+    write(f);
+    const s = memStore();
+    await run({ reported: () => undefined }, s);
+    expect(s.created).toHaveLength(0);
+    expect(problemOf(f)).toBe(FAULT_PROBLEM_COUNT);
+  });
+
+  it("a reference already in the count is not counted twice", async () => {
+    const f = fault(1);
+    write(f);
+    writeFileSync(ledger, JSON.stringify({ version: 1, entries: [{ at: NOW.toISOString(), detector: "restart-loop", id: storyMadeId("acme/app", 7), repo: "acme/app", issue: 7 }] }));
+    const s = memStore();
+    await run({ config: () => cfg({ per_day: 2, per_check: 3 }), reported: () => [todayRef] }, s);
+    expect(s.created).toHaveLength(1);
+  });
+
+  it("the default reads the monitor findings file, and a damaged reference makes no story", async () => {
+    const f = fault(1);
+    write(f);
+    const ff = findingsFile();
+    mkdirSync(dirname(ff), { recursive: true });
+    const finding = (report: unknown) => ({ detector: "d", fingerprint: "d|1", severity: "minor", summary: "s", firstSeen: NOW.toISOString(), lastSeen: NOW.toISOString(), count: 1, gone: false, evidence: {}, report });
+    try {
+      writeFileSync(ff, JSON.stringify({ version: 1, findings: [finding({ repo: "acme/app", issue: 7, url: "https://example.invalid/7", at: NOW.toISOString(), seen: 1 })] }));
+      const s = memStore();
+      await run({ config: () => cfg({ per_day: 1, per_check: 3 }) }, s);
+      expect(s.created).toHaveLength(0);
+      expect(problemOf(f)).toBe(faultLimitNote(1, 3));
+      writeFileSync(ff, JSON.stringify({ version: 1, findings: [finding({ repo: "acme/app", issue: 7, at: "not a time" })] }));
+      await run({}, memStore());
+      expect(problemOf(f)).toBe(FAULT_PROBLEM_COUNT);
+    } finally {
+      rmSync(ff, { force: true });
+    }
+  });
+});
+
 describe("turn-taking", () => {
+  it("a pending fault whose listing keeps failing does not stop another fault's story at the next check", async () => {
+    const a = fault(1);
+    const b = fault(2);
+    write(a, b);
+    pendingAt(a);
+    await run({}, memStore({ failLists: 1 }));
+    expect(stories().get(a.id)?.tried).toBeDefined();
+    expect(stories().get(b.id)?.tried).toBeUndefined();
+    left = 6;
+    const s = memStore();
+    await run({}, s);
+    expect(stories().get(b.id)?.issue).toBe(101);
+    expect(stories().get(a.id)?.pending).toBeDefined();
+  });
+
   it("a fault whose listing keeps failing does not block the one after it", async () => {
     const a = fault(1);
     const b = fault(2);

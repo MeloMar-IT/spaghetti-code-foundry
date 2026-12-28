@@ -164,7 +164,7 @@ export function lockWaitLine(ms: number): string {
 }
 
 /**
- * The test runs of one step visit, one word per line: `full`, `below` (quick or failed-first tests), `reused` (an earlier pass) or `alone` (one test file, by the time budget).
+ * The test runs of one step visit, one word per line: `full`, `below` (quick or failed-first tests), `reused` (an earlier pass) or `alone` (one test file, by the time budget). `over` (a file run alone that went over its time budget) is no run of its own (#2015).
  * test-slot and the test steps of the flows append to it.
  */
 export const TEST_RUNS_FILE = "test-runs";
@@ -184,10 +184,12 @@ export const TEST_RUNS_LEGACY_CONTENT = "see test-runs.*.pending\n";
  * never remove each other's (see tools/test-slot, which writes this name).
  */
 export const TEST_RUNS_PENDING_NAME = /^test-runs\.\d+-\d+\.pending$/;
+/** A marker of one writer that could not add its line (`test-runs.over-<pid>-<time>.missing`, tools/test-budget.mjs; #2015). */
+const TEST_RUNS_OWN_MISSING = /^test-runs\.[\w-]+\.missing$/;
 const TEST_RUN_MARKERS = [TEST_RUNS_MISSING_FILE, TEST_RUNS_PENDING_FILE];
 /** True for a file name that says the test run record is not complete. */
 export function isTestRunMarker(name: string): boolean {
-  return TEST_RUN_MARKERS.includes(name) || TEST_RUNS_PENDING_NAME.test(name);
+  return TEST_RUN_MARKERS.includes(name) || TEST_RUNS_PENDING_NAME.test(name) || TEST_RUNS_OWN_MISSING.test(name);
 }
 /** The marker names in `dir`. Throws when the folder cannot be listed. */
 const testRunMarkers = (dir: string): string[] => readdirSync(dir).filter((n) => isTestRunMarker(n));
@@ -199,7 +201,7 @@ function saysIncomplete(dir: string, name: string): boolean {
   return !st.isFile() || st.size !== TEST_RUNS_LEGACY_CONTENT.length || readFileSync(file, "utf8") !== TEST_RUNS_LEGACY_CONTENT;
 }
 /** Also `stopped` (tools/test-silence): an attempt the watchdog stopped for silence. It is no test run; the monitor reads it as a stop sign. */
-const TEST_RUN_KINDS = ["full", "below", "reused", "alone", "stopped"] as const;
+const TEST_RUN_KINDS = ["full", "below", "reused", "alone", "stopped", "over"] as const;
 export type TestRuns = Partial<Record<(typeof TEST_RUN_KINDS)[number], number>>;
 
 /**

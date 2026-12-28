@@ -134,6 +134,10 @@ Usage:
   scf user break-glass <e-mail> on|off           Mark the emergency local admin
   scf user block <e-mail> [--stop-work] | unblock <e-mail>   Block or unblock an account
   scf user delete <e-mail>                       Delete an account and wipe its stored credentials
+  scf watchers downgrade                         Prepare repo-watchers.json for the version before pr-review watchers
+  scf watchers downgrade-undo [--discard <id>]   Put the saved watchers and options back after the upgrade
+  scf workspaces downgrade                       Prepare config.yaml for the version before team review rules
+  scf workspaces downgrade-undo [--discard <id>] Put the saved team review rules back after the upgrade
   scf plugins install <module> [--yes]          Add a plugin to config.yaml (it runs with full rights: you are asked first)
   scf plugins check [--json]                     Load the plugins without starting the server and report problems
   scf credential rotate-key | check              Re-encrypt stored credentials; check the secret store
@@ -143,6 +147,8 @@ Usage:
   scf auth set-deploy-token | clear-deploy-token   Keep the GitHub deploy token in the secret store (the set command takes no option; no step of a flow gets it)
   scf monitor off|on|status|steps|changes [days]  Stop or allow the monitor's bug stories; print the state; step measures; setting outcomes
   scf incidents list [--json]                    List the incidents the Foundry recorded by itself
+  scf alerts list [--json]                       List urgent alerts that failed after their last attempt
+  scf alerts retry <key>|all                     Send failed urgent alerts again
   scf metrics preview [--day YYYY-MM-DD]         Print the numbers-only shared metrics report of a day (default yesterday); nothing is sent
   scf metrics send [--day YYYY-MM-DD]            Send the shared metrics report of one ended day (default yesterday) to the receiver now
   scf components [kind]                          Print the version, SHA-256 and governance of each flow, policy pack, tool profile, model route set and context selector
@@ -757,7 +763,11 @@ async function main(argv: string[]): Promise<number> {
       const hint = adminHint();
       const { downgradeHint } = await import("./auth/users-downgrade.js");
       const downgrade = downgradeHint();
-      process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${factoryHome()}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n${hint ? `  ${hint}\n` : ""}${downgrade ? `  ${downgrade}\n` : ""}`);
+      const { watchersDowngradeHint } = await import("./repos/watchers-downgrade.js");
+      const watchersDowngrade = watchersDowngradeHint();
+      const { workspacesDowngradeHint } = await import("./workspaces/downgrade.js");
+      const workspacesDowngrade = workspacesDowngradeHint();
+      process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${factoryHome()}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n${hint ? `  ${hint}\n` : ""}${downgrade ? `  ${downgrade}\n` : ""}${watchersDowngrade ? `  ${watchersDowngrade}\n` : ""}${workspacesDowngrade ? `  ${workspacesDowngrade}\n` : ""}`);
       if (cmd === "ui" && !values["no-open"] && !process.env.FACTORY_NO_OPEN && process.platform === "darwin") execFile("open", [url]);
       // While the server waits to restart nothing queued starts, so only the active runs are waited for (queued jobs are saved).
       const queueIdle = () => restartIdle(ctx.scheduler);
@@ -1023,6 +1033,20 @@ async function main(argv: string[]): Promise<number> {
       return userCommand({ positionals: positionals.slice(1), values: given }, terminalIo());
     }
 
+    case "watchers": {
+      const { watchersCommand } = await import("./repos/watchers-downgrade.js");
+      const { terminalIo } = await import("./auth/cli.js");
+      const { help: _h, ...given } = values;
+      return watchersCommand({ positionals: positionals.slice(1), values: given }, terminalIo(), () => listAllRepos().map((r) => r.id));
+    }
+
+    case "workspaces": {
+      const { workspacesCommand } = await import("./workspaces/downgrade.js");
+      const { terminalIo } = await import("./auth/cli.js");
+      const { help: _h, ...given } = values;
+      return workspacesCommand({ positionals: positionals.slice(1), values: given }, terminalIo());
+    }
+
     case "plugins": {
       const { pluginsCommand } = await import("./plugins/cli.js");
       const { terminalIo } = await import("./auth/cli.js");
@@ -1099,6 +1123,11 @@ async function main(argv: string[]): Promise<number> {
     case "incidents": {
       const { incidentsCommand } = await import("./monitor/incident-check.js");
       return incidentsCommand(positionals.slice(1), { json: values.json }, (line) => void process.stdout.write(line + "\n"));
+    }
+
+    case "alerts": {
+      const { alertsCommand } = await import("./reliability/alerts-cli.js");
+      return alertsCommand(positionals.slice(1), { json: values.json }, (line) => void process.stdout.write(line + "\n"));
     }
 
     case "metrics": {

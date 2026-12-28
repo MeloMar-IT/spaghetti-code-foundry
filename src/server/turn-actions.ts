@@ -20,6 +20,8 @@ import { HttpError, readJson, send, str } from "./http.js";
 import { getRepo } from "../auth/repos.js";
 import { NO_ACCESS, platformRefusal, type Need } from "./platform-access.js";
 import { mayPush } from "./repo-change.js";
+import { ACCESS_DENIED, seesCampaign, settleOrRefuse } from "./access-check.js";
+import { mayAtWork } from "./workspace-scope.js";
 import type { ApiContext, Route } from "./server.js";
 import { MAX_TEXT, RetryPostError, badText, claimRetry, hintOnStory, retryWrites, signerOf, type RetryResult } from "./story-retry.js";
 import { markActed, turnFor, wasActed, yourTurn } from "./your-turn.js";
@@ -124,12 +126,20 @@ export function findItem(ctx: ApiContext, key: string, user: Pick<User, "id">, a
   if (!item || !mayActOn(ctx, item, user, admin)) throw new HttpError(404, "no such item");
   const refusal = watcherPlatformRefusal(ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher, user, admin, need);
   if (refusal !== undefined) throw new HttpError(403, refusal);
+  // the access decider (#1710), where the item's work is: an answer that was not asked (settleItem) is a refusal
+  if (!mayAtWork(ctx, whoOf(user, admin), need === "read" ? "see-work" : "approve", item.next)) throw new HttpError(403, ACCESS_DENIED);
   return item;
 }
 
+const whoOf = (user: Pick<User, "id"> & { kind?: User["kind"] }, admin: boolean): Pick<User, "id" | "role"> & { kind?: User["kind"] } => ({ id: user.id, role: admin ? "admin" : "user", ...(user.kind ? { kind: user.kind } : {}) });
+
+/** Asks what `findItem` needs from the access decider (#1710) before a route reads or acts on the item of `key`. */
+export const settleItem = (ctx: ApiContext, key: string, user: User, need: Need = "write"): Promise<void> =>
+  settleOrRefuse(() => findItem(ctx, key, user, user.role === "admin", new Date(), need));
+
 /** The items this person may act on, with opaque keys. */
 export function turnMine(ctx: ApiContext, user: Pick<User, "id">, admin: boolean, now = new Date()): { items: MineItem[] } {
-  const all = turnFor(ctx, now).all;
+  const all = turnFor(ctx, now, whoOf(user, admin)).all;
   const items = all
     .filter((i) => i.acts.length > 0 && !wasActed(ctx, i.key, i.stamp, now) && mayActOn(ctx, i, user, admin) && watcherPlatformRefusal(ctx.watchers.tracked().find((t) => t.watcher.id === i.watcher)?.watcher, user, admin, "write") === undefined)
     .map((i): MineItem => ({ key: opaqueKey(i.key), kind: i.next.kind, ...(i.next.runId ? { runId: i.next.runId } : {}), acts: i.acts }));
@@ -139,7 +149,7 @@ export function turnMine(ctx: ApiContext, user: Pick<User, "id">, admin: boolean
     const id = i.next.kind === "campaign" ? i.key.split("|")[1] : undefined;
     if (id === undefined || seen.has(id)) continue;
     const c = readCampaignSafely(id);
-    if (!c || !canSeeCampaign({ id: user.id, role: admin ? "admin" : "user" }, c)) continue;
+    if (!c || !canSeeCampaign({ id: user.id, role: admin ? "admin" : "user" }, c) || !seesCampaign(whoOf(user, admin), c)) continue;
     seen.add(id);
     items.push({ key: opaqueKey(i.key), kind: "campaign", campaign: id, acts: [] });
   }
@@ -429,11 +439,14 @@ export const turnActionRoutes: Route = async (ctx, req, res, seg, method, user) 
   if (seg[1] === "detail" && !seg[2] && method === "GET") {
     const key = new URL(req.url ?? "/", "http://x").searchParams.get("key");
     if (!key) throw new HttpError(400, `"key" is required`);
+    await settleItem(ctx, key, user, "read");
     return send(res, 200, await turnDetail(ctx, user, admin, key)), true;
   }
   if (seg[1] === "act" && !seg[2] && method === "POST") {
-    await turnAct(ctx, user, admin, readAct(await readJson(req)));
-    return send(res, 200, admin ? yourTurn(ctx) : turnMine(ctx, user, false)), true;
+    const act = readAct(await readJson(req));
+    await settleItem(ctx, act.key, user);
+    await turnAct(ctx, user, admin, act);
+    return send(res, 200, admin ? yourTurn(ctx, user) : turnMine(ctx, user, false)), true;
   }
   if (seg[1] === "mine" && !seg[2] && method === "GET") return send(res, 200, turnMine(ctx, user, admin)), true;
   return false;

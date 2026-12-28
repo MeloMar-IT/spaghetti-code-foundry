@@ -143,7 +143,7 @@ if(what==="threads"){if(e.FAKE_GH_FAIL_API==="threads"){console.error(e.FAKE_GH_
 if(what==="resolve"){const a=process.argv.slice(2);let id="";a.forEach((x,i)=>{if(a[i-1]==="-f"&&x.startsWith("id="))id=x.slice(3)});const mode=e.FAKE_GH_FAIL_API;const cf=e.FAKE_GH_LOG+".resolves";const n=fs.existsSync(cf)?Number(fs.readFileSync(cf,"utf8")):0;
  if(mode==="resolve"||(mode==="resolve-after-one"&&n>=1)){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
  const p=e.FAKE_GH_LOG+".pr-threads.json";const l=read(p,[]);const t=l.find((x)=>x.id===id);if(!t){console.error("Could not resolve to a node with the global id of \x27"+id+"\x27");process.exit(1)}
- t.isResolved=true;fs.writeFileSync(p,JSON.stringify(l));fs.writeFileSync(cf,String(n+1));fs.appendFileSync(e.FAKE_GH_LOG,"--- resolve thread "+id+"\n");
+ t.isResolved=true;t.resolvedBy=e.FAKE_GH_LOGIN||"foundry-owner";fs.writeFileSync(p,JSON.stringify(l));fs.writeFileSync(cf,String(n+1));fs.appendFileSync(e.FAKE_GH_LOG,"--- resolve thread "+id+"\n");
  if(e.FAKE_GH_HEAD_AFTER_RESOLVE){const vp=e.FAKE_GH_LOG+".pr-view.json";if(fs.existsSync(vp)){const v=read(vp,{});v.headRefOid=e.FAKE_GH_HEAD_AFTER_RESOLVE;fs.writeFileSync(vp,JSON.stringify(v))}}
  if(e.FAKE_GH_LOSE_RESPONSE==="resolve"){console.error("connection lost");process.exit(1)}console.log("true")}
 if(what==="post"){const j=JSON.parse(fs.readFileSync(0,"utf8"));const mode=e.FAKE_GH_FAIL_API;if(mode==="review"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}

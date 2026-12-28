@@ -239,13 +239,13 @@ export async function deliver(n: Notice, cfg: NotifyConfig): Promise<boolean> {
 /** The notify command of an urgent alert is killed after this long, so a hung command does not pile up (#1774). */
 export const ALERT_COMMAND_TIMEOUT_MS = 20_000;
 
-/** Runs the notify command for an urgent alert (#1035): `FACTORY_EVENT=reliability.alert`, the alert in `FACTORY_MESSAGE`. Killed after `timeoutMs`. True when the shell ended with exit code 0. Never throws. */
-export async function notifyAlertCommand(command: string, message: string, timeoutMs = ALERT_COMMAND_TIMEOUT_MS, signal?: AbortSignal): Promise<boolean> {
+/** Runs the notify command for an urgent alert (#1035): `FACTORY_EVENT=reliability.alert`, the alert in `FACTORY_MESSAGE`. Killed after `timeoutMs`. `FACTORY_ALERT_ID` is the same for every attempt at the same alert, so a command can drop a repeat (a crash can make one send twice). True when the shell ended with exit code 0. Never throws. */
+export async function notifyAlertCommand(command: string, message: string, timeoutMs = ALERT_COMMAND_TIMEOUT_MS, signal?: AbortSignal, alertId?: string): Promise<boolean> {
   // cancelled before it started: nothing is launched
   if (signal?.aborted) return false;
   return new Promise<boolean>((r) => {
     // its own process group: a timeout or a cancel kills the shell and everything it started, not only the shell
-    const child = spawn("/bin/sh", ["-c", command], { stdio: "ignore", detached: true, env: withScfAliases({ ...process.env, FACTORY_EVENT: "reliability.alert", FACTORY_MESSAGE: message }) });
+    const child = spawn("/bin/sh", ["-c", command], { stdio: "ignore", detached: true, env: withScfAliases({ ...process.env, FACTORY_EVENT: "reliability.alert", FACTORY_MESSAGE: message, ...(alertId ? { FACTORY_ALERT_ID: alertId } : {}) }) });
     const kill = () => {
       try {
         if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");

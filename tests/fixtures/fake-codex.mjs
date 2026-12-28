@@ -5,6 +5,7 @@
 // "LIMIT" fails with a rate limit. Args are echoed into the answer for assertions.
 // "READ <path>" lists a folder or reads a file and answers "read ok <path> <count>" (never the content); an error is not caught.
 // "CHILD READ <path>" and "CHILD WRITE <path> <text>" do the same in a child `node -e` process; a failing child fails this fake with its stderr.
+// FAKE_CODEX_SECURITY_CHECK (#1988): the answer of the check of the learned security rules ("LINE 1: OK"); FAIL fails the turn.
 // "CODEX_SIGNED_OUT" fails with a 401 answer.
 // "CODEX_NO_RESULT" ends with exit code 1 and no answer.
 // "CODEX_MODEL_NOT_FOUND" fails with OpenAI's 404 "The model `<-m value or gpt-5-codex>` does not exist or you do not have access to it."
@@ -249,6 +250,16 @@ if (prompt.includes("SonarQube second opinion:") && process.env.FAKE_CODEX_OPINI
 // FAIL: the turn fails. Without it the answer echoes the prompt, which approves no line.
 if (prompt.includes("SonarQube learning check:") && process.env.FAKE_CODEX_LEARN) {
   const say = process.env.FAKE_CODEX_LEARN;
+  if (say === "FAIL") {
+    emit({ type: "turn.failed", error: { message: "the fake Codex failed on purpose" } });
+    process.exit(1);
+  }
+  answer = say.replaceAll("\\n", "\n");
+}
+// FAKE_CODEX_SECURITY_CHECK (#1988): the answer to the check of the learned security rules (a prompt with "Security learning check:"; a backslash and n is a new line).
+// FAIL: the turn fails. Without it the answer echoes the prompt, which approves no line.
+if (prompt.includes("Security learning check:") && process.env.FAKE_CODEX_SECURITY_CHECK) {
+  const say = process.env.FAKE_CODEX_SECURITY_CHECK;
   if (say === "FAIL") {
     emit({ type: "turn.failed", error: { message: "the fake Codex failed on purpose" } });
     process.exit(1);

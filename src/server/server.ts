@@ -60,7 +60,7 @@ import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
 import { suppliedAlertSources } from "../alert-sources/contract.js";
-import { alertsOfIncidents, resumeAlerts, sendAlerts } from "./alert-service.js";
+import { alertsOfIncidents, sendAlerts, startAlertRetrySweep } from "./alert-service.js";
 import { startAlertSourceSweep } from "./alert-source-sweep.js";
 import { startSendBackProposals } from "./send-back-service.js";
 import { startWeekReport } from "./week-report-service.js";
@@ -107,7 +107,7 @@ import { inContainer } from "../platform/setup.js";
 import { ACCOUNT_SWEEP_MS, accountActive, accountSweeper } from "./account-work.js";
 import { adoptRuns } from "../auth/run-owner.js";
 import { hasIdentityProvider } from "../auth/identity.js";
-import { hasAdmin, type User } from "../auth/users.js";
+import { hasAdmin, replayJiraAccountAudit, type User } from "../auth/users.js";
 import { repoRoutes } from "./api-repos.js";
 import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
@@ -115,6 +115,7 @@ import { startCampaignSweep } from "../campaigns/sweep.js";
 import { campaignRoutes, campaignSweepDeps } from "./api-campaigns.js";
 import { campaignControlRoutes, endedCampaignCleanup } from "./api-campaign-control.js";
 import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js";
+import { scimRoute } from "./api-scim.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
 import { restoreRoutes } from "./api-restore.js";
@@ -126,6 +127,7 @@ import { selfBuild } from "../engine/guards.js";
 import { monitorOff, ownRepoTarget, packageRepo, withMonitor } from "../monitor/builtin.js";
 import { getUser } from "../auth/users.js";
 import { moveConfigWatchers } from "../repos/migrate-watchers.js";
+import { foldAcceptanceRun, recoverPendingFolds } from "../repos/review-acceptance.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import { settleFinished } from "../refinement/architect.js";
 import { advanceChange } from "../refinement/change-request.js";
@@ -145,6 +147,7 @@ import { configBackupRoutes } from "./api-config-backups.js";
 import { serviceLineRoutes } from "./api-service-line.js";
 import { promotionRoutes } from "./api-promotions.js";
 import { AUDIT_SWEEP_MS, auditSweeper, type AuditRecord } from "../auth/audit.js";
+import { startAuditDelivery } from "../audit-sinks/contract.js";
 import { copilotPurgeKeeperLocked } from "../auth/copilot-token-pending.js";
 import { resolveMailIntents } from "../mail/intents.js";
 import { replayRoleAudits } from "../auth/roles.js";
@@ -162,7 +165,9 @@ import { containerTarget } from "../containers/requests.js";
 import { DependencyHealth, diskState, serverDependencyChecks } from "../health/dependencies.js";
 import { DependencyRepair, PERIODS_FILE, containerServiceControl, indexedStaleRuns, type ServiceControl } from "../health/repair.js";
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
-import { authorize, findRule, ruleKey, type Rule } from "./permissions.js";
+import { authorizeAsking, findRule, ruleKey, type Rule } from "./permissions.js";
+import { prepareSight } from "./access-check.js";
+import { ownAccessScope } from "./access-scope.js";
 import { sinceRoutes } from "./since.js";
 import { turnIssues, yourTurnRoutes } from "./your-turn.js";
 import { USER_ERROR, movedText } from "./user-view.js";
@@ -210,6 +215,8 @@ export interface ServerOptions {
   signInSweepMs?: number;
   /** How often the alert sources that plugins supply are polled, in ms (#1774; default 60000). */
   alertSourceSweepMs?: number;
+  /** How often urgent alerts that not every channel got are tried again, in ms (default 60000; the backoff of 1 and 5 minutes still holds). */
+  alertRetrySweepMs?: number;
   /** The clock of the sign-in waits and locks, in ms (default Date.now). A test moves it. */
   signInClock?: () => number;
   /** The clock of the "view as user" previews, in ms (default Date.now). A test moves it. */
@@ -570,6 +577,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     onFinished: (s) => {
       // A new succeeded run is a new sample: the next estimate must see it.
       if (s.status === "succeeded") forgetHistory(ctx);
+      // The kinds of line comments people accepted or rejected (#1737): folded into the data file; never throws, a failed fold is retried at start-up.
+      if (s.flow === "pr-review") foldAcceptanceRun({ flow: s.flow, githubRepo: s.vars?.github_repo, runDir: s.runDir }, log);
       ctx.feed?.kick();
       // while something is down, every finished run is a chance to see it came back
       if (s.status === "failed" || repairs?.hasOpen()) checkHealth();
@@ -729,8 +738,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopDependencySweep: () => void = () => {};
   let stopHealthSweep: () => void = () => {};
   let stopAlertSourceSweep: () => Promise<void> = () => Promise.resolve();
-  const alertResume = new AbortController();
-  let alertsResumed: Promise<unknown> = Promise.resolve();
+  let stopAlertRetrySweep: () => Promise<void> = () => Promise.resolve();
   let stopCopilotRecovery: () => void = () => {};
   let stopDeployRecovery: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
@@ -800,10 +808,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // a held start (a new version not yet confirmed) holds the watchers too: no call and no write until it is confirmed
       off: () => retired() || importWaits() || !!ctx.startHeld || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
     }).stop;
-    // Urgent alerts that an earlier server did not finish are sent now.
-    if (!retired()) alertsResumed = resumeAlerts(ctx, alertResume.signal);
-    // Alert sources that plugins supply are polled every minute; their alerts go through sendAlerts like the built-in ones (#1774).
-    stopAlertSourceSweep = startAlertSourceSweep({ sources: () => suppliedAlertSources(), send: (a, signal) => sendAlerts(ctx, a, new Date(), signal), log: sink, off: retired }, opts.alertSourceSweepMs).stop;
+    // (the alert sweeps start in live(), once the notice log exists: an alert sent before it would skip that channel)
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, () => {
@@ -820,11 +825,14 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (!retired()) deploysOf(ctx, retired).resume();
     // previews of waiting stories (#1791): started and followed by one sweep; a start waits while the install is import-paused
     if (!retired()) previewServiceOf(ctx, retired).start();
+    // Audit sinks of plugins (#1713) go on where they stopped; before the clean-up, so it knows which lines are not sent yet.
+    startAuditDelivery({ off: queueWaits });
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     replayRoleAudits(ctx.diagLog);
     replayDowngradeAudits(ctx.diagLog);
     replayPlatformLoginAudits(ctx.diagLog);
+    replayJiraAccountAudit(ctx.diagLog);
     void resumeResetMails(ctx, { off: retired });
   };
   if (!warming) writeAfterQueue();
@@ -890,7 +898,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     throw new HttpError(503, STARTING, { "retry-after": "5" });
   }
 
-  async function apiRequest(req: IncomingMessage, res: ServerResponse, method: string, seg: string[], call?: ServiceCall) {
+  /** One request, with its own answers of the access decider (#1710). */
+  function apiRequest(req: IncomingMessage, res: ServerResponse, method: string, seg: string[], call?: ServiceCall): Promise<void> {
+    return ownAccessScope(() => answerRequest(req, res, method, seg, call));
+  }
+
+  async function answerRequest(req: IncomingMessage, res: ServerResponse, method: string, seg: string[], call?: ServiceCall): Promise<void> {
     // The guard comes first: without a session nothing is answered, not even the moved-folder message with its path.
     const as = asParam(req);
     if (as !== undefined && method !== "GET") throw new HttpError(403, READ_ONLY);
@@ -899,6 +912,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (!call && plain && (await authRoutes(ctx, req, res, seg, method))) return;
     // a product's signed alert (#1799): no session, the signature is the check
     if (!call && plain && (await productSignalRoute(ctx, req, res, seg, method))) return;
+    // the company directory (#1709): no session, a SCIM bearer token is the check
+    if (!call && plain && (await scimRoute(ctx, req, res, seg, method))) return;
     const caller = call ? serviceCaller(ctx, req, call, as) : await requireSession(ctx, req, method);
     // in a view an unexpected error gets the fixed sentence of a user
     const admin = as === undefined && caller.role === "admin";
@@ -912,7 +927,18 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       where = rule.path;
       // the GitHub reads for platform access (#1711) happen here, so that authorize() and the list filters stay synchronous
       await preparePlatformAccess(user);
-      authorize(ctx, user, rule, seg);
+      // a request that disconnects aborts the call to the access decider (#1710)
+      const gone = new AbortController();
+      const onClose = (): void => gone.abort();
+      res.on("close", onClose);
+      try {
+        await authorizeAsking(ctx, user, rule, seg, gone.signal);
+        // the answers that the filters of a list need are asked here too, so that they can stay synchronous
+        await prepareSight(ctx, user, rule, seg, gone.signal);
+      } finally {
+        res.off("close", onClose);
+      }
+      if (gone.signal.aborted) return;
       checkServiceRepos(ctx, user, rule, seg, new URL(req.url ?? "/", "http://x").searchParams);
       const moved = method === "GET" ? undefined : homeMoved();
       if (moved) throw new HttpError(503, movedText(moved, admin));
@@ -1142,6 +1168,21 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       endHold?.(); // the queue starts
       if (runIndex.ready) firstLook();
       else void runIndex.build().then(firstLook);
+      // Comment outcomes of pr-review runs whose fold failed earlier (#1737), in the background once the run index can list the runs.
+      void runIndex
+        .whenReady()
+        .then(() =>
+          recoverPendingFolds(scheduler.newestWhere((b) => b.flow === "pr-review", Number.MAX_SAFE_INTEGER), {
+            load: (id) => {
+              const s = scheduler.get(id);
+              return s && { githubRepo: s.vars?.github_repo, runDir: s.runDir };
+            },
+            busy: (id) => scheduler.isActive(id) || scheduler.isQueued(id),
+            stopped: () => closed,
+            log,
+          }),
+        )
+        .catch((e: unknown) => log(`[review-acceptance] pending folds were not retried: ${e instanceof Error ? e.message : String(e)}`));
       if (opts.watchers !== false) watchers.sync();
       workspaceCleaner?.start();
       supervisor.start();
@@ -1200,6 +1241,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     notices = record;
     ctx.notices = record;
     record.start();
+    // Urgent alerts that an earlier server did not finish are sent now and then every minute (after 1 and 5 minutes, then kept as failed).
+    stopAlertRetrySweep = startAlertRetrySweep(ctx, { off: retired, everyMs: opts.alertRetrySweepMs }).stop;
+    // Alert sources that plugins supply are polled every minute; their alerts go through sendAlerts like the built-in ones (#1774).
+    stopAlertSourceSweep = startAlertSourceSweep({ sources: () => suppliedAlertSources(), send: (a, signal) => sendAlerts(ctx, a, new Date(), signal), log: sink, off: retired }, opts.alertSourceSweepMs).stop;
     // Turn notices of a run that succeeded are removed, also when notifications are off.
     clearTimer = setInterval(() => {
       try {
@@ -1315,8 +1360,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopDependencySweep();
       stopHealthSweep();
       // deliveries in progress are cancelled; the close waits (at most 5 s) until they gave back their attempt
-      alertResume.abort();
-      const alertsIdle = Promise.race([Promise.all([stopAlertSourceSweep(), alertsResumed]), new Promise<void>((resolve) => setTimeout(resolve, 5000).unref())]);
+      const alertsIdle = Promise.race([Promise.all([stopAlertSourceSweep(), stopAlertRetrySweep()]), new Promise<void>((resolve) => setTimeout(resolve, 5000).unref())]);
       stopCopilotRecovery();
       stopDeployRecovery();
       deploysOf(ctx).stop();

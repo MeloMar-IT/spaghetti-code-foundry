@@ -1,5 +1,5 @@
 import { cleanLine } from "../errors.js";
-import { HOUR, latest, plural, type Detector, type DetectorInput, type ErrorBudgetReading } from "./detectors.js";
+import { HOUR, latest, nthOldest, plural, reportable, type Detector, type DetectorInput, type ErrorBudgetReading } from "./detectors.js";
 import { BUDGET_DAYS, BURN_MIN_BAD, BURN_SHARE, burnPercent, burnText, daysLeft, edgeText, LOW_SHARE, lowText, usedPercent } from "../reliability/budget.js";
 import type { Finding, FindingInput } from "./findings.js";
 import { SETTLE_MS, type StepVisit } from "./slo-input.js";
@@ -52,6 +52,8 @@ const policyServiceFailure: Detector = {
       summary: `${plural(total, "policy decision")} in ${plural(hits.length, "run")} said the policy was unavailable or invalid in the last ${plural(within_hours, "hour")}.`,
       evidence: { counts: { decisions: total, runs: hits.length }, times: latest(hits.flatMap((x) => x.times)), flows, ...(repos.length ? { repos } : {}) },
       about: "foundry",
+      // The fault exists at the decision that reached the count, from all decisions in the window (#1989).
+      ...reportable([nthOldest(hits.flatMap((x) => x.times), decisions)]),
     }];
   },
 };
@@ -84,6 +86,8 @@ const evidenceFinalization: Detector = {
       summary: `${plural(bad.length, "run")} ended without final evidence in the last ${plural(within_hours, "hour")}.`,
       evidence: { counts: { runs: bad.length, incomplete, no_manifest: bad.length - incomplete }, times: latest(bad.map((e) => Date.parse(e.finishedAt))), flows },
       about: "foundry",
+      // A run counts from its eligibility time, after the settle time; the fault exists at the N-th oldest of them (#1989).
+      ...reportable([nthOldest(bad.map((e) => Date.parse(e.finishedAt) + SETTLE_MS), runs)]),
     }];
   },
 };

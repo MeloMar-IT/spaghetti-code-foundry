@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { auditPath } from "../src/auth/audit.js";
 import { userCommand, type UserIo } from "../src/auth/cli.js";
+import { providerEmail, startProviderSession } from "../src/auth/provider-users.js";
 import { intentsPath } from "../src/auth/role-pending.js";
 import { addSessionLocked, readSessions } from "../src/auth/sessions.js";
 import { withAuthLock } from "../src/auth/store.js";
@@ -89,6 +90,20 @@ describe("the older reader", () => {
     expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(true);
   });
 
+  it("rejects a group-managed account written by a provider sign-in, accepts it after the downgrade, and gets the fields back on undo (#1847)", () => {
+    const pia = person(PIA, "Pia", { email: providerEmail(PIA), source: "provider", workspace: "default", passwordHash: undefined, grants: [GRANT] });
+    put([pia]);
+    const identity = { id: PIA, name: "Pia", role: "user" as const, workspace: "default", groups: { grants: [{ role: "user", workspace: "default" }], workspaces: ["default"] } };
+    expect(startProviderSession(identity).kind).toBe("ok");
+    expect(stored(PIA)).toMatchObject({ groupAccess: { workspaces: ["default"] }, handGrants: [GRANT] });
+    expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(false);
+    prepareDowngrade();
+    expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(true);
+    expect(startProviderSession(identity)).toEqual({ kind: "blocked" });
+    undoDowngrade();
+    expect(stored(PIA)).toMatchObject({ groupAccess: { workspaces: ["default"] }, handGrants: [GRANT] });
+  });
+
   it("knows every account field the current schema has, except the newer fields (guard)", () => {
     const newer = ACCOUNT_FIELDS.filter((k) => !OLD_ACCOUNT_FIELDS.includes(k));
     expect([...newer].sort((a, b) => (a < b ? -1 : 1))).toEqual([...NEWER_ACCOUNT_FIELDS].sort((a, b) => (a < b ? -1 : 1)));
@@ -112,6 +127,18 @@ describe("prepareDowngrade", () => {
     expect(stored(ADMIN)?.status).toBe("active");
     for (const u of onDisk().users) for (const k of NEWER_ACCOUNT_FIELDS) expect(u).not.toHaveProperty(k);
     expect(readSessions().map((s) => s.userId)).toEqual([BOB]);
+  });
+
+  it("takes the SCIM state of a provider account out, blocks it, and gives the state back on undo (#1709)", () => {
+    const change = "66666666-6666-4666-8666-666666666666";
+    put([person(ADMIN, "Admin", { role: "admin" }), person(PIA, "Pia", { source: "provider", workspace: "default", passwordHash: undefined, scim: { change } })]);
+    expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(false);
+    const r = prepareDowngrade();
+    expect(r.blocked.map((a) => a.id)).toEqual([PIA]);
+    expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(true);
+    expect(stored(PIA)).not.toHaveProperty("scim");
+    undoDowngrade();
+    expect(stored(PIA)).toMatchObject({ status: "blocked", scim: { change } });
   });
 
   it("keeps the removed fields in the sidecar and no secret", () => {

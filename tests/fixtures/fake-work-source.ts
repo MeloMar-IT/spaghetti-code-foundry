@@ -9,6 +9,17 @@ export function fakeWorkSource(o: { name?: string; items?: { item: WorkItem; com
   for (const x of o.items ?? []) items.set(x.item.id, { item: { ...x.item, statuses: [...x.item.statuses] }, comments: [...(x.comments ?? [])] });
   const calls: string[] = [];
   let posted = 0;
+  // every comment gets a later time than the one before, so the order of comments by `createdAt` is the order they were written in
+  let clock = 0;
+  const stamp = () => new Date(Date.UTC(2026, 0, 1) + ++clock * 1000).toISOString();
+  /** A comment of a person (or any author) on an item, written now by the fake clock. */
+  const addComment = (id: number, c: Partial<WorkComment> & { body: string }): WorkComment => {
+    const e = items.get(id);
+    if (!e) throw new Error(`no item ${id}`);
+    const full: WorkComment = { id: `p${e.comments.length + 1}`, author: "ann", createdAt: stamp(), mine: false, ...c };
+    e.comments.push(full);
+    return full;
+  };
   const need = (id: number) => {
     const e = items.get(id);
     if (!e) throw new Error(`no item ${id}`);
@@ -16,9 +27,9 @@ export function fakeWorkSource(o: { name?: string; items?: { item: WorkItem; com
   };
   const source: WorkSource = {
     name: o.name ?? "fake",
-    listOpen(status, limit) {
-      calls.push(`listOpen ${status} ${limit}`);
-      return [...items.values()].filter((e) => e.item.state === "open" && e.item.statuses.includes(status)).slice(0, limit).map((e) => ({ ...e.item }));
+    listOpen(status, limit, _signal, offset = 0) {
+      calls.push(`listOpen ${status} ${limit}${offset > 0 ? ` ${offset}` : ""}`);
+      return [...items.values()].filter((e) => e.item.state === "open" && e.item.statuses.includes(status)).slice(offset, offset + limit).map((e) => ({ ...e.item }));
     },
     read(id) {
       calls.push(`read ${id}`);
@@ -28,7 +39,7 @@ export function fakeWorkSource(o: { name?: string; items?: { item: WorkItem; com
     postComment(id, body) {
       calls.push(`postComment ${id}`);
       const e = need(id);
-      const c: WorkComment = { id: `c${++posted}`, author: "foundry", body, createdAt: "2026-01-01T00:00:00Z", mine: true };
+      const c: WorkComment = { id: `c${++posted}`, author: "foundry", body, createdAt: stamp(), mine: true };
       e.comments.push(c);
       return { id: c.id };
     },
@@ -53,5 +64,5 @@ export function fakeWorkSource(o: { name?: string; items?: { item: WorkItem; com
       return need(id).item.state === "closed";
     },
   };
-  return { source, items, calls };
+  return { source, items, calls, addComment };
 }

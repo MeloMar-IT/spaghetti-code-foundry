@@ -14,6 +14,8 @@ const wrongKind: Record<string, string[]> = {
   "break-glass": ["audit.jsonl"],
   "controller-rollback": ["audit.jsonl"],
   "copilot-token-pending": ["audit.jsonl", "copilot-token-pending.json.tmp"],
+  // a folder in the place of the audit log, so the line of an async change cannot be written (#1779)
+  "copilot-token-async": ["audit.jsonl"],
   "deploy-token": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "deploy-token-recovery": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "environments-config": ["audit.jsonl"],
@@ -48,6 +50,8 @@ const wrongKind: Record<string, string[]> = {
   "user-delete": ["audit.jsonl"],
   // A folder in the place of a record file (it cannot be read), and the real pending file moved aside meanwhile.
   "reliability-alerts": ["reliability-alerts.json", "reliability-alerts-pending.json", "reliability-alerts-pending.json.kept"],
+  // The same, for the plugin and failed files, and files an older build or a stop would leave.
+  "reliability-alerts-record": ["reliability-alerts.json", "reliability-alerts-plugin.json", "reliability-alerts-pending.json", "reliability-alerts-failed.json"],
   "user-view": ["queue.json"],
   "watch-issue-list": ["issue-lists"],
   "watch-labels": ["monitor-repairs.jsonl"],
@@ -94,6 +98,7 @@ const scratch: Record<string, string[]> = {
   "starter-create": ["inside"],
   "watcher-move": ["cfg"],
   "workspace-sandbox-run": ["repo", "users-copy.json"],
+  "security-learn-sandbox-run": ["repo"],
   workspaces: ["repo", "queue-frozen.json", "queue-frozen.json.story-start", "repo-frozen", "repo-ro", "repo-ro2", "queue-of.json", "queue-of.json.story-start", "repo-of"],
   // FACTORY_HOME is also the fake home folder of a test here.
   "home-process": [".claude-factory"],

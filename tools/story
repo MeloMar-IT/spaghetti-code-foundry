@@ -33,9 +33,11 @@
 //   story pr-merge-state <branch>                              one line: <head> <base> <APPROVED|CHANGES_REQUESTED|REVIEW_REQUIRED|NONE> <yes|no: approved on the head> <OPEN|MERGED>
 //                                                              (GitHub only; exit 1 for a closed pull request or an unsafe value)
 //   story pr-checks <branch> | pr-checkout <pr>                wait for the checks, check out (live gh)
-// On a repository whose code platform a plugin supplies (FACTORY_CODE_PLATFORM is set, #1876) only pr-open and pr-merge work: they
-// write one request into $FACTORY_PLATFORM_REQUESTS (a shell step with repo_access: true) and wait for the server's answer. Every
-// other pr- and ci- command exits 1 with "story <sub> is not available on code platform <name> yet" and calls no gh.
+// On a repository whose code platform a plugin supplies (FACTORY_CODE_PLATFORM is set, #1876, #1968) only pr-open, pr-merge, pr-checks,
+// pr-reviews, pr-comment (no --marker) and ci-last work: they write one request into $FACTORY_PLATFORM_REQUESTS (a shell step with
+// repo_access: true) and wait for the server's answer. ci-last takes the commit of origin/<branch> in this checkout. ci-failed-run,
+// ci-run and ci-failed-log exit 1 (the platform has no CI run ids). Every other pr- and ci- command exits 1 with
+// "story <sub> is not available on code platform <name> yet". None of them calls gh.
 // pr-open, pr-close and pr-merge are delivery: below the autonomy level delivery-handoff (FACTORY_NO_PUSH is set) they exit 1 and call no gh.
 // Live gh: gh writes straight to this process's stdout and stderr and the exit status is gh's own (128 + n after signal n).
 // Exit 1 (message on stderr as `story: …`): bad input or environment. When the store fails, its own text is on stderr, exit 1.
@@ -220,24 +222,51 @@ if (codePlatform !== "" && !/^[a-z][a-z0-9-]{0,39}$/.test(codePlatform)) fail("F
 if (codePlatform !== "" && (sub.startsWith("pr-") || sub.startsWith("ci-"))) await platformCommand();
 
 async function platformCommand() {
-  if (sub !== "pr-open" && sub !== "pr-merge") fail(`story ${sub} is not available on code platform ${codePlatform} yet`);
+  // declared inside: this function runs before the rest of the module has been evaluated
+  const PLATFORM_COMMANDS = new Set(["pr-open", "pr-merge", "pr-checks", "pr-reviews", "pr-comment", "ci-last"]);
+  const MAX_COMMENT_CHARS = 65_536;
+  // the contract of a code platform has no CI run ids: these exit 1 and never print an empty answer, which would mean "no failed run"
+  if (sub === "ci-failed-run") fail(`story ci-failed-run needs CI run ids, and code platform ${codePlatform} has none; use pr-checks for the failed checks`);
+  if (sub === "ci-run" || sub === "ci-failed-log") fail(`story ${sub} needs a CI run id, and code platform ${codePlatform} has none; use pr-checks for the failed checks`);
+  if (!PLATFORM_COMMANDS.has(sub)) fail(`story ${sub} is not available on code platform ${codePlatform} yet`);
   if (sub === "pr-merge" && values.has("--match-head")) fail(`story pr-merge --match-head is not available on code platform ${codePlatform} yet`);
+  if (sub === "pr-comment" && values.has("--marker")) fail(`story pr-comment --marker is not available on code platform ${codePlatform} yet`);
   // delivery: below the autonomy level delivery-handoff the request is not even written
-  let refusal;
-  try {
-    ({ pullRequestRefusal: refusal } = await import(new URL("../dist/governance/autonomy-rules.js", import.meta.url).href));
-  } catch (e) {
-    fail(`could not load the story store: ${String(e?.message || e).split("\n")[0]}`);
+  if (spec.gated) {
+    let refusal;
+    try {
+      ({ pullRequestRefusal: refusal } = await import(new URL("../dist/governance/autonomy-rules.js", import.meta.url).href));
+    } catch (e) {
+      fail(`could not load the story store: ${String(e?.message || e).split("\n")[0]}`);
+    }
+    const reason = refusal();
+    if (reason) fail(reason);
   }
-  const reason = refusal();
-  if (reason) fail(reason);
   const dir = process.env.FACTORY_PLATFORM_REQUESTS ?? "";
   if (!isAbsolute(dir)) {
     fail(`${sub} on code platform ${codePlatform} needs a shell step with repo_access: true that runs outside a Docker image and a run container`);
   }
   let request;
   if (sub === "pr-merge") request = { op: "merge", head: arg };
-  else {
+  else if (sub === "pr-checks") request = { op: "checks", ref: arg };
+  else if (sub === "pr-reviews") request = { op: "reviews", id: Number(arg) };
+  else if (sub === "pr-comment") {
+    const body = readFileSync(0, "utf8");
+    if (body.length === 0) fail("pr-comment needs the text of the comment on stdin");
+    if (body.length > MAX_COMMENT_CHARS) fail("the comment is too long");
+    request = { op: "comment", id: Number(arg), body };
+  } else if (sub === "ci-last") {
+    // the commit of origin/<branch> in this checkout; git is started with arguments, never through a shell
+    const branch = values.get("--branch");
+    let commit = "";
+    try {
+      commit = execFileSync("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}^{commit}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim();
+    } catch {
+      commit = "";
+    }
+    if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit)) fail(`ci-last on code platform ${codePlatform} needs origin/${branch} in this checkout; fetch the branch first`);
+    request = { op: "ci-last", commit };
+  } else {
     let base = values.get("--base") || undefined;
     if (base === undefined) {
       try {
@@ -251,7 +280,9 @@ async function platformCommand() {
     const body = readFileSync(0, "utf8");
     request = { op: "pull-request", head: values.get("--head"), base, title: values.get("--title"), ...(body.length > 0 ? { body } : {}), ...(switches.has("--draft") ? { draft: true } : {}) };
   }
-  const waitSec = values.has("--timeout-sec") ? Number(values.get("--timeout-sec")) : 900;
+  if (JSON.stringify(request).length > 256 * 1024 - 1024) fail("the comment is too long");
+  // pr-checks watches the checks in the server (at most 6 hours); the other requests use the default wait
+  const waitSec = sub === "pr-checks" ? 6 * 3600 + 120 : values.has("--timeout-sec") ? Number(values.get("--timeout-sec")) : 900;
   const id = randomBytes(8).toString("hex");
   const tmp = join(dir, `.${id}.tmp`);
   const answerFile = join(dir, `${id}.res.json`);

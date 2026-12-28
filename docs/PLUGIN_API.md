@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.13`):
+The public names are (plugin API `0.14`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.13"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.14"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -81,7 +81,8 @@ for sign-in at another site (see [Redirect sign-in](#redirect-sign-in)); the bui
 (`plugins/oidc`, #1706) uses it. Version `0.12` also added `api.directory(directory)`, a directory that checks
 a user name and password for sign-in and says which groups the person is in (see [Directory](#directory)).
 Version `0.13` added `api.connector(server)`, a read-only connector a
-plugin supplies (see [Connectors](#connectors)).
+plugin supplies (see [Connectors](#connectors)). Version `0.14` added `api.auditSink(sink)` (see
+[Audit sinks](#audit-sinks)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -105,12 +106,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.13") throw new Error("needs plugin API 0.13");
+  if (api.version !== "0.14") throw new Error("needs plugin API 0.14");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.13"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.14"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -120,6 +121,7 @@ export function register(api) {
 - `api.check(point, fn)` adds a check before a run or a step. See [Checks before a run or a step](#checks-before-a-run-or-a-step).
 - `api.identityProvider({ resolve })` supplies the identity provider: who signs in, with their role and workspace. See [Identity provider](#identity-provider).
 - `api.directory(directory)` supplies a directory (LDAP, Active Directory) that checks a password for sign-in. See [Directory](#directory).
+- `api.accessDecider({ decide })` supplies the connector to your RBAC or policy system: it is asked for each API call. See [Access decider](#access-decider).
 - `api.workSource(source)` supplies a named source of work items. See [Work sources](#work-sources).
 - `api.outsideGate(gate)` supplies a named gate that answers an `approval` step with `outside:`. See [Outside gates](#outside-gates).
 - `api.noticeChannel(channel)` supplies a channel that gets the notices, next to desktop and Slack. See [Notice channels](#notice-channels).
@@ -197,7 +199,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.13"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.14"` in this release.
 
 ## Usage events
 
@@ -289,6 +291,7 @@ export function register(api) {
 - A `list()` that throws, returns a promise or returns a list that is not valid puts every account in
   `default`. The reason is reported once, in the problem list.
 - A plugin that does not supply the list leaves `config.yaml` in charge.
+- **Team review rules.** A `review_rules` text in the list is read as the team's rules, as in `config.yaml`. `scf workspaces downgrade` does not change a plugin's list, and the side file it writes is not read for a plugin's list. Before you start a version from before team review rules (#1733), make the plugin's `list()` leave out `review_rules`; the USER_GUIDE chapter on Workspaces ("Going back to an older version") has the steps.
 
 ## Checks before a run or a step
 
@@ -504,6 +507,49 @@ Groups and roles are read the same way for an identity provider and a directory:
 `identity.group_roles` in [Identity provider](#identity-provider). The directory is not a source of
 `platformLogin`: the answer has no such key, so a directory account gets no GitHub login from the directory.
 
+## Access decider
+
+`api.accessDecider({ decide })` connects the Foundry to your company's RBAC or policy system (#1710).
+It may be called once, and only while `register(api)` runs. With no decider, permissions work as
+before. Detect it with `typeof api.accessDecider === "function"`.
+
+```js
+export function register(api) {
+  api.accessDecider({
+    decide(question, signal) {                       // sync or async; returns { decision }
+      const { account, permission, place } = question;
+      const ok = policy.allows(account.id, permission, place.workspace, place.repository);
+      return { decision: ok ? "allow" : "deny" };
+    },
+  });
+}
+```
+
+- **`question`** is a frozen copy: `account` (`id`, `kind` `"person"` or `"service"`, `role` `"admin"` or
+  `"user"`), `permission` (the permission of the route) and `place` (`workspace`, and `repository` when the
+  call names one). It has no name, e-mail or token.
+- **`signal`** is aborted at the deadline, and when a client disconnects from a request that passes its
+  signal on (the feed and notice long-polls). Stop your work when it fires.
+- **The answer** must be exactly `{ decision: "allow" }` or `{ decision: "deny" }`. Any other key or value
+  is refused.
+- **When it is asked.** For each API call that passed the Foundry's own checks (sign-in, role, workspace,
+  repository access). A `deny` always wins: nothing the Foundry allows locally overrides it. The question
+  also applies to admins and to the break-glass account.
+- **Only the route's permission is asked.** A permission that a handler checks inside its own code (for
+  example `start-work` and `release` in `POST runs`) is not sent to the decider.
+- **Limits.** `decide` has 5 seconds. At most 32 calls can be waiting at once; a call beyond that is
+  refused without asking.
+- **Failure.** A throw, a rejection, a timeout, an invalid answer or the waiting limit refuses the call:
+  the answer is `403` with the text "your company's access system could not be asked; try again later"
+  (a deny gives "your company's access system does not allow this here"). The problem is listed once,
+  in fixed words (`scf plugins`, `GET /api/plugins`). No text from your system reaches logs, problems or
+  responses.
+- **Lockout.** A decider that is broken or slow refuses every API call, for everyone. To recover, remove
+  the plugin from `config.yaml` and restart the server.
+- **Wrong use stops the start.** A second `accessDecider` call (in this plugin or another), a call after
+  `register(api)` has ended, or a decider without `decide()` gives a `PluginLoadError` that names the
+  plugin. A call after the whole start has finished is only listed as a problem.
+
 ## Work sources
 
 `api.workSource(source)` supplies a named source of work items (#1767, part 1 of #1644). It may be
@@ -545,6 +591,7 @@ The source has seven functions. Each may return a value or a promise.
   `"closed"`; `listOpen` only accepts `"open"`), and optional `createdAt` and `updatedAt` (dates).
 - **Comment.** `id` (a string, up to 100 characters), `author`, `body`, `createdAt` (a date) and
   `mine` (`true` for a comment the Foundry wrote through this source). A `read` answer has at most 5000 comments.
+  Optional `authorId` (#1947): the source's id of the author, such as a Jira account id. It is 1 to 128 letters, digits, `:`, `_` or `-`; a value outside that is an invalid answer. The Jira plugin fills it from `author.accountId` and leaves it out when the id does not fit.
 - **Ids are numbers.** A comment id is a string. Names are text up to 100 characters with no control
   characters.
 - **Limits.** Each call has 30 seconds. The `signal` is aborted at the deadline; stop your work when it
@@ -904,6 +951,13 @@ export function register(api) {
   `"refused"`. `reason` is one line, cut to 200 characters; a missing reason shows as `no reason given`.
   `checks` is a list of up to 50 results, each with `name` (1 to 100 characters), `state` (`"passed"`,
   `"failed"` or `"pending"`) and an optional `summary`.
+- **Exact commit (#1722).** A step with `outside.exact_commit: true` (the merge approvals of `issue-gitflow`
+  and `release-daily`, which take the gate name from `{{vars.merge_approval_gate}}`) adds `request.change`:
+  `commit` (the commit a yes must name), `base`, `files`, `added`, `removed` and up to 10 `gates` entries, each
+  with `name`, `state` (`passed` or `off`), `accepted` and optional `rule`, `severity` and `key`. These are
+  counts and ids only: no path, code or message text. The answer may name `commit`; with `request.change` a
+  `passed` counts only when its `commit` is `change.commit`, and any other commit, or none, is still pending.
+  Both fields are optional, so a gate that ignores them works as before.
 - **Limits.** Each call has 10 seconds, or less when the wait has less time left. At most 8 calls per gate may
   be waiting at once; a call beyond that is refused without asking. A call that ignores the `signal` keeps
   counting as waiting until its promise settles, so a gate that hangs soon has its calls refused.
@@ -1010,7 +1064,7 @@ export function register(api) {
 - A second call, a call after `register(api)` ended, or an invalid connector stops the start, with the
   plugin named in the message.
 - Two plugins that supply the same name: the first keeps it, and the second is listed as a plugin problem.
-- `api.version` is `"0.13"` in this release. A step that names the connector reaches `call()` through the
+- `api.version` is `"0.14"` in this release. A step that names the connector reaches `call()` through the
   run's broker and a per-run endpoint on 127.0.0.1 (#1942, see [Approved connectors](USER_GUIDE.md#approved-connectors)).
   A step whose plugin is not loaded, or which offers none of its read tools, is refused with `[connector-plugin]`.
   The health page lists a config entry whose plugin is missing, supplies another name, or does not offer its tool.
@@ -1035,6 +1089,53 @@ export function register(api) {
 Options: `site` (an `https` address of a public host, or plain `http` for `localhost`, `127.x.x.x` or `[::1]`; no
 user, query or fragment) and `token_secret` (the name of a stored token, sent as a bearer token). Its tools are
 `search` and `read_page` (both `read`). Read it as a model for a read-only connector.
+
+## Audit sinks
+
+`api.auditSink(sink)` supplies a sink that gets each line of the audit log (`audit.jsonl`) after it is
+written (#1713, part 12 of 12 of #1631). It is the way to send the audit log to a SIEM. The bundled
+`plugins/siem-https` plugin is an example; it posts NDJSON over HTTPS. Detect it with
+`typeof api.auditSink === "function"`.
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.auditSink({
+    name: "my-siem",
+    // lines are the exact JSON texts of the audit lines, in file order.
+    send(lines, signal) {
+      return postLines(lines, signal); // true when delivered
+    },
+  });
+}
+```
+
+- **Once, while `register(api)` runs.** A second call, or a call after `register(api)` has ended, is an
+  error. An invalid sink (no `name` or `send`, or a name that is not one to forty lower-case letters,
+  digits or dashes starting with a letter) stops the start with a message that names the plugin.
+- **The lines.** `send(lines, signal)` gets a batch of up to 100 lines or 256 KiB, as the JSON text of each
+  line. The order is the order of the file. A line longer than 256 KiB is never sent; it is counted as
+  dropped.
+- **The answer.** `send` answers `true` (delivered) or `false`, directly or as a promise. Anything else,
+  a throw, or a timeout counts as not delivered. The batch is then tried again after 1 second, and the
+  wait doubles up to 60 seconds. The place moves on only after `true`.
+- **Deadline.** Each send has 10 seconds. The `signal` is aborted at the deadline and when the plugin is
+  disposed, so pass it to your HTTP call.
+- **Never blocking.** The audit write does not wait for a sink, and a sink cannot fail a write. Only the
+  running server sends; a command that only loads the plugins sends nothing.
+- **At least once.** A line can arrive twice, for example after a restart or a crash before the place was
+  saved. Make the receiving side tolerate a repeat, for example with the line's `time` and `action`.
+- **Lines removed first.** When the audit clean-up (`audit.retention_days`) removes lines before the sink
+  sent them, they are not delivered. They are counted, and the problem list shows the count.
+- **Place.** Each sink keeps its place in `audit-sink-<name>.json` in the data folder. The file holds a
+  position and counts, never line text.
+- **Problems.** A problem is listed in fixed words (for example, a send that keeps failing, or lines
+  dropped). The text of your error is not passed on. The list is in `scf plugins` and `GET /api/plugins`.
+- **Names.** A name that another plugin already supplies is not used; the first one stays and the problem
+  list says which plugin holds it.
+- **Removal.** When the plugin is disposed, its sink stops and its pending sends are aborted.
+- **No contract tests yet.** Unlike work sources and notice channels, this point has no contract test
+  suite in the package. Test your sink against a fake receiver on this computer.
 
 ## Semantic versioning
 

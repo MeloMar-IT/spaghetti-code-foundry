@@ -132,9 +132,9 @@ export function readHotfixFile(file: string = productFaultsFile()): { map: Map<s
   try {
     j = JSON.parse(text);
   } catch {
-    return { map, intake, broken: true, partial: true };
+    return { map, intake, broken: true, partial: false };
   }
-  if (!isObject(j) || j.version !== 1 || !isObject(j.hotfix) || !isObject(j.intake)) return { map, intake, broken: true, partial: true };
+  if (!isObject(j) || j.version !== 1 || !isObject(j.hotfix) || !isObject(j.intake)) return { map, intake, broken: true, partial: false };
   let partial = false;
   for (const [id, v] of Object.entries(j.hotfix)) {
     const t = /^[0-9a-f]{64}$/.test(id) ? tidyHotEntry(v) : undefined;
@@ -189,7 +189,8 @@ export function readFaultStories(file: string = productFaultsFile()): { map: Map
     const at = st?.at ?? hot?.at;
     if (at !== undefined) map.set(id, { ...(hot ?? {}), ...(st ?? {}), at });
   }
-  return { map, broken: s.broken, partial: s.partial || h.partial };
+  // A damaged hotfix file is reported as `partial` for the readers; the writers keep it by its own flags.
+  return { map, broken: s.broken, partial: s.partial || h.partial || h.broken };
 }
 
 /** The story fields of an entry, or undefined when it has none (then the stories file has no entry for the fault). */
@@ -323,7 +324,7 @@ export const LABELS_LATER = "The labels are added at the next check of the monit
 function listItem(f: ProductFault, story: FaultStory | undefined, check?: FaultCheck): FaultListItem {
   const verdict = f.investigation && f.investigation.verdict !== "template" ? f.investigation.verdict : undefined;
   const stage = hotfixStage(story);
-  const note = story?.urgent?.normal ?? (story?.hotfix && story.issue !== undefined && story.labelled === undefined ? LABELS_LATER : undefined);
+  const note = story?.urgent?.normal ?? (story?.hotfix && story.issue !== undefined && story.labelled === undefined ? (story.problem ?? LABELS_LATER) : undefined);
   return {
     ...(story?.urgent ? { urgent: { by: story.urgent.by === "alert" ? ("alert" as const) : ("person" as const) } } : {}),
     ...(stage !== "none" ? { hotfix: stage } : {}),
