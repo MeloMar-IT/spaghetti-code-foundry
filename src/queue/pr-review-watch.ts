@@ -1,6 +1,6 @@
 // The pr-review watcher's decisions as plain functions: which pull request gets a review run, and when the
 // watcher must stop starting them. No server, git or child process, so they are cheap to test.
-import { isDailyBudgetStop, isProjectBudgetStop, isUserBudgetStop } from "../engine/state.js";
+import { isDailyBudgetStop, isProjectBudgetStop, isUserBudgetStop, type RunPlace } from "../engine/state.js";
 import { isReleasePrBody } from "./release-tags.js";
 
 /** What the watcher reads of an open pull request (checked: gh's answer is unknown data). */
@@ -175,6 +175,65 @@ export function parseReviewSource(source: string | undefined, watcherId: string)
   if (!m) return undefined;
   const pr = Number.parseInt(m[1]!, 10);
   return Number.isSafeInteger(pr) && pr >= 1 ? { pr, head: m[2]! } : undefined;
+}
+
+/** What the watcher knows of a run that has a kept count of resume starts (#2051). */
+export interface CountedRun {
+  /** Queued or running in this scheduler. */
+  busy: boolean;
+  /** undefined: the run is in no run list. */
+  brief?: { status: string; source?: string; archived?: boolean; githubRepo?: string };
+  /** Looked at only when there is no brief. */
+  place?: RunPlace;
+}
+
+/**
+ * The open pull requests of this check (number → head), the ones looked up alone and found closed, and whether the
+ * whole list was read.
+ */
+export interface OpenHeads {
+  heads: Map<number, string>;
+  closed: Set<number>;
+  complete: boolean;
+}
+
+/** How many pull requests one check looks up alone (#2051): a few calls, however many counts there are. */
+export const PULL_LOOKUPS_PER_CHECK = 10;
+
+/**
+ * The pull requests of counted runs (their sources; busy runs left out by the caller) that the open list does not settle:
+ * none when the list is complete, else at most PULL_LOOKUPS_PER_CHECK, in the order given (#2051).
+ */
+export function pullsToLookUp(sources: readonly (string | undefined)[], watcherId: string, open: OpenHeads): number[] {
+  if (open.complete) return [];
+  const out = new Set<number>();
+  for (const source of sources) {
+    if (out.size >= PULL_LOOKUPS_PER_CHECK) break;
+    const parsed = parseReviewSource(source, watcherId);
+    if (parsed && !open.heads.has(parsed.pr) && !open.closed.has(parsed.pr)) out.add(parsed.pr);
+  }
+  return [...out];
+}
+
+/**
+ * Whether the count of resume starts of a run stays. It goes only when the run is confirmed no longer a recovery
+ * target; anything unknown (no run file readable, missing identification) keeps it (#2051).
+ */
+export function keepPostResumeCount(run: CountedRun, o: { watcherId: string; repo: string; open: OpenHeads }): boolean {
+  if (run.busy) return true;
+  const b = run.brief;
+  if (!b) return run.place !== "archive" && run.place !== "absent";
+  if (b.archived) return false;
+  if (b.status === "succeeded" || b.status === "cancelled") return false;
+  // a damaged but readable file without this metadata is unknown, not ineligible
+  if (b.githubRepo === undefined || b.source === undefined) return true;
+  if (b.githubRepo !== o.repo) return false;
+  const parsed = parseReviewSource(b.source, o.watcherId);
+  if (!parsed) return false;
+  const head = o.open.heads.get(parsed.pr);
+  if (head !== undefined) return head === parsed.head;
+  if (o.open.closed.has(parsed.pr)) return false;
+  return !o.open.complete;
 }
 
 /** What a stopped run's file says that decides a resume. */

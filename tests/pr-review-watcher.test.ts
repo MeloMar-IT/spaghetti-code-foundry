@@ -390,9 +390,9 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
       expect(headRuns()).toHaveLength(1);
       expect(headRuns()[0]!.status).toBe("failed");
 
-      // the owner removes the file: a new watcher resumes the same run, which succeeds
+      // the owner removes the file: the same watcher reads it again at its next check and resumes the run, which succeeds
       rmSync(countFile, { force: true });
-      const w4 = watcher({ id: "rs" });
+      const w4 = w3;
       await w4.tick();
       await scheduler.idle();
       expect(w4.status.lastActions.some((a) => a.includes("start 1 of 3"))).toBe(true);

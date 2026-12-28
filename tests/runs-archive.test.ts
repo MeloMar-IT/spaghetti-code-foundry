@@ -6,7 +6,7 @@ import { cleanRuns } from "../src/clean.js";
 import { ConfigSchema } from "../src/config.js";
 import { resumeRun } from "../src/engine/runner.js";
 import {
-  allRunsDirs, isInRunsArchive, listAllRunIds, listRunBriefs, loadRun, loadRunAsync, runDirOf, runIdTaken, runsArchiveDir, spentThisMonth,
+  allRunsDirs, isInRunsArchive, listAllRunIds, listRunBriefs, loadRun, loadRunAsync, runDirOf, runIdTaken, runPlace, runsArchiveDir, spentThisMonth,
 } from "../src/engine/state.js";
 import { RunIndex } from "../src/engine/run-index.js";
 import { archiveOldRuns, queuedRunIds, watcherKeysOf } from "../src/ops/runs-archive.js";
@@ -242,5 +242,22 @@ describe("the setting", () => {
     expect(ConfigSchema.parse({}).runs_archive_days).toBe(30);
     for (const v of [0, 3651, 1.5]) expect(() => ConfigSchema.parse({ runs_archive_days: v }), String(v)).toThrow();
     expect(isCovered("runs_archive_days")).toBe(true);
+  });
+});
+
+describe("runPlace", () => {
+  it("tells where run.json is, and says unknown when a look failed", () => {
+    put(runs, "20260101-here", 1);
+    put(join(data, "workspaces", "ws1", "runs"), "20260101-ws", 1);
+    put(runsArchiveDir(runs), "20260101-old", 1);
+    expect(runPlace(runs, "20260101-here")).toBe("runs");
+    expect(runPlace(runs, "20260101-ws")).toBe("runs");
+    expect(runPlace(runs, "20260101-old")).toBe("archive");
+    expect(runPlace(runs, "20260101-none")).toBe("absent");
+    expect(runPlace(runs, "../x")).toBe("unknown");
+    // run.json is a link to itself: stat fails with ELOOP, which is neither "there" nor "not there"
+    mkdirSync(join(runs, "20260101-loop"));
+    symlinkSync(join(runs, "20260101-loop", "run.json"), join(runs, "20260101-loop", "run.json"));
+    expect(runPlace(runs, "20260101-loop")).toBe("unknown");
   });
 });
