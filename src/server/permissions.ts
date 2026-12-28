@@ -22,6 +22,7 @@ export type { DataClass };
  * /api/product-signals/… (#1799) needs no session and is in the table.
  * /api/identity/start and /api/identity/callback (#1706) need no session and are in the table; they answer 404 without an identity provider that redirects.
  * /api/scim/v2/… (#1709) needs no session (a SCIM bearer token) and is in the table.
+ * /api/webhooks/… (#1751) needs no session and is in the table.
  * /api/live and /api/ready need no session either; /api/live is in the table so that the guide lists it.
  */
 export type UserAccess = "yes" | "no" | "own";
@@ -185,6 +186,7 @@ export const RULES: Rule[] = [
   r("PUT", "scim/v2/Groups/:id", "yes","SCIM: replace a group's name and members; needs a SCIM bearer token", "none"),
   r("PATCH", "scim/v2/Groups/:id", "yes","SCIM: change a group with PatchOp (add, remove or replace `members`; replace `displayName`); needs a SCIM bearer token", "none"),
   r("DELETE", "scim/v2/Groups/:id", "yes","SCIM: delete a group; 204; needs a SCIM bearer token", "none"),
+  r("POST", "webhooks/:id", "yes", "a signed call that starts the check of a watcher at once (#1751): needs no session; the headers `X-Foundry-Delivery` (1–100 characters of A–Z, a–z, 0–9, `.`, `_`, `-`), `X-Foundry-Timestamp` (Unix seconds) and `X-Foundry-Signature: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<delivery>.<body>` with the webhook's secret; the body is empty, `{}` or `{ \"ticket\": \"<issue number>\" }` (an issues watcher only; the check looks at that issue through its normal gates); 202 `{ ok, watcher, check, ticket? }`; 400 for a bad body or a ticket the watcher does not take; 401 for a bad or missing signature, an unknown webhook, or a timestamp more than 300 s old or 60 s ahead (one text for the signature cases); 409 for a delivery received already, a watcher that is gone or not running (the delivery id is not used up); 413 over 16 KiB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret cannot be read or too many deliveries are kept; a service token is refused", "none"),
   r("GET", "board", "no", "the board of all work"),
   r("GET", "search", "yes", "find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues)"),
   r("GET", "since", "no", "what changed since a time"),
@@ -311,6 +313,9 @@ export const RULES: Rule[] = [
   r("POST", "admin/repos/:id/watchers", "no", "add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
   r("PUT", "admin/repos/:id/watchers/:wid", "no", "change a watcher of a repository, or enable or disable it; send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
   r("DELETE", "admin/repos/:id/watchers/:wid", "no", "delete a watcher of a repository; every save may send `?reason=` (at most 200 characters), kept with the backup of the change"),
+  r("GET", "admin/webhooks", "no", "the signed webhooks (#1751): `id`, `watcher`, `created`, `by`, `path` and `watcherMissing` when the watcher is gone; never the secret"),
+  r("POST", "admin/webhooks", "no", "create a signed webhook for a repository watcher (`watcher`: its id; not the monitor): answers 201 with the `webhook`, its `secret` (shown this once, stored encrypted as the credential `webhook:<id>` of your account) and how to sign; 409 at 100 webhooks; 503 when it cannot be saved (nothing is kept then); writes an audit line"),
+  r("DELETE", "admin/webhooks/:id", "no", "remove a webhook and its secret; 404 for an unknown id; 503 `removal not finished; delete again` when the credential store could not finish its cleanup (the record stays); writes an audit line"),
   r("GET", "admin/controller-suggestions", "no", "the changes the controller suggests that wait for an approval (`repo`, `watcher`, `limit`): the setting, why, the expected effect and the change lines; never a secret"),
   r("POST", "admin/controller-suggestions/:id/preview", "no", "a fresh preview of a suggested change, with the `shown` code that an approval needs; saves nothing"),
   r("POST", "admin/controller-suggestions/:id/approve", "no", "approves a suggested change: the body is `{ shown }` of the preview just seen; saves it with a backup in the admin's name (409 when the preview is stale or the change is refused); audited"),
@@ -432,7 +437,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
 export const NEVER_GRANTED: readonly string[] = [
   "credentials", "admin/credentials", "admin/ai-accounts", "users", "scim", "roles", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "admin/repos/:id/standing-decisions", "repos/:id/publish-remote", "repos/:id/environments/:env/deploy",
-  "autonomy", "self-update", "plugins", "connectors", "audit/export", "access-report", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/copilot", "admin/deploy", "admin/controller-suggestions",
+  "autonomy", "self-update", "plugins", "connectors", "audit/export", "access-report", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/copilot", "admin/deploy", "admin/controller-suggestions", "admin/webhooks",
   // accepting a security finding is a person's decision with a reason (#1721); a service account never makes it
   "runs/:id/security-gate/accept",
 ];

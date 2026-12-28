@@ -144,6 +144,8 @@ export { parseInterval } from "./interval.js";
 
 /** Pages of 100 open pull requests that a pr-review check reads (the oldest first). */
 const REVIEW_PAGES = 10;
+/** Tickets a signed webhook may have waiting for the next check of one watcher (#1751). */
+export const MAX_PENDING_TICKETS = 20;
 
 /** The newest run per issue or pull request number. */
 type LatestRuns = Pick<Map<string, RunSummary>, "get" | "has">;
@@ -173,6 +175,8 @@ export interface WatcherDeps {
   peers?: () => { watcher: WatcherConfig; status: WatcherStatus; issues: TrackedIssue[] }[];
   /** Called after every check, good or failed (the monitor's request-limit reading). A rejection is ignored. */
   afterCheck?: () => Promise<void> | void;
+  /** A check that looked at this webhook ticket ended well (#1751). Must not throw. */
+  ticketDone?: (ticket: string) => void;
   /** The sign-in of the watcher's repository (stored watchers); without it the watcher uses the host's `gh` login. */
   gh?: RepoGhIdentity;
   /** The sign-in of another stored repository, for cross-repository dependencies; without it their issues cannot be read. */
@@ -559,10 +563,33 @@ export class Watcher {
   }
 
   /** Check now (e.g. a run just finished): no human needed means no waiting for the next interval. */
-  kick() {
-    if (this.stopped) return;
+  kick(ticket?: string): boolean {
+    if (this.stopped) return false;
+    if (ticket !== undefined) {
+      if (!this.pendingTickets.has(ticket) && this.pendingTickets.size >= MAX_PENDING_TICKETS) return false;
+      this.pendingTickets.set(ticket, ++this.ticketCalls);
+    }
     if (this.ticking) this.kickAgain = true;
     else void this.tick();
+    return true;
+  }
+
+  /**
+   * Issue numbers a signed webhook (#1751) named, each with the number of its newest call. A ticket stays here until a whole check that
+   * took it has ended well and the ticket is not needed any more (see `keepTickets`). At most MAX_PENDING_TICKETS.
+   */
+  private pendingTickets = new Map<string, number>();
+  private ticketCalls = 0;
+  /** The pending tickets the running check looks at. One that is still needed is taken out, so it stays pending. */
+  private takenTickets = new Map<string, number>();
+
+  /** The check ended well: the tickets still taken are done, except those named again since it began. */
+  private settleTickets() {
+    for (const [ticket, call] of this.takenTickets) {
+      if (this.pendingTickets.get(ticket) !== call) continue;
+      this.pendingTickets.delete(ticket);
+      this.d.ticketDone?.(ticket);
+    }
   }
 
   async tick(): Promise<void> {
@@ -571,10 +598,14 @@ export class Watcher {
     const token = ++this.tickToken;
     const checkStartedAt = Date.now();
     let timer: NodeJS.Timeout | undefined;
+    let looked = false; // false while another install does the work: the tickets wait
+    this.takenTickets = new Map(this.pendingTickets);
     try {
       await Promise.race([
         this.asRepo(async () => {
-          if (!(await this.d.otherInstall?.())) await this.check(token, checkStartedAt);
+          if (await this.d.otherInstall?.()) return;
+          await this.check(token, checkStartedAt);
+          looked = true;
         }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
@@ -584,6 +615,7 @@ export class Watcher {
         }),
       ]);
       if (token === this.tickToken) {
+        if (looked && !this.stopped) this.settleTickets();
         this.status.lastError = undefined;
         this.status.errorSince = undefined;
         this.status.errorCount = undefined;
@@ -2054,6 +2086,55 @@ export class Watcher {
     }
   }
 
+  /**
+   * Adds the issues a signed webhook named (#1751) that the list (cut at 100) does not have. A ticket is a hint, not a way around the
+   * gates: the issue must be open with the watcher's label, and then goes through the same gates as the listed ones. A ticket that
+   * cannot be read now waits for the next check.
+   */
+  private async addTicketIssues(tickets: readonly string[], issues: Issue[], alive: () => void): Promise<void> {
+    for (const t of tickets) {
+      const n = Number.parseInt(t, 10);
+      if (issues.some((i) => i.number === n)) continue;
+      let got: Awaited<ReturnType<typeof this.store.get>>;
+      try {
+        got = await this.store.get(n, 20_000);
+      } catch (e) {
+        alive();
+        if (!/HTTP 410/i.test((e as Error).message)) { // 410: the issue was deleted, it is not ready like a missing one
+          this.takenTickets.delete(t);
+          this.d.log(`[${this.cfg.id}] ! webhook ticket #${n} could not be read, the next check tries again: ${errorLine((e as Error).message)}`);
+          continue;
+        }
+      }
+      alive();
+      const names = got ? issueLabelNames(got) : [];
+      const isPull = (got as { pull_request?: unknown } | undefined)?.pull_request;
+      if (got && !isPull && got.state === "open" && names.includes(this.cfg.label)) {
+        issues.push({ number: got.number, title: got.title, labels: names.map((name) => ({ name })), body: got.body ?? "", createdAt: got.created_at } as Issue);
+      } else {
+        this.d.log(`[${this.cfg.id}] webhook ticket #${n} is not ready: it is not an open issue with the label "${this.cfg.label}"; nothing is started for it`);
+      }
+    }
+  }
+
+  /**
+   * A ticket the list does not show is the only way this watcher sees its issue: a check that could not read something of it, a story
+   * that waits (dependency, limit, release, answer, approval, retry) and a run that was started must all find it again. So it stays
+   * pending until the issue is not ready any more (closed, without the label: see `addTicketIssues`), is excluded, is an epic or is
+   * done. A ticket in a complete list (`seen`) is finished at once: every later check reads that issue anyway.
+   */
+  private keepTickets(issues: readonly Issue[], seen: ReadonlySet<number>, unread: ReadonlySet<number>): void {
+    for (const t of [...this.takenTickets.keys()]) {
+      const n = Number.parseInt(t, 10);
+      const issue = issues.find((i) => i.number === n);
+      if (!issue || seen.has(n)) continue;
+      const names = issue.labels.map((l) => l.name);
+      // Not finished while something of it could not be read, also with a `done` label: that label can stand beside a waiting one.
+      const finished = !unread.has(n) && (names.some((l) => this.cfg.exclude_labels.includes(l)) || isTrackingEpic(issue) || (names.includes(this.L.done) && !this.workOf(n)));
+      if (!finished) this.takenTickets.delete(t);
+    }
+  }
+
   private async tickIssues(mine: number, checkStartedAt: number) {
     // A check that was given up (timeout) must not start runs or store holds next to a newer check.
     // `mine` is the token of the tick itself, so a check whose sign-in or setup outlasted the timeout is already given up here.
@@ -2062,8 +2143,12 @@ export class Watcher {
     const closedFrom = closedMark();
     const closedNow = (n: number) => () => seenClosedAfter(this.repo, n, closedFrom);
     alive();
+    const tickets = [...this.takenTickets.keys()];
     const issues = await this.store.listOpenWithLabel(this.cfg.label, { limit: 100 });
     alive();
+    const whole = issues.length < 100; // before the tickets are added: is the list complete?
+    const seen = new Set(whole ? issues.map((i) => i.number) : []);
+    await this.addTicketIssues(tickets, issues, alive);
     // All issues, read once per check and shared with the other watchers of this repository; also saved as the issue list file.
     let everyIssue: Issue[] | undefined; // all issues, for the dependency check
     const list = await freshIssueList(this.repo, { since: checkStartedAt, pages: this.issueListPages, wanted: () => mine === this.tickToken && !this.retired });
@@ -2079,7 +2164,6 @@ export class Watcher {
       this.d.log(`[${this.cfg.id}] ! issue list: ${list.error}`);
     }
     const wholeList = list.ok && !list.cut ? everyIssue : undefined; // before allIssues can replace everyIssue
-    const whole = issues.length < 100;
     const prioLabels = this.cfg.priority_labels.filter((l) => l.trim());
     // The list is cut at 100 and has no order we can use: ask for the bug stories on their own, so none is missed.
     if (!whole && prioLabels.length) {
@@ -3216,6 +3300,7 @@ export class Watcher {
     if (statesError) throw new Error(`checking closed issues: ${errorLine(statesError.message)}`); // first: this prefix is the contract
     if (tidyError) throw new Error(`tidying closed issues: ${errorLine(tidyError.message)}`);
     if (labelError) throw new Error(`correcting labels: ${errorLine(labelError.message)}`);
+    this.keepTickets(issues, seen, unknown);
   }
 
   /** Stores which issues with an unfinished run are open or closed: one batched call for those not in the open list. */

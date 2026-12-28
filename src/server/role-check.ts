@@ -43,6 +43,7 @@ const KEYS: Readonly<Record<string, Permission>> = {
   "GET plugins/ui": "see-work",
   "GET help/usage": "manage-install",
   "POST product-signals/:owner/:name": "start-work",
+  "POST webhooks/:id": "start-work",
   "POST product-faults/:id/hotfix": "approve",
 };
 
@@ -64,7 +65,7 @@ const FAMILIES: Readonly<Record<string, Permission | readonly [Permission, Permi
   queue: "see-work", "run-owners": "see-work", "run-filters": "see-work", outcomes: "see-work", "test-times": "see-work", next: "see-work", board: "see-work",
   since: "see-work", feed: "see-work", notices: "see-work", clarity: "see-work", search: "see-work",
   help: "ask-foundry",
-  watchers: "manage-watchers", "admin/repos/:id/watchers": "manage-watchers", "admin/setting-backups": "manage-watchers",
+  watchers: "manage-watchers", "admin/repos/:id/watchers": "manage-watchers", "admin/setting-backups": "manage-watchers", "admin/webhooks": "manage-watchers",
   "admin/repos": "manage-repos",
   password: "own-account", me: "own-account", account: "own-account", credentials: "own-account", "onboarding/progress": "own-account", "forgot-password": "own-account", live: "own-account", identity: "own-account",
   users: "manage-accounts", "service-accounts": "manage-accounts", roles: "manage-accounts", audit: "manage-accounts", "access-report": "manage-accounts",

@@ -8672,6 +8672,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/scim/v2/Groups/:id` | yes | yes | secret | SCIM: replace a group's name and members; needs a SCIM bearer token |
 | `PATCH /api/scim/v2/Groups/:id` | yes | yes | secret | SCIM: change a group with PatchOp (add, remove or replace `members`; replace `displayName`); needs a SCIM bearer token |
 | `DELETE /api/scim/v2/Groups/:id` | yes | yes | secret | SCIM: delete a group; 204; needs a SCIM bearer token |
+| `POST /api/webhooks/:id` | yes | yes | summary | a signed call that starts the check of a watcher at once (#1751): needs no session; the headers `X-Foundry-Delivery` (1–100 characters of A–Z, a–z, 0–9, `.`, `_`, `-`), `X-Foundry-Timestamp` (Unix seconds) and `X-Foundry-Signature: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<delivery>.<body>` with the webhook's secret; the body is empty, `{}` or `{ "ticket": "<issue number>" }` (an issues watcher only; the check looks at that issue through its normal gates); 202 `{ ok, watcher, check, ticket? }`; 400 for a bad body or a ticket the watcher does not take; 401 for a bad or missing signature, an unknown webhook, or a timestamp more than 300 s old or 60 s ahead (one text for the signature cases); 409 for a delivery received already, a watcher that is gone or not running (the delivery id is not used up); 413 over 16 KiB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret cannot be read or too many deliveries are kept; a service token is refused |
 | `GET /api/board` | yes | no | summary | the board of all work |
 | `GET /api/search` | yes | yes | summary | find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues) |
 | `GET /api/since` | yes | no | summary | what changed since a time |
@@ -8798,6 +8799,9 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/admin/repos/:id/watchers` | yes | no | admin | add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409 |
 | `PUT /api/admin/repos/:id/watchers/:wid` | yes | no | admin | change a watcher of a repository, or enable or disable it; send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409 |
 | `DELETE /api/admin/repos/:id/watchers/:wid` | yes | no | admin | delete a watcher of a repository; every save may send `?reason=` (at most 200 characters), kept with the backup of the change |
+| `GET /api/admin/webhooks` | yes | no | secret | the signed webhooks (#1751): `id`, `watcher`, `created`, `by`, `path` and `watcherMissing` when the watcher is gone; never the secret |
+| `POST /api/admin/webhooks` | yes | no | secret | create a signed webhook for a repository watcher (`watcher`: its id; not the monitor): answers 201 with the `webhook`, its `secret` (shown this once, stored encrypted as the credential `webhook:<id>` of your account) and how to sign; 409 at 100 webhooks; 503 when it cannot be saved (nothing is kept then); writes an audit line |
+| `DELETE /api/admin/webhooks/:id` | yes | no | secret | remove a webhook and its secret; 404 for an unknown id; 503 `removal not finished; delete again` when the credential store could not finish its cleanup (the record stays); writes an audit line |
 | `GET /api/admin/controller-suggestions` | yes | no | secret | the changes the controller suggests that wait for an approval (`repo`, `watcher`, `limit`): the setting, why, the expected effect and the change lines; never a secret |
 | `POST /api/admin/controller-suggestions/:id/preview` | yes | no | secret | a fresh preview of a suggested change, with the `shown` code that an approval needs; saves nothing |
 | `POST /api/admin/controller-suggestions/:id/approve` | yes | no | secret | approves a suggested change: the body is `{ shown }` of the preview just seen; saves it with a backup in the admin's name (409 when the preview is stale or the change is refused); audited |
@@ -8905,6 +8909,33 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/help/context` | yes | yes | inbox | what Ask Foundry would take from a page context, before you send it with a question: the envelope as it would be kept (the page, the selected things, the filters, the marked text; what is too much is cut and named), its size and the limits, the page it is for your role, and the things on it that the server finds for your account; a thing that does not exist and one you may not see are only counted together; nothing is stored and no model is called; 400 for a context that holds anything else, 503 while Ask Foundry is switched off |
 | `GET /api/help/export` | yes | yes | inbox | all your Ask Foundry conversations with their messages, as one JSON document to keep (also the archived ones; not the deleted ones); only your own, for an admin too; writes an audit line without any text of a conversation |
 | `GET /api/help/usage` | yes | no | admin | Ask Foundry for administrators: whether it is on, the provider and model that answer (or why none can), the limits, the rollout stage (off, paused, administrators, pilot, everyone), what runs and waits now, turns, failures, cost and tokens per account and day, and the quality numbers (daily counts of answers, failures, limits, sources, votes and latency buckets, with no account); no question and no answer |
+
+**Tickets of signed webhooks (#1751).** A watcher reads a list of at most 100 open issues with its label. When a
+webhook names an issue that this list does not show, the watcher keeps the ticket, also across a restart, and looks
+at the issue in every check until it is closed, loses the label, gets an excluded label or is done. So a story that
+waits (a dependency, a limit, an answer) or could not be read is not lost. At most 20 tickets wait per watcher; a call
+for one more is answered 409, and its delivery id is not used up.
+
+**Signed webhooks (#1751): how to call one.** An admin creates a webhook for a repository watcher with `POST /api/admin/webhooks` (`{ "watcher": "<watcher id>" }`). The answer holds the webhook `id` and its `secret`. The secret is shown once only; the Foundry keeps it encrypted and never shows it again. To start the check, send the body (empty, `{}` or `{ "ticket": "<issue number>" }`) with these headers:
+
+- `X-Foundry-Timestamp`: the current Unix time in seconds (up to 300 s old, up to 60 s ahead).
+- `X-Foundry-Delivery`: a new id for every call (1–100 characters: letters, digits, `.`, `_`, `-`). Using the same id twice gives 409.
+- `X-Foundry-Signature`: `sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<delivery>.<body>` with the secret, in hex.
+
+```sh
+ts=$(date +%s)
+delivery=$(uuidgen)
+body='{"ticket":"123"}'
+sig=$(printf '%s.%s.%s' "$ts" "$delivery" "$body" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/^.* //')
+curl -X POST "$FOUNDRY_URL/api/webhooks/$WEBHOOK_ID" \
+  -H "Content-Type: application/json" \
+  -H "X-Foundry-Timestamp: $ts" \
+  -H "X-Foundry-Delivery: $delivery" \
+  -H "X-Foundry-Signature: sha256=$sig" \
+  --data "$body"
+```
+
+Sign the exact bytes you send: the body is part of the signature. A `202` means the check has started; a `401` means the signature, the time or the webhook is wrong, and nothing started.
 
 **Named permissions, custom roles and grants (#1702).** Every call in the table is also checked against a named permission. The twelve permissions are:
 

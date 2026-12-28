@@ -74,6 +74,11 @@ export class SecretCache {
   private readonly held = new Map<string, { secret: string; until: number }>();
   constructor(private readonly ttlMs: number) {}
 
+  /** Drops one entry at once (a webhook that was deleted must not be served from here). */
+  forget(key: string): void {
+    this.held.delete(key);
+  }
+
   get(repo: string, now: number, load: () => string | undefined): string | undefined {
     const have = this.held.get(repo);
     if (have && have.until > now) return have.secret;
@@ -99,7 +104,7 @@ export interface BodySource {
  * The whole body, at most `max` bytes. Stops at the first chunk past the limit (413) without reading the rest, and takes its
  * listeners off on every path. An upload that ends before its end is a 400 (the caller is gone).
  */
-export function readRawBody(req: BodySource, max: number): Promise<Buffer> {
+export function readRawBody(req: BodySource, max: number, tooLarge = "the alert is too large"): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -115,7 +120,7 @@ export function readRawBody(req: BodySource, max: number): Promise<Buffer> {
         done();
         req.on("error", () => undefined); // a late error of the abandoned upload must not throw
         req.pause();
-        reject(new HttpError(413, "the alert is too large", { connection: "close" }));
+        reject(new HttpError(413, tooLarge, { connection: "close" }));
         return;
       }
       chunks.push(c);

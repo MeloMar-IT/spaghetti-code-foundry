@@ -105,6 +105,10 @@ export interface WatcherManagerOptions {
   reliabilityBudget?: (repo: string, signal?: AbortSignal) => Promise<RepoBudget | undefined>;
   /** Is the run container service answering again (asked fresh)? Passed to every watcher (#1600). */
   containersUp?: () => Promise<boolean>;
+  /** A repository watcher was started (server start, or a changed config): saved webhook tickets are given to it again (#1751). Must not throw. */
+  watcherStarted?: (id: string) => void;
+  /** A check of watcher `id` that looked at this webhook ticket ended well (#1751). Must not throw. */
+  ticketDone?: (id: string, ticket: string) => void;
   /** Told of the incidents the monitor recorded in a check, once each: the urgent alerts (#1035). */
   onIncidents?: (fresh: Incident[]) => void;
 }
@@ -285,10 +289,12 @@ export class WatcherManager {
         repoGh: (repoId) => (this.o.ghIdentity ? this.o.ghIdentity(repoId) : repoGhIdentity(repoId, { config: this.o.config, log: this.o.log })),
         skillReady: (run) => skillGapReady(run, this.o.config().skills),
         budget: this.o.reliabilityBudget ? (repo) => this.budgetFor(repo) : undefined,
+        ticketDone: (ticket) => this.o.ticketDone?.(id, ticket),
       });
       this.running.set(id, { watcher, key: JSON.stringify(cfg), board });
       watcher.start();
       this.o.log(`[${id}] watching ${cfg.github_repo} (${cfg.source}) every ${cfg.every}`);
+      this.o.watcherStarted?.(id);
     }
     // Issue states count only while an enabled issues watcher checks the repository (duplicate ids do not matter here).
     try {
@@ -636,6 +642,15 @@ export class WatcherManager {
     }, delayMs);
     t.unref?.();
     this.kickTimers.set(githubRepo, t);
+  }
+
+  /**
+   * Starts the check of a running repository watcher now, without waiting for it (a signed webhook, #1751). A call during a running check
+   * queues one more check. False when the watcher is not running or its set of tickets is full.
+   */
+  kickNow(id: string, ticket?: string): boolean {
+    const r = this.running.get(id);
+    return r ? r.watcher.kick(ticket) : false;
   }
 
   /** The label correction of self-healing, by the running watcher `id` (see `Watcher.correctStatusLabel`). */
