@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tested (#2042): the size-gate chain test runs the real `size_gate` and `risk_gate` of issue-gitflow through the real engine, so a break in routing or step outputs fails it. Test code only.
 - Changed (#2023, follow-up of the reliability review of #1901): tests now pin the bounded scan of the proposal branches (at most three git processes for the batch, settled tips kept, a second scan starts no git process) and the error for a review-learn folder that cannot be read (`ENOTDIR`, the run stops with exit 1 and keeps its file). The three findings of the review were already fixed in #1901; this change adds no behaviour.
 - Tested (#1979, postmortem #1978 "Runs failed in a row"), a test of the real chain for the step the postmortem names. Test code only; no product code changed.
   - **The real step fails.** `tests/failed-runs-chain.test.ts` has a third case that takes the real `findings_list` and `findings_confirm` of `issue-gitflow` (the rest of the flow is small stubs with the real step ids). Three runs go through the real scheduler and fail at the second visit of `findings_confirm`, after the second fix round.
