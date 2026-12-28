@@ -6350,7 +6350,8 @@ flowchart LR
   the `conflict-pick` tool instead of retyping it. The tool lists the numbered blocks of a file, then
   keeps the chosen side (`ours`, `theirs` or `both`) of the chosen blocks. It refuses, and leaves the file
   unchanged, on a malformed marker, a stale revision, a symlink, a path outside the workspace or a file
-  over 20 MB. The agent uses Edit for parts that need lines from both sides.
+  over 20 MB. Bytes outside the picked blocks, a byte order mark included, stay as they were. The agent
+  uses Edit for parts that need lines from both sides.
 - **The conflict agent ends without a result.** The agent that resolves a merge conflict
   (`resolve_conflicts`, or `resolve_back` in a hotfix) may finish its files and still end with no
   result event, or run out of time. The run then does not stop at once: a check step looks at the

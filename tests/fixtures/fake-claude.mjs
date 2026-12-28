@@ -23,6 +23,7 @@
 // FAKE_UNDERSTAND replaces only the answer of "understand", FAKE_SIMPLE_ROUND only the answer of a round with "The words: simple"; both win over FAKE_ROUND.
 // For "What is asked of you now: impact" it answers a small draft: the README area, and (as `found`) an overlap with the first issue of issues.md.
 // "NO_RESULT" does the WRITE/RUN work, then ends with exit code 1 and no result event; FAKE_RESOLVE_NO_RESULT=clean|markers does that for the conflict resolver.
+// FAKE_RESOLVE_PICK=1: the conflict resolver keeps both sides by running `conflict-pick` (by name, from its PATH) instead of editing the files.
 // "NO_RESULT_ONCE <path>" ends with no result the first time (creates <path>), and answers normally when <path> exists.
 // "RUN <command>" runs the command (at most 10 s) when an --allowedTools rule allows it (Bash(<p>) or Bash(<p> *)) and no --disallowedTools rule matches, else adds a Bash permission denial.
 // "REQUEST <json>" appends the line to $FACTORY_REPO_REQUESTS (a repository request for the broker; nothing when the variable is unset).
@@ -590,11 +591,17 @@ else if (prompt.includes("CI failed on this branch")) {
   // the files are staged with the markers still in) and then ends without a result event, as an agent that ran out of time does.
   const markersStay = process.env.FAKE_RESOLVE_NO_RESULT === "markers";
   for (const f of process.env.FAKE_RESOLVE_NOOP ? [] : files) {
-    if (!markersStay) writeFileSync(f, readFileSync(f, "utf8").split("\n").filter((l) => !/^(<<<<<<<|=======|>>>>>>>)/.test(l)).join("\n"));
+    if (!markersStay && process.env.FAKE_RESOLVE_PICK) {
+      // Through the tool, found by name on the PATH of the step; a missing tool or a refusal throws and fails the step.
+      const listed = execFileSync("conflict-pick", ["list", f], { encoding: "utf8", timeout: 10_000 });
+      const rev = /^revision ([0-9a-f]{16})$/m.exec(listed)?.[1];
+      if (!rev) throw new Error(`conflict-pick list printed no revision for ${f}`);
+      execFileSync("conflict-pick", [f, "all", "both", rev], { encoding: "utf8", timeout: 10_000 });
+    } else if (!markersStay) writeFileSync(f, readFileSync(f, "utf8").split("\n").filter((l) => !/^(<<<<<<<|=======|>>>>>>>)/.test(l)).join("\n"));
     execFileSync("git", ["add", f]);
   }
   if (process.env.FAKE_RESOLVE_NO_RESULT) noResult = true;
-  canned = files.map((f) => `- ${f}: kept both`).join("\n") || "nothing to resolve";
+  canned = files.map((f) => `- ${f}: kept both${process.env.FAKE_RESOLVE_PICK ? " with conflict-pick" : ""}`).join("\n") || "nothing to resolve";
 } else if (prompt.includes("Check each review point in the code")) {
   if (process.env.FAKE_REVISE_COST) cost = Number(process.env.FAKE_REVISE_COST);
   canned = process.env.FAKE_REVISE ?? "## Goal\nAdd feature.txt (revised)\n## Review notes\n- adopted: add an edge-case test\nPLAN_STATUS: READY";

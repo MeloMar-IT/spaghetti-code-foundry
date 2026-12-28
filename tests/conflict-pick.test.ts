@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { main, parseConflicts, pickConflicts } from "../tools/conflict-pick.mjs";
+import { main, parseConflicts, pickConflicts, revisionOf } from "../tools/conflict-pick.mjs";
 
 const two = ["top", "<<<<<<< HEAD", "o1", "o2", "=======", "t1", ">>>>>>> feature/x", "mid", "<<<<<<< HEAD", "o3", "=======", "t2", "t3", ">>>>>>> feature/x", "end", ""].join("\n");
 
@@ -148,6 +148,63 @@ describe("main", () => {
     expect(out.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))).toBe(true);
     expect(out.subarray(3).toString("utf8")).toBe(pickConflicts(two, "all", "ours").text);
     expect(main(["list", "a.txt"], dir).out).toContain("no conflicts left");
+  });
+
+  it("resolves a file of over 1 MB through main without an argument-limit error, also with huge conflict sides", () => {
+    const N = 400_000;
+    const lines = Array.from({ length: N }, (_, i) => `u${i % 10}`);
+    const body = lines.join("\n");
+    const small = (o: string, t: string) => `<<<<<<< a\n${o}\n=======\n${t}\n>>>>>>> b\n`;
+    const text = small("x", "y") + body + "\n" + small("p", "q");
+    expect(Buffer.byteLength(text)).toBeGreaterThan(1_000_000);
+    file("a.txt", text);
+    const r = main(["a.txt", "all", "theirs", rev("a.txt")], dir);
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).toMatch(/picked 2 .*0 left/);
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("y\n" + body + "\nq\n");
+    // one more run: a fresh copy, only block 1 with ours
+    file("a.txt", text);
+    const one = main(["a.txt", "1", "ours", rev("a.txt")], dir);
+    expect(one.code, one.out).toBe(0);
+    expect(one.out).toContain("1 left");
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("x\n" + body + "\n" + small("p", "q"));
+    expect(main(["list", "a.txt"], dir).out).toContain(`1: lines ${N + 2}-${N + 6}, ours 1 lines (a), theirs 1 lines (b)`);
+
+    // conflict sides longer than any argument limit: ours, theirs and both
+    const side = (tag: string) => Array.from({ length: N }, (_, i) => `${tag}${i % 10}`);
+    const o = side("o"), t = side("t");
+    const huge = `<<<<<<< a\n${o.join("\n")}\n=======\n${t.join("\n")}\n>>>>>>> b\ntail\n`;
+    const expected: Record<string, string> = { ours: `${o.join("\n")}\ntail\n`, theirs: `${t.join("\n")}\ntail\n`, both: `${o.join("\n")}\n${t.join("\n")}\ntail\n` };
+    for (const side of ["ours", "theirs", "both"]) {
+      file("h.txt", huge);
+      const h = main(["h.txt", "all", side, rev("h.txt")], dir);
+      expect(h.code, `${side}: ${h.out}`).toBe(0);
+      expect(readFileSync(join(dir, "h.txt"), "utf8") === expected[side], side).toBe(true);
+    }
+  });
+
+  it("leaves a byte order mark file without conflicts unchanged on all", () => {
+    const original = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("plain\r\nline\n")]);
+    file("a.txt", original);
+    const r = main(["a.txt", "all", "ours", rev("a.txt")], dir);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("no conflicts to pick");
+    expect(bytes(join(dir, "a.txt")).equals(original)).toBe(true);
+  });
+
+  it("changes no byte outside the picked block of a byte order mark file with CRLF endings", () => {
+    const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    const body = two.replaceAll("\n", "\r\n");
+    const original = Buffer.concat([bom, Buffer.from(body)]);
+    file("a.txt", original);
+    // the revision covers every byte, the BOM too
+    expect(rev("a.txt")).toBe(revisionOf(original));
+    expect(rev("a.txt")).not.toBe(revisionOf(Buffer.from(body)));
+    const r = main(["a.txt", "2", "theirs", rev("a.txt")], dir);
+    expect(r.code, r.out).toBe(0);
+    const expected = Buffer.concat([bom, Buffer.from(pickConflicts(body, [2], "theirs").text)]);
+    expect(bytes(join(dir, "a.txt")).equals(expected)).toBe(true);
+    expect(main(["list", "a.txt"], dir).out).toContain("1: lines 2-7");
   });
 
   it("writes every byte when the write returns short counts", () => {
