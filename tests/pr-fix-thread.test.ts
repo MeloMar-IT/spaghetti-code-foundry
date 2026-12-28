@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emptyBacklog, FIX_MAX_SCANS } from "../src/queue/pr-fix-backlog.js";
-import { scanThread, threadMinPageMs, threadPageMs, type ThreadDeps } from "../src/queue/pr-fix-thread.js";
+import { GaveUp, scanThread, threadMinPageMs, threadPageMs, type ThreadDeps } from "../src/queue/pr-fix-thread.js";
 import { checkFixCommands } from "../src/queue/pr-fix-watch.js";
 import { cmd, ME, NOW, pr, raw, root, rig } from "./helpers/pr-fix-rig.js";
 
@@ -61,6 +61,32 @@ describe("scanThread and the time left", () => {
     await scanThread(7, t);
     expect(asked).toEqual([]);
     expect(short).toBe(1);
+    expect(t.backlog.scans.get(7)).toEqual(saved);
+  });
+  it("a shortened resumed read that is given up calls onTimeShort, rethrows and keeps the place", async () => {
+    let short = 0;
+    const t = deps(thread(14), [], { timeLeft: () => 20_000, minPageMs: 5_000, onTimeShort: () => { short++; }, call: async () => { throw new GaveUp("the check ran out of time"); } });
+    t.backlog.scans.set(7, { ...saved });
+    await expect(scanThread(7, t)).rejects.toBeInstanceOf(GaveUp);
+    expect(short).toBe(1);
+    expect(t.backlog.scans.get(7)).toEqual(saved);
+  });
+  it("a full-budget read that is given up does not call onTimeShort", async () => {
+    let short = 0;
+    const t = deps(thread(14), [], { timeLeft: () => 60_000, minPageMs: 5_000, onTimeShort: () => { short++; }, call: async () => { throw new GaveUp("the check ran out of time"); } });
+    t.backlog.scans.set(7, { ...saved });
+    await expect(scanThread(7, t)).rejects.toBeInstanceOf(GaveUp);
+    expect(short).toBe(0);
+    expect(t.backlog.scans.get(7)).toEqual(saved);
+  });
+  it("a shortened read that fails calls failed and onTimeShort, returns undefined and keeps the place", async () => {
+    let short = 0;
+    const failures: string[] = [];
+    const t = deps(thread(14), [], { timeLeft: () => 20_000, minPageMs: 5_000, onTimeShort: () => { short++; }, failed: (m) => { failures.push(m); }, call: async () => { throw new Error("gh: request timed out"); } });
+    t.backlog.scans.set(7, { ...saved });
+    expect(await scanThread(7, t)).toBeUndefined();
+    expect(short).toBe(1);
+    expect(failures).toHaveLength(1);
     expect(t.backlog.scans.get(7)).toEqual(saved);
   });
   it("does not start a resumed read when the time left fits one page request only, and keeps the place", async () => {
@@ -197,6 +223,47 @@ describe("the /fix check and thread reads", () => {
     expect(pages[0]).toBe(13); // the first check made no progress
     expect(pages.some((p) => p > 13)).toBe(true);
     expect(r.d.reported.has("run-200")).toBe(true);
+  });
+
+  it("a shortened read that the check's deadline cuts off does not starve the failure report", async () => {
+    vi.useFakeTimers();
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const r = rig([root, cmd()], { window: { entries: [], more: false }, pageSize: 1, prComments: () => longThread() });
+    r.d.store.recentReviewComments = () => new Promise((resolve) => setTimeout(() => resolve({ entries: [], more: false }), 40_000));
+    r.history.push(failedRun);
+    r.backlog.scans.set(7, { page: 13, last: 909, commands: [], runs: [] });
+    const timeouts: number[] = [];
+    const froms: number[] = [];
+    const pages: number[] = [];
+    const inner = r.d.store.changeReviewComments;
+    // each page has its own timeout; a page that misses it fails 1.5 s later (the gh kill), after the check's deadline
+    r.d.store.changeReviewComments = async (n, count, t, from = 1) => {
+      timeouts.push(t);
+      froms.push(from);
+      for (let i = 0; i < count; i++) {
+        const need = i === 0 && count === 2 ? 9_000 : 12_000;
+        if (need > t) {
+          await sleep(t + 1_500);
+          throw new Error("gh: request timed out");
+        }
+        await sleep(need);
+      }
+      return inner(n, count, t, from);
+    };
+    for (let n = 0; n < 6 && !r.d.reported.has("run-200"); n++) {
+      const check = checkFixCommands(r.d);
+      await vi.advanceTimersByTimeAsync(61_000);
+      await check;
+      pages.push(r.backlog.scans.get(7)?.page ?? 99);
+    }
+    expect(timeouts[0]).toBe(10_000);
+    expect(pages[0]).toBe(13); // the first check made no progress and posted nothing
+    expect(froms[1]).toBe(12); // the next check read first ...
+    expect(timeouts[1]).toBe(15_000); // ... with the full page budget
+    expect(Math.max(...timeouts)).toBeLessThanOrEqual(15_000);
+    expect(pages.some((p) => p > 13)).toBe(true);
+    expect(r.d.reported.has("run-200")).toBe(true);
+    expect(r.backlog.scans.has(7)).toBe(false);
   });
 
   it("a failure report of a long thread gets a place when FIX_MAX_SCANS saved reads belong to nothing", async () => {

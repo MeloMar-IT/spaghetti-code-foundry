@@ -73,7 +73,7 @@ export async function scanThread(pr: number, t: ThreadDeps): Promise<ThreadMarks
   const runs = new Set<string>(saved?.runs ?? []);
   let last = saved?.last;
   let more = true;
-  // a call given less than the full page time that fails: the next check reads this thread first, with its full time
+  // a call given less than the full page time that fails or is cut off by the deadline: the next check reads this thread first, with its full time
   let shortened = false;
   try {
     for (let n = 0; more && n < FIX_PR_PAGES * FIX_PR_CHUNKS; n++) {
@@ -109,10 +109,11 @@ export async function scanThread(pr: number, t: ThreadDeps): Promise<ThreadMarks
       if (more && admit) scans.set(pr, { page: from, ...(last !== undefined ? { last } : {}), commands: [...commands], runs: [...runs] });
     }
   } catch (e) {
+    // a call given less than the full page time that fails, or that the check's deadline cuts off, must not starve the thread:
+    // the next check reads it first, with the full budget
+    if (shortened) t.onTimeShort?.();
     if (e instanceof GaveUp) throw e;
     t.failed(`the review comments of pull request #${pr} could not be read: ${firstLine(e)}`);
-    // a timeout that came from the shortened budget must not starve the thread: the next check reads it first, with the full budget
-    if (shortened) t.onTimeShort?.();
     return undefined;
   }
   if (!more) scans.delete(pr);
