@@ -297,6 +297,8 @@ const EXAMPLES: Record<string, Example> = {
   "PUT roles/:name": no("roles/nope", 404, { permissions: [] }),
   "DELETE roles/:name": no("roles/nope", 404),
   "PUT users/:id/grants": no(`users/${UNKNOWN}/grants`, 404, { grants: [] }),
+  "GET users/jira-accounts": no("users/jira-accounts", 200),
+  "PUT users/:id/jira-account": no(`users/${UNKNOWN}/jira-account`, 404, { accountId: null }),
   "GET users/platform-logins": no("users/platform-logins", 200),
   "PUT users/:id/platform-login": no(`users/${UNKNOWN}/platform-login`, 404, { login: null }),
   "GET service-accounts": no("service-accounts", 200),
@@ -323,10 +325,25 @@ const EXAMPLES: Record<string, Example> = {
   "POST repos/:id/publish-remote": no(`repos/${UNKNOWN}/publish-remote`, 404, {}),
   "POST repos/:id/test": { path: `repos/${UNKNOWN}/test`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ready": { path: `repos/${UNKNOWN}/ready`, user: 404, admin: 404 },
+  "GET repos/:id/review-acceptance": { path: `repos/${UNKNOWN}/review-acceptance`, user: 404, admin: 404 },
+  "PUT repos/:id/review-acceptance": { path: `repos/${UNKNOWN}/review-acceptance`, body: { drop: false }, user: 404, admin: 404 },
   "GET repos/:id/epics": { path: `repos/${UNKNOWN}/epics`, user: 404, admin: 404 },
   "GET repos/:id/epics/:issue": { path: `repos/${UNKNOWN}/epics/1`, user: 404, admin: 404 },
   "GET campaigns": { path: "campaigns", user: 200, admin: 200 },
   "POST product-signals/:owner/:name": { path: "product-signals/acme/app", body: {}, user: 401, admin: 401 },
+  // SCIM (#1709): no session and no token here, so every call is the same 401
+  "GET scim/v2/Users": { path: "scim/v2/Users", user: 401, admin: 401 },
+  "POST scim/v2/Users": { path: "scim/v2/Users", body: {}, user: 401, admin: 401 },
+  "GET scim/v2/Users/:id": { path: `scim/v2/Users/${UNKNOWN}`, user: 401, admin: 401 },
+  "PUT scim/v2/Users/:id": { path: `scim/v2/Users/${UNKNOWN}`, body: {}, user: 401, admin: 401 },
+  "PATCH scim/v2/Users/:id": { path: `scim/v2/Users/${UNKNOWN}`, body: {}, user: 401, admin: 401 },
+  "DELETE scim/v2/Users/:id": { path: `scim/v2/Users/${UNKNOWN}`, user: 401, admin: 401 },
+  "GET scim/v2/Groups": { path: "scim/v2/Groups", user: 401, admin: 401 },
+  "POST scim/v2/Groups": { path: "scim/v2/Groups", body: {}, user: 401, admin: 401 },
+  "GET scim/v2/Groups/:id": { path: `scim/v2/Groups/${UNKNOWN}`, user: 401, admin: 401 },
+  "PUT scim/v2/Groups/:id": { path: `scim/v2/Groups/${UNKNOWN}`, body: {}, user: 401, admin: 401 },
+  "PATCH scim/v2/Groups/:id": { path: `scim/v2/Groups/${UNKNOWN}`, body: {}, user: 401, admin: 401 },
+  "DELETE scim/v2/Groups/:id": { path: `scim/v2/Groups/${UNKNOWN}`, user: 401, admin: 401 },
   "GET product-faults": { path: "product-faults?repo=acme/app", user: 200, admin: 200 },
   "GET product-faults/:id": { path: `product-faults/${"0".repeat(64)}`, user: 404, admin: 404 },
   "POST product-faults/:id/hotfix": { path: `product-faults/${"0".repeat(64)}/hotfix`, body: { action: "urgent" }, user: 404, admin: 404 },
@@ -560,6 +577,9 @@ describe("the table", () => {
       expect(neverGranted(rule.path)).toBe(true);
       expect(serviceAllows({ scope: [`GET ${rule.path}`, "class:secret"] }, rule)).toBe(false);
     }
+    // the directory's routes (#1709) are in the table and no service account can hold them
+    expect(findRule("PATCH", ["scim", "v2", "Users", "x"])?.path).toBe("scim/v2/Users/:id");
+    expect(neverGranted("scim/v2/Users")).toBe(true);
     expect(findRule("GET", ["refinement", "backlog"])?.path).toBe("refinement/backlog");
     expect(findRule("GET", ["changes"])?.path).toBe("changes");
     expect(findRule("GET", ["changes", "a"])?.path).toBe("changes/:id");

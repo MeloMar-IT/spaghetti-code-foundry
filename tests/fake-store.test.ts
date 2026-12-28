@@ -21,6 +21,20 @@ const fresh = () => new FakeStore("fake/repo", { now: NOW });
 const run = async (): Promise<string> => { throw new Error("the runner must not be called"); };
 const noGh = (): string => { throw new Error("gh must not be called"); };
 
+describe("FakeStore listAll from a page", () => {
+  it("reads the pages from fromPage on and says whether there is more", async () => {
+    const s = fresh();
+    for (let n = 1; n <= 250; n++) await s.create({ title: `Story ${n}`, body: "", labels: [] });
+    const two = await s.listAll({ fromPage: 2, pages: 1 });
+    expect(two.issues.map((i) => i.number)).toEqual(Array.from({ length: 100 }, (_, k) => 150 - k));
+    expect(two.cut).toBe(true);
+    const three = await s.listAll({ fromPage: 3, pages: 1 });
+    expect(three.issues.map((i) => i.number)).toEqual(Array.from({ length: 50 }, (_, k) => 50 - k));
+    expect(three.cut).toBe(false);
+    await expect(s.listAll({ fromPage: 0, pages: 1 })).rejects.toThrow(/fromPage/);
+  });
+});
+
 describe("FakeStore checks, commits and files", () => {
   it("gives the seeded checks and none for an unknown commit", async () => {
     const s = fresh();

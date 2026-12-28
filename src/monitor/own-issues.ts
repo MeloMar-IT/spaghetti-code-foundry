@@ -23,6 +23,23 @@ export async function actingLogin(repo: string, timeoutMs: number): Promise<stri
 }
 
 /**
+ * The login of the account gh acts as, in lower case. Throws when it cannot be read (the call fails, an empty answer, an App
+ * without a session login): nothing may be made then (#2004).
+ */
+export async function requiredLogin(repo: string, timeoutMs: number): Promise<string> {
+  const base = "the account that acts here cannot be read, so nothing is made";
+  let login: string | undefined;
+  try {
+    login = await actingLogin(repo, timeoutMs);
+  } catch (e) {
+    const first = (e instanceof Error ? e.message : String(e)).split("\n")[0]?.trim() ?? "";
+    throw new Error(first ? `${base}: ${first}` : base, { cause: e });
+  }
+  if (!login) throw new Error(base);
+  return login;
+}
+
+/**
  * `issues` without the ones that carry one of `hashes` but were written by someone else. Issues without such a marker are kept as
  * they are. `accepted` maps a marker hash to the login saved with that marker: an issue with that marker by that login is kept
  * too, and it needs no call for the current account. Throws (so the caller stays pending, and nothing is taken up or made) only

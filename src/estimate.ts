@@ -140,6 +140,12 @@ function aloneFiles(r: Pick<StepRecord, "type" | "testRuns" | "testRunsMissing">
   return count(r.testRuns?.alone);
 }
 
+/**
+ * A visit (not an agent's) in which a test file went over its time budget (`over`, written by tools/test-budget.mjs; #2015).
+ * Its time is the story's own test cost, not the Foundry's speed: it is neither judged nor used as a usual time.
+ */
+const storyTimed = (r: Pick<StepRecord, "type" | "testRuns">): boolean => !isAgentStep(r) && count(r.testRuns?.over) > 0;
+
 /** What the slow-step comparison divides the time of a visit by, when it is not a per-file visit. */
 const judgedRuns = (r: Pick<StepRecord, "type" | "testRuns" | "testRunsMissing">): number => (isAgentStep(r) ? 1 : fullRuns(r));
 
@@ -221,7 +227,7 @@ export function buildHistory(runs: RunSummary[]): DurationHistory {
     for (const r of recs) {
       const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
       push(h.ms, `${r.id}#${visit}`, r.durationMs);
-      if (knownScale(r) && !skippedAsReused(r)) {
+      if (knownScale(r) && !skippedAsReused(r) && !storyTimed(r)) {
         if (aloneFiles(r)) (h.alone[`${r.id}#${visit}`] ??= []).push({ each: judgedWorkMs(r), total: workMs(r) });
         else {
           push(h.work, `${r.id}#${visit}`, judgedWorkMs(r));
@@ -350,7 +356,8 @@ export interface StepVisit extends SlowVisit {
 
 /**
  * Every visit of a run with at least `minSamples` usual times of the same visit, and a valid start and duration.
- * Visits cut short by a limit, children of other steps and short visits that only reused a test pass are ignored.
+ * Visits cut short by a limit, children of other steps, short visits that only reused a test pass and visits with a test
+ * file over its time budget (see storyTimed) are ignored.
  */
 export function stepVisits(run: RunSummary, history: DurationHistory, factor = SLOW_FACTOR, minSamples = MIN_SAMPLES): StepVisit[] {
   const key = keyOf(run);
@@ -360,7 +367,7 @@ export function stepVisits(run: RunSummary, history: DurationHistory, factor = S
   const seen: Record<string, number> = {};
   for (const r of counted(run)) {
     const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
-    if (!validMs(r.durationMs) || !knownScale(r) || skippedAsReused(r)) continue;
+    if (!validMs(r.durationMs) || !knownScale(r) || skippedAsReused(r) || storyTimed(r)) continue;
     // A per-file visit is compared with per-file visits only: visits with no changed test files take about 0 s.
     const perFile = aloneFiles(r) > 0;
     const usual = perFile ? h.alone[`${r.id}#${visit}`] : h.work[`${r.id}#${visit}`]?.map((m) => ({ each: m, total: m }));

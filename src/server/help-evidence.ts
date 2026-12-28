@@ -15,6 +15,7 @@ import { storyAboutOf } from "./help-story-actions.js";
 import { testRepo } from "./api-repos.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
+import { settleAccess } from "./access-scope.js";
 import type { ApiContext } from "./server.js";
 import { turnFor } from "./your-turn.js";
 
@@ -228,12 +229,17 @@ export async function runOffer(ctx: ApiContext, asker: Asker, conversation: stri
   const seg = offerCall(def, offer.subject);
   const rule = findRule(callOf(def, offer.subject).method, seg);
   if (!rule) throw denied();
+  const who = { id: user.id, role };
+  // the answers of the access decider (#1710), for the checks and the snapshots below
+  await settleAccess(() => {
+    authorize(ctx, user, rule, seg);
+    helpSnapshot(ctx, who, offer.subject, guard);
+  });
   try {
     authorize(ctx, user, rule, seg);
   } catch (e) {
     throw e instanceof HttpError && e.status === 404 ? stale() : denied();
   }
-  const who = { id: user.id, role };
   let there: boolean;
   let snap: Snapshot | undefined;
   if (def.type === "open-turn-item") {

@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { disposeAccessDecider, supplyAccessDecider } from "../src/auth/access-decider.js";
 import { setStatus } from "../src/auth/users.js";
 import { loadRun, saveRun, type RunSummary } from "../src/engine/state.js";
 import { addQuestion, deleteConversation, finishTurn, getConversation, listWatches } from "../src/help/store.js";
@@ -220,6 +221,31 @@ describe("watch-run", () => {
     expect(results(blocked)).toEqual([]);
     expect(read(blocked).watches).toBeUndefined();
     expect(asked).toEqual([]);
+  });
+
+  it("with an access decider: an allow tells the result, no answer keeps the watch for later, a deny drops it without a word", async () => {
+    const kept = await watch();
+    let answer: () => { decision: "allow" | "deny" } = () => { throw new Error("no answer"); };
+    supplyAccessDecider({ owner: "t", plugin: "p", decider: { decide: () => answer() }, report: () => undefined });
+    try {
+      save(kept.runId, { status: "succeeded" });
+      const w = watches();
+      await w.checkAsking();
+      expect(results(kept)).toEqual([]);
+      expect(read(kept).watches).toHaveLength(1);
+      answer = () => ({ decision: "allow" });
+      await w.checkAsking();
+      expect(results(kept)).toHaveLength(1);
+      disposeAccessDecider("t");
+      const denied = await watch();
+      supplyAccessDecider({ owner: "t", plugin: "p", decider: { decide: () => ({ decision: "deny" }) }, report: () => undefined });
+      save(denied.runId, { status: "succeeded" });
+      await w.checkAsking();
+      expect(results(denied)).toEqual([]);
+      expect(read(denied).watches).toBeUndefined();
+    } finally {
+      disposeAccessDecider("t");
+    }
   });
 
   it("says that a run is gone", async () => {

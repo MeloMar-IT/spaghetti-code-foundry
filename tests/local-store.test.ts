@@ -37,6 +37,23 @@ describeStoreContract("LocalStore", () => ({ store: new LocalStore(proj(), "loca
   // The texts are written out, not imported: a changed text in the store must fail the contract, not move with it.
   noChanges: "Pull requests are not available for a local project", noPlatform: "Releases, tags and CI runs are not supported for a local project" }));
 
+describe("LocalStore listAll from a page", () => {
+  it("reads the pages from fromPage on and says whether there is more", async () => {
+    const d = proj();
+    for (let n = 1; n <= 250; n++) put(d, story(n));
+    const s = store(d);
+    const two = await s.listAll({ fromPage: 2, pages: 1 });
+    expect(two.issues.map((i) => i.number)).toEqual(Array.from({ length: 100 }, (_, k) => 150 - k));
+    expect(two.cut).toBe(true);
+    const three = await s.listAll({ fromPage: 3, pages: 1 });
+    expect(three.issues.map((i) => i.number)).toEqual(Array.from({ length: 50 }, (_, k) => 50 - k));
+    expect(three.cut).toBe(false);
+    expect(await s.listAll({ fromPage: 4, pages: 1 })).toEqual({ issues: [], cut: false });
+    expect((await s.listAll({ pages: 1 })).issues[0]?.number).toBe(250);
+    await expect(s.listAll({ fromPage: 0, pages: 1 })).rejects.toThrow(/fromPage/);
+  });
+});
+
 describe("LocalStore numbering", () => {
   it("counts up from 1 and never gives a number back", async () => {
     const d = proj();

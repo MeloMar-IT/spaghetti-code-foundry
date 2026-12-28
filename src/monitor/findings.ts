@@ -78,8 +78,14 @@ export interface EarlierStory {
   clockWhy?: "update" | "restart" | "waited";
 }
 
+/** The id of a place held before a story is made (#2001). */
+export const RESERVATION_RE = /^rs-[0-9a-f]{24}$/;
+const goodReservation = (v: unknown): v is string => typeof v === "string" && RESERVATION_RE.test(v);
+
 /** The bug story written for a finding (see report.ts). Times are ISO text. */
 export interface StoryRef {
+  /** The place this story held in monitor-stories.json (rs-<24 hex>) until the count took it (#2001, #2021); the count settles it when it takes the story from this file. */
+  reservation?: string;
   /** owner/repo the story lives in. */
   repo: string;
   issue: number;
@@ -200,7 +206,15 @@ export interface Finding extends FindingInput {
   needsYou?: string;
   /** The automatic demotion of this finding (#647), set when it is new. `left`: components still to lower, as `repos:<owner/name>` or `flows:<name>`. */
   autoDemote?: { at: string; left: string[] };
+  /**
+   * The stored story reference had a bad repository, issue or time, so its story cannot be counted (#2001): when that story was made, or,
+   * when that is not known, when this was seen. The count of stories is not known until the reference is found on GitHub again or it is 7 days old.
+   */
+  unaccountedAt?: string;
 }
+
+/** How long a made story matters for the count (`LEDGER_KEEP_DAYS` of story-ledger.ts), and so how long `unaccountedAt` is kept. */
+export const STORY_COUNT_DAYS = 7;
 
 const MAX_EVIDENCE_LINES = 11;
 export const cleanText = (s: string): string => s.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim().slice(0, 200);
@@ -292,7 +306,7 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
     // A verdict holds only while the finding is seen with the same episode; a person's item goes with its verdict (#1358).
     const kept = have && !have.gone && have.investigation?.episode === episodeOf(input) ? have.investigation : undefined;
     const personStale = have?.investigation?.verdict === "person" && !kept;
-    const carry = have ? { ...(have.report ? { report: have.report } : {}), ...(have.due ? { due: have.due } : {}), ...(have.missedAt ? { missedAt: have.missedAt } : {}), ...(have.skipped ? { skipped: have.skipped } : {}), ...(have.fixFailed ? { fixFailed: have.fixFailed } : {}), ...(have.earlier ? { earlier: have.earlier } : {}), ...(have.tries !== undefined ? { tries: have.tries } : {}), ...(have.needsYou && !personStale ? { needsYou: have.needsYou } : {}), ...(kept ? { investigation: kept } : {}) } : {};
+    const carry = have ? { ...(have.report ? { report: have.report } : {}), ...(have.unaccountedAt ? { unaccountedAt: have.unaccountedAt } : {}), ...(have.due ? { due: have.due } : {}), ...(have.missedAt ? { missedAt: have.missedAt } : {}), ...(have.skipped ? { skipped: have.skipped } : {}), ...(have.fixFailed ? { fixFailed: have.fixFailed } : {}), ...(have.earlier ? { earlier: have.earlier } : {}), ...(have.tries !== undefined ? { tries: have.tries } : {}), ...(have.needsYou && !personStale ? { needsYou: have.needsYou } : {}), ...(kept ? { investigation: kept } : {}) } : {};
     const days = [...new Set([...(have?.days ?? []), dayOf(now)])].slice(-3);
     if (have && !have.gone) {
       out.push({ ...input, firstSeen: have.firstSeen, ...(have.evidenceAt ? { evidenceAt: have.evidenceAt } : {}), ...(have.detectableAt ? { detectableAt: have.detectableAt } : {}), lastSeen: at, count: have.count + 1, gone: false, streak: (have.streak ?? have.count) + 1, days, ...(have.quietStart ? { quietStart: true } : {}), ...(have.autoDemote ? { autoDemote: have.autoDemote } : {}), ...carry });
@@ -309,7 +323,7 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
     const age = t - Date.parse(f.lastSeen);
     if (f.gone) {
       // A story that is made or owed is never pruned: it must survive a long outage of GitHub.
-      if (age <= PRUNE_AFTER_MS || f.report || f.due || f.needsYou) out.push(f);
+      if (age <= PRUNE_AFTER_MS || f.report || f.unaccountedAt || f.due || f.needsYou) out.push(f);
     } else if (f.detector === "skill-source-check") {
       // Not a detector of the monitor: the skill source sweeper opens, refreshes and clears these findings itself.
       out.push(f);
@@ -334,7 +348,7 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
   let dropped = 0;
   // Findings that owe a story or have one are counted apart, so they never crowd out new findings (and are not evicted by them).
   // An open finding that carries an automatic demotion (#647) is held too: evicting it would let it demote a second time.
-  const held = (f: Finding) => !!(f.report || f.due || f.needsYou || (!f.gone && f.autoDemote));
+  const held = (f: Finding) => !!(f.report || f.unaccountedAt || f.due || f.needsYou || (!f.gone && f.autoDemote));
   const plain = out.filter((f) => !held(f));
   const keptStories = out.filter(held);
   const drop = new Set<Finding>();
@@ -367,7 +381,7 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
 const isTime = (x: unknown): x is string => typeof x === "string" && !Number.isNaN(Date.parse(x));
 const validReport = (r: unknown): r is StoryRef => {
   const x = r as StoryRef;
-  return !!x && typeof x === "object" && typeof x.repo === "string" && Number.isInteger(x.issue) && typeof x.url === "string" && isTime(x.at)
+  return !!x && typeof x === "object" && typeof x.repo === "string" && Number.isSafeInteger(x.issue) && x.issue >= 1 && typeof x.url === "string" && isTime(x.at)
     && typeof x.seen === "number" && (x.lookedAt === undefined || isTime(x.lookedAt)) && (x.closedAt === undefined || isTime(x.closedAt))
     && (x.muted === undefined || typeof x.muted === "boolean")
     && (x.fixCommit === undefined || (typeof x.fixCommit === "string" && /^[0-9a-f]{40}$/.test(x.fixCommit)))
@@ -379,11 +393,24 @@ const validReport = (r: unknown): r is StoryRef => {
 };
 /** A story reference without malformed fields of a shared story: the reference itself stays. */
 function tidyReport(r: StoryRef): StoryRef {
-  const { cause, shares, noNote, attempt, changed, ...rest } = r;
+  const { cause, shares, noNote, attempt, changed, reservation, ...rest } = r;
   const text = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 1000;
   const tried = tidyAttempt(attempt);
   const files = tidyChanged(changed);
-  return { ...rest, ...(text(cause) ? { cause } : {}), ...(text(shares) ? { shares } : {}), ...(noNote === true ? { noNote } : {}), ...(tried ? { attempt: tried } : {}), ...(files ? { changed: files } : {}) };
+  return { ...rest, ...(goodReservation(reservation) ? { reservation } : {}), ...(text(cause) ? { cause } : {}), ...(text(shares) ? { shares } : {}), ...(noNote === true ? { noNote } : {}), ...(tried ? { attempt: tried } : {}), ...(files ? { changed: files } : {}) };
+}
+/**
+ * A report that fails the full check, reduced to what the count needs (#2001): the repository, the issue, the time it was made and the place it held. The
+ * link is only for display (missing: empty). Nothing else is kept, so no half fix state is left. Undefined when the count fields are bad.
+ */
+function coreReport(r: unknown): StoryRef | undefined {
+  if (!r || typeof r !== "object") return undefined;
+  const { repo, issue, url, at, seen, reservation } = r as Record<string, unknown>;
+  if (typeof repo !== "string" || typeof issue !== "number" || !Number.isSafeInteger(issue) || issue < 1 || !isTime(at)) return undefined;
+  return {
+    repo, issue, url: typeof url === "string" ? url : "", at, seen: typeof seen === "number" && Number.isFinite(seen) ? seen : 0,
+    ...(goodReservation(reservation) ? { reservation } : {}),
+  };
 }
 const shortText = (t: unknown): t is string => typeof t === "string" && t.length > 0 && t.length <= 300;
 /** What a story tried, with only well-formed texts; undefined when none is left. */
@@ -458,9 +485,25 @@ function tidyFixFailed({ count, at, from, runs }: NonNullable<Finding["fixFailed
   return { count, at, ...(isTime(from) && !broken ? { from } : {}), ...(named ? { runs: runs.map((r) => ({ run: r.run, at: r.at })) } : {}) };
 }
 
+const reducedReport = (r: unknown): { report?: StoryRef } => {
+  const core = coreReport(r);
+  return core ? { report: core } : {};
+};
+
+/** The mark of a story that cannot be counted (see `unaccountedAt`): the stored one, or a new one for a report without a usable reference. */
+function unaccounted(report: unknown, mark: unknown): { unaccountedAt?: string } {
+  const bad = report !== undefined && !coreReport(report);
+  if (!bad && mark === undefined) return {};
+  const now = Date.now();
+  // A time in the future or a bad one is "now"; of two marks the later one holds.
+  const time = (v: unknown): number => (isTime(v) ? Math.min(Date.parse(v), now) : now);
+  const at = Math.max(...(mark === undefined ? [] : [time(mark)]), ...(bad ? [time((report as { at?: unknown } | null)?.at)] : []));
+  return at >= now - STORY_COUNT_DAYS * 86_400_000 ? { unaccountedAt: new Date(at).toISOString() } : {};
+}
+
 /** The optional fields of a stored finding: a malformed one is dropped, the finding stays. */
 function tidy(f: Finding): Finding {
-  const { evidenceAt, detectableAt, days, due, report, missedAt, streak, skipped, fixFailed, quietStart, earlier, tries, needsYou, autoDemote, investigation, ...rest } = f;
+  const { evidenceAt, detectableAt, days, due, report, missedAt, streak, skipped, fixFailed, quietStart, earlier, tries, needsYou, autoDemote, investigation, unaccountedAt, ...rest } = f;
   const checked = tidyInvestigation(investigation);
   // A person's item belongs to its verdict. A stored verdict that cannot be read (for example one from before `episode`) is
   // dropped, so its item goes with it: otherwise nothing can see that the item is stale and it stays out of the reports (#1358).
@@ -473,7 +516,8 @@ function tidy(f: Finding): Finding {
     ...(Number.isInteger(streak) && streak! >= 0 ? { streak } : {}),
     ...(Array.isArray(days) && days.every((d) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)) ? { days: days.slice(-3) } : {}),
     ...(isTime(due) ? { due } : {}),
-    ...(validReport(report) ? { report: tidyReport(report) } : {}),
+    ...(validReport(report) ? { report: tidyReport(report) } : reducedReport(report)),
+    ...unaccounted(report, unaccountedAt),
     ...(isTime(missedAt) ? { missedAt } : {}),
     ...(fixFailed && typeof fixFailed === "object" && Number.isInteger(fixFailed.count) && fixFailed.count > 0 && isTime(fixFailed.at) ? { fixFailed: tidyFixFailed(fixFailed) } : {}),
     ...(quietStart === true ? { quietStart } : {}),

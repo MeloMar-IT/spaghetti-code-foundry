@@ -10,7 +10,7 @@ import type { User } from "../src/auth/users.js";
 import { KeyError, KeyRemoveUnconfirmed, setKeychainBackendForTests } from "../src/credentials/keychain.js";
 import { copilotTokenRoutes } from "../src/server/api-copilot-token.js";
 import type { Route } from "../src/server/server.js";
-import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
+import { fakeKeychain, holdKeychainAdd, type FakeKeychain } from "./helpers/keychain.js";
 import { agentsWithCopilot, copilotStatus, type AgentStatus } from "../src/agents/health.js";
 import { matchRule } from "../src/agents/targets.js";
 import { ConfigSchema } from "../src/config.js";
@@ -129,7 +129,7 @@ describe("limits and GitHub Copilot (#1697)", () => {
 // Lets a test make the call fail after the real change was made (a lock that does not release).
 vi.mock("../src/auth/copilot-token.js", async (orig) => {
   const m = await orig<typeof import("../src/auth/copilot-token.js")>();
-  return { ...m, setCopilotToken: vi.fn(m.setCopilotToken), clearCopilotToken: vi.fn(m.clearCopilotToken) };
+  return { ...m, setCopilotTokenAsync: vi.fn(m.setCopilotTokenAsync), clearCopilotTokenAsync: vi.fn(m.clearCopilotTokenAsync) };
 });
 
 // Built at run time, so this file holds no token-shaped string.
@@ -292,9 +292,9 @@ describe("PUT /api/admin/copilot/token", () => {
   });
 
   it("does not claim 'not stored' when the lock could not be released after the change", async () => {
-    const real = vi.mocked(copilot.setCopilotToken).getMockImplementation();
-    vi.mocked(copilot.setCopilotToken).mockImplementationOnce((...a) => {
-      real?.(...a);
+    const real = vi.mocked(copilot.setCopilotTokenAsync).getMockImplementation();
+    vi.mocked(copilot.setCopilotTokenAsync).mockImplementationOnce(async (...a) => {
+      await real?.(...a);
       throw new StoreError("cannot-write", join(home, "auth.lock"), "cannot be unlocked (EACCES)");
     });
     const r = await put(TOKEN);
@@ -302,6 +302,27 @@ describe("PUT /api/admin/copilot/token", () => {
     expect(r.body).toBe("the token may have been stored, but the change could not be confirmed; see the server log");
     expect(logs).toEqual(["copilot token: auth.lock cannot-write"]);
     expect(stored()).toBe(TOKEN);
+    expectNoLeak();
+  });
+
+  it("answers 409 in fixed words to a second change while one is running, and touches nothing", async () => {
+    const hold = holdKeychainAdd();
+    const first = put(TOKEN);
+    try {
+      await hold.started;
+      const second = await put(TOKEN);
+      expect(second).toMatchObject({ status: 409, body: "another change of the Copilot token is in progress; try again in a moment" });
+      expect(await del()).toMatchObject({ status: 409 });
+      expect(logs).toEqual([`copilot token: change in progress; marker: ${join(home, "copilot-token-busy.json")}`, `copilot token: change in progress; marker: ${join(home, "copilot-token-busy.json")}`]);
+      expect(auditLines()).toEqual([]);
+      expect(await get()).toMatchObject({ status: 200 });
+    } finally {
+      hold.open();
+    }
+    expect(await first).toMatchObject({ status: 200, body: { tokenSet: true } });
+    expect(auditLines().filter((l) => l.action === "copilot-token-set")).toHaveLength(1);
+    expect(existsSync(join(home, "copilot-token-busy.json"))).toBe(false);
+    expect(existsSync(join(home, "copilot-token-pending.json"))).toBe(false);
     expectNoLeak();
   });
 });
@@ -327,9 +348,9 @@ describe("DELETE /api/admin/copilot/token", () => {
 
   it("does not claim 'not removed' when the removal was not confirmed by the secret store", async () => {
     await put(TOKEN);
-    const real = vi.mocked(copilot.clearCopilotToken).getMockImplementation();
-    vi.mocked(copilot.clearCopilotToken).mockImplementationOnce((...a) => {
-      real?.(...a);
+    const real = vi.mocked(copilot.clearCopilotTokenAsync).getMockImplementation();
+    vi.mocked(copilot.clearCopilotTokenAsync).mockImplementationOnce(async (...a) => {
+      await real?.(...a);
       throw new KeyRemoveUnconfirmed("the Keychain did not confirm the removal");
     });
     const r = await del();
@@ -341,9 +362,9 @@ describe("DELETE /api/admin/copilot/token", () => {
 
   it("does not claim 'not removed' when the lock could not be released after the change", async () => {
     await put(TOKEN);
-    const real = vi.mocked(copilot.clearCopilotToken).getMockImplementation();
-    vi.mocked(copilot.clearCopilotToken).mockImplementationOnce((...a) => {
-      real?.(...a);
+    const real = vi.mocked(copilot.clearCopilotTokenAsync).getMockImplementation();
+    vi.mocked(copilot.clearCopilotTokenAsync).mockImplementationOnce(async (...a) => {
+      await real?.(...a);
       throw new StoreError("cannot-write", join(home, "auth.lock"), "cannot be unlocked (EACCES)");
     });
     const r = await del();

@@ -14,8 +14,8 @@ import { signInWith, withRepoSignIn } from "../monitor/builtin.js";
 import { collectNames } from "../monitor/clean.js";
 import type { DetectorInput, ErrorBudgetReading, LogLine } from "../monitor/detectors.js";
 import { redBranchSources } from "../monitor/incident-check.js";
-import { describeEntry, loadGuard, reachesActivity, storiesVerdict, writeLog } from "../monitor/guard.js";
-import { recordStoryMade, storyMadeId } from "../monitor/story-ledger.js";
+import { describeEntry, loadGuard, reachesActivity, storiesVerdict } from "../monitor/guard.js";
+import { recordStoryMade, storyCounter } from "../monitor/story-ledger.js";
 import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
@@ -460,6 +460,8 @@ export class WatcherManager {
 
   /** What writes bug stories, for the monitor and the self-update. `target` replaces `monitor.report_to`. */
   private makeReporter(id: string, act: (msg: string) => void, target?: string): Reporter {
+    const onError = (m: string): void => this.o.log(`[${id}] ${m}`);
+    const counter = storyCounter(onError);
     return new Reporter({
       config: () => ({ ...this.o.config().monitor, ...(target ? { report_to: target } : {}) }),
       buildLabel: (r) => buildLabelFor(this.o.config().watchers, r),
@@ -468,17 +470,10 @@ export class WatcherManager {
       rateLimit: () => this.rate,
       guard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
       mutes: (now) => activeMutes(loadGuard(), now),
+      reserve: counter.reserve,
+      release: counter.release,
       record: (e) => {
-        const onError = (m: string): void => this.o.log(`[${id}] ${m}`);
-        if (e.event === "story-made") {
-          try {
-            recordStoryMade(e, { onLogError: onError });
-          } catch (err) {
-            // The story stands. The line still goes to the log, with the same id: the next read of the count moves it into monitor-stories.json.
-            this.o.log(`[${id}] a bug story could not be counted in monitor-stories.json (the findings file and the log keep it, the next count moves it there): ${(err as Error).message}`);
-            writeLog({ ...e, id: e.id ?? (e.repo !== undefined && e.issue !== undefined ? storyMadeId(e.repo, e.issue) : undefined) }, { onError });
-          }
-        } else writeLog(e, { onError });
+        counter.record(e);
         if (reachesActivity(e)) act(describeEntry(e));
       },
       log: this.o.log,

@@ -244,6 +244,17 @@ export function notHelping(rules: readonly LearnedRule[], effective: ReadonlyMap
   return out;
 }
 
+/**
+ * Whether the rule on the fresh base is the very rule that was judged: same kind, text and story count, on develop since the same day,
+ * and still 14 days old. A rule that changed after the judgement is not removed.
+ */
+export function stillJudged(d: Drop, r: LearnedRule, effective: string | undefined, now: number): boolean {
+  if (d.kind !== r.rule || d.text !== r.text || d.before !== r.count || effective === undefined) return false;
+  const effMs = timeOf(effective);
+  if (effMs === 0 || now - effMs < DROP_AFTER_DAYS * DAY) return false;
+  return new Date(effMs).toISOString().slice(0, 10) === d.since;
+}
+
 export const dropLine = (d: Drop): string => `REVIEW DROP: ${d.kind} — not helping: ${d.after} stories in ${d.days} days since ${d.since}, ${d.before} stories in the 30 days before`;
 
 // ── the record of what was dropped and tried ──
@@ -270,6 +281,104 @@ export function parseRecord(text: string): LearnRecord | undefined {
   const dropped = kinds(doc.dropped);
   const tried = kinds(doc.tried);
   return dropped && tried ? { repo: doc.repo, at: doc.at, dropped, tried } : undefined;
+}
+
+/** The run ids whose proposal marker is in a git log (the bodies of the commits of develop). */
+export function proposalMarkers(log: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of log.matchAll(/claude-factory run=([\w.-]{1,60}) review-rules/g)) if (m[1] !== undefined) out.add(m[1]);
+  return out;
+}
+
+/** The most unsettled proposal branches one daily run looks up. */
+export const SCAN_MAX = 10;
+/** The file in the run folder where the shell step writes `git ls-remote` of the proposal branches. */
+export const REMOTE_LIST_FILE = "remote-proposals.txt";
+
+export interface RemoteProposal {
+  branch: string;
+  sha: string;
+}
+
+/** The proposal branches of a `git ls-remote` listing, each once, in plain order. Anything else in the text is ignored. */
+export function parseRemoteProposals(lsRemote: string): RemoteProposal[] {
+  const seen = new Map<string, string>();
+  for (const line of lsRemote.split("\n")) {
+    const m = /^([0-9a-f]{40})\trefs\/heads\/(\S{1,100})$/.exec(line.trimEnd());
+    if (m?.[1] === undefined || m[2] === undefined || !isProposalBranch(m[2])) continue;
+    seen.set(m[2], m[1]);
+  }
+  return [...seen].map(([branch, sha]) => ({ branch, sha })).sort((a, b) => plain(a.branch, b.branch));
+}
+
+/** What the scans of one repository know about a proposal branch. */
+export interface ScannedBranch {
+  branch: string;
+  /** The turn of its last look-up: a higher number is a later one, 0 is never. */
+  turn: number;
+  /** The tip that was seen in develop. Another tip is looked up again. */
+  settled?: string;
+}
+
+/** The progress of the scans of one repository, kept between runs. */
+export interface ScanState {
+  repo: string;
+  develop: string;
+  branches: ScannedBranch[];
+}
+
+export function parseScanState(text: string): ScanState | undefined {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!isObj(doc) || doc.version !== 1 || typeof doc.repo !== "string" || typeof doc.develop !== "string" || !Array.isArray(doc.branches)) return undefined;
+  const branches: ScannedBranch[] = [];
+  for (const b of doc.branches as unknown[]) {
+    if (!isObj(b) || typeof b.branch !== "string" || !isProposalBranch(b.branch) || typeof b.turn !== "number" || !Number.isSafeInteger(b.turn) || b.turn < 0) return undefined;
+    if (b.settled !== undefined && (typeof b.settled !== "string" || !/^[0-9a-f]{40}$/.test(b.settled))) return undefined;
+    branches.push({ branch: b.branch, turn: b.turn, ...(b.settled === undefined ? {} : { settled: b.settled }) });
+  }
+  return { repo: doc.repo, develop: doc.develop, branches };
+}
+
+/** The state for the branches that are on the remote now. What was settled in another develop branch is not known to be settled. */
+export function currentScanState(old: ScanState | undefined, repo: string, develop: string, remote: readonly RemoteProposal[]): ScanState {
+  const known = new Map((old?.repo === repo ? old.branches : []).map((b) => [b.branch, b]));
+  const branches = remote.map(({ branch, sha }): ScannedBranch => {
+    const b = known.get(branch);
+    return { branch, turn: b?.turn ?? 0, ...(b?.settled === sha && old?.develop === develop ? { settled: sha } : {}) };
+  });
+  return { repo, develop, branches };
+}
+
+/** The branch goes to the back of the line: saved before it is looked up, so one that fails or hangs never holds up the others. */
+export function withVisit(state: ScanState, branch: string): ScanState {
+  const turn = state.branches.reduce((n, b) => Math.max(n, b.turn), 0) + 1;
+  return { ...state, branches: state.branches.map((b) => (b.branch === branch ? { ...b, turn } : b)) };
+}
+
+/** The branches whose tip (`sha`) is in develop are settled at that tip. */
+export function withSettled(state: ScanState, settled: readonly RemoteProposal[]): ScanState {
+  const tips = new Map(settled.map((p) => [p.branch, p.sha]));
+  return {
+    ...state,
+    branches: state.branches.map((b) => {
+      const sha = tips.get(b.branch);
+      return sha === undefined ? b : { ...b, settled: sha };
+    }),
+  };
+}
+
+/** The unsettled branches to look up in this run: at most `max`, the ones whose last look-up is the longest ago first. */
+export function scanBatch(state: ScanState, max = SCAN_MAX): string[] {
+  return state.branches
+    .filter((b) => b.settled === undefined)
+    .sort((a, b) => a.turn - b.turn || plain(a.branch, b.branch))
+    .slice(0, max)
+    .map((b) => b.branch);
 }
 
 /** The kinds not to propose now: dropped within 90 days, or tried within 30 days, in this repository. */

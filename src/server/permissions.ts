@@ -6,8 +6,9 @@ import { HttpError, NAME_RE } from "./http.js";
 import type { ApiContext } from "./server.js";
 import { CLASS_KEYS, GRANTABLE_CLASSES, INBOX_FAMILIES, type DataClass, type GrantableClass } from "./data-classes.js";
 import { checkPlatformScope, checkScope } from "./workspace-scope.js";
-import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type Permission } from "../auth/roles.js";
+import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type GrantTarget, type Permission } from "../auth/roles.js";
 import { checkGrants, permissionOf } from "./role-check.js";
+import { askAccess, asksInHandler, checkAccessVerdict, keptAccess, needsAccessAnswer } from "./access-check.js";
 
 export type { DataClass };
 
@@ -20,6 +21,7 @@ export type { DataClass };
  * /api/session/second-factor (#1704), the code step of a sign-in, needs no session and is not in the table.
  * /api/product-signals/… (#1799) needs no session and is in the table.
  * /api/identity/start and /api/identity/callback (#1706) need no session and are in the table; they answer 404 without an identity provider that redirects.
+ * /api/scim/v2/… (#1709) needs no session (a SCIM bearer token) and is in the table.
  * /api/live and /api/ready need no session either; /api/live is in the table so that the guide lists it.
  */
 export type UserAccess = "yes" | "no" | "own";
@@ -171,6 +173,18 @@ export const RULES: Rule[] = [
   r("GET", "identity/callback", "yes", "finish an identity provider sign-in (#1706): the provider sends the browser back here; needs no session; 404 without a provider that redirects; 503 when the provider fails; a service token is refused", "none"),
   r("POST", "forgot-password", "yes", "ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused", "none"),
   r("POST", "product-signals/:owner/:name", "yes", "a product's signed alert for the repository `owner/name` (#1799): needs no session; JSON with `title` (and optional `text`, `stack`), or a health result `{ \"kind\": \"health\", \"ok\": false }` (#1806; a failed one is noted, `ok: true` stores nothing; 200 `{ ok, health }`), and the header `X-Signature: sha256=<hex>`, the HMAC-SHA256 of the body with the token the repository's `product_signals` setting names; 200 `{ ok, id, count, created }`; 400 for a body that is not an object with a `title`; 401 for a bad or missing signature or a repository without the setting (one text for all); 413 over 64 KB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret or the data folder cannot be used; 507 when the fault record is full (a new fault is refused, known faults still count); a service token is refused", "none"),
+  r("GET", "scim/v2/Users", "yes","SCIM 2.0 (#1709): list the accounts the directory manages (`filter=userName eq \"…\"` or `externalId eq`, `startIndex`, `count`); needs no session, a SCIM bearer token (`scf_scim_…`, made by `scf user scim token`) and HTTPS (or this computer); 401 for a missing or wrong token or when SCIM is not set up; a service token is refused", "none"),
+  r("POST", "scim/v2/Users", "yes","SCIM: create an identity-provider account (`externalId` is the provider's account id, a UUID; `userName`, `displayName`, `active`); 201; 409 when the id, the user name or the e-mail is taken; needs a SCIM bearer token and HTTPS", "none"),
+  r("GET", "scim/v2/Users/:id", "yes","SCIM: one managed account; 404 for any other, also a local account; needs a SCIM bearer token", "none"),
+  r("PUT", "scim/v2/Users/:id", "yes","SCIM: replace a managed account (`userName`, name, `active`); `active: false` blocks it at once (sessions end, running work stops); 404 for a local account; needs a SCIM bearer token", "none"),
+  r("PATCH", "scim/v2/Users/:id", "yes","SCIM: change a managed account with PatchOp (`active`, `userName`, `displayName`, `name.*`); `active: false` blocks it at once; `active: true` unblocks only an account the directory blocked; needs a SCIM bearer token", "none"),
+  r("DELETE", "scim/v2/Users/:id", "yes","SCIM: block a managed account at once (sessions end, running work stops) and remove its directory link; the account record stays; 204; needs a SCIM bearer token", "none"),
+  r("GET", "scim/v2/Groups", "yes","SCIM: list the directory's groups (`filter=displayName eq \"…\"` or `externalId eq`, `startIndex`, `count`, `excludedAttributes=members`); their names count for the group mapping of the identity provider; needs a SCIM bearer token", "none"),
+  r("POST", "scim/v2/Groups", "yes","SCIM: create a group (`displayName`, `members`: managed accounts); 201; 409 for a name in use; 400 `full` when the members of all groups pass 50,000; needs a SCIM bearer token", "none"),
+  r("GET", "scim/v2/Groups/:id", "yes","SCIM: one group with its members; needs a SCIM bearer token", "none"),
+  r("PUT", "scim/v2/Groups/:id", "yes","SCIM: replace a group's name and members; needs a SCIM bearer token", "none"),
+  r("PATCH", "scim/v2/Groups/:id", "yes","SCIM: change a group with PatchOp (add, remove or replace `members`; replace `displayName`); needs a SCIM bearer token", "none"),
+  r("DELETE", "scim/v2/Groups/:id", "yes","SCIM: delete a group; 204; needs a SCIM bearer token", "none"),
   r("GET", "board", "no", "the board of all work"),
   r("GET", "search", "yes", "find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues)"),
   r("GET", "since", "no", "what changed since a time"),
@@ -223,6 +237,8 @@ export const RULES: Rule[] = [
   r("DELETE", "roles/:name", "no", "delete a custom role; 409 for a built-in role and for a role that is still granted to an account (take the grants away first); writes the audit line `role-delete`"),
   r("PUT", "users/:id/grants", "no", "set the roles of one person for a workspace or a repository (`grants`: a list of at most 20 like `{\"role\":\"reader\",\"workspace\":\"default\"}` or `{\"role\":\"reader\",\"repo\":\"<repository id>\"}`; `[]` takes them all away); a grant only narrows what the account's role gives; 409 for an admin or a service account; a change that changes nothing writes nothing; writes the audit line `grant-change`"),
   r("GET", "users/platform-logins", "no", "the GitHub login linked to each account that has one (`logins`: id, name, login, and `from`: `admin` or `provider`); used by `platform_access.enabled`; never grantable"),
+  r("GET", "users/jira-accounts", "no", "the Jira account id mapped to each person account that has one (`accounts`: id, name, accountId); never grantable"),
+  r("PUT", "users/:id/jira-account", "no", "map a Jira account id to a person account (`accountId`: a Jira account id, or `null` to remove it; no other key); 400 for a bad id or body, 404 for an unknown account, 409 for a service account or an id mapped to another account; the same value writes nothing (`changed: false`); writes the audit line `edit`"),
   r("PUT", "users/:id/platform-login", "no", "link a GitHub login to an account (`login`: a GitHub login, or `null` to remove the link; no other key); 404 for an unknown account, 409 for a provider account (its login comes from the identity provider) or while an earlier change waits for its audit line, 400 for a bad login; the same value writes nothing; writes the audit line `platform-login-change` with the account id and `set`, `changed` or `removed`, never the login; the login is not in the answer"),
   r("GET", "service-accounts", "no", "list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token"),
   r("POST", "service-accounts", "no", "add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400"),
@@ -245,6 +261,8 @@ export const RULES: Rule[] = [
   r("POST", "repos/:id/publish-remote", "no", "Yes, publish for the plain push to the folder's remote (only the owner of the local project): `{ dryRun: true, settings? }` shows the remote of the develop and of the main branch (addresses without sign-in), the branches and the tags, and answers a single-use `confirm` token; `{ confirm, settings? }` then saves the settings and turns `pushRemote` on in one step; 409 when the token does not fit, the remotes or the settings changed since the check, or the folder has no remote; writes an audit line"),
   r("POST", "repos/:id/test", "yes", "test the connection of your repository (an admin: any repository); the result is saved as its connection status"),
   r("GET", "repos/:id/ready", "yes", "the Definition of Ready of your repository (an admin: any repository)"),
+  r("GET", "repos/:id/review-acceptance", "yes", "how often people act on each kind of pull request review comment on your repository (an admin: any repository): posted, accepted, rejected, rate and whether the kind is no longer posted; security is never dropped"),
+  r("PUT", "repos/:id/review-acceptance", "yes", "turn dropping of rarely accepted comment kinds on or off for your repository (an admin: any repository): { drop, minRate? 1-100, minComments? 5-1000 }; writes an audit line"),
   r("GET", "repos/:id/epics", "yes", "the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository)"),
   r("GET", "campaigns", "yes", "your campaigns (one change written once, with the repositories it applies to), newest first, without their text; only those in your workspaces (an admin: the campaigns of all accounts, and `damaged`, the number of campaign files that cannot be read)", "list"),
   r("POST", "campaigns", "yes", "make a campaign in state `draft`: `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories as `repos` (at most 200 names, `owner/name` or `local:…`) or `search` (part of a name, any case, over your repositories); optional `workspace` (one of yours); a repository that is not yours or not in your workspaces answers 400 like an unknown one; at most 500 campaigns per account; optional header `Idempotency-Key` (8 to 200 visible ASCII characters): a repeat with the same key and body answers with the same campaign, the same key with another body answers 422", "list"),
@@ -412,7 +430,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
  * and the own-account routes (`account`: the sharing answer of a person, #887; a service account has none).
  */
 export const NEVER_GRANTED: readonly string[] = [
-  "credentials", "admin/credentials", "admin/ai-accounts", "users", "roles", "service-accounts", "admin/view-as", "password", "account",
+  "credentials", "admin/credentials", "admin/ai-accounts", "users", "scim", "roles", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "admin/repos/:id/standing-decisions", "repos/:id/publish-remote", "repos/:id/environments/:env/deploy",
   "autonomy", "self-update", "plugins", "connectors", "audit/export", "access-report", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/copilot", "admin/deploy", "admin/controller-suggestions",
   // accepting a security finding is a person's decision with a reason (#1721); a service account never makes it
@@ -475,8 +493,31 @@ export function findRule(method: string, seg: string[]): Rule | undefined {
  * queue entry), never from the request. Then the rule's scope is checked (see workspace-scope.ts): an object of the user's that is outside their
  * workspaces answers 404, the same as an unknown one. Last, the roles granted to the account for the workspace or repository of the
  * call are checked (role-check.ts, #1702); they can only take a right away, never give one.
+ * The access decider of a plugin (#1710) comes last: with one set, a deny or no answer gives 403, also for an admin. This
+ * synchronous form cannot ask it. It uses the answers the request already has (`settleAccess` in access-scope.ts gets them first)
+ * and fails closed (403) without one. `at` names the places when the caller knows them better than the rule does.
  */
-export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
+export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[], at?: () => readonly GrantTarget[]): void {
+  ownChecks(ctx, user, rule, seg);
+  if (needsAccessAnswer()) checkAccessVerdict(true, keptAccess(ctx, user, rule, seg, at));
+}
+
+/**
+ * Like `authorize()`, then asks the access decider (#1710) when one is set and the own checks passed. Whether an answer is
+ * required is fixed before the call is awaited, so a decider that is disposed meanwhile cannot waive a pending deny.
+ * `signal` is the request's disconnect signal; it aborts the decider's call.
+ */
+export async function authorizeAsking(ctx: ApiContext, user: User, rule: Rule, seg: string[], signal?: AbortSignal): Promise<void> {
+  ownChecks(ctx, user, rule, seg);
+  // POST runs is asked by its handler at the repository the run works on (askPermissionsAt), not at the route's workspace
+  if (asksInHandler(rule)) return;
+  const required = needsAccessAnswer();
+  const verdict = required ? await askAccess(ctx, user, rule, seg, signal ? { signal } : {}) : undefined;
+  checkAccessVerdict(required, verdict);
+}
+
+/** The Foundry's own checks of `authorize()`: role, ownership, workspace, platform access and grants. */
+function ownChecks(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
   if (user.kind === "service") {
     // A service account (#866) passes only a rule listed in its scope, and never one that can not be granted (also not when the file was edited by hand).
     if (!serviceAllows(user, rule)) throw new HttpError(403, "outside the scope of this service account");

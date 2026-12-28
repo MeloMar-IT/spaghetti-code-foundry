@@ -24,6 +24,8 @@ export const cmd = (o: Record<string, unknown> = {}) => raw({ id: 200, in_reply_
 export interface Rig {
   d: FixCheckDeps; queued: string[]; replies: string[]; acts: string[]; writerCalls: string[]; history: ReviewHistoryEntry[]; locked: Set<string>;
   saves: number; calls: Record<string, number>; backlog: FixBacklog;
+  /** The listing pages asked for, in order. */
+  listed: number[];
 }
 export interface RigOptions {
   writer?: (l: string) => Promise<boolean>; prs?: ReviewCandidate[]; review?: { body: string; login: string }; limit?: string; alive?: () => boolean;
@@ -36,14 +38,18 @@ export interface RigOptions {
   pageSize?: number;
   view?: (pr: number) => Promise<{ number: number; state: string; headRefName: string; headRefOid: string; baseRefName: string; fork: boolean; title: string }>;
   openPrsComplete?: boolean; backlog?: FixBacklog; now?: number;
+  /** A page of the open-pull-request listing past the pages the watcher reads (default: an empty last page). */
+  listing?: (page: number) => { entries: unknown[]; more: boolean } | Promise<{ entries: unknown[]; more: boolean }>;
+  /** Replaces the lookup of a comment by its id. */
+  lookup?: (id: number) => Promise<unknown>;
 }
 
 export function rig(comments: unknown[], o: RigOptions = {}): Rig {
-  const r: Rig = { queued: [], replies: [], acts: [], writerCalls: [], history: [], locked: new Set(), saves: 0, calls: {}, backlog: o.backlog ?? emptyBacklog(), d: undefined as unknown as FixCheckDeps };
+  const r: Rig = { queued: [], replies: [], acts: [], writerCalls: [], history: [], locked: new Set(), saves: 0, calls: {}, listed: [], backlog: o.backlog ?? emptyBacklog(), d: undefined as unknown as FixCheckDeps };
   const count = (k: string) => { r.calls[k] = (r.calls[k] ?? 0) + 1; };
   const replyEntries = () => r.replies.map((body, i) => raw({ id: 5000 + i, in_reply_to_id: 100, body, user: { login: ME, type: "User" } }));
   r.d = {
-    repo: "acme/app", maxPerTick: o.maxPerTick ?? 5, now: o.now ?? NOW, openPrs: o.prs ?? [pr()], openPrsComplete: o.openPrsComplete ?? true,
+    repo: "acme/app", maxPerTick: o.maxPerTick ?? 5, now: o.now ?? NOW, openPrs: o.prs ?? [pr()], openPrsComplete: o.openPrsComplete ?? true, openPrsPages: 10,
     backlog: r.backlog, saveBacklog: () => { r.saves++; },
     history: () => r.history,
     store: {
@@ -62,8 +68,14 @@ export function rig(comments: unknown[], o: RigOptions = {}): Rig {
         if (!o.view) throw new Error("not found");
         return o.view(n);
       },
+      openChangesForReview: async (_pages: number, _t?: number, from = 1) => {
+        count("openChangesForReview");
+        r.listed.push(from);
+        return o.listing ? o.listing(from) : { entries: [], more: false };
+      },
       reviewComment: async (id: number) => {
         count("reviewComment");
+        if (o.lookup) return o.lookup(id);
         return comments.find((c) => (c as { id: number }).id === id);
       },
       changeReviewById: async () => {

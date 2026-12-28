@@ -679,6 +679,7 @@ describe("the one pass of issue-gitflow (#1755)", () => {
     expect(confirm.ok).toBe(false);
     expect(confirm.output).toContain("FINDINGS_LEFT: 1 (1 block)");
     expect(confirm.output).toContain("after the last fix round");
+    expect(confirm.output).toContain("FINDINGS_STOP:");
     // the file of the run folder has both passes, and the coder was given the file and the list in each round
     const saved = JSON.parse(readFileSync(join(s.runDir, "findings.json"), "utf8")) as { collect: { findings: unknown[] }; confirm: { findings: Array<{ ref?: string }> } };
     expect(saved.collect.findings).toHaveLength(3);

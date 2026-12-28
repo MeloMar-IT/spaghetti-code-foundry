@@ -9,6 +9,8 @@ const MAX_COMMENTS = 5000;
 /** The most search pages one listOpen call reads (with a cursor, the tickets before it are read and left out). */
 export const MAX_SCAN_PAGES = 10;
 const FIELDS = ["summary", "labels", "status", "created", "updated", "assignee"];
+/** A Jira account id as the work source contract accepts it (WORK_AUTHOR_ID_RE in src/work-sources/contract.ts). */
+export const ACCOUNT_ID = /^[A-Za-z0-9:_-]{1,128}$/;
 /** A status name `assignee:<accountId>`: the issues assigned to that Jira account (listed by JQL, never added or removed). */
 const ASSIGNEE = /^assignee:([A-Za-z0-9:_-]{1,90})$/;
 // eslint-disable-next-line no-control-regex
@@ -267,6 +269,7 @@ export function createJiraSource(opts, deps) {
           body: c.body.slice(0, MAX_TEXT),
           createdAt: created,
           mine: typeof c.author.accountId === "string" && c.author.accountId === me,
+          ...(typeof c.author.accountId === "string" && ACCOUNT_ID.test(c.author.accountId) ? { authorId: c.author.accountId } : {}),
         });
       }
       start += list.length;

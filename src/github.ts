@@ -534,16 +534,18 @@ export async function listOpenIssuesByLabelPages(repo: string, label: string, o:
 }
 
 /** Pages of the issue list for a query (without page=): pull requests left out. `check` runs on every element first, the sentinel page too. */
-async function pagedIssues(repo: string, query: string, o: { pages: number; timeoutMs?: number }, check?: (v: unknown) => void): Promise<{ issues: RestIssue[]; cut: boolean }> {
+async function pagedIssues(repo: string, query: string, o: { pages: number; fromPage?: number; pulls?: boolean; timeoutMs?: number }, check?: (v: unknown) => void): Promise<{ issues: RestIssue[]; cut: boolean }> {
   if (!Number.isInteger(o.pages) || o.pages < 1) throw new Error("pages must be a whole number of 1 or more");
+  const from = o.fromPage ?? 1;
+  if (!Number.isInteger(from) || from < 1) throw new Error("fromPage must be a whole number of 1 or more");
   const readPage = (page: number) => readIssuePage(repo, query, page, o.timeoutMs, check);
   const issues: RestIssue[] = [];
-  for (let p = 1; p <= o.pages; p++) {
+  for (let p = from; p < from + o.pages; p++) {
     const list = await readPage(p);
-    issues.push(...list.filter((i) => !i.pull_request));
+    issues.push(...(o.pulls ? list : list.filter((i) => !i.pull_request)));
     if (list.length < 100) return { issues, cut: false };
   }
-  return { issues, cut: (await readPage(o.pages + 1)).length > 0 };
+  return { issues, cut: (await readPage(from + o.pages)).length > 0 };
 }
 
 /** The open issues (not pull requests), oldest number first, 100 per call, at most `pages` pages. `cut`: there are more. */
@@ -568,8 +570,11 @@ function checkIssue(v: unknown): void {
   if (!ok) throw new Error("GitHub gave an issue that is not well formed");
 }
 
-/** All issues (not pull requests), open and closed, newest first, 100 per call, at most `pages` pages. `cut`: there are more. Throws on an answer that is not a list of well-formed issues. */
-export async function listAllIssues(repo: string, o: { pages: number; timeoutMs?: number }): Promise<{ issues: RestIssue[]; cut: boolean }> {
+/**
+ * All issues (not pull requests, unless `pulls`), open and closed, newest first, 100 per call, `pages` pages from `fromPage` (default 1).
+ * `cut`: there are more after the last page read. Throws on an answer that is not a list of well-formed issues.
+ */
+export async function listAllIssues(repo: string, o: { pages: number; fromPage?: number; pulls?: boolean; timeoutMs?: number }): Promise<{ issues: RestIssue[]; cut: boolean }> {
   const r = await pagedIssues(repo, "state=all&per_page=100&sort=created&direction=desc", o, checkIssue);
   const seen = new Set<number>();
   return { issues: r.issues.filter((i) => !seen.has(i.number) && !!seen.add(i.number)), cut: r.cut };

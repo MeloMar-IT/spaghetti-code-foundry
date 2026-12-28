@@ -7,7 +7,7 @@ import { findOwnComment } from "../github.js";
 import type { GapPolicy } from "../monitor/gap-stories.js";
 import type { Verdict } from "../monitor/guard.js";
 import { storeFor, type StoryStore } from "../stories/store.js";
-import { releasesClosing, type ClosingRelease } from "../release/tag-claims.js";
+import { releasesClosing, type ClosingRelease, type RefsProblem } from "../release/tag-claims.js";
 import type { LockFn } from "./investigate.js";
 import type { ProductFault } from "./model.js";
 import { changeFaultVerify, productFaultsFile, readFaultVerify, readProductFaults, saveFaultCheck, type FaultCheck, type FaultHealth, type FaultSnap } from "./store.js";
@@ -195,7 +195,14 @@ function hoursByRepo(config: Config): Map<string, number> {
 
 /** Starts the checks of new releases, decides the checks, and takes a snapshot of each fault: one load and one write under the lock. */
 function plan(now: Date, d: VerifyDeps, hours: ReadonlyMap<string, number>, file: string, out: { started: number; decided: number }): void {
-  const releases = d.releases ?? releasesClosing;
+  const all = d.releases ?? releasesClosing;
+  // Releases whose full issue list cannot be used (#1994): one line per release and pass, however many faults the repository has.
+  const gaps = new Map<string, string>();
+  const releases = (repo: string): ClosingRelease[] => {
+    const list = all(repo);
+    for (const r of list) if (r.incomplete) gaps.set(`${repo}|${r.sha}`, gapText(repo, r.rec.name, r.incomplete));
+    return list;
+  };
   lockOf(d)(() => {
     changeFaultVerify((data, faults) => {
       const stories = readFaultStories(file).map;
@@ -237,7 +244,14 @@ function plan(now: Date, d: VerifyDeps, hours: ReadonlyMap<string, number>, file
       return changed;
     }, now, file);
   }, LOCK_WAIT_MS);
+  for (const m of gaps.values()) d.log(m);
 }
+
+const PROBLEM_TEXT: Record<RefsProblem, string> = { missing: "is missing", unreadable: "cannot be read", damaged: "is damaged", "other-tag": "belongs to another tag" };
+
+/** Not cut like `prefixed`: the repository, the whole tag name and the reason must all survive (a name can be 140 and a tag 100 characters). */
+const gapText = (repo: string, tag: string, problem: RefsProblem): string =>
+  `product fault checks: ${repo}: the release ${tag} names more than 100 issues, but its full list ${PROBLEM_TEXT[problem]}; only the first 100 per list are checked`;
 
 /** The new check of a fault, or undefined for no change. `decided`: the state changed. */
 function decide(f: ProductFault, health: FaultHealth | undefined, snaps: readonly FaultSnap[], check: FaultCheck, now: Date): { check: FaultCheck; decided: boolean } | undefined {

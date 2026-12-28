@@ -8,10 +8,13 @@ let restore: () => void;
 let ui: any;
 let api: any;
 let auth: any;
+let CREDENTIALS_TIMEOUT_MS: number;
 beforeAll(async () => {
   restore = installFakeDom();
   ui = await import("../ui/admin-repos.js" as string);
-  api = (await import("../ui/api.js" as string)).api;
+  const apiModule = await import("../ui/api.js" as string);
+  api = apiModule.api;
+  CREDENTIALS_TIMEOUT_MS = apiModule.CREDENTIALS_TIMEOUT_MS;
   auth = await import("../ui/auth.js" as string);
 });
 afterAll(() => restore());
@@ -26,6 +29,9 @@ let getFails: (Answer | "throw")[];
 /** The answer of GET /api/admin/credentials; `credentialsFail` makes it an error. */
 let credentials: any[];
 let credentialsFail = false;
+/** The credentials request never answers; its abort signals are kept in `signals`. */
+let credentialsStall = false;
+let signals: AbortSignal[] = [];
 const realFetch = globalThis.fetch;
 let nextId = 1;
 
@@ -42,7 +48,17 @@ beforeEach(() => {
   getFails = [];
   credentials = [];
   credentialsFail = false;
-  (globalThis as any).fetch = async (url: string, init: { method: string; body?: string }) => {
+  credentialsStall = false;
+  signals = [];
+  (globalThis as any).fetch = async (url: string, init: { method: string; body?: string; signal?: AbortSignal }) => {
+    if (init.method === "GET" && url === "/api/admin/credentials" && credentialsStall) {
+      const signal = init.signal!;
+      signals.push(signal);
+      return new Promise((_resolve, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    }
     if (init.method === "GET" && url === "/api/admin/credentials") return credentialsFail ? reply({ error: "The server is busy." }, 500) : reply(credentials);
     if (init.method === "GET" && url === "/api/repos/methods") return reply({ methods: ["github-token", "ssh-deploy-key", "https-token", "github-app", "none"], githubApp: { available: true } });
     if (init.method === "GET" && url.startsWith("/api/runs")) return reply([]);
@@ -496,6 +512,39 @@ describe("settings dialog", () => {
       credentialsFail = true;
       await open(rec({ owner: OWNER, settings: S }));
       expect(errText(root())).toContain("The stored SSH keys could not be loaded");
+      expect(button(root(), "Load the keys again")).toBeDefined();
+    });
+
+    it("cancels the key load when the dialog is closed, and shows nothing", async () => {
+      credentialsStall = true;
+      await open(rec({ owner: OWNER, settings: S }));
+      expect(signals).toHaveLength(1);
+      (document as any).listeners.keydown.forEach((fn: any) => fn({ key: "Escape" }));
+      expect(await closed).toBeUndefined();
+      expect(signals[0]!.aborted).toBe(true);
+      await flush();
+      expect(errText(root())).toBe("");
+      expect(toastText()).toBe("");
+    });
+
+    it("ends a stalled key load after the time limit and loads again on request", async () => {
+      credentialsStall = true;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        closed = ui.settingsDialog(rec({ owner: OWNER, settings: S }));
+        await vi.advanceTimersByTimeAsync(CREDENTIALS_TIMEOUT_MS + 1);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(errText(root())).toContain("did not load in time");
+      credentialsStall = false;
+      credentials = [cred(KEY, "signing")];
+      press(button(root(), "Load the keys again"));
+      await flush();
+      await flush();
+      expect(options()).toEqual(["=None", `${KEY}=signing`]);
+      expect(errText(root())).toBe("");
+      expect(button(root(), "Load the keys again")).toBeUndefined();
     });
   });
 

@@ -93,7 +93,7 @@ for (const name of [
   "test_cmd", "quick_test_cmd", "static_check_cmd", "scan_cmds", "merge_gate_cmds", "build_cmd", "slow_test_cmd", "rehearsal_cmd",
 ]) rules[`vars.${name}`] = t3(COMMAND);
 rules["vars.agent_env"] = t3("environment of the agent; may hold secrets");
-for (const name of ["risk_threshold", "review_plan_label", "auto_split_max_risk", "split_family_gate", "merge_gate_level"]) rules[`vars.${name}`] = t3(GATE);
+for (const name of ["risk_threshold", "review_plan_label", "auto_split_max_risk", "split_family_gate", "merge_gate_level", "merge_approval_gate"]) rules[`vars.${name}`] = t3(GATE);
 for (const name of ["develop_branch", "main_branch", "ref", "hotfix_labels", "hotfix_prefix"]) rules[`vars.${name}`] = t3(MERGE);
 rules["vars.review_status"] = t3("a check that can block the merge of pull requests");
 rules["vars.release_pr_sign_in"] = t3("names a stored token that opens the release pull request");

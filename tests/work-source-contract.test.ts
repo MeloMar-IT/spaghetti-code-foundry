@@ -75,6 +75,22 @@ describe("parseWorkItem and parseWorkComment", () => {
     expect(parseWorkComment({ ...comment, mine: "yes" })).toBeUndefined();
     expect(parseWorkComment({ ...comment, id: "" })).toBeUndefined();
   });
+  it("keeps a valid authorId, refuses a bad one, and adds no key when it is absent (#1947)", () => {
+    expect(parseWorkComment({ ...comment, authorId: "557058:abc" })).toEqual({ ...comment, authorId: "557058:abc" });
+    for (const authorId of ["a b", "", "x".repeat(129), 5]) expect(parseWorkComment({ ...comment, authorId })).toBeUndefined();
+    expect(parseWorkComment(comment)).not.toHaveProperty("authorId");
+    expect(workCommentProblem({ ...comment, authorId: "a b" })).toContain("authorId");
+  });
+  it("read answers the authorId, and a bad one makes the answer invalid (#1947)", async () => {
+    const f = fakeWorkSource({ items: [{ item: workItem(1), comments: [{ ...comment, authorId: "acct-1" }] }] });
+    supply(f.source);
+    const h = suppliedWorkSource("fake")!;
+    expect((await h.read(1))!.comments[0]).toMatchObject({ authorId: "acct-1" });
+    const bad = fakeWorkSource({ name: "bad", items: [{ item: workItem(1), comments: [{ ...comment, authorId: "a b" }] }] });
+    supply(bad.source, "p2");
+    const err = await rejection(suppliedWorkSource("bad")!.read(1));
+    expect(err.message).toContain("gave an answer that is not valid");
+  });
 });
 
 describe("workItemProblem and workCommentProblem", () => {

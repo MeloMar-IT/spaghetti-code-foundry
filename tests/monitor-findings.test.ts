@@ -308,13 +308,40 @@ describe("bug story state in findings", () => {
       });
     });
 
-    it("a report with a malformed fix field is dropped, the finding stays", () => {
+    it("a report with a malformed field is reduced to the reference the count needs (#2001)", () => {
       const bad = [{ fixCommit: "abc" }, { fixCommit: sha.toUpperCase() }, { clockAt: "x" }, { workedMs: -1 }, { workedMs: "5" }, { clockWhy: "never" }, { fixNote: "yes" }, { notedAt: 5 }, { seenAfter: "no" }, { fixedAt: {} }];
       withFile(bad.map((b, i) => ({ ...base()[0]!, fingerprint: `f${i}`, report: { ...report, ...b } })), (file) => {
         const r = loadFindings(file);
         expect(r.broken).toBe(false);
         expect(r.findings).toHaveLength(bad.length);
-        for (const f of r.findings) expect(f.report).toBeUndefined();
+        for (const f of r.findings) expect(f.report).toEqual({ repo: report.repo, issue: report.issue, url: report.url, at: report.at, seen: report.seen });
+      });
+    });
+
+    it("a reduced report keeps a bad seen as 0 and a bad link as empty, and survives a save and a load", () => {
+      withFile([{ ...base()[0]!, report: { ...report, seen: "x", url: 5, lookedAt: "x" } }], (file) => {
+        const first = loadFindings(file).findings;
+        expect(first[0]!.report).toEqual({ repo: report.repo, issue: report.issue, url: "", at: report.at, seen: 0 });
+        saveFindings(first, file);
+        expect(loadFindings(file).findings[0]!.report).toEqual(first[0]!.report);
+      });
+    });
+
+    it("keeps the place a story held (#2021) on a full and on a reduced report, and drops a malformed one alone", () => {
+      const rs = `rs-${"a".repeat(24)}`;
+      withFile([{ ...base()[0]!, report: { ...report, reservation: rs } }], (file) => {
+        const first = loadFindings(file).findings;
+        expect(first[0]!.report?.reservation).toBe(rs);
+        saveFindings(first, file);
+        expect(loadFindings(file).findings[0]!.report?.reservation).toBe(rs);
+      });
+      withFile([{ ...base()[0]!, report: { ...report, reservation: "nope", fixCommit: sha } }], (file) => {
+        const r = loadFindings(file).findings[0]!.report!;
+        expect(r.fixCommit).toBe(sha);
+        expect(r).not.toHaveProperty("reservation");
+      });
+      withFile([{ ...base()[0]!, report: { ...report, reservation: rs, lookedAt: "x" } }], (file) => {
+        expect(loadFindings(file).findings[0]!.report).toEqual({ repo: report.repo, issue: report.issue, url: report.url, at: report.at, seen: report.seen, reservation: rs });
       });
     });
 
