@@ -102,7 +102,10 @@ describe("resume counts at a check of the watcher", () => {
       head: { ref: `feature/${1000 + i}`, sha: sha("d"), repo: { full_name: "acme/app" } },
     }));
     const pulls = process.env.FAKE_GH_PULLS;
-    process.env.FAKE_GH_PULLS = JSON.stringify({ "acme/app": drafts });
+    // (as a file: 1000 entries are more than one environment variable can hold)
+    const pullsFile = join(gh.tmp, "pulls-1000.json");
+    writeFileSync(pullsFile, JSON.stringify({ "acme/app": drafts }));
+    process.env.FAKE_GH_PULLS = `@${pullsFile}`;
     const w = new Watcher(WatcherSchema.parse({ id: "uc", github_repo: "acme/app", source: "pr-review" }), {
       scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: (l) => lines.push(l),
     });
