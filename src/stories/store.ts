@@ -177,7 +177,7 @@ export interface StoryStore {
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number>;
   /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
-  /** The open pull requests for the pr-review watcher: up to `pages` pages of 100, oldest first, entries unchecked (the caller checks each one). `more`: the bound stopped the reading. `firstPage` (default 1): the first page to read. GitHub only. */
+  /** The open pull requests for the pr-review watcher: up to `pages` pages of 100, oldest first, entries unchecked (the caller checks each one). `more`: the bound stopped the reading. `firstPage` (default 1): the first page to read, so the watcher and the /fix sweep read a long list in windows. GitHub only. */
   openChangesForReview?(pages: number, timeoutMs?: number, firstPage?: number): Promise<{ entries: unknown[]; more: boolean }>;
   /** The review threads of a pull request (up to 1000), malformed entries left out. GitHub only. The timeout is not optional. */
   reviewThreads?(pr: number, timeoutMs: number): Promise<ReviewThread[]>;

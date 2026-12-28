@@ -3658,7 +3658,8 @@ export class Watcher {
       started++;
       fresh++;
     }
-    await this.tickFixCommands(token, prs, reviewListComplete(first, listed.more));
+    // the sweep reads on past the window only when the window began at page 1: later windows are read by the review check itself
+    await this.tickFixCommands(token, prs, reviewListComplete(first, listed.more), first === 1 ? REVIEW_PAGES : 0);
   }
 
   /** Replies `/fix` to the Foundry's line comments (see pr-fix-watch.ts). A problem here never stops the reviews. */
@@ -3666,9 +3667,9 @@ export class Watcher {
   private fixReported = new Set<string>();
   private fixBacklogFile?: FixBacklogFile;
   private fixBacklog?: FixBacklog;
-  private async tickFixCommands(token: number, prs: Parameters<typeof checkFixCommands>[0]["openPrs"], complete: boolean) {
-    const { recentReviewComments, reviewComment, changeReviewById, replyToReviewComment, stepLogin, changeReviewComments, changeForFix } = this.store;
-    if (!recentReviewComments || !reviewComment || !changeReviewById || !replyToReviewComment || !stepLogin || !changeReviewComments || !changeForFix) return;
+  private async tickFixCommands(token: number, prs: Parameters<typeof checkFixCommands>[0]["openPrs"], complete: boolean, listPages: number) {
+    const { recentReviewComments, reviewComment, changeReviewById, replyToReviewComment, stepLogin, changeReviewComments, changeForFix, openChangesForReview } = this.store;
+    if (!recentReviewComments || !reviewComment || !changeReviewById || !replyToReviewComment || !stepLogin || !changeReviewComments || !changeForFix || !openChangesForReview) return;
     const store = this.store;
     const once = (msg: string) => {
       if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
@@ -3682,7 +3683,7 @@ export class Watcher {
     const backlog = this.fixBacklog;
     try {
       await checkFixCommands({
-        repo: this.repo, maxPerTick: this.cfg.max_per_tick, now: Date.now(), openPrs: prs, openPrsComplete: complete, backlog,
+        repo: this.repo, maxPerTick: this.cfg.max_per_tick, now: Date.now(), openPrs: prs, openPrsComplete: complete, openPrsPages: listPages, backlog,
         saveBacklog: () => {
           file.save(backlog);
           if (file.problem) once(file.problem);
@@ -3697,6 +3698,7 @@ export class Watcher {
           stepLogin: (t) => stepLogin.call(store, t),
           changeReviewComments: (pr, pages, t, from) => changeReviewComments.call(store, pr, pages, t, from),
           changeForFix: (pr, t) => changeForFix.call(store, pr, t),
+          openChangesForReview: (pages, t, from) => openChangesForReview.call(store, pages, t, from),
         },
         writer: (login, t) => this.access.writer(login, t),
         limitReason: () => reviewLimitReason({ today: 0, repoLeft: this.projectLeftNow(), ownerLeft: this.ownerBudgetLeft(), budgetLeft: this.budgetLeft() }),

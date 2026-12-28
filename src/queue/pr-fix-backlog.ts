@@ -8,6 +8,21 @@ import { factoryHome } from "../home.js";
 /** The most commands kept. Beyond it a new command is not kept and the `since` time stays, so the sweep finds it again later. */
 export const FIX_MAX_PENDING = 2000;
 
+/** The most thread reads kept between checks. A new thread is not admitted beyond it: the running ones finish first (no eviction, so none starves). */
+export const FIX_MAX_SCANS = 20;
+const MAX_MARKS = 10_000;
+export const FIX_RUN_ID = /^[A-Za-z0-9._-]{1,100}$/;
+const RUN_ID = FIX_RUN_ID;
+
+/** A long thread read over several checks: the next page, the comment id the read ended on, and the markers seen so far. Numbers and run ids only. */
+export interface ThreadScan {
+  page: number;
+  /** The id of the last comment read: a resumed read must find it again, or it starts over (comments may have been deleted). */
+  last?: number;
+  commands: number[];
+  runs: string[];
+}
+
 export interface FixBacklog {
   /** Command comment id → pull request number, the one tried longest ago first. */
   pending: Map<number, number>;
@@ -22,11 +37,15 @@ export interface FixBacklog {
   sweepStart?: string;
   /** A pull request could not be read, or something was not kept, in this pass: `since` does not move at its end. */
   sweepGap: boolean;
+  /** The page of the open-pull-request listing (past the pages the watcher reads) the sweep is on; unset when it is not there. */
+  listPage?: number;
+  /** Thread reads in progress, by pull request number. */
+  scans: Map<number, ThreadScan>;
   /** Not saved: how often the late failure report of a run could not be made (the runs tried least come first). */
   reportTries: Map<string, number>;
 }
 
-export const emptyBacklog = (): FixBacklog => ({ pending: new Map(), cursor: 0, page: 1, sweepGap: false, reportTries: new Map() });
+export const emptyBacklog = (): FixBacklog => ({ pending: new Map(), cursor: 0, page: 1, sweepGap: false, scans: new Map(), reportTries: new Map() });
 
 const Positive = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const Iso = z.string().regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/);
@@ -39,7 +58,16 @@ const FileSchema = z.object({
   since: Iso.optional(),
   sweepStart: Iso.optional(),
   sweepGap: z.boolean().optional(),
+  listPage: Positive.optional(),
+  // checked on its own (ScansSchema): a broken value drops the saved scans, never the waiting commands
+  scans: z.unknown().optional(),
 });
+const ScansSchema = z.array(z.tuple([Positive, z.object({
+  page: Positive,
+  last: Positive.optional(),
+  commands: z.array(Positive).max(MAX_MARKS),
+  runs: z.array(z.string().regex(RUN_ID)).max(MAX_MARKS),
+})])).max(100);
 
 export const prFixBacklogFile = (watcherId: string): string => join(process.env.FACTORY_HOME ?? factoryHome(), "pr-fix", `${encodeURIComponent(watcherId)}.json`);
 
@@ -68,6 +96,11 @@ export class FixBacklogFile {
       b.sweepGap = p.data.sweepGap === true;
       if (p.data.since) b.since = p.data.since;
       if (p.data.sweepStart) b.sweepStart = p.data.sweepStart;
+      if (p.data.listPage !== undefined) b.listPage = p.data.listPage;
+      const scans = ScansSchema.safeParse(p.data.scans ?? []);
+      if (scans.success) {
+        for (const [pr, s] of scans.data.slice(0, FIX_MAX_SCANS)) b.scans.set(pr, { page: s.page, ...(s.last !== undefined ? { last: s.last } : {}), commands: s.commands, runs: s.runs });
+      }
     } catch {
       this.problem = "the /fix backlog is broken; it starts empty";
       return emptyBacklog();
@@ -80,7 +113,13 @@ export class FixBacklogFile {
     const tmp = `${this.file}.${process.pid}.tmp`;
     try {
       mkdirSync(join(this.file, ".."), { recursive: true });
-      const out = { version: 1, pending: [...b.pending], cursor: b.cursor, page: b.page, ...(b.pagePr !== undefined ? { pagePr: b.pagePr } : {}), sweepGap: b.sweepGap, ...(b.since ? { since: b.since } : {}), ...(b.sweepStart ? { sweepStart: b.sweepStart } : {}) };
+      // a scan over the caps is not written: that thread starts again later (the file must stay loadable)
+      const scans = [...b.scans].filter(([, s]) => s.commands.length <= MAX_MARKS && s.runs.length <= MAX_MARKS && s.runs.every((r) => RUN_ID.test(r))).slice(0, FIX_MAX_SCANS);
+      const out = {
+        version: 1, pending: [...b.pending], cursor: b.cursor, page: b.page, ...(b.pagePr !== undefined ? { pagePr: b.pagePr } : {}), sweepGap: b.sweepGap,
+        ...(b.since ? { since: b.since } : {}), ...(b.sweepStart ? { sweepStart: b.sweepStart } : {}),
+        ...(b.listPage !== undefined ? { listPage: b.listPage } : {}), ...(scans.length ? { scans } : {}),
+      };
       writeFileSync(tmp, JSON.stringify(out));
       renameSync(tmp, this.file);
       this.problem = undefined;

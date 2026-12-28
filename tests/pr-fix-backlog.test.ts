@@ -324,10 +324,9 @@ describe("a refusal for a fork, with two watchers of one repository", () => {
 const onPr = (n: number, o: Record<string, unknown>) => raw({ pull_request_url: `https://api.github.com/repos/acme/app/pulls/${n}`, ...o });
 
 describe("review regressions of the /fix backlog", () => {
-  it("enrols an older command that the read of a waiting command's pull request finds", async () => {
+  it("enrols an older command that the sweep of a waiting command's pull request finds", async () => {
     const backlog = emptyBacklog();
     backlog.pending.set(200, 7);
-    backlog.cursor = 10; // the sweep has nothing to read
     const r = rig([root, cmd(), cmd({ id: 300 })], { window: { entries: [], more: true }, backlog });
     r.locked.add("acme/app#7");
     await checkFixCommands(r.d);
@@ -350,23 +349,21 @@ describe("review regressions of the /fix backlog", () => {
     expect(r.queued).toContain("run-900");
   });
 
-  it("reads the pull requests of waiting commands in turn: the third one is read by the second check", async () => {
+  it("looks up waiting commands in turn: the ones left over by the limit come first at the next check", async () => {
     const backlog = emptyBacklog();
     backlog.cursor = 10;
-    backlog.pending.set(200, 7).set(300, 8).set(400, 9);
-    const comments = [root, cmd(), onPr(8, { id: 101, user: { login: ME, type: "User" }, body: "finding" }), onPr(8, { id: 300, in_reply_to_id: 101, body: "/fix", user: { login: "bob", type: "User" } }),
-      onPr(9, { id: 102, user: { login: ME, type: "User" }, body: "finding" }), onPr(9, { id: 400, in_reply_to_id: 102, body: "/fix", user: { login: "bob", type: "User" } })];
-    const r = rig(comments, { window: { entries: [], more: true }, prs: [pr({ number: 7 }), pr({ number: 8 }), pr({ number: 9 })], backlog });
-    for (const n of [7, 8, 9]) r.locked.add(`acme/app#${n}`);
-    const read: number[] = [];
-    const inner = r.d.store.changeReviewComments;
-    r.d.store.changeReviewComments = async (n, pages, t, from) => {
-      read.push(n);
-      return inner(n, pages, t, from);
+    for (let id = 1; id <= 12; id++) backlog.pending.set(id, 7);
+    const asked: number[] = [];
+    const lookup = async (id: number) => {
+      asked.push(id);
+      throw new Error("down");
     };
+    const r = rig([root], { window: { entries: [], more: true }, prs: [pr({ number: 7 })], backlog, lookup });
     await checkFixCommands(r.d);
+    expect(asked).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    asked.length = 0;
     await checkFixCommands(r.d);
-    expect(read.slice(0, 4)).toEqual([7, 8, 9, 7]);
+    expect(asked.slice(0, 3)).toEqual([11, 12, 1]);
   });
 
   it("drops a waiting command whose comment no longer says /fix", async () => {
