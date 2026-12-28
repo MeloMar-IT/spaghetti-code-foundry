@@ -9,8 +9,8 @@ import { RUN_ID_RE } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 
 /**
- * The most runs with a kept count. A count is dropped only when its run is finished (see retain); when the file is full
- * of unfinished runs, a new run is not resumed (its head is held), so no count is ever reset to make room.
+ * The most runs with a kept count. A count is dropped only when its run is confirmed no longer a recovery target (see
+ * keepPostResumeCount in pr-review-watch.ts); when the file is full of other runs, a new run is not resumed (its head is held), so no count is ever reset to make room.
  */
 export const POST_RESUMES_MAX_ENTRIES = 500;
 
@@ -34,7 +34,7 @@ export class PostResumeStarts {
 
   constructor(private readonly file: string) {}
 
-  /** True when the file could not be read or understood: the file is never written then, and the watcher holds its recoveries. */
+  /** True when the file could not be read or understood: the file is never written then, and the watcher holds its recoveries. The watcher reads the file again at each check (#2051). */
   get memoryOnly(): boolean {
     return this.memory;
   }
@@ -68,6 +68,11 @@ export class PostResumeStarts {
     return e && e.posts === posts ? e.starts : 0;
   }
 
+  /** The run ids that have a kept count. */
+  runIds(): string[] {
+    return [...this.entries.keys()];
+  }
+
   /**
    * Counts one start. False when it cannot be counted: the file cannot be saved, or it is full of unfinished runs (nothing
    * changes then, and `problem` says why). Never throws.
@@ -93,7 +98,7 @@ export class PostResumeStarts {
   }
 
   /**
-   * Drops the counts of runs that are finished: `keep` answers for each run id that has one. Best effort; a count that
+   * Drops the counts of runs that are confirmed no longer a recovery target: `keep` answers for each run id that has one. Best effort; a count that
    * cannot be dropped stays. Never throws.
    */
   retain(keep: (runId: string) => boolean): void {
