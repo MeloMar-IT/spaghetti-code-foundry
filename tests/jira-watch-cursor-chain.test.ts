@@ -89,6 +89,61 @@ describe("Jira discovery over several checks, on the real handle and plugin", { 
     expect(new Set(m.started)).toEqual(new Set(Array.from({ length: 900 }, (_, i) => 801 + i)));
   });
 
+  it("keeps its place in a dense day over a failed resumed listing (#2047)", async () => {
+    const dense = (n: number): FakeIssue => ({ id: n, key: `PROJ-${n}`, summary: `Task ${n}`, labels: ["factory"], status: "To Do", created: new Date(T0 + (n - 1) * 30_000).toISOString().replace("Z", "+0000") });
+    const fake = fakeJira({ site: SITE, email: EMAIL, token: TOKEN, issues: Array.from({ length: 1700 }, (_, i) => dense(i + 1)) });
+    let armed = false;
+    const m = memory(supply((input, init) => {
+      // fail the resumed search: a cursor query that carries a page token (the first listing of a check has no cursor)
+      const body = typeof init?.body === "string" ? init.body : "";
+      if (armed && body.includes("nextPageToken") && body.includes("created >=")) {
+        armed = false;
+        fake.failNext(503);
+      }
+      return fake.fetch(input, init);
+    }), 800, 1000);
+    await checkJira(m.deps());
+    expect(m.started).toHaveLength(200);
+    const saved = m.kept.discovery.after;
+    armed = true;
+    await expect(checkJira(m.deps())).rejects.toThrow(/listOpen\(\) failed/);
+    expect(m.started).toHaveLength(200);
+    expect(m.kept.discovery.after).toEqual(saved);
+    await checkJira(m.deps());
+    expect(m.started).toHaveLength(900);
+    expect(new Set(m.started)).toEqual(new Set(Array.from({ length: 900 }, (_, i) => 801 + i)));
+  });
+
+  it("finds the rest of a dense day over repeated checks after Jira refuses the kept place (400) (#2047)", async () => {
+    const dense = (n: number): FakeIssue => ({ id: n, key: `PROJ-${n}`, summary: `Task ${n}`, labels: ["factory"], status: "To Do", created: new Date(T0 + (n - 1) * 30_000).toISOString().replace("Z", "+0000") });
+    const fake = fakeJira({ site: SITE, email: EMAIL, token: TOKEN, issues: Array.from({ length: 1700 }, (_, i) => dense(i + 1)) });
+    let armed = false;
+    const m = memory(supply((input, init) => {
+      const body = typeof init?.body === "string" ? init.body : "";
+      if (armed && body.includes("nextPageToken") && body.includes("created >=")) {
+        armed = false;
+        fake.failNext(400);
+      }
+      return fake.fetch(input, init);
+    }), 800, 1000);
+    await checkJira(m.deps());
+    expect(m.started).toHaveLength(200);
+    armed = true;
+    await expect(checkJira(m.deps())).rejects.toThrow(/listOpen\(\) failed/);
+    // Jira refused the place: the next checks rescan, keep their progress, and go on until the day is done (bounded: 5 checks)
+    let failures = 1;
+    for (let c = 0; c < 5 && m.started.length < 900; c++) {
+      try {
+        await checkJira(m.deps());
+      } catch {
+        failures++;
+      }
+    }
+    expect(failures).toBeGreaterThan(1);
+    expect(new Set(m.started)).toEqual(new Set(Array.from({ length: 900 }, (_, i) => 801 + i)));
+    expect(m.started).toHaveLength(900);
+  });
+
   it("keeps a failing ticket waiting over the checks of one watcher, and starts the healthy one", async () => {
     const fake = fakeJira({ site: SITE, email: EMAIL, token: TOKEN, issues: [issue(1), issue(2)] });
     let reads = 0;

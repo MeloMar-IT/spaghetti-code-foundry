@@ -123,6 +123,111 @@ describe("listOpen with a cursor", () => {
     const b = await src.listOpen("factory", 5, signal(), { createdAt: t(6), ids: [6] });
     expect(b.map((i: { id: number }) => i.id)).toEqual([7, 8, 9, 10, 11]);
   });
+  describe("keeping the place (#2047)", () => {
+    const t = (n: number) => new Date(Date.parse("2026-01-01T12:00:00.000Z") + (n - 1) * 30_000).toISOString();
+    const dense = () => Array.from({ length: 1700 }, (_, i) => issue(i + 1, { created: t(i + 1).replace("Z", "+0000") }));
+    const cur = (n: number) => ({ createdAt: t(n), ids: [n] });
+    const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+    const ids = (items: { id: number }[]) => items.map((i) => i.id);
+    const searchBodies = (fake: ReturnType<typeof setup>["fake"], from: number) =>
+      fake.requests.slice(from).map((r) => r.body as { jql: string; nextPageToken?: string });
+    /** A source whose next search that carries a page token fails with this status. */
+    function failingResume(issues: FakeIssue[]) {
+      const { fake } = setup({ issues });
+      let armed = 0;
+      const wrapped = ((input: string | URL | Request, init?: RequestInit) => {
+        if (armed && typeof init?.body === "string" && init.body.includes("nextPageToken")) {
+          fake.failNext(armed);
+          armed = 0;
+        }
+        return fake.fetch(input, init);
+      }) as typeof fetch;
+      const src = createJiraSource(parseJiraOptions(OPTS), { token: () => TOKEN, fetch: wrapped });
+      return { fake, src, failResume: (status: number) => void (armed = status) };
+    }
+
+    it("keeps the place after a failed request: the retry goes on from it", async () => {
+      const { fake, src, failResume } = failingResume(dense());
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(800)))).toEqual(range(801, 1000));
+      failResume(503);
+      expect((await reasonOf(src.listOpen("factory", 800, signal(), cur(1000)))).message).toBe("Jira answered 503");
+      const before = fake.requests.length;
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(searchBodies(fake, before)[0]!.nextPageToken).toBeDefined();
+    });
+    it("answers the same again for the same cursor, and keeps an earlier place after a later call", async () => {
+      const { fake, src } = setup({ issues: dense() });
+      await src.listOpen("factory", 800, signal(), cur(800));
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(await src.listOpen("factory", 800, signal(), cur(1700))).toEqual([]);
+      const before = fake.requests.length;
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(searchBodies(fake, before)[0]!.nextPageToken).toBeDefined();
+    });
+    it("keeps two callers' places apart", async () => {
+      const { fake, src } = setup({ issues: dense() });
+      await src.listOpen("factory", 800, signal(), cur(800));
+      await src.listOpen("factory", 200, signal(), cur(1000)); // caller A stops at 1000 after this call
+      await src.listOpen("factory", 200, signal(), cur(1200)); // caller B
+      await src.listOpen("factory", 200, signal(), cur(1400));
+      const before = fake.requests.length;
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(searchBodies(fake, before)[0]!.nextPageToken).toBeDefined();
+    });
+    it("goes on through a dense day when the limit cuts pages, with the query that made the token", async () => {
+      // 800 → 1700 is 12 hours: the chain crosses midnight in the user's day count
+      const { fake, src } = setup({ issues: dense() });
+      const seen: number[] = [];
+      let at = cur(800);
+      for (let n = 0; n < 20; n++) {
+        const got = (await src.listOpen("factory", 150, signal(), at)) as { id: number; createdAt: string }[];
+        if (got.length === 0) break;
+        seen.push(...ids(got));
+        const last = got[got.length - 1]!;
+        at = { createdAt: last.createdAt, ids: [last.id] };
+      }
+      expect(seen).toEqual(range(801, 1700));
+      const jqls = new Set(searchBodies(fake, 0).map((b) => b.jql));
+      expect(jqls.size).toBe(1);
+      // the end of the list: a ticket created later is seen
+      fake.issues.push(issue(1701, { created: t(1701).replace("Z", "+0000") }));
+      expect(ids(await src.listOpen("factory", 150, signal(), cur(1700)))).toEqual([1701]);
+    });
+    it("uses the stored query when the cursor day differs from the day of the token", async () => {
+      const { fake, src } = setup({ issues: dense() });
+      await src.listOpen("factory", 800, signal(), cur(800));
+      const stored = searchBodies(fake, 0)[0]!.jql;
+      const before = fake.requests.length;
+      // a cursor one day later than the stored place, with the same time and id, would give another `since` if recomputed
+      const hit = await src.listOpen("factory", 800, signal(), cur(1000));
+      expect(hit).toHaveLength(700);
+      expect(searchBodies(fake, before)[0]!.jql).toBe(stored);
+    });
+    it("drops a place Jira refuses (400)", async () => {
+      const { fake, src, failResume } = failingResume(dense());
+      await src.listOpen("factory", 800, signal(), cur(800));
+      failResume(400);
+      expect((await reasonOf(src.listOpen("factory", 800, signal(), cur(1000)))).message).toBe("Jira answered 400");
+      // a scan from the start: its first request sends no token; the ten pages hold only tickets before the cursor, so it stops at the cap
+      // and keeps the place of its next unread page
+      const before = fake.requests.length;
+      expect((await reasonOf(src.listOpen("factory", 800, signal(), cur(1000)))).message).toMatch(/too many issues before the cursor/);
+      expect(searchBodies(fake, before)[0]!.nextPageToken).toBeUndefined();
+      // the next call goes on from that place and answers the rest of the day
+      const later = fake.requests.length;
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(searchBodies(fake, later)[0]!.nextPageToken).toBeDefined();
+    });
+    it("never uses the place of one status for another", async () => {
+      const many = Array.from({ length: 250 }, (_, i) => issue(i + 1, { labels: ["a", "b"], created: t(i + 1).replace("Z", "+0000") }));
+      const { fake, src } = setup({ issues: many });
+      expect(ids(await src.listOpen("a", 100, signal(), cur(50)))).toEqual(range(51, 150));
+      const before = fake.requests.length;
+      expect(ids(await src.listOpen("b", 100, signal(), cur(150)))).toEqual(range(151, 250));
+      expect(searchBodies(fake, before)[0]!.nextPageToken).toBeUndefined();
+    });
+  });
   it("stops with a clear error when the tickets before the cursor fill more than MAX_SCAN_PAGES pages", async () => {
     const dense = Array.from({ length: (MAX_SCAN_PAGES + 2) * 100 }, (_, i) => issue(i + 1, { created: "2026-01-01T00:00:00.000+0000" }));
     const { src, fake } = setup({ issues: dense });
