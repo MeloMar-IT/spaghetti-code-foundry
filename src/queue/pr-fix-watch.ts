@@ -10,7 +10,7 @@ import {
 } from "../review/pr-fix.js";
 import type { StoryStore } from "../stories/store.js";
 import { FIX_MAX_PENDING, type FixBacklog } from "./pr-fix-backlog.js";
-import { FIX_CALL_TIMEOUT_MS, FIX_PR_PAGES, firstLine, GaveUp, isGone, reportFailures, scanThread, type Call, type ThreadMarks } from "./pr-fix-thread.js";
+import { FIX_CALL_TIMEOUT_MS, FIX_PR_PAGES, firstLine, GaveUp, isGone, reportFailures, scanThread, threadPageMs, type Call, type ThreadMarks } from "./pr-fix-thread.js";
 import { reviewCandidate, type ReviewCandidate, type ReviewHistoryEntry } from "./pr-review-watch.js";
 
 export { FIX_CALL_TIMEOUT_MS, FIX_PR_CHUNKS, FIX_PR_PAGES, FIX_REPORT_READS_PER_CHECK } from "./pr-fix-thread.js";
@@ -71,6 +71,9 @@ class ReadOver extends Error {}
 /** The refusals being posted right now, by repository and command: two watchers of one repository post one refusal. */
 const refusing = new Set<string>();
 
+/** Repositories whose last check skipped a thread read for lack of time: the next check reads the failure reports first, with its full time. */
+const owedReads = new Set<string>();
+
 const handledByHistory = (history: readonly ReviewHistoryEntry[]): Set<number> => {
   const out = new Set<number>();
   for (const h of history) {
@@ -94,9 +97,11 @@ export async function checkFixCommands(d: FixCheckDeps): Promise<void> {
   deadline.catch(() => undefined); // nobody may be racing it when it fires
   readDeadline.catch(() => undefined);
   const total = d.deadlineMs ?? FIX_DEADLINE_MS;
+  const startedAt = Date.now();
+  const timeLeft = () => (alive() ? total - (Date.now() - startedAt) : 0);
   const timer = setTimeout(() => { expired = true; onDeadline(new GaveUp("the check ran out of time")); }, total);
   const readTimer = setTimeout(() => { readExpired = true; onReadDeadline(new ReadOver("the time for reading is over")); }, Math.max(1, Math.floor(total * FIX_READ_SHARE)));
-  const alive = () => !expired && d.alive();
+  function alive(): boolean { return !expired && d.alive(); }
   const readTime = () => !readExpired && alive();
   // every answer after the deadline (or after the watcher gave the check up) is dropped
   const call: Call = async (f) => {
@@ -114,7 +119,7 @@ export async function checkFixCommands(d: FixCheckDeps): Promise<void> {
     return r;
   };
   try {
-    await run(d, call, readCall, readTime, alive);
+    await run(d, call, readCall, readTime, alive, { timeLeft, pageMs: threadPageMs(total) });
   } catch (e) {
     if (!(e instanceof GaveUp)) throw e;
   } finally {
@@ -128,15 +133,13 @@ export async function checkFixCommands(d: FixCheckDeps): Promise<void> {
   }
 }
 
-async function run(d: FixCheckDeps, call: Call, readCall: Call, readTime: () => boolean, alive: () => boolean): Promise<void> {
+async function run(d: FixCheckDeps, call: Call, readCall: Call, readTime: () => boolean, alive: () => boolean, time: { timeLeft: () => number; pageMs: number }): Promise<void> {
   const t = FIX_CALL_TIMEOUT_MS;
   const login = (await call(() => d.store.stepLogin(t))).trim();
   if (!login) return d.actOnce("fix commands are not looked for: the account gh acts as is not known");
   const b = d.backlog;
   const floor = new Date(d.now - FIX_LOOKBACK_MS).toISOString();
   b.since ??= floor;
-  const listing = await call(() => d.store.recentReviewComments({ since: floor, pages: FIX_PAGES }, t));
-  if (listing.more) d.actOnce(`more than ${FIX_PAGES * 100} review comments in 3 days: the older ones are found by reading the open pull requests one by one`);
 
   const facts = new Map<number, ReviewCommentFacts>();
   const add = (entries: readonly unknown[]): ReviewCommentFacts[] => {
@@ -181,17 +184,26 @@ async function run(d: FixCheckDeps, call: Call, readCall: Call, readTime: () => 
       b.pending.set(f.id, f.pr);
     }
   };
-  enrol(add(listing.entries), true);
-
   // a thread read to its end over as many checks as it takes (see pr-fix-thread.ts); the finished ones are kept for the rest of this check
   const finished = new Map<number, ThreadMarks>();
   const scan = async (pr: number, reuse: boolean): Promise<ThreadMarks | undefined> => {
     const hit = reuse ? finished.get(pr) : undefined;
     if (hit) return hit;
-    const m = await scanThread(pr, { backlog: b, login, call, read: (n, page, pages) => d.store.changeReviewComments(n, pages, t, page), add, failed: (msg) => d.actOnce(msg) });
+    // the comments a thread read finds are enrolled here, not only by the listing or the sweep: `add` leaves out the ones already seen
+    const m = await scanThread(pr, { backlog: b, login, call, read: (n, page, pages) => d.store.changeReviewComments(n, pages, Math.min(t, time.pageMs), page), add: (entries) => { const fresh = add(entries); enrol(fresh, false); return fresh; }, failed: (msg) => d.actOnce(msg), timeLeft: time.timeLeft, pageMs: time.pageMs, onTimeShort: () => { owedReads.add(d.repo); } });
     if (m?.complete) finished.set(pr, m);
     return m;
   };
+  // a check that skipped a read for lack of time reads the saved threads of the waiting commands and the failure reports first, before the
+  // listing: the discovery cannot use up their time. A read that is still short of time marks the next check the same way.
+  const reportsFirst = owedReads.delete(d.repo);
+  if (reportsFirst) {
+    for (const pr of new Set(b.pending.values())) if (b.scans.has(pr)) await scan(pr, true);
+    await reportFailures(d, call, { facts, marksNow, scan: (pr) => scan(pr, true) });
+  }
+  const listing = await call(() => d.store.recentReviewComments({ since: floor, pages: FIX_PAGES }, t));
+  if (listing.more) d.actOnce(`more than ${FIX_PAGES * 100} review comments in 3 days: the older ones are found by reading the open pull requests one by one`);
+  enrol(add(listing.entries), true);
 
   // 1. commands that wait and are not in the window: each is looked up by its comment id (one call), the ones tried longest ago first.
   // It goes to the back before the call, so a lookup that runs out of time still gives the others their turn.
@@ -433,7 +445,7 @@ async function run(d: FixCheckDeps, call: Call, readCall: Call, readTime: () => 
       defer(id);
     }
   }
-  await reportFailures(d, call, { facts, marksNow, scan: (pr) => scan(pr, true) });
+  if (!reportsFirst) await reportFailures(d, call, { facts, marksNow, scan: (pr) => scan(pr, true) });
 
   /** Posts a refusal once for the command: claimed per repository and command, and only when the whole thread shows no marker yet. */
   async function refuse(command: ReviewCommentFacts, rootId: number, text: string): Promise<boolean> {
@@ -442,7 +454,7 @@ async function run(d: FixCheckDeps, call: Call, readCall: Call, readTime: () => 
     refusing.add(claim);
     try {
       lookups++;
-      const read = await scan(command.pr, false);
+      const read = await scan(command.pr, true); // a thread read to its end earlier in this check is used as it is
       // a thread that cannot be read to its end (yet) may hold the marker on a page we did not see
       if (!read?.complete) return false;
       if (!read.commands.has(command.id) && !marksNow().commands.has(command.id)) await call(() => d.store.replyToReviewComment(command.pr, rootId, text, t));
