@@ -291,7 +291,31 @@ export function register(api) {
 - A `list()` that throws, returns a promise or returns a list that is not valid puts every account in
   `default`. The reason is reported once, in the problem list.
 - A plugin that does not supply the list leaves `config.yaml` in charge.
-- **Team review rules.** A `review_rules` text in the list is read as the team's rules, as in `config.yaml`. `scf workspaces downgrade` does not change a plugin's list, and the side file it writes is not read for a plugin's list. Before you start a version from before team review rules (#1733), make the plugin's `list()` leave out `review_rules`; the USER_GUIDE chapter on Workspaces ("Going back to an older version") has the steps.
+- **Team review rules.** A `review_rules` text in the list is read as the team's rules, as in `config.yaml`. `scf workspaces downgrade` does not change a plugin's list, and the side file it writes is not read for a plugin's list. Before you start a version from before team review rules (#1733), make the plugin's `list()` leave out `review_rules`; the steps are below.
+
+**Going back to an older version.** The version before #1733 refuses a list that has `review_rules`, and then every account lands in `default`. `api.version` cannot tell the two versions apart: #1733 did not change the plugin API version. So the plugin needs a switch you set in `config.yaml`:
+
+1. Keep the rule texts in the plugin's own source or store. The Foundry never saves them, and `scf workspaces downgrade` does not touch a plugin's list.
+2. Before you go back, set `options: { omit_review_rules: true }` on the plugin's entry in `config.yaml` and restart. The plugin's `list()` then leaves out `review_rules`. If the plugin declares `needs.settings`, add `omit_review_rules` to that list too, and keep its other options: the loader gives the plugin only the declared keys.
+3. While the switch is on, this version applies no team rules from the plugin either. Membership and limits stay as they are.
+4. After you upgrade, remove the option and restart. The rules come back.
+
+```js
+// The team rules live in the plugin's own store; the Foundry never saves them.
+const TEAMS = [
+  { id: "team-api", name: "API team", members: ["6f1c2a3e-0000-4000-8000-000000000001"], limits: {}, review_rules: "NO RAW SQL\n" },
+];
+
+export function register(api) {
+  // Set options: { omit_review_rules: true } before you go back; remove it after the upgrade.
+  const omit = api.options.omit_review_rules === true;
+  api.workspaces({
+    list: () => TEAMS.map(({ review_rules, ...team }) => (omit || review_rules === undefined ? team : { ...team, review_rules })),
+  });
+}
+```
+
+The switch is a convention: the command cannot check a plugin's list. It works for plugins that follow this example.
 
 ## Checks before a run or a step
 

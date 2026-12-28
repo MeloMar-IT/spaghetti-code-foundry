@@ -1,10 +1,12 @@
 // The chain of an error budget used up by failed stories (#1521, from postmortem #1519): a story run fails through the real
 // scheduler and engine → a restarted scheduler reads it back → the budget service (reliabilityInputFor, computeReliability,
 // spentTargets, settleBudget) → the watcher's order → the Reliability numbers → the WatcherManager's readings → the monitor's
-// finding and its own incident check → the budget back 8 days later.
+// finding and its own incident check → the postmortem one hour after the start → its two gap stories (detector, chain-test),
+// each once (#2037, postmortem #2035) → the budget back 8 days later.
 // Real modules in one process, with the fake gh and claude. The monitor is built here with the deps of the manager's own monitor
 // (budget readings, watched repositories, incident sources), so its glue is part of the chain; its timer is not started.
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+// Not covered: the real tools/secret-scan (stubbed) and the gap epic.
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -14,7 +16,9 @@ import type { ErrorBudgetReading } from "../src/monitor/detectors.js";
 import { findingsFile, loadFindings } from "../src/monitor/findings.js";
 import type { IncidentSources } from "../src/monitor/incident-check.js";
 import { incidentsFile, readIncidents } from "../src/monitor/incidents.js";
+import { gapMarker, gapTitle } from "../src/monitor/gaps.js";
 import { Monitor } from "../src/monitor/monitor.js";
+import { POSTMORTEM_LABEL, postmortemTitle } from "../src/monitor/postmortem.js";
 import { SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
 import { resetIssueListReads } from "../src/queue/issue-list.js";
 import { Scheduler } from "../src/queue/scheduler.js";
@@ -29,6 +33,7 @@ import { claudeBin, fakeGithub, oldFlowFor } from "./helpers/fake-github.js";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+const MIN = 60_000;
 const REPO = "acme/app";
 const OTHER = "acme/other";
 const FLOW = parseFlow("name: chain-story-fails\nworkspace: empty\nsteps:\n  - id: build\n    type: shell\n    run: 'echo \"the build broke\"; exit 1'\n");
@@ -96,6 +101,10 @@ describe("the error budget chain, from failed stories to the budget incident", {
       labels: [{ name: "claude-factory" }, ...(extra ?? []).map((name) => ({ name }))],
     })));
   };
+  const pmDir = () => join(home, "docs", "postmortems"); // the default of postmortemsDir(): deps.incidents sets none
+  const pmFiles = () => (existsSync(pmDir()) ? readdirSync(pmDir()) : []);
+  const postmortems = () => gh.createdBodies().filter((b) => b.labels.includes(POSTMORTEM_LABEL));
+  const gapStories = () => gh.createdBodies().filter((b) => b.labels.includes("postmortem-gap"));
   const queued = () => queue.queue().pending.map((p) => p.issue);
   const holds = (w: Watcher) => (w.status.holds ?? []).filter((h) => h.next.kind === "budget_first");
   const budgetLog = (what: "recorded" | "over") => logs.filter((l) => l.includes(`incident ${what} (budget)`));
@@ -134,10 +143,11 @@ describe("the error budget chain, from failed stories to the budget incident", {
     const deps = (own as unknown as { d: MonitorDeps }).d;
     armed = true;
     const mon = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
-      scheduler: queue, watchers: () => [], thresholds: () => config.monitor, log: (l) => logs.push(l),
+      scheduler: queue, watchers: () => [], thresholds: () => ({ ...config.monitor, report_to: REPO }), log: (l) => logs.push(l),
       file: findingsFile(), detectors: SLO_DETECTORS.filter((d) => d.name === "error-budget-low"), now: () => clock,
       errorBudgets: () => deps.errorBudgets(), budgetRepos: () => deps.budgetRepos(),
-      incidents: { ...deps.incidents, releaseRepo: () => undefined }, // no release workflow is read from GitHub
+      // no release workflow is read from GitHub; the postmortem's secret scan is stubbed
+      incidents: { ...deps.incidents, releaseRepo: () => undefined, clean: { scan: async (text: string) => text } },
     });
     stops.push(async () => { mon.stop(); await mon.busy(); });
     const watcher = () => new Watcher(WatcherSchema.parse({ id: "w", github_repo: REPO, vars: { test_cmd: "test -f feature.txt" }, max_per_tick: 5, flow: oldFlowFor({}) }), {
@@ -159,6 +169,10 @@ describe("the error budget chain, from failed stories to the budget incident", {
     for (const f of [incidentsFile(), budgetFile(home), findingsFile(), join(home, "repairs.json")]) rmSync(f, { force: true });
     rmSync(join(home, "issue-lists"), { recursive: true, force: true });
     rmSync(join(home, "issue-states"), { recursive: true, force: true });
+    rmSync(join(home, "docs"), { recursive: true, force: true });
+    writeFileSync(join(gh.tmp, "gh.log"), "");
+    gh.setBugIssues([]);
+    gh.setLabels([]);
     resetIssueListReads();
     clock = new Date();
     notices = [];
@@ -185,7 +199,7 @@ describe("the error budget chain, from failed stories to the budget incident", {
     rmSync(home, { recursive: true, force: true });
   });
 
-  it("a failed story run uses up the budget of stories done without help, puts reliability work first, is reported and recorded as an incident; 8 days later the normal order returns and both end", async () => {
+  it("a failed story run uses up the budget of stories done without help, puts reliability work first, is reported and recorded as an incident; an hour later the postmortem and its two gap stories are filed once; 8 days later the normal order returns and both end", async () => {
     // step 1: the story run fails in the engine, and a restarted scheduler reads it back
     const run = await failStory(REPO, 11);
     expect(run.summary.status, "step 1: the story run failed").toBe("failed");
@@ -229,18 +243,55 @@ describe("the error budget chain, from failed stories to the budget incident", {
     expect(incidents("budget"), "step 5: still one budget incident").toHaveLength(1);
     expect(queued(), "step 5: the queue is unchanged").toEqual(["5", "7"]);
 
-    // step 6: 8 days later the story has left the 7-day window: the order is normal, the record is cleared, the finding and the incident end
+    // step 6: one hour after the start, while the incident is open, the postmortem is filed and its two gap stories, each once
+    clock = new Date(t0.getTime() + 61 * MIN);
+    await mon.tick(true);
+    const inc = need(incidents("budget")[0], "step 6: the budget incident");
+    expect(inc.end, "step 6: the incident is still open").toBeUndefined();
+    expect(postmortems().map((p) => p.title), "step 6: one postmortem issue").toEqual([postmortemTitle(inc)]);
+    expect(postmortemTitle(inc), "step 6: the title").toMatch(/: An error budget was used up$/);
+    expect(pmFiles(), "step 6: one postmortem file").toHaveLength(1);
+    expect(pmFiles()[0], "step 6: the file is for the budget").toContain("-budget-");
+    const ref = need(inc.postmortem, "step 6: the postmortem record");
+    expect(ref, "step 6: the postmortem is in the repository").toMatchObject({ repo: REPO, gapsListed: true });
+    const pmIssue = need(ref.issue, "step 6: the postmortem issue number");
+    const gaps = gapStories();
+    expect(gaps.map((g) => g.title), "step 6: the gap stories").toEqual([gapTitle("budget", "detector"), gapTitle("budget", "chain-test")]);
+    expect(gaps[0]?.body, "step 6: the detector marker").toContain(gapMarker("budget", "detector"));
+    expect(gaps[1]?.body, "step 6: the chain-test marker").toContain(gapMarker("budget", "chain-test"));
+    for (const g of gaps) {
+      expect(g.body, "step 6: the gap names the postmortem").toContain(`#${pmIssue}`);
+      expect(g.body, "step 6: no failed runs to show").not.toContain("### What failed");
+    }
+    const numbers = (ref.gaps ?? []).map((g) => need(g.issue, "step 6: a gap issue number"));
+    expect(numbers, "step 6: both gaps are linked").toHaveLength(2);
+    const edit = gh.updatedBodies().filter((u) => u.issue === pmIssue).at(-1);
+    const file = readFileSync(join(pmDir(), ref.file), "utf8");
+    for (const n of numbers) {
+      expect(edit?.body, `step 6: the postmortem issue lists gap #${n}`).toContain(`#${n}`);
+      expect(file, `step 6: the postmortem file lists gap #${n}`).toContain(`#${n}`);
+    }
+
+    // step 7: 8 days later the story has left the 7-day window: the order is normal, the record is cleared, the finding and the incident end
     clock = new Date(t0.getTime() + 8 * DAY);
     await w.tick();
-    expect(holds(w), "step 6: no hold when the budget is back").toEqual([]);
-    expect(queued().map((q) => String(q)).sort((a, b) => a.localeCompare(b)), "step 6: the feature story is queued").toEqual(["3", "5", "7"]);
-    expect(queue.queue().pending.find((p) => p.issue === "7")?.priority ?? false, "step 6: the reliability story has no priority any more").toBe(false);
-    expect(record().repos, "step 6: the budget record is cleared").toEqual({});
-    expect(Object.keys(record().ended ?? {}), "step 6: the end is kept").toHaveLength(1);
+    expect(holds(w), "step 7: no hold when the budget is back").toEqual([]);
+    expect(queued().map((q) => String(q)).sort((a, b) => a.localeCompare(b)), "step 7: the feature story is queued").toEqual(["3", "5", "7"]);
+    expect(queue.queue().pending.find((p) => p.issue === "7")?.priority ?? false, "step 7: the reliability story has no priority any more").toBe(false);
+    expect(record().repos, "step 7: the budget record is cleared").toEqual({});
+    expect(Object.keys(record().ended ?? {}), "step 7: the end is kept").toHaveLength(1);
     await mon.tick(true);
-    expect(finding().map((f) => f.gone), "step 6: the finding is gone").toEqual([true]);
-    expect(incidents("budget")[0]?.end, "step 6: the budget incident ends").toBe(clock.toISOString());
-    expect(budgetLog("over"), "step 6: the monitor announced the end once").toHaveLength(1);
+    expect(finding().map((f) => f.gone), "step 7: the finding is gone").toEqual([true]);
+    expect(incidents("budget")[0]?.end, "step 7: the budget incident ends").toBe(clock.toISOString());
+    expect(budgetLog("over"), "step 7: the monitor announced the end once").toHaveLength(1);
+    expect(postmortems(), "step 7: no second postmortem at the end").toHaveLength(1);
+
+    // step 8: a later check makes nothing twice
+    clock = new Date(clock.getTime() + 20 * MIN);
+    await mon.tick(true);
+    expect(gh.createdBodies(), "step 8: still 1 postmortem and 2 gap stories").toHaveLength(3);
+    expect(pmFiles(), "step 8: still one postmortem file").toHaveLength(1);
+    expect(incidents("budget"), "step 8: still one budget incident").toHaveLength(1);
   });
 
   it("a failed story run of another repository leaves the budget of acme/app alone", async () => {
@@ -261,5 +312,9 @@ describe("the error budget chain, from failed stories to the budget incident", {
     expect(budgetNotices(), "no notice").toEqual([]);
     expect(incidents("budget"), "no budget incident").toEqual([]);
     expect(finding(), "no finding").toEqual([]);
+    clock = new Date(clock.getTime() + 61 * MIN);
+    await mon.tick(true);
+    expect(gh.createdBodies(), "no postmortem and no story").toEqual([]);
+    expect(pmFiles(), "no postmortem file").toEqual([]);
   });
 });

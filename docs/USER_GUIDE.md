@@ -11521,7 +11521,7 @@ a run still works, and `scf clean` can still remove its old runs. Put the worksp
 
 While `workspaces-downgrade.json` exists and a team has no rules in `config.yaml`, a pull-request review of that team's repositories stops before anything is reviewed, as for a rule that cannot be read. `scf serve` and `scf ui` print a reminder while the file exists. The side file holds the rule text, so it is part of a data bundle like `config.yaml`.
 
-**Plugins.** A plugin that supplies the workspace list (`api.workspaces`) is not changed by the command, and the side file is not read for it. When `config.yaml` loads plugins, the command says so. If the plugin's `list()` returns `review_rules`, make it leave them out before you start the older version (see [PLUGIN_API.md](PLUGIN_API.md#workspaces)).
+**Plugins.** A plugin that supplies the workspace list (`api.workspaces`) is not changed by the command, and the side file is not read for it. When `config.yaml` loads plugins, the command says so. If the plugin's `list()` returns `review_rules`, make it leave them out before you start the older version. The steps are in [PLUGIN_API.md](PLUGIN_API.md#workspaces): set the plugin option `omit_review_rules: true` before you go back and remove it after the upgrade. While it is on, this version applies no team rules from the plugin.
 
 ### Plugins
 

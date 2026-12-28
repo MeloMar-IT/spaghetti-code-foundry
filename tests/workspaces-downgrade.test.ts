@@ -1,7 +1,9 @@
 // Going back to a version before team review rules (#2011): scf workspaces downgrade / downgrade-undo. Unit tests on a temporary data folder.
 import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { loadPlugins } from "../src/plugins/load.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import { loadConfig, writeConfigFile } from "../src/config.js";
@@ -336,6 +338,24 @@ describe("durability of the saved rules", () => {
     expect(existsSync(workspacesDowngradePath())).toBe(false);
   });
 
+  it("undo that removes the last entry flushes the folder, and a failed flush is reported", () => {
+    setCfg(WITH);
+    prepareWorkspacesDowngrade();
+    const dirs: string[] = [];
+    expect(() => undoWorkspacesDowngrade({ flushDir: (d) => { dirs.push(d); throw new Error("EIO"); } })).toThrow(/could not be confirmed/);
+    expect(dirs).toEqual([dirname(workspacesDowngradePath())]);
+    expect((parse(cfgText()) as { workspaces: { review_rules?: string }[] }).workspaces[0]?.review_rules).toBe(RULES);
+    expect(existsSync(workspacesDowngradePath())).toBe(false);
+  });
+
+  it("undo with a folder flush that works reports durable", () => {
+    setCfg(WITH);
+    prepareWorkspacesDowngrade();
+    const dirs: string[] = [];
+    expect(undoWorkspacesDowngrade({ flushDir: (d) => void dirs.push(d) })).toMatchObject({ durable: true });
+    expect(dirs).toEqual([dirname(workspacesDowngradePath())]);
+  });
+
   it("config.yaml as a link: prepare and undo write the target and confirm it", () => {
     // the target lives in its own folder, outside the data folder
     const outside = mkdtempSync(join(tmpdir(), "workspaces-downgrade-link-"));
@@ -375,5 +395,45 @@ describe("the command syntax", () => {
     const lines: string[] = [];
     expect(await workspacesCommand({ positionals: ["downgrade"], values: {} }, { out: (l) => void lines.push(l) })).toBe(0);
     expect(lines[0]).toContain("nothing was changed");
+  });
+});
+
+describe("a plugin's workspace list (PLUGIN_API.md procedure)", () => {
+  const fixturePath = resolve("tests/fixtures/plugins/workspace-rules-rollback.mjs");
+  type Team = { review_rules?: string };
+  const listOf = async (options: Record<string, unknown>): Promise<Team[]> => {
+    const mod = (await import(pathToFileURL(fixturePath).href)) as { register: (api: unknown) => void };
+    let store: { list: () => Team[] } | undefined;
+    mod.register({ options, workspaces: (s: { list: () => Team[] }) => void (store = s) });
+    return store ? store.list() : [];
+  };
+
+  it("the doc shows the tested example", () => {
+    const doc = readFileSync(resolve("docs/PLUGIN_API.md"), "utf8");
+    expect(doc).toContain(readFileSync(fixturePath, "utf8").trim());
+  });
+
+  it("with omit_review_rules the older version reads the list; without it, it does not", async () => {
+    const omitted = await listOf({ omit_review_rules: true });
+    expect(olderVersionReads(omitted)).toBe(true);
+    expect(omitted.some((t) => "review_rules" in t)).toBe(false);
+    const full = await listOf({});
+    expect(olderVersionReads(full)).toBe(false);
+    expect(full[0]?.review_rules).toBe("NO RAW SQL\n");
+  });
+
+  it("the real loader: the switch hides the team rules, removing it restores them", async () => {
+    const off = await loadPlugins([{ module: fixturePath, options: { omit_review_rules: true } }], { blockedDirs: [] });
+    try {
+      expect(teamReviewRules("team-api")).toEqual({});
+    } finally {
+      off.dispose?.();
+    }
+    const on = await loadPlugins([{ module: fixturePath, options: {} }], { blockedDirs: [] });
+    try {
+      expect(teamReviewRules("team-api")).toEqual({ text: "NO RAW SQL\n" });
+    } finally {
+      on.dispose?.();
+    }
   });
 });
