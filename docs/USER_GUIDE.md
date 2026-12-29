@@ -5528,6 +5528,23 @@ asks, including the questions asked up front for a batch. A reply that says **ke
   the stopped run on its page. A resume clears the parked mark and the run continues; the labels
   stay off, so the watcher does not relabel the issue.
 
+**Already fixed.** Sometimes the planner finds that a point of the issue is already done in the code
+and answers "not a coding task", naming the commit or file that shows it. For a story the Foundry
+filed itself (a reliability follow-up or a monitor story, marked as such at the end of the issue)
+and written by the Foundry's own GitHub App account, an independent reviewer then checks that proof:
+
+- **What it checks.** The reviewer reads the files named in the code as they are now, and writes one
+  proof line for each point. A point is fixed only when all of it is in the code; if the reviewer is
+  not sure, it does not confirm. A commit id alone is not proof.
+- **When the issue is closed.** When the reviewer confirms every point, the Foundry posts a comment
+  that lists the points and the reviewer's proof, then closes the issue as completed. The check and
+  the close both stop when the issue's title, body, labels or comments changed in the meantime.
+- **When it is not closed.** Local repositories, stories written by people, and issues with the
+  review-plan label always get the usual question. If the reviewer does not confirm the point, the
+  question is asked as before, with a line that says the issue stays open.
+- **Reopen.** If the issue should stay open, reopen it and add the trigger label again: the Foundry
+  plans it again from the start.
+
 More options are set in `~/.spaghetti-code-foundry/config.yaml` (the form keeps them when you edit the
 watcher). This is the watcher for the [one-label pipeline](#the-label-pipeline-one-label--plan--code--one-pull-request):
 

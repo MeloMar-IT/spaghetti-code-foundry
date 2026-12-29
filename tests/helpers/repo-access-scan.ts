@@ -28,7 +28,7 @@ const PARTLY_REMOTE: Record<string, string[]> = { "repo-review": ["file"], "pr-r
  * A subcommand of a node tool that reaches gh through the story tool (the text of the tool itself does not name gh), and the wait
  * for develop to move, which runs git ls-remote itself. The tool-name pattern below stops at the dot of ".mjs", so these two are named here.
  */
-const STORY_CALLERS = /(?:FACTORY|SCF)_TOOLS\}?"?\/(?:risky-findings\.mjs"?[ \t]+(?:pass-over|follow-up)\b|develop-move-wait\.mjs\b)/;
+const STORY_CALLERS = /(?:FACTORY|SCF)_TOOLS\}?"?\/(?:risky-findings\.mjs"?[ \t]+(?:pass-over|follow-up)\b|already-fixed\.mjs"?[ \t]+(?:gate|text)\b|develop-move-wait\.mjs\b)/;
 
 /** Names of the files in tools/ that call gh or the remote, sorted. */
 export function remoteTools(root = "."): string[] {

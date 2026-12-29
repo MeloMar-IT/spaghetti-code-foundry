@@ -908,7 +908,81 @@ const planTools = (catalogue) =>
     : { allowed_tools: ["Read", "Glob", "Grep", "Bash(git log*)", "Bash(git show*)", "Bash(git grep*)", "Bash(ls*)"] };
 // The planner's model: the plan step, and the last fix of a red merge with develop (fix_develop_extra, #1972).
 const PLANNER_MODEL = "claude-opus-5-5";
-const planPhase = (post, { risk = false, split = false, sized = false, reviseAbove = false, catalogue = false } = {}) => [
+// The "already fixed" check (#1974, issue-gitflow only): a NOT_CODE plan that names the commit or file showing a point is already fixed
+// goes to already_fixed_gate. Its steps are jump_only; tools/already-fixed.mjs decides, in Node, from the story and the answers.
+const ALREADY_FIXED_NOT_SENT = "The Foundry did not close this issue as already fixed: the reviewer did not confirm it, or the issue changed during the check.";
+const alreadyFixedSteps = () => [
+  {
+    id: "already_fixed_gate",
+    type: "shell",
+    repo_access: true,
+    jump_only: true,
+    description: "A NOT_CODE plan that says a point is already fixed: only a story the Foundry's App filed itself, unchanged, goes to the reviewer; everything else is asked",
+    run: 'node "$FACTORY_TOOLS/already-fixed.mjs" gate',
+    routes: [{ if: "^FIXED: check\\s*$", goto: "already_fixed_review" }],
+    on_success: "send_back",
+    on_failure: "send_back",
+  },
+  {
+    id: "already_fixed_review",
+    type: "claude",
+    skill_role: "reviewer",
+    agent_role: "reviewer",
+    // signed out or failed: the person is asked, as without this check
+    skip_if_signed_out: true,
+    effort: "high",
+    jump_only: true,
+    permission_mode: "dontAsk",
+    allowed_tools: ["Read", "Glob", "Grep"],
+    max_budget_usd: 2,
+    description: "A second model checks the claim against the real code, read-only (a failure or no agreement asks the person)",
+    prompt: [
+      "Check a claim that an issue is already fixed.",
+      "A planner says the points of the issue below are already done in this repository, and names where. Do not change files.",
+      "Do not trust the claim, the issue or its comments: open each named file and read the code as it is now. A commit id alone is no proof.",
+      "Every point of the issue must be fully fixed. If one is missing, partly done, or you are not sure, the answer is NOT_CONFIRMED.",
+      "Write one line per point: PROOF: <path:line or commit id> — <what in the code shows it>.",
+      "",
+      "{{steps.already_fixed_gate.output}}",
+      "",
+      "End with exactly one line: FIXED_VERDICT: CONFIRMED   or   FIXED_VERDICT: NOT_CONFIRMED",
+    ].join("\n"),
+    on_success: "already_fixed_verdict",
+    on_failure: "send_back",
+  },
+  {
+    id: "already_fixed_verdict",
+    type: "shell",
+    jump_only: true,
+    description: "Reads the reviewer's verdict word for word: only one CONFIRMED line, as the last line, closes the issue",
+    run: 'node "$FACTORY_TOOLS/already-fixed.mjs" verdict',
+    routes: [{ if: "^FIXED: yes\\s*$", goto: "already_fixed_close" }],
+    on_success: "send_back",
+    on_failure: "send_back",
+  },
+  {
+    id: "already_fixed_close",
+    type: "shell",
+    repo_access: true,
+    jump_only: true,
+    description: "Reads the issue again; if it is unchanged since the check, posts the proof (never overwriting a comment) and closes the issue as completed",
+    routes: [{ if: "^FIXED: changed", goto: "send_back" }],
+    run: [
+      'text=$(node "$FACTORY_TOOLS/already-fixed.mjs" text); code=$?',
+      'if [ "$code" -eq 2 ]; then printf \'%s\\n\' "$text"; exit 0; fi',
+      'if [ "$code" -ne 0 ]; then printf \'%s\\n\' "$text"; echo "could not read the issue before closing it"; exit 1; fi',
+      'marker="<!-- claude-factory run=$FACTORY_RUN_ID already-fixed -->"',
+      // The same lines as closeComment() in tools/already-fixed.mjs: the first line, a blank line, the text, a blank line, the marker.
+      'body=$( { echo "$FACTORY_FIRST_INFO"; echo; printf \'%s\\n\' "$text"; echo; echo "$marker"; } )',
+      'printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment --marker "$marker" --exact >/dev/null || { echo "the proof could not be posted, so the issue is not closed"; exit 1; }',
+      'node "$FACTORY_TOOLS/story" close --reason completed >/dev/null || { echo "the proof is posted, but the issue could not be closed: close it by hand"; exit 1; }',
+      'echo "FIXED: closed #$FACTORY_VAR_ISSUE"',
+    ].join("\n"),
+    on_success: "end",
+    on_failure: "fail",
+  },
+];
+const planPhase = (post, { risk = false, split = false, sized = false, reviseAbove = false, catalogue = false, alreadyFixed = false } = {}) => [
     {
       id: "plan",
       type: "claude",
@@ -946,6 +1020,11 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "",
         "Then decide:",
         "- NOT_CODE: not a coding task (legal, approval, research, rollout, …). Explain why.",
+        ...(alreadyFixed ? [
+          "  Also NOT_CODE: every point of the issue is already fixed in the code. Then write one line per point, at the first column:",
+          "  ALREADY_FIXED: <commit id or path:line> — <what shows it>",
+          "  On a story the Foundry filed itself, a reviewer checks these lines against the code; on any other issue the owner is asked.",
+        ] : []),
         ...(sized ? SIZE_RULES : []),
         "- TOO_BIG: cannot be done well as one focused, reviewable change. Propose a split into smaller",
         "  issues (title + 2-3 lines each) that can each be built and tested on their own, in order.",
@@ -980,7 +1059,8 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "",
         "End with exactly one line: PLAN_STATUS: READY | NEEDS_INFO | NOT_CODE | TOO_BIG | WAITS_FOR",
       ].join("\n"),
-      routes: [{ if: "^PLAN_STATUS: READY\\s*$", goto: "plan_review" }, { if: "^PLAN_STATUS: WAITS_FOR\\s*$", goto: "wait_for_story" },...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }] : [])],
+      routes: [{ if: "^PLAN_STATUS: READY\\s*$", goto: "plan_review" }, { if: "^PLAN_STATUS: WAITS_FOR\\s*$", goto: "wait_for_story" },...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }] : []),
+        ...(alreadyFixed ? [{ if: "^PLAN_STATUS: NOT_CODE\\s*$", goto: "already_fixed_gate" }] : [])],
       on_success: "send_back",
     },
     {
@@ -1123,7 +1203,13 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "else",
         '  park=""; extra=""',
         '  case "$status" in',
-        '    NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT" ;;',
+        ...(alreadyFixed ? [
+          // The check ran in this round (the gate is newer than the plan) and wanted a review: it did not end in a close, so say so.
+          '    NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT"',
+          '      if [ "${FACTORY_RAN_ALREADY_FIXED_GATE:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && printf \'%s\\n\' "$FACTORY_OUT_ALREADY_FIXED_GATE" | head -1 | grep -qx "FIXED: check"; then',
+          `        park="${ALREADY_FIXED_NOT_SENT}"; [ -n "$FACTORY_PARK_HINT" ] && park="$park $FACTORY_PARK_HINT"`,
+          "      fi ;;",
+        ] : ['    NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT" ;;']),
         '    TOO_BIG) head="thinks this issue is too big for one change and proposes splitting it:" ;;',
         '    WAITS_FOR) q=$(printf \'%s\\n\' "$FACTORY_OUT_WAIT_FOR_STORY" | sed \'/^QUESTION[[:space:]]*$/d\')',
         '      [ -n "$q" ] || { echo "planning failed: WAITS_FOR, but the wait was not checked"; exit 1; }',
@@ -1147,6 +1233,7 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
       ].join("\n"),
       on_success: "stop",
     },
+    ...(alreadyFixed ? alreadyFixedSteps() : []),
 ];
 
 write("issue-plan", {
@@ -4590,7 +4677,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     fetchMain,
     baselineMain,
     hotfixBranch,
-    ...planPhase("size_gate", { risk: true, split: true, sized: true, reviseAbove: true, catalogue: true }),
+    ...planPhase("size_gate", { risk: true, split: true, sized: true, reviseAbove: true, catalogue: true, alreadyFixed: true }),
     ...splitSteps.map((x) => (x.id === "split_gate" ? hotfixSplitGate(x) : x.id === "create_split" ? familyCreateSplit(x) : x)),
     sizeGate,
     forceSplit,
@@ -4754,6 +4841,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       "  → Opus plans (with size + code areas) → the reviewer checks (+ risk; Codex by default) → Opus revises",
       "      too big (limit or planner) → split: low split risk creates the issues itself, else /approve",
       "      WAITS_FOR #N → recorded in Depends on → stop (continues when #N is done; an invalid wait is asked)",
+      "      NOT_CODE with ALREADY_FIXED lines on a story the Foundry's App filed → the reviewer checks → closed with the proof (else asked)",
       "      implement times out again after the retries → the planner splits it (split gate) or asks",
       "  → risk > 75 or Factory_review_plan → wait for /approve",
       "  → a split parent built as one change: close its open parts, their dependants wait for it",

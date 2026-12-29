@@ -165,6 +165,10 @@ export interface StoryStore {
   stepKeepCommentOnChange?(pr: number, body: string, marker: string, timeoutMs?: number): Promise<string>;
   /** Keeps one comment of ours on the issue whose last line is `marker` (story comment --marker): updates it, or posts it. Prints its link. GitHub only. */
   stepKeepComment?(issue: number, body: string, marker: string, timeoutMs?: number): Promise<string>;
+  /** Did the account the tool acts as write the issue? "true" or "false" (story issue-mine). GitHub only. */
+  stepIssueMine?(issue: number, timeoutMs?: number): Promise<string>;
+  /** The strict writer (story comment --exact): posts when no comment of ours ends with `marker`, does nothing when it holds exactly `body`, throws when it holds other text; never edits. GitHub only. */
+  stepCommentExact?(issue: number, body: string, marker: string, timeoutMs?: number): Promise<string>;
   stepSetReady(pr: ChangeId, ready: boolean, timeoutMs?: number): Promise<string>;
   stepChangeText(pr: number, timeoutMs?: number): Promise<string>;
   stepReviewComments(pr: number, timeoutMs?: number): Promise<string>;
