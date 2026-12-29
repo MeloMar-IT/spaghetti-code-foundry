@@ -1203,13 +1203,12 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "else",
         '  park=""; extra=""',
         '  case "$status" in',
-        ...(alreadyFixed ? [
-          // The check ran in this round (the gate is newer than the plan) and wanted a review: it did not end in a close, so say so.
-          '    NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT"',
-          '      if [ "${FACTORY_RAN_ALREADY_FIXED_GATE:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && printf \'%s\\n\' "$FACTORY_OUT_ALREADY_FIXED_GATE" | head -1 | grep -qx "FIXED: check"; then',
-          `        park="${ALREADY_FIXED_NOT_SENT}"; [ -n "$FACTORY_PARK_HINT" ] && park="$park $FACTORY_PARK_HINT"`,
-          "      fi ;;",
-        ] : ['    NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT" ;;']),
+        // The same in every planning flow (tests/waits-for-flow.test.ts): where there is no already-fixed gate, FACTORY_RAN_ALREADY_FIXED_GATE is unset and the line is never added.
+        // The check ran in this round (the gate is newer than the plan) and wanted a review: it did not end in a close, so say so.
+        '    NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT"',
+        '      if [ "${FACTORY_RAN_ALREADY_FIXED_GATE:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && printf \'%s\\n\' "$FACTORY_OUT_ALREADY_FIXED_GATE" | head -1 | grep -qx "FIXED: check"; then',
+        `        park="${ALREADY_FIXED_NOT_SENT}"; [ -n "$FACTORY_PARK_HINT" ] && park="$park $FACTORY_PARK_HINT"`,
+        "      fi ;;",
         '    TOO_BIG) head="thinks this issue is too big for one change and proposes splitting it:" ;;',
         '    WAITS_FOR) q=$(printf \'%s\\n\' "$FACTORY_OUT_WAIT_FOR_STORY" | sed \'/^QUESTION[[:space:]]*$/d\')',
         '      [ -n "$q" ] || { echo "planning failed: WAITS_FOR, but the wait was not checked"; exit 1; }',
