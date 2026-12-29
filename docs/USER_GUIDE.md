@@ -7425,6 +7425,16 @@ removes). While the disk of the data folder is under `monitor.disk_low.percent` 
 is 1 day instead, so the folder goes sooner; the log of the clean-up says so. A failed or stopped run that ended within
 that time keeps its workspace, so it can be resumed as before. A `git worktree` command that does not answer within
 30 s is stopped, and the folder is removed anyway.
+
+**Home caches are removed too.** A run's `home/` folder is where its tools write (the `HOME` of a sandboxed step), and
+it often holds more than the workspace. The same clean-up, on the same keep time, removes what is in `home/` of an
+ended run, including a run whose `workspace/` is already gone and an archived run in `runs-archive/` (its keep time
+counts from the end time in `run.json`). Only the names that stay are kept: `.claude`, `.claude.json`, `.codex`,
+`.config`, `.ssh`, `.gnupg`, `.gitconfig`, `.netrc` and `.git-credentials`, so the agents' sessions and your sign-in
+and credential files are not touched. The run record, logs and evidence stay. Each entry is first renamed into
+`home.removing/` of the run, under the run's lock, and then deleted; a removal that did not finish is deleted by the
+next clean-up or at start-up. A `home/` or run folder that is a link is skipped and the log says so. A tool that keeps
+its data under another name in `home/` loses it after the keep time.
 Never touched: a run that is running, queued, waiting for a decision, driven by another process, interrupted by a
 restart (it can be resumed; `scf clean --include-paused` removes it anyway), or holding a code area, and a run whose work folder is not its own `workspace/` folder (a run in place works in the folder of a
 project, also a local project's own folder). The clean-up reads the run list from the run index and opens a
@@ -15270,7 +15280,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | --- | --- | --- | --- | --- | --- |
 | `limits.issue_cost_usd` | **Spending limit per issue ($):** The most one issue may cost, with its split parts and retries, after which the run stops and waits for a person; empty means no limit. | not set | number, more than 0 | when a run starts or resumes | Settings |
 | `limits.monthly_budget_usd` | **Monthly budget ($):** When this month's spending (UTC) of all runs reaches this, new runs wait until next month; empty means no limit. | not set | number, more than 0 | at once | Settings |
-| `limits.workspace_keep_days` | **Keep a run's workspace (days):** A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space (while the disk is nearly full, under monitor.disk\_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it. | `3` | whole number from 0 to 3650 | at once | Settings |
+| `limits.workspace_keep_days` | **Keep a run's workspace (days):** A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space, and so are the caches and downloads in the run's home folder (the agents' sessions, the Codex login and credential files stay) (while the disk is nearly full, under monitor.disk\_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it. | `3` | whole number from 0 to 3650 | at once | Settings |
 | `limits.min_free_gb` | **Least free disk space (GB):** No new run starts while less than this much disk space is free on the disk of the data folder; runs that work go on; 0 turns the check off. | `3` | number from 0 to 100000 | at once | Settings |
 
 ### Settings: approvals

@@ -1,8 +1,8 @@
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DRIVER_LOCK_FILE, RunHeldError, takeRunDriver } from "../src/engine/run-driver.js";
 import { acquireLock, releaseLock } from "../src/home-migrate.js";
@@ -108,6 +108,49 @@ describe("cleanWorkspaces", () => {
     const after = loadRun(runsDir, s.runId)!;
     expect(after.status).toBe("succeeded");
     expect(after.workspaceRemovedAt).toBe(new Date(NOW).toISOString());
+  });
+
+  it("removes the caches in home/ of an ended run past its keep time and keeps the agents' folders, credentials, record, logs and evidence", async () => {
+    const s = makeRun("succeeded", 5);
+    const files = ["home/.cache/pw/big.bin", "home/.npm/_npx/a/b.js", "home/.claude/projects/p.jsonl", "home/.claude.json", "home/.codex/sessions/s.jsonl", "home/.ssh/id", "live.log", "evidence.json"];
+    for (const f of files) {
+      mkdirSync(dirname(join(s.runDir, f)), { recursive: true });
+      writeFileSync(join(s.runDir, f), "x");
+    }
+    const r = await cleanWorkspaces(opts());
+    expect(r.homes).toEqual([s.runId]);
+    expect(existsSync(join(s.runDir, "home", ".cache"))).toBe(false);
+    expect(existsSync(join(s.runDir, "home", ".npm"))).toBe(false);
+    expect(existsSync(join(s.runDir, "home.removing"))).toBe(false);
+    for (const f of files.filter((x) => !x.startsWith("home/.cache") && !x.startsWith("home/.npm"))) expect(existsSync(join(s.runDir, f))).toBe(true);
+    expect(loadRun(runsDir, s.runId)!.status).toBe("succeeded");
+  });
+
+  it("removes the caches in home/ of a run whose workspace was removed earlier", async () => {
+    const s = makeRun("failed", 10, {}, false);
+    mkdirSync(join(s.runDir, "home", ".cache"), { recursive: true });
+    writeFileSync(join(s.runDir, "home", ".cache", "x"), "x");
+    const r = await cleanWorkspaces(opts());
+    expect(r.homes).toEqual([s.runId]);
+    expect(r.removed).toEqual([]);
+    expect(existsSync(join(s.runDir, "home", ".cache"))).toBe(false);
+    expect(existsSync(join(s.runDir, "home"))).toBe(true);
+  });
+
+  it("removes the caches in home/ of an archived run past its keep time, not of one within it", async () => {
+    const old = makeRun("succeeded", 5, {}, false);
+    const young = makeRun("succeeded", 1, {}, false);
+    for (const s of [old, young]) {
+      mkdirSync(join(s.runDir, "home", ".cache"), { recursive: true });
+      mkdirSync(join(s.runDir, "home", ".codex"), { recursive: true });
+    }
+    mkdirSync(join(tmp, "runs-archive"));
+    for (const s of [old, young]) renameSync(s.runDir, join(tmp, "runs-archive", s.runId));
+    const r = await cleanWorkspaces(opts({ candidates: () => [] }));
+    expect(r.archivedHomes).toEqual([old.runId]);
+    expect(existsSync(join(tmp, "runs-archive", old.runId, "home", ".cache"))).toBe(false);
+    expect(existsSync(join(tmp, "runs-archive", old.runId, "home", ".codex"))).toBe(true);
+    expect(existsSync(join(tmp, "runs-archive", young.runId, "home", ".cache"))).toBe(true);
   });
 
   it("removes failed, cancelled and stopped runs too once they are older than the limit", async () => {
