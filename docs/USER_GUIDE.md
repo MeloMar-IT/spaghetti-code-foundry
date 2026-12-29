@@ -87,6 +87,20 @@ cannot be reached signs nobody in. Sessions live in memory: a restart of the Fou
 Signing out also ends the provider's session where the provider supports it. Without the plugin, the sign-in
 works as before. See [PLUGIN_API.md](PLUGIN_API.md#redirect-sign-in).
 
+**Sign in with SAML 2.0 (#2056).** For a company without OIDC, an administrator can connect a SAML 2.0
+identity provider the same way as the OIDC plugin: list `plugins/saml/saml-plugin.js` in the Foundry's
+folder by its absolute path in `config.yaml` (a relative path is refused). The Foundry starts the sign-in,
+so the browser goes to the provider first and then back to the Foundry. The options are `sign_in_url` (the
+provider's sign-in address), `idp_certificate` (the provider's public certificate or public key; a private
+key is refused), `entity_id` (the Foundry's entity ID, the audience of the answer), `finish_url` (ending in
+`/api/identity/finish`, where the provider posts its answer), and optionally `groups_attribute` (the attribute
+with the group names, used by the group mapping below) and `clock_skew_seconds` (0 to 600, default 60).
+Every answer is checked for its signature, audience, time and the sign-in it answers; a wrong key, a tampered,
+expired, replayed or unsigned answer signs nobody in. An answer is accepted once. Sessions live in memory: a
+restart of the Foundry signs everyone out. Use a plain https address for every URL (http only to this
+computer), and do not set `NODE_DEBUG` to `node-saml`: the plugin refuses to start with it. Without the plugin,
+the sign-in works as before. See [PLUGIN_API.md](PLUGIN_API.md#redirect-sign-in).
+
 **Groups from the account system.** An administrator can map the groups your provider gives (Entra ID,
 Okta or another) to roles, per workspace or per repository, on the Settings page under **Identity provider
 groups** (setting `identity.group_roles`). Rows give a group, a role (`admin` names no place; any other role

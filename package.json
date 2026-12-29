@@ -36,6 +36,7 @@
     "tools",
     "images/local",
     "plugins/oidc",
+    "plugins/saml",
     "plugins/docs-site",
     "plugins/github-issues",
     "evals",
