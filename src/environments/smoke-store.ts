@@ -416,39 +416,103 @@ export interface SmokeView {
   };
 }
 
+/** Everything from the first `?` or `#` on is cut: a query string or fragment may hold a secret, commas and spaces included (#1934). */
+function cutAtQuery(s: string): string {
+  const i = s.search(/[?#]/);
+  return i < 0 ? s : s.slice(0, i);
+}
+/** The address or path to show: without its query string or fragment. */
+const noQuery = (s: string): string => cutAtQuery(s);
+/** A reason is cut at the first `?` or `#`. */
+const cutReason = (s: string): string => cutAtQuery(s).trimEnd();
+
+/** What is shown of a record (no `by`; no query string or fragment in any address). */
+function viewOf(r: CheckRecord): SmokeView {
+  const w = r.workflow;
+  const reason = r.reason ? cutReason(r.reason) : "";
+  const wReason = w?.reason ? cutReason(w.reason) : "";
+  const wError = w?.artifactsError ? cutReason(w.artifactsError) : "";
+  return {
+    source: r.source,
+    environment: r.environment,
+    commit: r.commit,
+    state: r.state,
+    checkedAt: r.checkedAt,
+    ...(r.address ? { address: noQuery(r.address) } : {}),
+    paths: r.paths.map((p) => ({ ...p, path: noQuery(p.path), url: noQuery(p.url) })),
+    skipped: r.skipped,
+    ...(r.failing ? { failing: noQuery(r.failing) } : {}),
+    ...(reason ? { reason } : {}),
+    ...(w
+      ? {
+          workflow: {
+            file: w.file,
+            state: w.state,
+            ...(w.url ? { url: noQuery(w.url) } : {}),
+            artifacts: (w.artifacts ?? []).map((a) => ({ ...a, url: noQuery(a.url) })),
+            ...(w.artifactsLeft ? { artifactsLeft: w.artifactsLeft } : {}),
+            ...(wError ? { artifactsError: wError } : {}),
+            ...(wReason ? { reason: wReason } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
 /** The check of a source to show (no `by`). Never throws. */
 export function smokeOf(githubRepo: string, sourceId: string): SmokeView | undefined {
   try {
     const found = allChecks(readChecks()).find((x) => repoKey(x.githubRepo) === repoKey(githubRepo) && x.rec.sourceId === sourceId);
-    if (!found) return undefined;
-    const r = found.rec;
-    const w = r.workflow;
-    return {
-      source: r.source,
-      environment: r.environment,
-      commit: r.commit,
-      state: r.state,
-      checkedAt: r.checkedAt,
-      ...(r.address ? { address: r.address } : {}),
-      paths: r.paths,
-      skipped: r.skipped,
-      ...(r.failing ? { failing: r.failing } : {}),
-      ...(r.reason ? { reason: r.reason } : {}),
-      ...(w
-        ? {
-            workflow: {
-              file: w.file,
-              state: w.state,
-              ...(w.url ? { url: w.url } : {}),
-              artifacts: w.artifacts ?? [],
-              ...(w.artifactsLeft ? { artifactsLeft: w.artifactsLeft } : {}),
-              ...(w.artifactsError ? { artifactsError: w.artifactsError } : {}),
-              ...(w.reason ? { reason: w.reason } : {}),
-            },
-          }
-        : {}),
-    };
+    return found ? viewOf(found.rec) : undefined;
   } catch {
     return undefined;
   }
+}
+
+export interface SmokeFinder {
+  /** The newest deploy check of `commit` in the GitHub environment `githubEnvironment` (any case). */
+  deploy(githubRepo: string, githubEnvironment: string, commit: string): SmokeView | undefined;
+  /** The check whose source is the preview record `previewRecordId`; undefined when it has none. */
+  preview(githubRepo: string, previewRecordId: string): SmokeView | undefined;
+}
+
+const newer = (a: CheckRecord, b: CheckRecord): boolean => a.createdAt > b.createdAt || (a.createdAt === b.createdAt && a.id > b.id);
+
+/** Reads environment-checks.json at most once (on the first lookup); a missing or broken file gives no checks. Never throws. */
+export function smokeFinder(): SmokeFinder {
+  let loaded: { githubRepo: string; rec: CheckRecord }[] | undefined;
+  const all = (): { githubRepo: string; rec: CheckRecord }[] => {
+    if (!loaded) {
+      try {
+        loaded = allChecks(readChecks()).map((x) => ({ githubRepo: repoKey(x.githubRepo), rec: x.rec }));
+      } catch {
+        loaded = [];
+      }
+    }
+    return loaded;
+  };
+  return {
+    deploy(githubRepo, githubEnvironment, commit) {
+      const repo = repoKey(githubRepo);
+      const env = githubEnvironment.toLowerCase();
+      const sha = commit.toLowerCase();
+      let best: CheckRecord | undefined;
+      for (const x of all()) {
+        const r = x.rec;
+        if (x.githubRepo !== repo || r.source !== "deploy" || r.commit !== sha || r.githubEnvironment.toLowerCase() !== env) continue;
+        if (!best || newer(r, best)) best = r;
+      }
+      return best ? viewOf(best) : undefined;
+    },
+    preview(githubRepo, previewRecordId) {
+      const repo = repoKey(githubRepo);
+      let best: CheckRecord | undefined;
+      for (const x of all()) {
+        const r = x.rec;
+        if (x.githubRepo !== repo || r.source !== "preview" || r.sourceId !== previewRecordId) continue;
+        if (!best || newer(r, best)) best = r;
+      }
+      return best ? viewOf(best) : undefined;
+    },
+  };
 }

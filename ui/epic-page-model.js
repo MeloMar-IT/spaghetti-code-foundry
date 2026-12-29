@@ -1,3 +1,4 @@
+import { checkTail, PREVIEW_WHERE } from "./environment-checks.js";
 import { dayText, finishView, issueList, rangeText } from "./epics-model.js";
 
 /** "2 h 10 min", "45 min", "3 days". The same words as durationText in ui/dashboard.js, which the user display must not load. */
@@ -167,7 +168,8 @@ export function deployedLine(entry) {
   const no = names(false);
   const unknown = names(null);
   const tail = unknown.length ? `unknown for ${unknown.join(", ")}` : "";
-  if (yes.length) return `Deployed to ${yes.join(", ")}${tail ? `; ${tail}` : ""}`;
+  const failed = entry.environments.filter((e) => e?.deployed === true).map((e) => checkTail(e.check, e.name)).filter((t) => t !== "");
+  if (yes.length) return [`Deployed to ${yes.join(", ")}`, ...failed, ...(tail ? [tail] : [])].join("; ");
   if (no.length) return `Not deployed yet${tail ? `; ${tail}` : ""}`;
   return tail ? `Deployed to: ${tail}` : null;
 }
@@ -179,11 +181,13 @@ export function deployedLine(entry) {
 export function previewText(entry) {
   const p = entry?.preview;
   if (typeof p?.state !== "string") return null;
+  const note = checkTail(entry.previewCheck, PREVIEW_WHERE);
+  const withNote = (t) => (note ? { ...t, note } : t);
   if (p.state === "ready") {
-    return typeof p.url === "string" && p.url.startsWith("https://") ? { text: "Preview", url: p.url } : { text: "Preview ready (no https:// link)" };
+    return withNote(typeof p.url === "string" && p.url.startsWith("https://") ? { text: "Preview", url: p.url } : { text: "Preview ready (no https:// link)" });
   }
-  if (p.state === "starting" || p.state === "queued") return { text: "Preview starting" };
-  if ((p.state === "failed" || p.state === "slow") && typeof p.reason === "string") return { text: `Preview not ready: ${p.reason}` };
+  if (p.state === "starting" || p.state === "queued") return withNote({ text: "Preview starting" });
+  if ((p.state === "failed" || p.state === "slow") && typeof p.reason === "string") return withNote({ text: `Preview not ready: ${p.reason}` });
   return null;
 }
 

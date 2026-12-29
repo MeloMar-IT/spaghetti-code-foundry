@@ -5,8 +5,13 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { addRepo } from "../src/auth/repos.js";
+import { withAuthLock } from "../src/auth/store.js";
+import { idsOfRecord } from "../src/containers/run-docker.js";
 import { setRepoEnvironments } from "../src/environments/config.js";
-import { setPreviewEnvironment } from "../src/environments/preview-store.js";
+import { readRepos, saveRecord, type DeployRecord } from "../src/environments/deploy-store.js";
+import { forgetVerifiedPreviews, saveRecordLocked, setPreviewEnvironment, verifyPreview, type PreviewRecord } from "../src/environments/preview-store.js";
+import { WINDOW_MS } from "../src/environments/smoke-store.js";
 import type { ApiContext } from "../src/server/server.js";
 
 const step = { who: "You", kind: "questions" };
@@ -17,7 +22,7 @@ vi.mock("../src/auth/repos.js", async (orig) => {
   return { ...m, projectRecord: (p: { githubRepo?: string }) => recs.get(p.githubRepo ?? "") };
 });
 
-const { previewCandidates } = await import("../src/server/api-environments.js");
+const { previewCandidates, smokeTargets } = await import("../src/server/api-environments.js");
 
 const OWNER = randomUUID();
 let home: string;
@@ -106,5 +111,58 @@ describe("previewCandidates", () => {
 
   it("never throws", () => {
     expect(previewCandidates({ scheduler: { briefs: () => { throw new Error("x"); } } } as unknown as ApiContext)).toEqual([]);
+  });
+});
+
+describe("smokeTargets (#1934)", () => {
+  const SHA = "a".repeat(40);
+  const REPO = "acme/checked";
+  const ago = (ms: number): string => new Date(Date.now() - ms).toISOString();
+  const deploy = (env: string, state: DeployRecord["state"], startedAt = ago(60_000)): DeployRecord => ({
+    id: randomUUID(), environment: env, githubEnvironment: env, workflow: "deploy.yml", workflowRef: "main", ref: "main", commit: SHA, by: OWNER, startedAt, checkedAt: startedAt, state,
+  });
+  const put = (d: DeployRecord): void => void withAuthLock(() => saveRecord(readRepos(), REPO, d));
+  const previewRec = (state: PreviewRecord["state"], over: Partial<PreviewRecord> = {}): PreviewRecord => ({
+    id: randomUUID(), issue: 5, runId: "r9", environment: "preview", githubEnvironment: "preview", workflow: "preview.yml", branch: "feature/5", commit: SHA, by: OWNER,
+    startedAt: ago(60_000), checkedAt: ago(60_000), state, ...(state === "ready" ? { url: "https://preview.example.invalid" } : {}), ...over,
+  });
+
+  beforeEach(async () => {
+    const r = addRepo(OWNER, { url: REPO, method: "none" }, { ownerOk: () => true });
+    await setRepoEnvironments({ id: r.id, all: idsOfRecord(r) }, [
+      { name: "staging", github_environment: "staging", workflow: "deploy.yml", smoke: { paths: ["/"] } },
+      { name: "prod", github_environment: "prod", workflow: "deploy.yml" },
+      { name: "preview", github_environment: "preview", workflow: "preview.yml", smoke: { paths: ["/"] } },
+    ], OWNER);
+  });
+  afterEach(() => forgetVerifiedPreviews());
+
+  it("lists a succeeded deploy of an environment with smoke, and not a failed, starting or smoke-less one", () => {
+    const ok = deploy("staging", "succeeded");
+    put(ok);
+    expect(smokeTargets().map((t) => t.sourceId)).toEqual([ok.id]);
+    put(deploy("staging", "failed"));
+    expect(smokeTargets()).toEqual([]);
+    put(deploy("staging", "starting"));
+    expect(smokeTargets()).toEqual([]);
+    put(deploy("prod", "succeeded"));
+    expect(smokeTargets()).toEqual([]);
+  });
+
+  it("does not list a deploy older than the window", () => {
+    put(deploy("staging", "succeeded", ago(WINDOW_MS + 60_000)));
+    expect(smokeTargets()).toEqual([]);
+  });
+
+  it("lists a ready, verified preview with an https address, and not an unverified, queued or http one", () => {
+    const ready = previewRec("ready");
+    const unverified = previewRec("ready", { branch: "feature/6", commit: "b".repeat(40) });
+    const queuedRec = previewRec("queued", { branch: "feature/7", commit: "c".repeat(40) });
+    const plain = previewRec("ready", { branch: "feature/8", commit: "d".repeat(40), url: undefined });
+    for (const p of [ready, unverified, queuedRec, plain]) withAuthLock(() => saveRecordLocked(REPO, p));
+    verifyPreview(ready.id);
+    verifyPreview(queuedRec.id);
+    verifyPreview(plain.id);
+    expect(smokeTargets().map((t) => [t.source, t.sourceId])).toEqual([["preview", ready.id]]);
   });
 });

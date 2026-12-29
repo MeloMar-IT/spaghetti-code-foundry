@@ -1906,7 +1906,7 @@ An admin sets the list with `PUT /api/admin/repos/:id/environments`, or in the *
 ```
 
 - `workflow`, `watch_minutes` and `production` are checked and stored; later parts of the Foundry use them. They change nothing on this page yet.
-- `smoke` makes the Foundry check the running app after each successful deploy, and after each ready preview, once per deploy or preview. It requests the address and each path, one after another, with a 15 second limit per request, and keeps the status and time of each. A path that does not answer 200 to 399 makes the result `failed`. Addresses that are not https (except http to 127.0.0.1), addresses with a user name or password, and private, loopback or link-local hosts are not requested. With `smoke.workflow`, the Foundry starts that workflow for the deployed commit, follows it, and keeps its link and up to 20 artifacts. The results are stored in `environment-checks.json` in the data folder. The run page that shows them comes in a later change.
+- `smoke` makes the Foundry check the running app after each successful deploy, and after each ready preview, once per deploy or preview. It requests the address and each path, one after another, with a 15 second limit per request, and keeps the status and time of each. A path that does not answer 200 to 399 makes the result `failed`. Addresses that are not https (except http to 127.0.0.1), addresses with a user name or password, and private, loopback or link-local hosts are not requested. With `smoke.workflow`, the Foundry starts that workflow for the deployed commit, follows it, and keeps its link and up to 20 artifacts. The results are stored in `environment-checks.json` in the data folder. They are shown on the run page and the epic page (see **Checks of the running change**).
 - A bad list gets 400 with the field that is wrong, for example `environments.0.name: …`. `null`, `[]` or empty text clears the list.
 - A save that finishes a leftover change from an earlier save checks the audit log first, for at most 5 seconds in all. If that check runs out of time or reads more than 32 MB, the save answers 503 "try again in a moment" and the leftover change stays pending; the next save checks again.
 - The list covers every record of the same GitHub repository, and each save writes an audit line.
@@ -1967,6 +1967,34 @@ A preview environment lets you look at a change on a real server before you appr
 **Pause and stop.** The import pause and a stop of the Foundry hold new starts. Previews that are already running are still followed.
 
 **Limits.** The Foundry never deletes a preview. GitHub keeps the preview's deployment environment until your own workflow removes it, for example when the pull request closes. The run page shows the newest preview of its branch, which is the commit the last check saw on that branch. The local preview (**Try it** and `.factory/preview.yaml`, see above) is unchanged and does not use the environment list.
+
+### Checks of the running change
+
+When an environment has `smoke` (see **Environments**), the Foundry checks the running app after each deploy and each ready preview, and shows the result next to the place it describes. You can see a failing app without opening GitHub.
+
+**Where it shows.** On a run's page, in the **Environments** section:
+
+- **Checks passed on staging** — every path answered 200 to 399.
+- **Checks failed on staging: /health** — the first path that did not answer 200 to 399 is named. The line is shown after "Deployed to staging".
+- **Checks running on staging** — the check has not finished yet.
+- **Checks unknown on staging: <reason>** — the check could not be finished, with the reason.
+
+The same line is shown for the preview, as "Checks failed on the preview: /health" after the preview line.
+
+On the epic page, a story that is deployed reads "Deployed to staging; checks failed on staging (/health)". A story whose check passed, or has not finished, shows only the deploy line. A failed preview check adds "checks failed on the preview (/health)" after the preview link.
+
+**Proof.** Under the check line, the run page has a **Proof on staging** list. It is text only:
+
+- each address with its status (or "timed out" or "no answer") and its time in ms;
+- the smoke workflow with its state (queued, running, succeeded, failed) and its reason, when there is one;
+- each artifact of that workflow with its size, and a link when the link is a `https://github.com/` address;
+- how many more paths were not checked, or how many more artifacts are on GitHub, when the list was cut short.
+
+The date and time of the check are shown above the list.
+
+**Which check.** A run shows the check of the commit it deployed. A newer deploy of the same environment does not hide it, so the proof stays on its run. A preview shows the check of its own preview. Query strings and fragments are removed from every address shown, so a secret in an address is not shown.
+
+**When it changes.** A check is made once per deploy or preview. An open run page asks again every 5 minutes, so a new check appears within about 5 minutes without a reload.
 
 ### Safe points
 

@@ -9,7 +9,7 @@ import { auditPath } from "../src/auth/audit.js";
 import { withAuthLock } from "../src/auth/store.js";
 import { deploysPath, readRepos, saveRecord, type DeployRecord } from "../src/environments/deploy-store.js";
 import {
-  allChecks, allQueued, checksOf, environmentChecksPath, hasSource, queueCheckLocked, readChecks, replaySmokeAudits, saveCheckLocked, smokeOf,
+  allChecks, allQueued, checksOf, environmentChecksPath, hasSource, queueCheckLocked, readChecks, replaySmokeAudits, saveCheckLocked, smokeFinder, smokeOf,
   MAX_QUEUE_REPO, type CheckRecord, type QueuedCheck,
 } from "../src/environments/smoke-store.js";
 
@@ -260,5 +260,103 @@ describe("a broken file", () => {
     writeFileSync(environmentChecksPath(), text);
     expect(() => save(rec())).toThrow();
     expect(fileText()).toBe(text);
+  });
+});
+
+describe("smokeFinder (#1934)", () => {
+  const B = "b".repeat(40);
+
+  it("gives the newest deploy check of the commit, in any case of environment and sha", () => {
+    save(rec({ state: "failed", failing: "/old" }));
+    save(rec({ state: "failed", failing: "/health" }));
+    const view = smokeFinder().deploy("ACME/app", "staging", A.toUpperCase());
+    expect(view?.failing).toBe("/health");
+    expect(view).not.toHaveProperty("by");
+  });
+
+  it("gives nothing for another commit, another repository, another environment or a preview record", () => {
+    save(rec({ source: "preview" }));
+    save(rec({ commit: B }));
+    const f = smokeFinder();
+    expect(f.deploy(REPO, "Staging", A)).toBeUndefined();
+    expect(f.deploy("other/app", "Staging", B)).toBeUndefined();
+    expect(f.deploy(REPO, "Prod", B)).toBeUndefined();
+    expect(f.deploy(REPO, "Staging", B)?.commit).toBe(B);
+  });
+
+  it("keeps the proof of a commit after newer checks of another commit", () => {
+    save(rec({ state: "failed", failing: "/health" }));
+    for (let i = 0; i < 3; i++) save(rec({ commit: B, state: "passed" }));
+    const f = smokeFinder();
+    expect(f.deploy(REPO, "Staging", A)?.failing).toBe("/health");
+    expect(f.deploy(REPO, "Staging", B)?.state).toBe("passed");
+  });
+
+  it("gives nothing for a broken file and does not throw", () => {
+    writeFileSync(environmentChecksPath(), "{ broken");
+    const f = smokeFinder();
+    expect(f.deploy(REPO, "Staging", A)).toBeUndefined();
+    expect(f.preview(REPO, randomUUID())).toBeUndefined();
+  });
+
+  it("reads the file once for many lookups", () => {
+    save(rec({ state: "failed", failing: "/health" }));
+    const f = smokeFinder();
+    expect(f.deploy(REPO, "Staging", A)?.state).toBe("failed");
+    writeFileSync(environmentChecksPath(), "{ broken");
+    expect(f.deploy(REPO, "Staging", A)?.state).toBe("failed");
+  });
+
+  it("finds a preview check by the id of its record, not by commit", () => {
+    const first = randomUUID();
+    const second = randomUUID();
+    save(rec({ source: "preview", sourceId: first, state: "failed", failing: "/old" }));
+    const f1 = smokeFinder();
+    expect(f1.preview(REPO, first)?.failing).toBe("/old");
+    expect(f1.preview(REPO, second)).toBeUndefined();
+    save(rec({ source: "preview", sourceId: second, state: "passed" }));
+    const f2 = smokeFinder();
+    expect(f2.preview(REPO, second)?.state).toBe("passed");
+    expect(f2.preview(REPO, first)?.state).toBe("failed");
+  });
+
+  it("removes query strings and fragments from every address, and cuts a reason", () => {
+    save(rec({
+      state: "failed",
+      address: "https://example.invalid/app?access_token=fake-value",
+      failing: "/health?key=fake-value",
+      reason: "no answer from https://example.invalid/x?key=fake-value",
+      paths: [{ path: "/health?key=fake-value", url: "https://example.invalid/health?key=fake-value#frag", status: 500, ms: 4 }],
+      workflow: {
+        file: "smoke.yml", state: "failed", startedAt: at(0), url: "https://github.com/acme/app/actions/runs/1?token=fake-value",
+        artifacts: [{ id: 1, name: "report", bytes: 3, url: "https://github.com/acme/app/actions/runs/1/artifacts/1#x" }],
+      },
+    }));
+    const text = JSON.stringify(smokeFinder().deploy(REPO, "Staging", A));
+    expect(text).not.toContain("fake-value");
+    expect(text).not.toContain("#frag");
+    expect(text).toContain("https://example.invalid/health");
+    expect(text).toContain("no answer from https://example.invalid/x");
+  });
+
+  it("cuts a query or fragment that holds commas and spaces, to its end", () => {
+    save(rec({
+      state: "failed",
+      address: "https://example.invalid/?x=1,token=fake-value,more",
+      failing: "/health?x=1, token=fake-value",
+      paths: [{ path: "/a#b,c=fake-value d", url: "https://example.invalid/a?x=1,token=fake-value#frag,key=fake-value", status: 500, ms: 4 }],
+      workflow: {
+        file: "smoke.yml", state: "failed", startedAt: at(0), url: "https://github.com/acme/app/actions/runs/1?x=1,token=fake-value",
+        artifacts: [{ id: 1, name: "report", bytes: 3, url: "https://github.com/acme/app/artifacts/1#a,key=fake-value" }],
+      },
+    }));
+    const view = smokeFinder().deploy(REPO, "Staging", A);
+    const text = JSON.stringify(view);
+    expect(text).not.toContain("fake-value");
+    expect(view?.address).toBe("https://example.invalid/");
+    expect(view?.failing).toBe("/health");
+    expect(view?.paths[0]).toMatchObject({ path: "/a", url: "https://example.invalid/a" });
+    expect(view?.workflow?.url).toBe("https://github.com/acme/app/actions/runs/1");
+    expect(view?.workflow?.artifacts[0]?.url).toBe("https://github.com/acme/app/artifacts/1");
   });
 });

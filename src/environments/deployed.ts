@@ -205,7 +205,7 @@ export interface DeployedWhere {
   deployed: boolean | null;
   reason: string;
   sha?: string;
-  /** The check of the running app after the deploy (#1933); filled by a later part. */
+  /** The check of the running app after the deploy (#1933), joined by the routes (#1934). */
   check?: SmokeView;
 }
 

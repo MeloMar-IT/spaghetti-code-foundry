@@ -250,6 +250,14 @@ describe("deployedLine", () => {
   it("says it is unknown when nothing else is known", () => {
     expect(m.deployedLine(entry(["prod", null]))).toBe("Deployed to: unknown for prod");
   });
+  it("names a failed check, and nothing for a passed one (#1934)", () => {
+    const failed = { state: "failed", failing: "/health" };
+    const withCheck = (check: unknown, ...rest: [string, boolean | null][]) => ({ commit: "a".repeat(40), environments: [{ name: "staging", deployed: true, check }, ...rest.map(([name, deployed]) => ({ name, deployed }))] });
+    expect(m.deployedLine(withCheck(failed))).toBe("Deployed to staging; checks failed on staging (/health)");
+    expect(m.deployedLine(withCheck(failed, ["qa", null]))).toBe("Deployed to staging; checks failed on staging (/health); unknown for qa");
+    expect(m.deployedLine(withCheck({ state: "passed" }))).toBe("Deployed to staging");
+    expect(m.deployedLine(withCheck(undefined))).toBe("Deployed to staging");
+  });
   it("has no line without a commit, without environments or without an entry", () => {
     expect(m.deployedLine({ commit: null, environments: [] })).toBeNull();
     expect(m.deployedLine(entry())).toBeNull();
@@ -263,6 +271,11 @@ describe("previewText (#1791)", () => {
     expect(m.previewText(p({ url: "https://pr-1.example.invalid" }))).toEqual({ text: "Preview", url: "https://pr-1.example.invalid" });
     expect(m.previewText(p({ url: "http://pr-1.example.invalid" }))).toEqual({ text: "Preview ready (no https:// link)" });
     expect(m.previewText(p({ url: "javascript:alert(1)" }))).not.toHaveProperty("url");
+  });
+  it("adds a note for a failed check of the preview, and none for a passed one (#1934)", () => {
+    const url = "https://pr-1.example.invalid";
+    expect(m.previewText({ ...p({ url }), previewCheck: { state: "failed", failing: "/" } })).toEqual({ text: "Preview", url, note: "checks failed on the preview (/)" });
+    expect(m.previewText({ ...p({ url }), previewCheck: { state: "passed" } })).toEqual({ text: "Preview", url });
   });
   it("says a preview starts, gives the reason of a failed one, and is null without one", () => {
     expect(m.previewText(p({ state: "queued" }))).toEqual({ text: "Preview starting" });
