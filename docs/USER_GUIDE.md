@@ -5084,6 +5084,14 @@ The records are kept in `monitor-incidents.json` in the data folder and survive 
 file is written in one step, so a crash leaves the old version. A file that cannot be read is kept
 as `monitor-incidents.json.broken` and is read as empty, so the monitor goes on.
 
+The product-fault records are kept in `monitor-incidents.product-faults.json` next to it. Older
+versions read and write that file, so the logins they need to take up a fault's issue or gap story
+after a lost save are kept apart in `monitor-incidents.recovery.json`, which an older version leaves
+alone. An entry is used only while its record still waits for that issue or story, in the same
+repository and attempt, and the next save removes the rest. The file has at most 1,000 entries,
+which is enough for the 500 records the monitor keeps. A recovery file that cannot be read is kept as
+`monitor-incidents.recovery.json.broken`, and the monitor then goes on without its entries.
+
 To list them, on the command line:
 
 - `scf incidents list`: newest first, one line per incident with its evidence below it.

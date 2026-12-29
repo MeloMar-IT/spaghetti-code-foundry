@@ -113,6 +113,9 @@ function textOf(item: CatalogueItem, path: string, f: Folders): string {
     case "monitor-incidents.product-faults.json":
       // a file of version 1 with a list of incidents (none), so today's reader does not call it broken
       return json({ version: 1, incidents: [] });
+    case "monitor-incidents.recovery.json":
+      // a file of version 1 with a list of entries (none), so today's reader does not call it broken
+      return json({ version: 1, entries: [] });
     case "help-stats.json":
       return json({ version: 1, days: records("day") });
     default:
