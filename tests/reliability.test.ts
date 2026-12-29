@@ -6,13 +6,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { RunSummary } from "../src/engine/state.js";
 import { detectableTime, mergeFindings, readFindings, saveFindings } from "../src/monitor/findings.js";
 import type { OutcomeFacts } from "../src/outcome-facts.js";
-import { UpRecorder, markUp, noteRelease, readReleases, readUpFile, recordRelease, releasesFile, upFile, upMinutes, type UpRecord } from "../src/reliability/record.js";
+import { UpRecorder, downBetween, markUp, noteRelease, readReleases, readUpFile, recordRelease, releasesFile, upFile, upMinutes, type UpRecord } from "../src/reliability/record.js";
 import { DEFAULT_SETTINGS, TARGET_DEFINITIONS, TARGET_IDS, budgetOf, computeReliability, faultEvents, redIntervals, releaseEvents, storyEvents, type ReliabilityInput } from "../src/reliability/targets.js";
 import { ConfigSchema } from "../src/config.js";
 import { startHeartbeat } from "../src/heartbeat.js";
 
 const HOUR = 3_600_000;
 const MIN = 60_000;
+const DAY = 86_400_000;
 const NOW = new Date("2026-12-06T12:00:00.000Z");
 const ago = (ms: number) => new Date(NOW.getTime() - ms).toISOString();
 const SHA = (c: string) => c.repeat(40);
@@ -288,6 +289,84 @@ describe("the server answers its health route (target 5)", () => {
       expect(JSON.parse(readFileSync(upFile(d), "utf8")).version).toBe(1);
       expect(upMinutes(read, new Date(NOW.getTime() - HOUR), new Date(NOW.getTime() + 2 * MIN)).up).toBe(1);
     });
+  });
+});
+
+describe("a server gap and the faults (#1916)", () => {
+  const T = NOW.getTime();
+  /** Every minute of [from, to) marked, except those in `gap`. */
+  const upFor = (from: number, to: number, gap?: [number, number]): UpRecord => {
+    const rec: UpRecord = { version: 1, days: {} };
+    for (let m = from; m < to; m += MIN) if (!gap || m < gap[0] || m >= gap[1]) markUp(rec, new Date(m));
+    return rec;
+  };
+  const gap: [number, number] = [T - 4 * HOUR, T - 2 * HOUR];
+  const late = { firstSeen: ago(HOUR), detectableAt: ago(5 * HOUR) };
+
+  it("downBetween: all marked, one unmarked minute, before the first minute, no first minute", () => {
+    expect(downBetween(upFor(T - 6 * HOUR, T), T - 5 * HOUR, T - HOUR)).toBe(false);
+    expect(downBetween(upFor(T - 6 * HOUR, T, [T - 3 * HOUR, T - 3 * HOUR + MIN]), T - 5 * HOUR, T - HOUR)).toBe(true);
+    expect(downBetween(upFor(T - 3 * HOUR, T), T - 5 * HOUR, T - HOUR)).toBe(true);
+    expect(downBetween({ version: 1, days: {} }, T - 5 * HOUR, T - HOUR)).toBeUndefined();
+    expect(downBetween(upFor(T - 3 * HOUR, T), Number.NaN, T)).toBeUndefined();
+  });
+
+  it("downBetween does not judge the partial minutes at either end", () => {
+    const rec = upFor(T - 6 * HOUR, T, [T - 5 * HOUR - MIN, T - 5 * HOUR]);
+    expect(downBetween(rec, T - 5 * HOUR - 30_000, T - 4 * HOUR)).toBe(false); // starts inside the unmarked minute
+    expect(downBetween(rec, T - 5 * HOUR - MIN, T - 4 * HOUR)).toBe(true);
+    expect(downBetween(rec, T - 4 * HOUR, T - 4 * HOUR + 30_000)).toBe(false); // shorter than a minute
+  });
+
+  it("downBetween counts a missing day inside the kept history as down", () => {
+    const rec = upFor(T - 6 * HOUR, T);
+    rec.days = {};
+    expect(downBetween(rec, T - 5 * HOUR, T - HOUR)).toBe(true);
+  });
+
+  it("downBetween does not count pruned history as down, but still counts a gap in the kept days (#1916)", () => {
+    // 40 days marked, so the days before the last day less 35 are pruned by markUp
+    const rec = upFor(T - 40 * DAY, T);
+    expect(rec.days[new Date(T - 38 * DAY).toISOString().slice(0, 10)]).toBeUndefined();
+    expect(downBetween(rec, T - 38 * DAY, T - 37 * DAY)).toBe(false);
+    expect(downBetween(upFor(T - 40 * DAY, T, [T - 3 * HOUR, T - 2 * HOUR]), T - 4 * HOUR, T - HOUR)).toBe(true);
+  });
+
+  it("leaves a late fault out only for confirmed downtime: a fault of 29 days ago with continuous uptime is counted (#1916)", () => {
+    const rec = upFor(T - 40 * DAY, T);
+    const old = { firstSeen: new Date(T - 29 * DAY).toISOString(), detectableAt: new Date(T - 36 * DAY).toISOString() };
+    expect(faultEvents([old], 60 * MIN, rec)).toEqual({ events: [{ at: T - 29 * DAY, good: false }], leftOut: 0 });
+  });
+
+  it("leaves a late fault out when the server was down in its wait, and counts it when it was up", () => {
+    expect(faultEvents([late], 60 * MIN, upFor(T - 6 * HOUR, T))).toEqual({ events: [{ at: T - HOUR, good: false }], leftOut: 0 });
+    expect(faultEvents([late], 60 * MIN, upFor(T - 6 * HOUR, T, gap))).toEqual({ events: [], leftOut: 1 });
+  });
+
+  it("leaves out a fault found in time too when its wait crosses a gap", () => {
+    const quick = { firstSeen: ago(HOUR), detectableAt: ago(HOUR + 30 * MIN) };
+    const hole = upFor(T - 6 * HOUR, T, [T - HOUR - 20 * MIN, T - HOUR - 10 * MIN]);
+    expect(faultEvents([quick], 60 * MIN, hole)).toMatchObject({ events: [], leftOut: 1 });
+    expect(faultEvents([quick], 60 * MIN, upFor(T - 6 * HOUR, T)).events.map((e) => e.good)).toEqual([true]);
+  });
+
+  it("judges as before without a record or with an empty one", () => {
+    for (const up of [undefined, { version: 1, days: {} } as UpRecord]) {
+      expect(faultEvents([late], 60 * MIN, up)).toEqual({ events: [{ at: T - HOUR, good: false }], leftOut: 0 });
+    }
+  });
+
+  it("computeReliability uses monitorUp, else up, and health_up keeps counting the gap", () => {
+    const up = upFor(T - 6 * HOUR, T, gap);
+    const after = { firstSeen: ago(MIN), detectableAt: ago(90 * MIN) }; // a wait of 89 minutes, after the gap
+    const input = { ...empty(), up, findings: [late, after] };
+    expect(result(input, "fault_found")).toMatchObject({ bad: 1, left_out: 1 });
+    expect(result({ ...empty(), up: { version: 1, days: {} }, monitorUp: up, findings: [late, after] }, "fault_found")).toMatchObject({ bad: 1, left_out: 1 });
+    expect(result(input, "health_up").bad).toBeGreaterThan(0);
+  });
+
+  it("names the exclusion in the definition", () => {
+    expect(TARGET_DEFINITIONS.find((d) => d.id === "fault_found")!.exclusions).toMatch(/not running/);
   });
 });
 
