@@ -75,9 +75,9 @@ function waitForDockerBeforeRetry(box: StepContainer, engine: { log: (line: stri
   return holdShellRetry({ client: box.client, runId: box.runId, resultsDir: box.resultsDir, log: engine.log, step: prefix + stepId, retry: { attempt: engine.summary.shellRetry?.tries ?? 1, of: shellFailureRetries() }, signal: engine.signal, waitMs, everyMs: box.pollMs?.every });
 }
 import { sweepHeldRun } from "./held-run.js";
-import { codePlatformLine, codePlatformRefused } from "../code-platforms/project.js";
+import { codePlatformLine, codePlatformRefused, platformHostOf } from "../code-platforms/project.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
-import { githubHostRefused, githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
+import { PLATFORM_HOST_NO_CONTAINER, githubHostRefused, githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { keptStepUncollected, keptStepWaitsLine, runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
 import { failureOf, healerOfResume, healingAtEnd, healingOf, noteFailure, noteStart, storyKeyOf, type HealedBy, type RunHealing } from "../monitor/healing.js";
 import { healingBeforeResume, healingForNewRun } from "../monitor/healing-history.js";
@@ -305,7 +305,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
   // a workspace that is not in the list is read-only: nothing is written for a new run
   if (!knownWorkspace(workspace)) throw new Error(WORKSPACE_REMOVED);
   // a team's run (also one whose workspace came from the repository) never works in the server's folder or a branch of it
-  const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace) ?? githubHostRefused(vars, owner, undefined, opts.source);
+  const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace) ?? githubHostRefused(vars, owner, undefined, opts.source, platformHostOf(config, vars.github_repo)?.host);
   const runDir = join(workspaceRunsDir(opts.runsDir, workspace), runId);
   const referenceRepos = checkedReferences(opts.references);
   const watcherConnectors = checkedConnectorIds(opts.connectors);
@@ -659,7 +659,7 @@ async function drive(
   // Linux: what a step made of the server's files in a run that was cut off is removed before the run goes on (held-run.ts)
   sweepHeldRun(summary.runDir, process.env.FACTORY_HOME ?? factoryHome());
   // a user's run in the server's own folder or a branch of it never runs a step (start, resume, approve, reject, answer and the queue all pass here)
-  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner) ?? githubHostRefused(summary.vars, summary.owner, undefined, summary.source) ?? codePlatformRefused(config, summary.vars.github_repo);
+  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner) ?? githubHostRefused(summary.vars, summary.owner, undefined, summary.source, platformHostOf(config, summary.vars.github_repo)?.host) ?? codePlatformRefused(config, summary.vars.github_repo);
   if (refused) return finish(summary, opts, config, { outcome: "failed", reason: refused, next: summary.state.next, lastOutput: "" });
   // a user's run that cannot be held in an OS sandbox never runs a step (also on resume), unless an admin allowed it; a team's run always needs it
   // With containers.runs on, the run's container holds every step: the OS sandbox and its refusals do not apply. A run that cannot
@@ -884,6 +884,8 @@ async function drive(
         if (own) log(`· run container: the run image of this repository: ${own.image}`);
         // a run with work behind it is never refused for its sign-in: a kept step's result must still be picked up (#1508)
         const fresh = summary.history.length === 0 && !summary.containerStep;
+        // a repository on a code platform host: no run container yet (#2007), refused before any credential or visibility lookup
+        if (platformHostOf(config, scope.ctx.vars.github_repo)) throw new Error(PLATFORM_HOST_NO_CONTAINER);
         // the AI accounts are read first: a busy credential store is waited for, not taken as "no credential" (#1428)
         // only the agents the flow's steps sign in with are read: an unused account never delays or stops the start (#1428 review).
         // A flow that cannot be walked reads both, as before.

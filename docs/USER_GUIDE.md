@@ -9287,8 +9287,8 @@ The host is a lower-case host name, without `https://`, a path or a port. `githu
 
 A plugin code platform, such as GitLab, can run on your own host. The admin lists that host in `config.yaml`
 with its CA certificate file, and a user can then connect a repository on it by the platform's name and the
-repository path. This is part 1 of the support for such hosts (#2006): **runs do not change yet**, so a repository
-connected this way is only connected and tested. Runs on these hosts follow later (#1969).
+repository path. Runs on such a repository are described in [Runs on a plugin code platform host](#runs-on-a-plugin-code-platform-host).
+This is part of the support for such hosts (#1969): #2006 added the connection, #2007 the sign-in for runs.
 
 **1. An admin lists the host in `config.yaml`.** Only the file can do this; the API and the Settings page never
 show the list, a save from the interface keeps it, and `PUT /api/config` with this key answers 400.
@@ -9322,6 +9322,23 @@ The connection test checks git access to the repository. A certificate that cann
 
 **Before a rollback.** An older version of the Foundry does not read a `config.yaml` with `code_platform_hosts`.
 Before you go back, remove the entries from the list.
+
+### Runs on a plugin code platform host
+
+A run on a repository connected to such a host signs in only with its owner's record on that host: an
+`https-token` or `ssh-deploy-key` record connected for that host. A GitHub record of the same name (github.com or
+GitHub Enterprise) is never used, and neither is the server's own access or the bot's token.
+
+- A `github-token` or `github-app` record is refused, and so is a record marked as GitHub Enterprise. Connect the
+  repository again with `https-token` or `ssh-deploy-key`.
+- A step gets git access only. It never gets a GitHub token variable, and it runs isolated, so the machine's GitHub
+  login does not reach it. Its git traffic uses the host's CA file, if one is listed.
+- `github_host` may be empty or name the platform's host. Another host stops the run before any step.
+- Some options are not available there yet, and the run stops with a message that names the option: containers
+  (`containers.runs`), `sign` on a step, and a Docker-image step that needs the CA file.
+- A run whose owner has no such record stops at the step that needs a sign-in. Without a record, git does not
+  run at all.
+- The resume check of a run on such a host does not ask GitHub. The release sign-in is not used there.
 
 ### Approved connectors
 

@@ -1,3 +1,5 @@
+import { X509Certificate } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import type { CodePlatformHost, Config } from "../config.js";
 import { tryParseRepoUrl } from "../auth/repo-url.js";
 import { GITHUB_PLATFORM_NAME, suppliedCodePlatform, type CodePlatformHandle } from "./contract.js";
@@ -46,6 +48,56 @@ type PlatformHosts = Pick<Config, "code_platform_hosts">;
 export function platformHostByName(config: PlatformHosts, name: unknown): CodePlatformHost | undefined {
   if (typeof name !== "string") return undefined;
   return (config.code_platform_hosts ?? []).find((h) => h.platform === name);
+}
+
+/**
+ * The listed host of the plugin platform a repository is mapped to (#2007); undefined for `github`, an unmapped repository
+ * or a platform with no host. A run on such a repository signs in only with the owner's record on that host.
+ */
+export function platformHostOf(config: Partial<Pick<Config, "code_platform" | "code_platform_hosts">>, repo: string | undefined): CodePlatformHost | undefined {
+  // a caller whose config has no platform settings (a partial one in a test) has no hosted repository
+  if (!config.code_platform) return undefined;
+  const name = platformNameFor({ code_platform: config.code_platform }, repo);
+  return name === GITHUB_PLATFORM_NAME ? undefined : platformHostByName({ code_platform_hosts: config.code_platform_hosts ?? [] }, name);
+}
+
+/** Is this repository on a code platform host? */
+export function onPlatformHost(config: Partial<Pick<Config, "code_platform" | "code_platform_hosts">>, repo: string | undefined): boolean {
+  return platformHostOf(config, repo) !== undefined;
+}
+
+const CA_MAX =1024 * 1024;
+
+/** Is this path a regular file of at most 1 MiB that holds a PEM certificate? Opened without following a link, never blocking. */
+export function platformCaUsable(path: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > CA_MAX) return false;
+    const buf = Buffer.alloc(CA_MAX + 1);
+    let n = 0;
+    for (;;) {
+      const got = readSync(fd, buf, n, buf.length - n, null);
+      if (got === 0) break;
+      n += got;
+      if (n > CA_MAX) return false;
+    }
+    const pem = buf.subarray(0, n).toString("utf8");
+    if (!pem.includes("-----BEGIN CERTIFICATE-----")) return false;
+    new X509Certificate(pem);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // nothing more to do
+      }
+    }
+  }
 }
 
 /** The listed plugin platform host of a repository address (#2006); undefined for another host or an address that does not parse. */

@@ -1,4 +1,6 @@
 import { githubKey, githubNameOf, validGithubName } from "./auth/repo-url.js";
+import type { RepoAccess } from "./auth/repos.js";
+import { onPlatformHost } from "./code-platforms/project.js";
 import type { Config } from "./config.js";
 import { appTokenAccess, ghConfigDir, removeGhConfigDir, repoTokenEnv, stepRepoAccess } from "./engine/repo-access.js";
 import type { RunSummary } from "./engine/state.js";
@@ -45,6 +47,8 @@ export interface GateOptions {
   store?: boolean;
   /** The name the store uses for the repository (the watcher's spelling); default: the run's. */
   storeRepo?: string;
+  /** A repository on a code platform host (#2007): the stored states of GitHub are keyed without the host, so none is used. */
+  noCache?: true;
 }
 
 /** The repository and issue number of a run; undefined for a run without an issue (a pull request alone is not one). */
@@ -74,6 +78,7 @@ export async function resumeGate(run: Pick<RunSummary, "vars">, o: GateOptions =
   try {
     state = await read(repo, issue);
   } catch {
+    if (o.noCache) return { ok: true, unchecked: true };
     let known: ReturnType<typeof knownIssueState>;
     try {
       known = knownIssueState(key, issue);
@@ -100,32 +105,38 @@ export function issuesWatcher(watchers: Config["watchers"], repo: string): Confi
 
 export const issuesWatched = (watchers: Config["watchers"], repo: string): boolean => issuesWatcher(watchers, repo) !== undefined;
 
-const NO_API = () => Promise.reject(new Error("no API access"));
+type GateConfig = Pick<Config, "github_app" | "watchers"> & Partial<Pick<Config, "code_platform" | "code_platform_hosts">>;
+
+const NO_API =() => Promise.reject(new Error("no API access"));
 
 /**
  * The gate for a run: reads the issue with the access of the run's owner (stored token or GitHub App), or with the server's
  * gh when the run has no owner. A deploy key, a refusal or a failed setup cannot call the API: the check is then unchecked
  * (a stored "closed" still refuses). No token or GitHub text is returned.
  */
-export async function gateRun(run: GateRun, config: Pick<Config, "github_app" | "watchers">, o: Pick<GateOptions, "timeoutMs" | "read"> = {}): Promise<GateResult> {
+export async function gateRun(run: GateRun, config: GateConfig, o: Pick<GateOptions, "timeoutMs" | "read"> = {}): Promise<GateResult> {
   // The live closed check comes first; the retired flow only counts when the issue is not closed.
   const gate = await issueGate(run, config, o);
   if (!gate.ok) return gate;
   return flowRetired(run) ? { ok: false, reason: "flow_retired", message: retiredMessage(run.flow) } : gate;
 }
 
-async function issueGate(run: GateRun, config: Pick<Config, "github_app" | "watchers">, o: Pick<GateOptions, "timeoutMs" | "read">): Promise<GateResult> {
+async function issueGate(run: GateRun, config: GateConfig, o: Pick<GateOptions, "timeoutMs" | "read">): Promise<GateResult> {
   const target = runIssue(run);
   if (!target) return { ok: true };
   const watcher = issuesWatcher(config.watchers, target.repo);
   const base: GateOptions = { ...o, store: !!watcher, storeRepo: watcher?.github_repo };
-  const offline: GateOptions = { ...base, store: false, read: NO_API };
-  if (!run.owner) return resumeGate(run, base);
+  // a run on a code platform host never asks GitHub, and never reads the GitHub states of the store (#2007)
+  const hosted = onPlatformHost(config, run.vars.github_repo);
+  const offline: GateOptions = { ...base, store: false, read: NO_API, ...(hosted ? { noCache: true as const } : {}) };
+  // a run on a code platform host never asks GitHub (#2007): with no owner the check is offline, not the server's own access
+  if (!run.owner) return resumeGate(run, hosted ? offline : base);
   let ghDir: string | undefined;
   try {
-    const access = stepRepoAccess({ id: "resume-gate", type: "shell", repo_access: true }, 0, run.flow, run, run.vars);
+    const access = stepRepoAccess({ id: "resume-gate", type: "shell", repo_access: true }, 0, run.flow, run, run.vars, config);
     if (!access || access.kind === "server") return await resumeGate(run, base);
-    let token: { kind: "token"; token: string; url: string; username: string } | undefined;
+    if (access.kind === "token" && access.gitOnly) return await resumeGate(run, offline);
+    let token: Extract<RepoAccess, { kind: "token" }> | undefined;
     if (access.kind === "token") token = access;
     else if (access.kind === "app") {
       const t = await appTokenAccess(access, config, o.timeoutMs ?? GATE_TIMEOUT_MS);

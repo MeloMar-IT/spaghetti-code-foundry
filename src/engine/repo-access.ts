@@ -6,6 +6,7 @@ import { isLocalRepoName } from "../auth/local-name.js";
 import { GITHUB_HOST, githubNameOf, validGithubName } from "../auth/repo-url.js";
 import { NO_RUN_OWNER, type RepoAccess, TOKEN_UNREADABLE, findLocalRepo, listAllRepos, listRepos, ownerEnterpriseRecord, ownsProject, ownsRepo, repoAccess } from "../auth/repos.js";
 import { isRefinementRun } from "../auth/run-owner.js";
+import { platformHostOf } from "../code-platforms/project.js";
 import type { Config } from "../config.js";
 import type { Step } from "../flow/schema.js";
 import { type AppPermissions, GithubAppError, installationTokenInfo, repoApp } from "../github-app.js";
@@ -27,6 +28,11 @@ export function wantsRepoAccess(step: StepFlags, depth: number, flowName: string
 /** Why a run on a GitHub Enterprise Server host does not start (#1729). */
 export const ENTERPRISE_RUNS_LATER = "This repository is on a GitHub Enterprise Server host. Runs there are not supported yet: you can connect and test it under My repositories.";
 
+export const PLATFORM_HOST_MISMATCH = "the variable github_host names another host than the code platform host of this repository; leave it empty or set it to that host";
+export const PLATFORM_HOST_NO_CONTAINER = "a step cannot sign in on a code platform host in a run container yet; turn off containers.runs for runs on this repository";
+export const PLATFORM_HOST_NO_SIGNING = "a step cannot sign commits on a code platform host yet; remove sign from this step or run the repository on GitHub";
+export const PLATFORM_CA_IN_IMAGE = "a Docker-image step cannot use the CA file of the code platform host yet; run the step without a Docker image";
+
 /**
  * Refuses a run that would work on a GitHub Enterprise Server host (#1729), before any step: the variable `github_host` names
  * a host other than github.com, or the owner has "owner/name" only on an Enterprise host. It reads the stored records, not
@@ -40,8 +46,11 @@ export function githubHostRefused(
   owner: string | undefined,
   find: (userId: string, name: string) => boolean = ownerEnterpriseRecord,
   source?: string,
+  platformHost?: string,
 ): string | undefined {
   const given = (vars?.github_host ?? "").trim().toLowerCase();
+  // a repository on a code platform host (#2007): only that host (or none) may be named, and no GitHub record is looked at
+  if (platformHost !== undefined) return given === "" || given === platformHost.toLowerCase() ? undefined : PLATFORM_HOST_MISMATCH;
   if (given !== "" && given !== GITHUB_HOST) return ENTERPRISE_RUNS_LATER;
   const name = vars?.github_repo ?? "";
   if (!owner || !validGithubName(name)) return undefined;
@@ -63,10 +72,18 @@ export function stepRepoAccess(
   flowName: string,
   summary: Pick<RunSummary, "source" | "owner">,
   vars: Record<string, string>,
+  config?: Partial<Pick<Config, "code_platform" | "code_platform_hosts">>,
 ): RepoAccess | undefined {
   if (!wantsRepoAccess(step, depth, flowName, summary.source)) return undefined;
-  // a step never signs in against another host than github.com, whatever the stored records say (#1729)
+  const ph = config ? platformHostOf(config, vars.github_repo) : undefined;
   const host = (vars.github_host ?? "").trim().toLowerCase();
+  if (ph) {
+    // a run on a code platform host signs in only with its owner's record on that host (#2007); never the bot, never GitHub
+    if (host !== "" && host !== ph.host.toLowerCase()) return { kind: "refused", reason: PLATFORM_HOST_MISMATCH };
+    if (!summary.owner) return { kind: "refused", reason: NO_RUN_OWNER };
+    return repoAccess(summary.owner, vars.github_repo ?? "", { unlisted: isRefinementRun(summary.source) ? "refuse" : "admin-server", host: ph });
+  }
+  // a step never signs in against another host than github.com, whatever the stored records say (#1729)
   if (host !== "" && host !== GITHUB_HOST) return { kind: "refused", reason: ENTERPRISE_RUNS_LATER };
   // The open issues are read only for ask=impact: for every other ask the step gets no sign-in (and no app token is made).
   if (flowName === "refine-round" && step.id === "list_issues" && depth === 0 && vars.ask !== "impact") return undefined;
@@ -110,6 +127,7 @@ export function ghTokenEnv(token: string, ghDir = ""): Record<string, string | u
 export function repoTokenEnv(access: RepoAccess, env: Record<string, string>, ghDir = ""): Record<string, string | undefined> {
   if (access.kind !== "token") return {};
   const n = Number.parseInt(env.GIT_CONFIG_COUNT ?? "0", 10) || 0;
+  if (access.gitOnly) return platformTokenEnv(access, n, ghDir, env);
   let origin = "https://github.com";
   try {
     const u = new URL(access.url);
@@ -142,6 +160,59 @@ export function repoTokenEnv(access: RepoAccess, env: Record<string, string>, gh
     // no extra header (an Authorization header) from the workspace's .git/config
     [`GIT_CONFIG_KEY_${n + 2}`]: "http.extraHeader",
     [`GIT_CONFIG_VALUE_${n + 2}`]: "",
+    SCF_GIT_USERNAME: access.username,
+    SCF_GIT_PASSWORD: access.token,
+    FACTORY_REPO_URL: access.url,
+    SCF_REPO_URL: access.url,
+  };
+}
+
+/**
+ * The env of a token on a code platform host (#2007): git access only. No GitHub token variable, the helper limited to the
+ * https origin of the record, the host's CA file for that origin, and no git setting that switches the check off.
+ */
+function platformTokenEnv(access: Extract<RepoAccess, { kind: "token" }>, n: number, ghDir: string, env: Record<string, string>): Record<string, string | undefined> {
+  let origin: string | undefined;
+  try {
+    const u = new URL(access.url);
+    if (u.protocol === "https:" && u.port === "" && u.username === "" && u.password === "") origin = u.origin;
+  } catch {
+    // no usable origin
+  }
+  if (origin === undefined) return repoNoCredentialEnv(env, ghDir);
+  const ca = access.caFile !== undefined;
+  return {
+    GIT_TRACE: undefined,
+    GIT_TRACE_PACKET: undefined,
+    GIT_TRACE_CURL: undefined,
+    GIT_TRACE_CURL_NO_DATA: undefined,
+    GIT_CURL_VERBOSE: undefined,
+    GIT_TRACE_REDACT: "1",
+    GH_TOKEN: undefined,
+    GH_ENTERPRISE_TOKEN: undefined,
+    GITHUB_TOKEN: undefined,
+    GIT_SSL_NO_VERIFY: undefined,
+    GIT_SSL_CAINFO: undefined,
+    GIT_SSL_CAPATH: undefined,
+    GH_HOST: "github.com",
+    ...(ghDir ? { GH_CONFIG_DIR: ghDir } : {}),
+    GH_PROMPT_DISABLED: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_PARAMETERS: "",
+    GIT_ALLOW_PROTOCOL: "https",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ASKPASS: "",
+    LC_ALL: "C",
+    GCM_INTERACTIVE: "never",
+    GIT_CONFIG_COUNT: String(n + 3 + (ca ? 1 : 0)),
+    [`GIT_CONFIG_KEY_${n}`]: "credential.helper",
+    [`GIT_CONFIG_VALUE_${n}`]: "",
+    [`GIT_CONFIG_KEY_${n + 1}`]: `credential.${origin}.helper`,
+    [`GIT_CONFIG_VALUE_${n + 1}`]: HELPER,
+    [`GIT_CONFIG_KEY_${n + 2}`]: "http.extraHeader",
+    [`GIT_CONFIG_VALUE_${n + 2}`]: "",
+    ...(ca ? { [`GIT_CONFIG_KEY_${n + 3}`]: `http.${origin}/.sslCAInfo`, [`GIT_CONFIG_VALUE_${n + 3}`]: access.caFile } : {}),
     SCF_GIT_USERNAME: access.username,
     SCF_GIT_PASSWORD: access.token,
     FACTORY_REPO_URL: access.url,

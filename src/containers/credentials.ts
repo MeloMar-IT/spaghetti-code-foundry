@@ -6,7 +6,8 @@ import type { RunAiAccounts } from "../auth/ai-accounts.js";
 import { validGithubName } from "../auth/repo-url.js";
 import { repoAccess } from "../auth/repos.js";
 import type { Config } from "../config.js";
-import { targetVisibility, type TargetDeps } from "../engine/reference-repos.js";
+import { targetVisibility, type TargetDeps, type VisibilityConfig } from "../engine/reference-repos.js";
+import { onPlatformHost } from "../code-platforms/project.js";
 import type { ContainerRepoToken } from "../engine/repo-broker.js";
 import type { RunSummary } from "../engine/state.js";
 import { loadFlow } from "../flow/load.js";
@@ -73,10 +74,11 @@ export type ContainerVisibilityDeps = TargetDeps & { gh?: typeof gh };
  * Whether the run's GitHub repository is private, on an authenticated `private: true` only: asked with the repository's own
  * sign-in, and with the server's `gh` login when the run uses the server's access. Nothing reaches the run. Never throws.
  */
-export async function containerRepoVisibility(summary: Pick<RunSummary, "vars" | "owner">, config: Pick<Config, "github_app" | "bot">, deps?: ContainerVisibilityDeps): Promise<"private" | "unknown"> {
+export async function containerRepoVisibility(summary: Pick<RunSummary, "vars" | "owner">, config: VisibilityConfig, deps?: ContainerVisibilityDeps): Promise<"private" | "unknown"> {
   try {
     const repo = summary.vars?.github_repo?.trim() ?? "";
     if (!validGithubName(repo)) return "unknown"; // also a local project: it has no GitHub repository
+    if (onPlatformHost(config, repo)) return "unknown"; // a code platform host: no GitHub lookup, no namesake (#2007)
     const opts: ContainerVisibilityDeps = deps ?? {};
     if ((await targetVisibility({ vars: { github_repo: repo }, owner: summary.owner }, config, opts)) === "private") return "private";
     const access = (opts.access ?? ((o, n) => repoAccess(o, n, { unlisted: "admin-server" })))(summary.owner, repo);

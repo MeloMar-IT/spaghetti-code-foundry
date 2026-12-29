@@ -253,6 +253,10 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
   `pr-comment` (without `--marker`) and `ci-last` work there; `ci-failed-run`, `ci-run` and `ci-failed-log`
   exit with an error, and every other `pr-` and `ci-` command does too. They fail in a step that runs in a Docker image or a run
   container, because the folder is not shared with it.
+- **Sign-in on a code platform host (#2007).** When the repository is on a host listed under `code_platform_hosts`, a step with
+  `repo_access: true` signs in only with its owner's `https-token` or `ssh-deploy-key` record on that host, and always runs isolated.
+  It gets no `GH_TOKEN`. A step with `sign: true` or in a run with containers on is refused; a Docker-image step with the host's
+  CA file is refused too. See the user guide, "Runs on a plugin code platform host".
 - **When requests run.** After the final try, only when the step has succeeded (its checks included).
   The engine reads the file once, at most 64 KiB and 20 requests, and only a plain file. It carries
   out the requests in order and stops at the first one that does not succeed: the step fails and the

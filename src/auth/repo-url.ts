@@ -142,7 +142,7 @@ export function githubNameOf(url: string): string | undefined {
 }
 
 /** An explicit non-default port in an https or ssh address: `p.url` drops a default port, so any port left is a different service. */
-const hasPort = (url: string) => /^(?:https|ssh):\/\/[^/]*:\d+\//.test(url);
+export const hasPort = (url: string) => /^(?:https|ssh):\/\/[^/]*:\d+\//.test(url);
 
 /**
  * The host and "owner/name" of an address on github.com or on one of the GitHub Enterprise Server `hosts` the admin listed
