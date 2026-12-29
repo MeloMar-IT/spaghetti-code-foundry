@@ -8,7 +8,7 @@ import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { saveRun, type RunSummary, type StepRecord } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runDetectors, type DetectorInput, type ErrorBudgetReading } from "../src/monitor/detectors.js";
-import type { BurningTarget, EdgeTarget, LowTarget } from "../src/reliability/budget.js";
+import type { BurningTarget, EdgeTarget, LowTarget, PendingTarget } from "../src/reliability/budget.js";
 import { budgetTargetOf } from "../src/monitor/budget-story.js";
 import { buildStory } from "../src/monitor/story.js";
 import { loadFindings, mergeFindings, type FindingInput } from "../src/monitor/findings.js";
@@ -558,10 +558,69 @@ describe("error-budget-edge", () => {
   });
 });
 
+describe("error-budget-pending", () => {
+  const pend = (over: Partial<PendingTarget> = {}): PendingTarget => ({ id: "stories_unaided", label: "Stories done without help", counts: "stories", used: 0, allowed: 0.9, left: 0.9, pending: 1, issues: [10], ...over });
+  const reading = (over: Partial<ErrorBudgetReading> = {}): ErrorBudgetReading => ({ repo: "Acme/App", at: iso(at(MIN)), low: [], pending: [pend()], ...over });
+  const edgeOne: EdgeTarget = { id: "stories_unaided", label: "Stories done without help", counts: "stories", used: 1, allowed: 1.5, left: 0.5 };
+  const lowOne = (spent: boolean): LowTarget => ({ id: "stories_unaided", label: "Stories done without help", counts: "stories", used: 1, allowed: 1, left: spent ? 0 : 0.5, spent });
+  const fp = "error-budget-pending|acme/app|stories_unaided";
+
+  it("gives one minor finding with the counts and the line", () => {
+    const r = reading();
+    const found = find("error-budget-pending", { errorBudgets: [r] });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ detector: "error-budget-pending", fingerprint: fp, severity: "minor", about: "foundry", repo: "Acme/App" });
+    expect(found[0]!.summary).toBe("Stories done without help of Acme/App has 0 bad stories in the last 7 days and 1 more story that already needed help and are still running; if they end as bad, its error budget is used up.");
+    expect(found[0]!.evidence).toMatchObject({ counts: { bad: 0, allowed: 0.9, left: 0.9, pending: 1 }, repos: ["Acme/App"], times: [r.at] });
+    expect(found[0]!.evidence.lines).toEqual(["Stories done without help: 0 bad stories in 7 days, 0.9 allowed, 1 more already needed help and are still running (#10); if they end as bad, the budget is used up"]);
+  });
+
+  it("says stories for more than one", () => {
+    expect(find("error-budget-pending", { errorBudgets: [reading({ pending: [pend({ pending: 2, issues: [10, 11] })] })] })[0]!.summary).toContain("2 more stories that");
+  });
+
+  it("reports nothing for a healthy, stale, unreadable or uncertain reading", () => {
+    const { pending: _none, ...noPending } = reading();
+    const cases = [undefined, [], [reading({ pending: [] })], [noPending], [reading({ at: iso(at(BUDGET_READING_MS + MIN)) })], [reading({ at: "not a time" })],
+      [reading({ unknown: ["stories_unaided"] })], [reading({ low: [lowOne(true)] })]];
+    for (const errorBudgets of cases) expect(find("error-budget-pending", errorBudgets ? { errorBudgets } : {})).toEqual([]);
+  });
+
+  it("reports even when the target is also at the edge or low but not spent", () => {
+    expect(find("error-budget-pending", { errorBudgets: [reading({ edge: [edgeOne] })] })).toHaveLength(1);
+    expect(find("error-budget-pending", { errorBudgets: [reading({ low: [lowOne(false)] })] })).toHaveLength(1);
+  });
+
+  it("ends only on a fresh reading without the target, or for a repository that is not watched", () => {
+    const stored = mergeFindings([], find("error-budget-pending", { errorBudgets: [reading()] }), NOW).fresh;
+    const later = new Date(NOW.getTime() + 48 * HOUR);
+    const watched = new Set(["acme/app"]);
+    const fresh = (over: Partial<ErrorBudgetReading> = {}) => reading({ at: iso(later.getTime() - MIN), pending: [], ...over });
+    const resolved = (readings: ErrorBudgetReading[] | undefined, w = watched) => errorBudgetResolved(stored, readings, w, later);
+    expect(resolved(undefined)).toEqual([]);
+    expect(resolved([reading({ pending: [] })])).toEqual([]); // 48 hours old
+    expect(resolved([fresh({ unknown: ["stories_unaided"] })])).toEqual([]);
+    expect(resolved([fresh({ pending: [pend()] })])).toEqual([]);
+    expect(resolved([fresh({ low: [lowOne(true)] })])).toEqual([]);
+    expect(resolved([fresh()])).toEqual([fp]);
+    expect(resolved([], new Set())).toEqual([fp]);
+    expect(mergeFindings(stored, [], later, new Set(resolved(undefined))).findings[0]).toMatchObject({ gone: false, streak: 0 });
+  });
+
+  it("has a story with its own title and the Target line", () => {
+    const [f] = mergeFindings([], find("error-budget-pending", { errorBudgets: [reading()] }), NOW).fresh;
+    expect(budgetTargetOf(f!)?.id).toBe("stories_unaided");
+    expect(budgetTargetOf({ detector: "error-budget-pending", fingerprint: "error-budget-pending|r|made_up" })).toBeUndefined();
+    const story = buildStory(f!, { lines: undefined, builtinSteps: new Set<string>() });
+    expect(story.title).toContain("Stories that needed help may use up a reliability target's error budget");
+    expect(story.body).toContain("Target: Stories done without help (`stories_unaided`)");
+  });
+});
+
 describe("detector info", () => {
   it("names the seven detectors with owner, threshold, window and next action", () => {
     const info = detectorInfo(config);
-    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin", "error-budget-low": "admin", "error-budget-burn": "admin", "error-budget-edge": "admin" };
+    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin", "error-budget-low": "admin", "error-budget-burn": "admin", "error-budget-edge": "admin", "error-budget-pending": "admin" };
     for (const [name, owner] of Object.entries(owners)) {
       const d = info.find((x) => x.name === name)!;
       expect(d.slo, name).toMatchObject({ owner });
@@ -570,7 +629,8 @@ describe("detector info", () => {
       expect(d.slo!.action.length, name).toBeGreaterThan(0);
       expect(ALL_DETECTORS.map((x) => x.name)).toContain(name);
     }
-    expect(info.filter((d) => d.slo)).toHaveLength(9);
+    expect(info.filter((d) => d.slo)).toHaveLength(10);
+    expect(info.find((d) => d.name === "error-budget-pending")!.slo!.window).toBe("last 7 days");
     expect(info.find((d) => d.name === "error-budget-edge")!.slo!.threshold).toContain("75%");
     expect(info.find((d) => d.name === "error-budget-edge")!.slo!.window).toBe("last 7 days");
     expect(info.find((d) => d.name === "error-budget-burn")!.slo!.threshold).toContain("25%");
