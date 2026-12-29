@@ -477,12 +477,29 @@ const viewOf = (r: PreviewRecord): PreviewView => {
  * The preview of a story to show: the record of `commit` when it is given, else the newest one; `branch` and `by` (the starter)
  * narrow it when given. Never throws.
  */
-export function previewOf(githubRepo: string, issue: number, o: { commit?: string; branch?: string; by?: string } = {}): PreviewView | undefined {
+export function previewOf(githubRepo: string, issue: number, o?: ShownFilter): PreviewView | undefined {
+  const rec = shownRecord(githubRepo, issue, o);
+  return rec ? viewOf(rec) : undefined;
+}
+
+/** The id of the record `previewOf` shows for the same arguments (#1934); the check of a preview is found by it. Never throws. */
+export function previewIdOf(githubRepo: string, issue: number, o?: ShownFilter): string | undefined {
+  return shownRecord(githubRepo, issue, o)?.id;
+}
+
+interface ShownFilter {
+  commit?: string;
+  branch?: string;
+  by?: string;
+}
+
+function shownRecord(githubRepo: string, issue: number, o?: ShownFilter): PreviewRecord | undefined {
+  const f: ShownFilter = o ?? {};
   try {
     const list = recordsOf(readPreviews(), githubRepo, issue)
-      .filter((r) => (o.commit === undefined || r.commit === o.commit.toLowerCase()) && (o.branch === undefined || r.branch === o.branch) && (o.by === undefined || r.by === o.by))
+      .filter((r) => (f.commit === undefined || r.commit === f.commit.toLowerCase()) && (f.branch === undefined || r.branch === f.branch) && (f.by === undefined || r.by === f.by))
       .sort((a, b) => (a.startedAt < b.startedAt ? 1 : a.startedAt > b.startedAt ? -1 : 0));
-    return list[0] ? viewOf(list[0]) : undefined;
+    return list[0];
   } catch {
     return undefined;
   }

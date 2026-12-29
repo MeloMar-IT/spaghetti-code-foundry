@@ -9,17 +9,17 @@ import { developCommitOf, mirrorGitDir, NO_COMMIT, whereDeployed, type RunEnviro
 import { PreviewEnvService, type PreviewCandidate } from "../environments/preview.js";
 import { readRepos, recordOf } from "../environments/deploy-store.js";
 import {
-  allRecords, checkPreviewEnvironment, isHttpsUrl, isPreviewVerified, previewEnvironmentOf, previewOf, readPreviews, recordPreviewIntent, settlePreviewIntent, type PreviewView,
+  allRecords, checkPreviewEnvironment, isHttpsUrl, isPreviewVerified, previewEnvironmentOf, previewIdOf, previewOf, readPreviews, recordPreviewIntent, settlePreviewIntent, type PreviewView,
 } from "../environments/preview-store.js";
 import { clearEnvironmentReads, repoEnvironments } from "../environments/read.js";
 import { SmokeService, type SmokeTarget } from "../environments/smoke-service.js";
-import { allQueued, readChecks, smokeSettingsOf, WINDOW_MS, type SmokeSettings } from "../environments/smoke-store.js";
+import { allQueued, readChecks, smokeFinder, smokeSettingsOf, WINDOW_MS, type SmokeSettings, type SmokeView } from "../environments/smoke-store.js";
 import { factoryHome } from "../home.js";
 import { COMMENT_KINDS } from "../next-step.js";
 import { runOrigin } from "../your-turn.js";
 import { guardedRepos } from "./api-repos.js";
 import { runBranch } from "./api-preview.js";
-import { issuesParam, storyEnvironments } from "./environment-stories.js";
+import { issuesParam, storyEnvironments, withChecks } from "./environment-stories.js";
 import { HttpError, readJson, send } from "./http.js";
 import { nextFor } from "./next.js";
 import type { ApiContext, Route } from "./server.js";
@@ -216,6 +216,7 @@ export const environmentRoutes: Route = async (ctx, req, res, seg, method, user)
       return true;
     }
     const name = found.method === "local" ? undefined : githubNameOf(found.url);
+    const checks = smokeFinder();
     const { answer, ...stories } = await storyEnvironments({
       runs: ctx.scheduler,
       rec: found,
@@ -225,6 +226,15 @@ export const environmentRoutes: Route = async (ctx, req, res, seg, method, user)
       list: entry && !("error" in entry) ? entry.environments : [],
       gitDir: () => (name ? mirrorGitDir(found.owner, name) : undefined),
       ...(name && preview_environment ? { previewOf: (issue: number) => previewOf(name, issue, { by: found.owner }) } : {}),
+      ...(name
+        ? {
+            checkOf: (g: string, commit: string) => checks.deploy(name, g, commit),
+            previewCheckOf: (issue: number) => {
+              const pid = previewIdOf(name, issue, { by: found.owner });
+              return pid ? checks.preview(name, pid) : undefined;
+            },
+          }
+        : {}),
     });
     send(res, 200, { ...answer, ...stories, preview_environment });
     return true;
@@ -249,6 +259,10 @@ export const environmentRoutes: Route = async (ctx, req, res, seg, method, user)
     // the branch's commit as the last check saw it (a branch that went back to an older commit shows that commit's preview)
     const head = p.githubRepo && branch && Number.isSafeInteger(issue) && issue > 0 ? previewServices.get(ctx)?.headOf(p.githubRepo, issue, branch) : undefined;
     const preview = p.githubRepo && branch && Number.isSafeInteger(issue) && issue > 0 ? previewOf(p.githubRepo, issue, { branch, by: s.owner, ...(head ? { commit: head } : {}) }) : undefined;
+    const checks = smokeFinder();
+    const previewId = p.githubRepo && branch && Number.isSafeInteger(issue) && issue > 0 ? previewIdOf(p.githubRepo, issue, { branch, by: s.owner, ...(head ? { commit: head } : {}) }) : undefined;
+    const previewCheck = p.githubRepo && previewId ? checks.preview(p.githubRepo, previewId) : undefined;
+    const shownCheck = previewCheck ? { previewCheck } : {};
     if (!commit) {
       send(res, 200, {
         commit: null,
@@ -256,12 +270,15 @@ export const environmentRoutes: Route = async (ctx, req, res, seg, method, user)
         ...(a.readAt ? { readAt: a.readAt } : {}),
         ...(a.error ? { error: a.error } : {}),
         ...(preview ? { preview } : {}),
-      } satisfies RunEnvironmentsAnswer & { preview?: PreviewView });
+        ...shownCheck,
+      } satisfies RunEnvironmentsAnswer & { preview?: PreviewView; previewCheck?: SmokeView });
       return true;
     }
     const owner = s.owner;
     const githubRepo = p.githubRepo;
-    send(res, 200, { ...(await whereDeployed(commit, a, () => (githubRepo ? mirrorGitDir(owner, githubRepo) : undefined))), ...(preview ? { preview } : {}) });
+    const where = await whereDeployed(commit, a, () => (githubRepo ? mirrorGitDir(owner, githubRepo) : undefined));
+    const environments = withChecks(where.environments, commit, githubRepo ? (g, c) => checks.deploy(githubRepo, g, c) : undefined);
+    send(res, 200, { ...where, environments, ...(preview ? { preview } : {}), ...shownCheck });
     return true;
   }
   if (!(seg.length === 4 && seg[0] === "admin" && seg[1] === "repos" && seg[3] === "environments" && method === "PUT")) return false;

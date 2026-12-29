@@ -77,7 +77,7 @@ function storiesSection(d, repo, dep) {
           s.help ? h("p", { class: "muted" }, s.help) : null,
           s.notes.length ? h("p", { class: "muted" }, s.notes.join("; ")) : null,
           line ? h("p", { class: "muted epic-deployed" }, line) : null,
-          prev ? h("p", { class: "muted epic-preview" }, prev.url ? [h("a", { href: prev.url, target: "_blank", rel: "noopener noreferrer" }, prev.text)] : prev.text) : null);
+          prev ? h("p", { class: "muted epic-preview" }, [prev.url ? h("a", { href: prev.url, target: "_blank", rel: "noopener noreferrer" }, prev.text) : prev.text, prev.note ? `; ${prev.note}` : null]) : null);
       })),
       dep.failed ? h("p", { class: "muted" }, DEPLOYED_FAILED) : null]
       : h("p", { class: "muted" }, "This epic has no changes yet."));

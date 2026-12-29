@@ -2,6 +2,7 @@
 // panels it holds. A panel is built once and then hidden or shown: a stream update changes only what moved inside it,
 // and never the selected tab. Relative imports, so a test can load it.
 import { aiProps, h, mount } from "./dom.js";
+import { checkLine, PREVIEW_WHERE, proofNode } from "./environment-checks.js";
 import { icon } from "./icons.js";
 import { whereTarget } from "./next.js";
 import { errorState, explainError } from "./states.js";
@@ -320,12 +321,24 @@ export function deployedModel(view) {
   }
   if (!list.length && !preview) return hidden;
   const names = (v) => list.filter((e) => e.deployed === v).map((e) => e.name).join(", ");
+  const proofs = [];
+  const checkOf = (check, where) => {
+    const line = checkLine(check, where);
+    if (line) {
+      lines.push(line);
+      proofs.push({ where, check });
+    }
+  };
   if (names(true)) lines.push({ tone: "ok", text: `Deployed to ${names(true)}` });
+  for (const e of list) if (e.deployed === true) checkOf(e.check, e.name);
   if (names(false)) lines.push({ tone: "sem-neutral", text: `Not deployed yet: ${names(false)}` });
   for (const e of list) if (e.deployed === null) lines.push({ tone: "muted", text: `Unknown for ${e.name}: ${e.reason}` });
-  if (preview) lines.push(preview);
+  if (preview) {
+    lines.push(preview);
+    checkOf(view.previewCheck, PREVIEW_WHERE);
+  }
   const read = list.length ? timeText(view.readAt) : "";
-  return { show: true, lines, ...(read ? { at: `Read from GitHub ${read}` } : {}) };
+  return { show: true, lines, proofs, ...(read ? { at: `Read from GitHub ${read}` } : {}) };
 }
 
 /**
@@ -383,6 +396,7 @@ export function deployedSection({ load, refreshMs = DEPLOYED_REFRESH_MS }) {
         h("ul", { class: "evidence flush" }, m.lines.map((l) => h("li", { class: l.tone === "muted" ? "muted" : "" },
           h("span", { class: `pill ${l.tone === "muted" ? "sem-neutral" : l.tone}` }, l.text),
           l.url ? [" ", h("a", { href: l.url, target: "_blank", rel: "noopener noreferrer" }, l.url)] : null))),
+        m.proofs.map((p) => proofNode(p.check, p.where)),
         m.at ? h("p", { class: "muted" }, m.at) : null)
       : null;
     draw(JSON.stringify(m), node, m.show);

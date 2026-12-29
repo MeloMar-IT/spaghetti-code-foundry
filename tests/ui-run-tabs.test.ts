@@ -591,6 +591,21 @@ describe("the preview of a run (#1791)", () => {
     expect(mod.previewLine(undefined)).toBeNull();
     expect(mod.previewLine({ state: 3 })).toBeNull();
   });
+  it("puts the check line after the deployed line, and after the preview line; a not-deployed environment gets none (#1934)", () => {
+    const check = { state: "failed", failing: "/health", paths: [], skipped: 0 };
+    const view = {
+      commit: "a".repeat(40),
+      environments: [{ name: "staging", deployed: true, reason: "r", check }, { name: "prod", deployed: false, reason: "r", check }],
+      preview: { ...base, state: "queued" },
+      previewCheck: { state: "passed", paths: [], skipped: 0 },
+    };
+    const m = mod.deployedModel(view);
+    expect(m.lines.map((l: { text: string }) => l.text)).toEqual([
+      "Deployed to staging", "Checks failed on staging: /health", "Not deployed yet: prod", "Preview starting", "Checks passed on the preview",
+    ]);
+    expect(m.lines[1].tone).toBe("fail");
+    expect(m.proofs.map((p: { where: string }) => p.where)).toEqual(["staging", "the preview"]);
+  });
   it("shows the section for a run with no commit and no environments when it has a preview", () => {
     const m = mod.deployedModel({ commit: null, environments: [], preview: { ...base, state: "queued" } });
     expect(m.show).toBe(true);
@@ -615,6 +630,19 @@ describe("deployedSection", () => {
   it("shows Unknown for an environment it could not tell", async () => {
     const { node } = await built(async () => ({ commit: "a".repeat(40), environments: [{ name: "qa", deployed: null, reason: "the check failed" }] }));
     expect(node.textContent).toContain("Unknown for qa: the check failed");
+  });
+  it("shows the check line and its Proof list, with a link only for a github.com artifact (#1934)", async () => {
+    const check = {
+      state: "failed", failing: "/health", checkedAt: "2030-01-01T00:00:00.000Z", skipped: 0,
+      paths: [{ path: "/health", url: "https://app.example.invalid/health", status: 503, ms: 12 }],
+      workflow: { file: "smoke.yml", state: "failed", artifacts: [{ id: 1, name: "report", bytes: 4, url: "https://github.com/acme/app/actions/runs/1/artifacts/1" }, { id: 2, name: "other", bytes: 4, url: "https://evil.example.invalid/" }] },
+    };
+    const { node } = await built(async () => ({ commit: "a".repeat(40), environments: [{ name: "staging", deployed: true, reason: "r", check }] }));
+    expect(node.textContent).toContain("Deployed to staging");
+    expect(node.textContent).toContain("Checks failed on staging: /health");
+    expect(node.textContent).toContain("https://app.example.invalid/health — 503 · 12 ms");
+    expect(node.textContent).toContain("Smoke workflow smoke.yml: failed");
+    expect(node.all("a").map((a: any) => a.getAttribute("href"))).toEqual(["https://github.com/acme/app/actions/runs/1/artifacts/1"]);
   });
   it("shows the error with a Retry on a load error, and Retry loads again", async () => {
     let fail = true;
