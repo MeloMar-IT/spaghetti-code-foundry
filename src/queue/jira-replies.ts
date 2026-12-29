@@ -104,10 +104,33 @@ export function pendingRef(run: RunSummary, ticketId: number): string | undefine
 /** The post log key that holds the largest id of the ignored comments of a run. */
 export const ignoredKey = (commentId: string): string => `${IGNORED}${commentId}`;
 /** A reply that was too long for an answer: never taken again for this run, so a shorter reply alone can be (the post log key). */
-export const rejectedKey = (commentId: string): string => `${REJECTED}${commentId}`;
-/** The ids of the replies a run has rejected as too long. */
-export const rejectedIds = (keys: readonly string[]): Set<string> => new Set(keys.filter((k) => k.startsWith(REJECTED)).map((k) => k.slice(REJECTED.length)));
+const rejectedKey = (commentId: string): string => `${REJECTED}${commentId}`;
 
+/** The largest numeric id of the `rejected:` keys. */
+function rejectedWatermark(keys: readonly string[]): string | undefined {
+  return keys.filter((k) => k.startsWith(REJECTED)).map((k) => k.slice(REJECTED.length)).filter((id) => DIGITS.test(id)).sort(compareJiraIds).at(-1);
+}
+
+/**
+ * Whether a reply was rejected as too long. A numeric id counts when it is at or below the watermark (the largest rejected id: one key
+ * for all of them, so the log stays small); any other id needs its own key.
+ */
+export function rejectedOf(keys: readonly string[]): (commentId: string) => boolean {
+  const mark = rejectedWatermark(keys);
+  const exact = new Set(keys);
+  return (id) => (DIGITS.test(id) ? mark !== undefined && compareJiraIds(id, mark) <= 0 : exact.has(rejectedKey(id)));
+}
+
+/** The keys with these replies added as rejected: one watermark key for the numeric ids (old per-id keys are folded into it), one key for each other id. */
+export function withRejected(keys: readonly string[], ids: readonly string[]): string[] {
+  const numeric = [rejectedWatermark(keys), ...ids.filter((id) => DIGITS.test(id))].filter((id): id is string => id !== undefined).sort(compareJiraIds);
+  const kept = keys.filter((k) => !(k.startsWith(REJECTED) && DIGITS.test(k.slice(REJECTED.length))));
+  const out = [...kept];
+  const top = numeric.at(-1);
+  if (top !== undefined) out.push(rejectedKey(top));
+  for (const id of ids) if (!DIGITS.test(id) && !out.includes(rejectedKey(id))) out.push(rejectedKey(id));
+  return out;
+}
 /** The largest ignored id a run's post log keys hold. */
 export function ignoredWatermark(keys: readonly string[]): string | undefined {
   return keys.filter((k) => k.startsWith(IGNORED)).map((k) => k.slice(IGNORED.length)).sort(compareJiraIds).at(-1);

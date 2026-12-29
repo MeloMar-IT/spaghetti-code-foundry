@@ -4711,6 +4711,8 @@ watchers:
   of the plan are still taken as answers. A reply counts only for the round of questions it follows: an answer
   for an earlier round is refused, and a run that moved on while the read was pending gets nothing. Each
   comment is used once, also after a restart. A reply too long for an answer is not used; a shorter reply is.
+  The ignored-comment line is written once per comment. If the Foundry stops in the moment between recording
+  the comment and writing its line, that one line may be missing from the run log; it is never written twice.
   A check reads the replies of at most 20 waiting tickets. The place rotates from check to check, so a run
   that is 21st in line is reached at a later check.
 - **Status changes.** With `jira_transitions`, the ticket moves to `started` after the started comment, and

@@ -6,10 +6,37 @@ import { MAX_COMMENTS } from "../work-sources/contract.js";
 
 export const JIRA_POST_LOG_RUNS = 1000;
 
-const logSchema = (keys: number) => z.object({ version: z.literal(1), runs: z.record(z.string(), z.array(z.string().max(120)).max(keys)) }).strict();
-const LogSchema = logSchema(100);
+/** The most keys one run may hold in the file, and the longest key: what every reader of the file accepts. */
+export const JIRA_POST_LOG_KEYS = 100;
+export const JIRA_POST_KEY_MAX = 120;
 /** A work source run records the comments that were there before its question and the ones that answered it: at most MAX_COMMENTS each, and a few keys more. */
-const StrictLogSchema = logSchema(2 * MAX_COMMENTS + 100);
+export const WORK_POST_LOG_KEYS = 2 * MAX_COMMENTS + 100;
+
+const logSchema = (keys: number) => z.object({ version: z.literal(1), runs: z.record(z.string(), z.array(z.string().max(JIRA_POST_KEY_MAX)).max(keys)) }).strict();
+const LogSchema = logSchema(JIRA_POST_LOG_KEYS);
+const StrictLogSchema = logSchema(WORK_POST_LOG_KEYS);
+/** The Jira log without the count limit per run: a file written with too many keys (the bug of #2062) is read and compacted, not dropped. */
+const LegacySchema = z.object({ version: z.literal(1), runs: z.record(z.string(), z.array(z.string().max(JIRA_POST_KEY_MAX))) }).strict();
+const WATERMARK = /^(ignored|rejected):(\d{1,40})$/;
+
+/** Folds the numeric `ignored:` and `rejected:` keys into the largest one of each kind (they are watermarks); other keys are kept in order. */
+function compact(keys: readonly string[]): string[] {
+  const top = new Map<string, string>();
+  const out: string[] = [];
+  for (const k of keys) {
+    const m = WATERMARK.exec(k);
+    if (!m) {
+      if (!out.includes(k)) out.push(k);
+      continue;
+    }
+    const kind = m[1]!;
+    const id = m[2]!;
+    const old = top.get(kind);
+    if (old === undefined || BigInt(id) > BigInt(old)) top.set(kind, id);
+  }
+  for (const [kind, id] of top) out.push(`${kind}:${id}`);
+  return out;
+}
 
 /** The posts (and transitions) already delivered, by run: a file written to a temporary name and renamed, so a crash leaves the old one. */
 export class JiraPostLog {
@@ -22,7 +49,7 @@ export class JiraPostLog {
    */
   blocked = false;
 
-  constructor(private readonly file: string, what = "Jira post log", private readonly strict = false) {
+  constructor(private readonly file: string, private readonly what = "Jira post log", private readonly strict = false) {
     let text: string;
     try {
       text = readFileSync(file, "utf8");
@@ -31,9 +58,19 @@ export class JiraPostLog {
       return;
     }
     try {
-      const parsed = (strict ? StrictLogSchema : LogSchema).safeParse(JSON.parse(text));
+      const json: unknown = JSON.parse(text);
+      // the Jira log reads any file with watermark keys and compacts them: a file with too many keys (written before #2062) keeps its
+      // records; the file itself is only replaced by the next write
+      const parsed = (strict ? StrictLogSchema : LegacySchema).safeParse(json);
       if (!parsed.success) throw new Error("not a post log");
-      for (const [id, keys] of Object.entries(parsed.data.runs)) this.runs.set(id, new Set(keys));
+      const limit = strict ? WORK_POST_LOG_KEYS : JIRA_POST_LOG_KEYS;
+      let dropped = 0;
+      for (const [id, keys] of Object.entries(parsed.data.runs)) {
+        const kept = strict ? keys : compact(keys);
+        if (kept.length > limit) dropped++;
+        else this.runs.set(id, new Set(kept));
+      }
+      if (dropped > 0) this.problem = `the ${what} held ${dropped} run${dropped === 1 ? "" : "s"} with more than ${limit} keys that could not be compacted; they start empty`;
     } catch {
       this.fail(`the ${what} is broken; it starts empty`, what);
     }
@@ -63,6 +100,7 @@ export class JiraPostLog {
     const before = this.runs.get(runId);
     const set = new Set(before ?? []);
     set.add(key);
+    if (!this.fits(runId, set)) return false;
     this.runs.set(runId, set);
     if (this.save()) return true;
     if (this.strict) {
@@ -77,10 +115,20 @@ export class JiraPostLog {
   replace(runId: string, keys: readonly string[]): boolean {
     if (this.blocked) return false;
     const before = this.runs.get(runId);
-    this.runs.set(runId, new Set(keys));
+    const set = new Set(keys);
+    if (!this.fits(runId, set)) return false;
+    this.runs.set(runId, set);
     if (this.save()) return true;
     if (before) this.runs.set(runId, before);
     else this.runs.delete(runId);
+    return false;
+  }
+
+  /** Whether the keys are within what the reader accepts; if not, sets `problem` and answers false (nothing is changed). */
+  private fits(runId: string, keys: ReadonlySet<string>): boolean {
+    const limit = this.strict ? WORK_POST_LOG_KEYS : JIRA_POST_LOG_KEYS;
+    if (keys.size <= limit && [...keys].every((k) => k.length <= JIRA_POST_KEY_MAX)) return true;
+    this.problem = `the ${this.what} cannot hold more than ${limit} keys of one run, or a key longer than ${JIRA_POST_KEY_MAX} characters; run ${runId} is not recorded`;
     return false;
   }
 
@@ -107,7 +155,10 @@ export class JiraPostLog {
       mkdirSync(join(this.file, ".."), { recursive: true });
       const runs: Record<string, string[]> = {};
       for (const [id, keys] of this.runs) runs[id] = [...keys];
-      writeFileSync(tmp, JSON.stringify({ version: 1, runs }));
+      const obj = { version: 1, runs };
+      // the last guard: never write what the reader would reject
+      if (!(this.strict ? StrictLogSchema : LogSchema).safeParse(obj).success) throw new Error("the post log would not be readable");
+      writeFileSync(tmp, JSON.stringify(obj));
       renameSync(tmp, this.file);
       this.problem = undefined;
       return true;
