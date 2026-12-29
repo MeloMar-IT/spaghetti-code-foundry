@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { pidAlive } from "../home-migrate.js";
-import { addItem, addItemAsync, deleteItem, deleteItemAsync, findItemAsync, hasItem, hasItemAsync, KeyError } from "../credentials/keychain.js";
+import { addItem, addItemAsync, deleteItem, deleteItemAsync, findItemAsync, hasItem, hasItemAsync, KeyError, type SecurityOptions } from "../credentials/keychain.js";
 import { hideValueSource } from "../credentials/redact.js";
 import "../credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { checkAiToken } from "./ai-token.js";
@@ -12,10 +12,15 @@ import {
   clearBusyIfUnlocked,
   clearPendingCopilotIfLocked,
   clearPendingCopilotLocked,
+  clearToolIfLocked,
+  clearToolLocked,
+  copilotToolPath,
   type CopilotTokenAction,
+  type PendingCopilotChange,
   pendingRef,
   readBusyLocked,
   readPendingCopilotLocked,
+  readToolLocked,
   saveBusyLocked,
   savePendingCopilotLocked,
 } from "./copilot-token-pending.js";
@@ -117,11 +122,14 @@ export class CopilotChangeBusy extends Error {
 const busy = new Set<string>();
 
 /**
- * Whether the change with this id is running now: its marker names it and the process of the marker is this one (and
- * the change is in `busy`) or another one that is alive. There is no age limit: a live owner is never taken for gone,
- * or two writers could delete each other's token. Only inside withAuthLock.
+ * Whether the change of this record is running now: its marker names it and the process of the marker is this one (and
+ * the change is in `busy`) or another one that is alive; or, for a version 3 record (#2039), the Keychain tool it
+ * started is still alive (also when the process that started it is gone). There is no age limit: a live owner or tool
+ * is never taken for gone, or two writers could delete each other's token. A file that cannot be read means busy. No
+ * signal is sent to a pid read from a file. Only inside withAuthLock.
  */
-function inFlight(id: string): boolean {
+function inFlight(p: PendingCopilotChange): boolean {
+  const id = p.id;
   let marker;
   try {
     marker = readBusyLocked();
@@ -130,8 +138,16 @@ function inFlight(id: string): boolean {
     if (e instanceof StoreError) return true;
     throw e;
   }
-  if (marker?.id !== id) return false;
-  return marker.pid === process.pid ? busy.has(id) : pidAlive(marker.pid);
+  if (marker?.id === id && (marker.pid === process.pid ? busy.has(id) : pidAlive(marker.pid))) return true;
+  if (p.version !== 3) return false;
+  let tool;
+  try {
+    tool = readToolLocked();
+  } catch (e) {
+    if (e instanceof StoreError) return true;
+    throw e;
+  }
+  return tool?.id === id && pidAlive(tool.pid);
 }
 
 /** The audit detail of a change that stopped before its line was written. */
@@ -148,7 +164,7 @@ export const UNKNOWN_COPILOT_OUTCOME: Record<CopilotTokenAction, string> = {
 export function resolvePendingCopilotLocked(): boolean {
   const p = readPendingCopilotLocked();
   if (!p) return false;
-  if (inFlight(p.id)) throw new CopilotChangeBusy();
+  if (inFlight(p)) throw new CopilotChangeBusy();
   const ref = pendingRef(p.id);
   let written = false;
   scanAuditLocked(
@@ -169,6 +185,7 @@ export function resolvePendingCopilotLocked(): boolean {
   }
   clearPendingCopilotLocked();
   clearBusyIfLocked(p.id); // the marker of a change that is gone
+  clearToolIfLocked(p.id);
   return !written;
 }
 
@@ -244,7 +261,7 @@ function auditedChange<T>(by: string, action: CopilotTokenAction, change: () => 
  * marker are removed; (4) forget the change. Another change finds the record and the marker and is refused (busy). The
  * line is written in step 3 and not before, because the log may be rewritten while the change runs.
  */
-async function auditedChangeAsync<T>(by: string, action: CopilotTokenAction, change: () => Promise<T>, done: (result: T) => string): Promise<T> {
+async function auditedChangeAsync<T>(by: string, action: CopilotTokenAction, change: (opts: SecurityOptions) => Promise<T>, done: (result: T) => string): Promise<T> {
   const id = randomUUID();
   const entry = (result: "ok" | "failed") => ({ action, result, target: COPILOT_TOKEN_ACCOUNT, detail: pendingRef(id) });
   // a lock that cannot be released after the work is done must not hide the outcome: the work stays done
@@ -253,8 +270,10 @@ async function auditedChangeAsync<T>(by: string, action: CopilotTokenAction, cha
     resolvePendingCopilotLocked();
     prepareAuditLocked(by, entry("ok")).close(); // a log that cannot be opened stops the change first
     const time = new Date().toISOString();
-    // version 2: an older process, which does not know the marker, refuses this record instead of settling it
-    savePendingCopilotLocked({ version: 2, id, action, by, time });
+    // no live change can own the tool file here (resolve passed): a leftover is removed, or the change stops
+    clearToolLocked();
+    // version 3: an older process, which does not know the marker or the tool file, refuses this record instead of settling it
+    savePendingCopilotLocked({ version: 3, id, action, by, time });
     try {
       saveBusyLocked({ version: 1, id, pid: process.pid, time });
     } catch (e) {
@@ -266,7 +285,8 @@ async function auditedChangeAsync<T>(by: string, action: CopilotTokenAction, cha
   try {
     let result: T;
     try {
-      result = await change();
+      // every tool call records its pid in the tool file before it runs (the path is absolute, the data folder may be relative)
+      result = await change({ record: { path: copilotToolPath(), id } });
     } catch (e) {
       try {
         await locked(() => {
@@ -275,6 +295,7 @@ async function auditedChangeAsync<T>(by: string, action: CopilotTokenAction, cha
             clearPendingCopilotIfLocked(id);
           } finally {
             clearBusyIfLocked(id);
+            clearToolIfLocked(id);
           }
         });
       } catch {
@@ -289,6 +310,7 @@ async function auditedChangeAsync<T>(by: string, action: CopilotTokenAction, cha
           clearPendingCopilotIfLocked(id);
         } finally {
           clearBusyIfLocked(id);
+          clearToolIfLocked(id);
         }
       });
     } catch {
@@ -298,7 +320,8 @@ async function auditedChangeAsync<T>(by: string, action: CopilotTokenAction, cha
     return result;
   } finally {
     // a last step that could not get the lock leaves the marker of a change that is over: without this, other processes
-    // would see a live owner for as long as this server lives
+    // would see a live owner for as long as this server lives. It acts only while the record of this change is on disk.
+    // The tool file is never removed here: only code that holds auth.lock removes it
     clearBusyIfUnlocked(id);
     busy.delete(id);
   }
@@ -311,7 +334,7 @@ export async function setCopilotTokenAsync(value: string, by = "cli"): Promise<v
   await auditedChangeAsync(
     by,
     "copilot-token-set",
-    () => addItemAsync(COPILOT_TOKEN_SERVICE, COPILOT_TOKEN_ACCOUNT, value),
+    (opts) => addItemAsync(COPILOT_TOKEN_SERVICE, COPILOT_TOKEN_ACCOUNT, value, opts),
     () => "the Copilot token was stored",
   );
 }
@@ -321,7 +344,7 @@ export async function clearCopilotTokenAsync(by = "cli"): Promise<boolean> {
   return auditedChangeAsync(
     by,
     "copilot-token-clear",
-    () => deleteItemAsync(COPILOT_TOKEN_SERVICE, COPILOT_TOKEN_ACCOUNT),
+    (opts) => deleteItemAsync(COPILOT_TOKEN_SERVICE, COPILOT_TOKEN_ACCOUNT, opts),
     (removed) => (removed ? "the Copilot token was removed" : "there was no Copilot token"),
   );
 }

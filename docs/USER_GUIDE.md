@@ -4386,6 +4386,7 @@ token is never shown again. **Remove** asks first, and Copilot steps then wait a
 The card stays usable while a change is slow (the Keychain can take a while). If a second save or removal is sent while a
 change is still running, it is refused with "another change of the Copilot token is in progress; try again in a moment";
 wait a moment and try again. Nothing is changed by a refused request.
+A change stays "in progress" until the Keychain tool it started has ended, also when the server was stopped. A tool that hangs keeps it "in progress" until it ends.
 Without Copilot, the card only says "Token: not stored", with no error.
 
 **What the Copilot messages mean.**
