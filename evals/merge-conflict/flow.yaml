@@ -1,0 +1,136 @@
+# ─── Eval flow: resolve_conflicts and finish_merge on a large conflicted file (#1923) ─────
+# The prompt, allowed_tools and allow_commands of resolve_conflicts, the run text of finish_merge and the flow defaults are
+# copied from flows/issue-gitflow.yaml. tests/eval-merge-conflict.test.ts fails when they drift apart: copy them again then.
+# merge_develop is replaced by a script that makes the conflict (fixture/make-conflict.mjs); only the conflict agent varies.
+# ────────────────────────────────────────────────────────────────────────────────────────
+name: eval-merge-conflict
+description: "The conflict agent of issue-gitflow on a 3000-line file that both branches changed, and the merge check after it"
+workspace: worktree
+defaults:
+  agent_role: coder
+  model: claude-sonnet-5-5
+  timeout_sec: 2400
+  max_budget_usd: 6
+  allowed_tools:
+    - Read
+    - Edit
+    - Write
+    - Glob
+    - Grep
+    - Bash(./gradlew *)
+    - Bash(gradle *)
+    - Bash(./mvnw *)
+    - Bash(mvn *)
+    - Bash(npm *)
+    - Bash(npx *)
+    - Bash(yarn *)
+    - Bash(pnpm *)
+    - Bash(pytest*)
+    - Bash(python3 -m pytest*)
+    - Bash(python -m pytest*)
+    - Bash(go test*)
+    - Bash(go build*)
+    - Bash(go vet*)
+    - Bash(cargo *)
+    - Bash(make *)
+    - Bash(git status*)
+    - Bash(git diff*)
+    - Bash(git log*)
+    - Bash(git show*)
+    - Bash(git reset -q -- *)
+    - Bash(git reset HEAD -- *)
+    - Bash(ls*)
+    - Bash(find *)
+    - Bash(grep *)
+    - Bash(cat *)
+    - Bash(head *)
+    - Bash(tail *)
+    - Bash(wc *)
+    - Bash(factory-check)
+    - Bash(factory-check *)
+steps:
+  - id: pull_ticket
+    type: shell
+    run: |-
+      cat <<'EOF'
+      Issue #6: Add the feature entry and count to the catalog
+      The catalog gets the entry "feature-1923" and a count() function, with a test.
+      EOF
+  - id: merge_develop
+    type: shell
+    run: node make-conflict.mjs "{{run.dir}}"
+  - id: resolve_conflicts
+    type: claude
+    max_visits: 3
+    prompt: |-
+      A finished change for the GitHub issue below is being merged into the develop branch, and other work
+      landed there meanwhile. The merge has conflicts (run `git status` and `git diff`):
+
+      {{steps.merge_develop.output}}
+
+      The issue of the change being merged (`git log -3 MERGE_HEAD` shows its commits):
+      {{steps.pull_ticket.output}}
+
+      Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.
+      Stay with the conflicts: work only on the files that `git diff --name-only --diff-filter=U` lists, and on staged files that still hold a conflict marker, an opening `<<<<<<< ` or a closing `>>>>>>> ` (`grep -lE "^(<<<<<<< |>>>>>>> )"` over `git diff --cached --name-only`; the merge check rejects both). In these files work only on the conflicting parts. The one exception: after a conflict in flows/, blocks/ or scripts/build-flows.mjs, run `npm run flows` and stage its output. The issue above is context: do not build, finish or improve it here.
+      Find the conflicts with Grep (the pattern `^(<<<<<<< |>>>>>>> )`, with line numbers) and read a large file only around them (Read with offset and limit), not as a whole.
+      Do not retype a conflicting part that becomes one side as it is, or both sides one after the other (each side added its own lines): run `conflict-pick list <file>` to see the revision and the numbered parts, then `conflict-pick <file> <numbers|all> ours|theirs|both <revision>` (list again before each pick: the numbers change after a pick; ours: the lines after `<<<<<<<`, the branch checked out; theirs: the lines before `>>>>>>>`, the branch merged in; both: ours, then theirs). When both sides hold the same work (the same fix made twice), keep one side whole instead of blending them. If `conflict-pick` is not found, use Edit.
+      Change a part that needs lines of both sides with Edit; do not rewrite a whole file with Write, except for the regeneration above.
+      Do not run the whole test suite and do not fix tests or code outside the conflicts: the next steps test the merge, and a fix step repairs what fails. Check a resolved file at most with the build and its own test file.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
+      Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run
+      git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).
+      The merge check reads what is staged (the index), not the working files: stage every file you changed, and leave no tracked file changed but not staged. Remove every conflict marker git added; a marker line that was already in the file before the merge may stay.
+      A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.
+      Change files with the Edit and Write tools, not with a script or sed; the one exception is `conflict-pick` above. To run one test file, use `npm test -- <file>`.
+      Finish with one line per file saying how you resolved it.
+
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
+    allowed_tools:
+      - Read
+      - Edit
+      - Write
+      - Glob
+      - Grep
+      - Bash(git status*)
+      - Bash(git diff*)
+      - Bash(git add*)
+      - Bash(git log*)
+      - Bash(git show*)
+      - Bash(npm run flows)
+      - Bash(npm ci)
+      - Bash(conflict-pick *)
+    on_success: finish_merge
+    allow_commands:
+      - images
+      - project_scripts
+      - read_only
+  - id: finish_merge
+    type: shell
+    run: |-
+      d="{{run.dir}}"; f=$(cat "$d/feature-branch" 2>/dev/null); m="refs/heads/$f"
+      left=$(git diff --name-only --diff-filter=U) || { echo "cannot read the unmerged files"; exit 1; }
+      [ -z "$left" ] || { echo "still unresolved:"; printf '%s\n' "$left"; { echo "the merge is not finished: resolve and stage every file"; exit 1; }; }
+      git diff --quiet; unstaged=$?
+      if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+        already=no; markers=$(node "$FACTORY_TOOLS/merge-markers.mjs" staged); mc=$?
+      else
+        # a restart after the commit of an earlier try: HEAD must be exactly that merge
+        already=yes; before=$(cat "$d/develop-before" 2>/dev/null)
+        w1=$(git rev-parse -q --verify "$before^{commit}"); w2=$(git rev-parse -q --verify "$m^{commit}")
+        p1=$(git rev-parse -q --verify "HEAD^1"); p2=$(git rev-parse -q --verify "HEAD^2")
+        { [ -n "$w1" ] && [ -n "$w2" ] && [ "$p1" = "$w1" ] && [ "$p2" = "$w2" ]; } || { echo "no merge is pending, and HEAD is not the merge this step finishes"; exit 1; }
+        markers=$(node "$FACTORY_TOOLS/merge-markers.mjs" committed "$before" "$m"); mc=$?
+      fi
+      [ "$mc" -eq 0 ] || [ "$mc" -eq 3 ] || { printf '%s\n' "$markers"; { echo "cannot scan the merge result for conflict markers"; exit 1; }; }
+      if [ "$mc" -eq 3 ] || [ "$unstaged" -ne 0 ]; then
+        [ "$mc" -ne 3 ] || { echo "conflict markers left in:"; printf '%s\n' "$markers"; }
+        [ "$unstaged" -eq 0 ] || { echo "changed but not staged:"; git diff --name-only | head -20; }
+        { echo "the merge is not finished: stage every resolved file, and leave no conflict marker that git added"; exit 1; }
+      fi
+      node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" conflicts || { echo "cannot note the repair for the reliability check"; exit 1; }
+      true > "{{run.dir}}/static-due" || { echo "cannot note that the static checks are due"; exit 1; }
+      if [ "$already" = yes ]; then echo "merge already committed after resolving conflicts (an earlier try)"; exit 0; fi
+      git commit -q --no-edit || { echo "the merge could not be committed"; exit 1; }
+      echo "merge committed after resolving conflicts"
+    on_failure: resolve_conflicts

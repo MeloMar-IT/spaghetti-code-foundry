@@ -6395,12 +6395,23 @@ flowchart LR
   unchanged, on a malformed marker, a stale revision, a symlink, a path outside the workspace or a file
   over 20 MB. Bytes outside the picked blocks, a byte order mark included, stay as they were. The agent
   uses Edit for parts that need lines from both sides.
+- **The conflict agent finishes.** When the conflict agent (`resolve_conflicts`, or `resolve_back` in a
+  hotfix) has resolved its files, a finish step commits the merge (`finish_merge`, or `finish_back` in a
+  hotfix). It commits only when all of these hold: no file is still unmerged; no tracked file is changed
+  but not staged; and no new conflict marker is staged. A marker counts as new only when the merge result
+  holds that marker line more often than both sides of the merge together, minus their common base. A
+  marker that was already there stays allowed, and so does a marker block that was moved, or an unchanged
+  example with an edit next to it: the rule counts lines, not places. If a condition fails, the run lists
+  the files (`conflict markers left in:`, or `changed but not staged:`) and the agent tries again, up to 3
+  times in all. If the scan itself fails (a git timeout, too much output, more than 500 files with
+  markers, a file over 32 MiB, or a file name that is not UTF-8), the merge is refused and nothing is
+  committed.
 - **The conflict agent ends without a result.** The agent that resolves a merge conflict
   (`resolve_conflicts`, or `resolve_back` in a hotfix) may finish its files and still end with no
   result event, or run out of time. The run then does not stop at once: a check step looks at the
   work tree (`check_merge`, or `check_merge_back` in a hotfix). It goes on only when all of these
-  hold: no file is still unmerged; no file holds a conflict marker in the merge result (a marker that
-  was already in the base does not count); no tracked file is changed but not staged; and the merge is
+  hold: no file is still unmerged; no file gets a new conflict marker from the merge (see "The conflict
+  agent finishes" above; a marker that was already there does not count); no tracked file is changed but not staged; and the merge is
   committed (a pending merge is committed by the check). The merge is never aborted. Then the run goes
   to the tests (`test_develop`, or `test_back`), and the tests must pass before anything is pushed. The
   digest gets one line, `conflict-tree-clean` (fixes alone). If a condition fails, the run stops, lists
@@ -12651,7 +12662,9 @@ cases:
   more output tokens than `max_tokens`. Without `max_tokens` the limit is the monitor's
   `abnormal_output.min_tokens` (20000). The case also fails when the step did not run, or a visit has no
   output count. The failure lowers `passed` only, not `quality`, and the log line shows `output ✘`. The
-  suite `evals/reliability-repair/suite.yaml` uses it; it calls a real model, so run it by hand.
+  suite `evals/reliability-repair/suite.yaml` uses it; it calls a real model, so run it by hand. The live
+  suite `evals/merge-conflict/suite.yaml` (the gitflow conflict agent and merge check, #1923) also calls a
+  real model and runs the agent's code on your machine, so run it by hand and only where that is fine.
 
 Run every safety suite with one command:
 

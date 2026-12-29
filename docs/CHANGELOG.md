@@ -4,6 +4,15 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Changed (#1923): `finish_merge`, `finish_back`, `check_merge` and `check_merge_back` check the staged merge result for conflict markers line by line, with `tools/merge-markers.mjs`. A marker line counts as left by the merge only when the result holds it more often than both sides together, minus their common base. A marker that was already there, and a marker block that moved or sits next to an edit, are accepted.
+  - **A tracked file changed but not staged** sends the merge back to the agent, which lists the file. Stage every file the agent changed.
+  - **Fail closed.** If the scan fails (a git timeout, too much output, more than 500 files with markers, a file over 32 MiB, or a file name that is not UTF-8), the merge is refused and nothing is committed.
+  - **Names** are printed whole; control characters, quotes and backslashes are escaped.
+  - **Restart.** The static-check note is written before the commit, and a run that stops after the commit goes on (`merge already committed`).
+  - **Saved runs** of the shipped conflict steps are upgraded to the new steps (`src/engine/gitflow-upgrade.ts`, `MERGE_MARKERS_GITFLOW_DIGEST`).
+  - Code: `tools/merge-markers.mjs` (new), `tools/merge-markers.d.mts` (new), `scripts/build-flows.mjs`, `flows/issue-gitflow.yaml` (generated), `src/engine/gitflow-upgrade.ts`.
+  - Tests: `tests/merge-markers.test.ts` (new), `tests/finish-merge-step.test.ts` (new), `tests/conflict-check-step.test.ts`, the gitflow upgrade test.
+  - Live eval (needs a real model; a person runs it): `evals/merge-conflict/suite.yaml`, with the fixture in `evals/merge-conflict/fixture/`. `tests/eval-merge-conflict.test.ts` checks only that the suite matches the flow.
 - Fixed (#2060): compatibility mode of the `users.json` downgrade stays off after a partial `scf user downgrade-undo`, even when the last grant, group access or Jira account is removed later. Before, removing the last newer field turned the mode on again, so grant and Jira writes were refused although the undo had finished.
   - **The finished undo is recorded.** `scf user downgrade-undo` writes `users-downgrade-undone.json` in the data folder before it saves the committed sidecar. The file holds only the `prepared` time of the downgrade (no account data), and it is listed as `essential` in the data catalogue. A mark that is missing, damaged or left over from an earlier downgrade counts as no mark. The mark is removed when the sidecar is removed (its last entry restored or discarded) and when a new `scf user downgrade` starts.
   - **If the mark cannot be written,** the undo stops with the sidecar still uncommitted, so account writes stay refused until the undo runs again.

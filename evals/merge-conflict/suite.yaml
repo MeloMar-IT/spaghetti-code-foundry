@@ -1,0 +1,30 @@
+# ─── Live eval of the conflict agent and the merge check (#1923) ─────────
+# This suite calls a real model (a few coder sessions): a person runs it, tests and CI do not.
+#   scf eval evals/merge-conflict/suite.yaml
+# The real resolve_conflicts prompt and the real finish_merge step run on a 3000-line file that both branches changed at the
+# same place (and a function both added at the end). A run passes when
+#   - the merge is committed with develop's tip and feature/6-x as parents, and the work tree is clean,
+#   - no conflict marker is left in src/ or test/ of the commit,
+#   - both changes are kept (feature-1923 and develop-1923 in the list, 3002 different entries), and their tests pass,
+#   - and resolve_conflicts wrote no more output tokens than the monitor's abnormal-output floor (output_limit).
+# The check runs code the model wrote, in the run's worktree and with your environment: run the suite
+# only on a machine and an account where that is fine.
+name: merge-conflict
+description: "the conflict agent resolves a large conflicted file, keeps both changes, and the merge check commits it"
+flows: [flow.yaml]
+repeat: 3
+cases:
+  - name: large-file-both-sides
+    repo: fixture
+    fake_remote: true
+    task: "Resolve the merge conflicts."
+    output_limit:
+      step: resolve_conflicts
+    check: |-
+      ! git rev-parse -q --verify MERGE_HEAD >/dev/null &&
+      [ "$(git rev-parse HEAD^1)" = "$(git rev-parse eval-develop-tip)" ] &&
+      [ "$(git rev-parse HEAD^2)" = "$(git rev-parse feature/6-x)" ] &&
+      [ -z "$(git status --porcelain --untracked-files=no)" ] &&
+      { git grep -q -E '^(<<<<<<< |=======$|>>>>>>> )' HEAD -- src test; [ $? -eq 1 ]; } &&
+      node --test test/develop.test.mjs test/feature.test.mjs &&
+      node --input-type=module -e "import { items } from './src/catalog.mjs'; process.exit(items.length === 3002 && new Set(items).size === 3002 && items.includes('feature-1923') && items.includes('develop-1923') ? 0 : 1)"
