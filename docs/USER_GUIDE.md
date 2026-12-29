@@ -11704,6 +11704,77 @@ you repeat the step. An answer larger than 10 MB, or one of the wrong shape, is 
 **Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
 `work source "jira": read() failed`. Nothing from Jira's answer or from the token is shown.
 
+#### GitLab work source and code platform
+
+The GitLab plugin lets the Foundry use a GitLab project as a source of work items and as the code platform
+for its merge requests. It is in the repository at `plugins/gitlab/`, with no dependencies, so you load it
+by its path. It works with gitlab.com and with a self-hosted GitLab that uses https.
+
+**What it does in this release.** It checks its settings, signs in with an access token, and supplies a work
+source and a code platform, both named `gitlab`. A repository that names `gitlab` under
+`code_platform.repositories` gets its merge requests opened and merged through it (`story pr-open` and
+`story pr-merge`). **No watcher reads GitLab issues yet, and flows cannot run their checks or CI commands on
+GitLab, so a story cannot yet run end to end on GitLab.** Those parts follow in later releases.
+
+1. **Create an access token** in GitLab with the `api` scope, for an account that may read and write the
+   project.
+2. **Store the token** as an admin, as a `token` credential, with the credentials API. Choose a name, such
+   as `gitlab-token`:
+
+   ```
+   POST /api/credentials
+   {"type": "token", "name": "gitlab-token", "secret": "<your token>"}
+   ```
+
+   The token is not written to `config.yaml`, logs or responses. If no token is stored under the name, the
+   plugin warns at start and its calls fail until one is.
+3. **Put the plugin folder outside the runs folders and the repositories the Foundry works on.** A plugin
+   inside one of those folders is refused. Copy `plugins/gitlab/` to another folder.
+4. **List it in `config.yaml`** with the absolute path of `gitlab-plugin.js`:
+
+   ```yaml
+   plugins:
+     - module: /opt/scf/plugins/gitlab/gitlab-plugin.js
+       options:
+         base_url: https://gitlab.example.com        # https, a host name in lower case, no port or path
+         token_secret: gitlab-token                  # the name from step 2, not the token
+         project: group/app                          # the project path, such as group/sub/app
+         ca_file: /etc/scf/gitlab-ca.pem             # optional: a PEM certificate of a private CA
+   ```
+
+   - `base_url` must be `https://` with a host name in lower case. It may not have a port, a path, a user or
+     a query, and an IP address or `localhost` is refused.
+   - `ca_file` is for a self-hosted GitLab whose certificate comes from a private CA. It must be an absolute
+     path to a PEM certificate file of at most 1 MB. It is read once, when the plugin starts, and it is added
+     to the trusted certificates for this plugin's requests only. Certificate checks are never turned off.
+   - An option that would hold a token, a password or a key is refused: the token is only ever named by
+     `token_secret`.
+   - A wrong option stops the start. The message names the option, never its value.
+5. **Restart the server**, because a change to `plugins` is read at start. Then run `scf plugins`: the GitLab
+   plugin is listed with its version and with the work source and code platform `gitlab`.
+6. **Choose it for a repository** in `code_platform.repositories`, for example
+   `"group/app": gitlab`. The repository name is the project path.
+
+**What it sends to GitLab.** Requests go to the GitLab REST v4 API of your `base_url` only, and no redirect is
+followed. Each call has a 30-second limit. A read that fails on the network is tried once more; a write is
+never tried again. Lists are read 100 at a time. An answer larger than 10 MB, or one of the wrong shape, is a
+failure. A merge request is merged only when its state is open; a merge that GitLab refuses (for example
+because the head moved) answers "not merged", and the Foundry does not try again.
+
+**After a failed write.** The generic failure does not say whether GitLab acted. A lost answer to a write
+(a comment, a merge request, a merge or a label change) may still have happened. Before you repeat the step,
+check the issue, the merge request or its notes in GitLab. Comments and merge requests are not safe to repeat.
+A merge can be repeated only after you have checked that the merge request is still open.
+
+**How GitLab's states are shown.** A CI job that is `failed` and allowed to fail is `neutral`; a `manual` job
+that blocks the pipeline is `pending`, and one that does not block it is `skipped`. A job state the plugin does
+not know is `pending`, never a success. Rebase merges are refused, because GitLab does the rebase in the
+background and the result cannot be checked.
+
+**Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
+`code platform "gitlab": mergeChange() failed`. Nothing from GitLab's answer or from the token is shown. A
+malformed answer is reported as `GitLab gave an answer that is not valid`.
+
 ### Directory sign-in (LDAP and Active Directory)
 
 The LDAP plugin (`plugins/ldap/`, #1708) checks passwords against an LDAP or Active Directory server and

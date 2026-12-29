@@ -601,12 +601,20 @@ const ServiceSchema = z
   .strict();
 export type ServiceConfig = z.infer<typeof ServiceSchema>;
 
+/** The host-name rule of a self-hosted code platform (#1729, #1730): lower case, no scheme, port or path. */
+export const PLATFORM_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
+export const PLATFORM_HOST_MESSAGE = "a host name in lower case, without scheme or port";
+/** The problem with a host name, or undefined when it passes the rule. */
+export function platformHostProblem(host: string): string | undefined {
+  return PLATFORM_HOST_RE.test(host) ? undefined : PLATFORM_HOST_MESSAGE;
+}
+
 /** A GitHub Enterprise Server host the admin lists (#1729), with the CA certificate file its TLS certificate is checked against. */
 const EnterpriseHostSchema = z
   .object({
     host: z
       .string()
-      .regex(/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/, "a host name in lower case, without scheme or port")
+      .regex(PLATFORM_HOST_RE, PLATFORM_HOST_MESSAGE)
       .refine((h) => h !== "github.com" && !h.endsWith(".ghe.com"), "github.com and *.ghe.com are not GitHub Enterprise Server hosts"),
     ca_file: z
       .string()
