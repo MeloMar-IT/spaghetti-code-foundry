@@ -8,9 +8,11 @@ import { withGhEnv, type RestIssue } from "../src/github.js";
 import { NO_NAMES } from "../src/monitor/clean.js";
 import { fileGaps, gapPolicyFor, type GapContext } from "../src/monitor/gap-stories.js";
 import type { IncidentSources } from "../src/monitor/incident-check.js";
-import { readIncidents, saveIncidents, type Incident } from "../src/monitor/incidents.js";
+import { readRecovery, recoveryFile } from "../src/monitor/incident-recovery.js";
+import { faultIncidentsFile, readIncidents, saveIncidents, type Incident } from "../src/monitor/incidents.js";
 import { ownMarked, requiredLogin } from "../src/monitor/own-issues.js";
 import { checkPostmortems } from "../src/monitor/postmortem-check.js";
+import { olderIncidentSave } from "./helpers/older-incident-save.js";
 import { postmortemFileName, postmortemHash, postmortemMarker, type ProductFaultFacts } from "../src/monitor/postmortem.js";
 
 const mem = vi.hoisted(() => {
@@ -503,6 +505,26 @@ describe("recovery of a product fault's postmortem", () => {
     await run(later(1));
     expect(created()).toEqual([]);
     expect(ref().issue).toBe(issue);
+  });
+
+  it("takes up the issue after an older version saved the record without the login (#2005)", async () => {
+    await run();
+    const issue = ref().issue!;
+    edit((i) => {
+      const p = i.postmortem!;
+      delete p.issue;
+      delete p.repo;
+      delete p.url;
+      p.attempt = { repo: REPO, at: ago(1), pages: 1, by: "foundry-bot" };
+    });
+    olderIncidentSave(file);
+    expect(readFileSync(faultIncidentsFile(file), "utf8")).not.toContain("foundry-bot");
+    mem.author.login = "new-bot";
+    mem.calls.length = 0;
+    await run(later(1));
+    expect(created()).toEqual([]);
+    expect(ref().issue).toBe(issue);
+    expect(readRecovery(recoveryFile(file)).entries).toEqual([]);
   });
 
   it("takes it up also when the new App's login cannot be read", async () => {
