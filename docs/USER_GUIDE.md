@@ -9319,8 +9319,18 @@ The address is then `https://gitlab.example.com/group/app`, or `git@gitlab.examp
 The connection test checks git access to the repository. A certificate that cannot be verified gives the message
 "certificate could not be verified", and the message names `code_platform_hosts` as the place to check the CA file.
 
-**Before a rollback.** An older version of the Foundry does not read a `config.yaml` with `code_platform_hosts`.
-Before you go back, remove the entries from the list.
+**Going back to an older version.** An older version of the Foundry does not read a `config.yaml` with
+`code_platform_hosts`: its configuration schema is strict, so it refuses the whole file. Before you go back, run these
+steps on this version. Only the `code_platform_hosts` block changes; the other settings stay as they are.
+
+1. Stop the server, so nothing writes `config.yaml` while you edit it.
+2. Copy `config.yaml` aside, for example to `config.yaml.before-downgrade` in the same folder. Keep the copy until you are back on this version. It holds the host list and every other setting.
+3. Open `config.yaml` and remove the `code_platform_hosts:` key and the lines under it. Leave `github_enterprise`, `code_platform` and the other settings as they are.
+4. Start the older version.
+
+To go back to this version: stop the older version, then put the `code_platform_hosts:` block from the copy back into `config.yaml`
+by hand, with the other settings as they are now. Start this version and check the list in `config.yaml`. Do not copy the whole
+old file over the new one, because that would undo any setting you changed since the copy was made.
 
 ### Approved connectors
 

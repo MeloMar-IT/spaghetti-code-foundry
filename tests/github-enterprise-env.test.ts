@@ -73,6 +73,8 @@ describe("certificate failures", () => {
   it("are bad-cert, and the message holds no path", () => {
     expect(classifyGit("clone", `fatal: unable to access 'https://${HOST}/acme/app/': SSL certificate problem: unable to get local issuer certificate`, { method: "github-token" })).toBe("bad-cert");
     expect(classifyGit("clone", "server certificate verification failed. CAfile: /x/ca.pem", { method: "none" })).toBe("bad-cert");
+    expect(classifyGit("clone", `fatal: unable to access 'https://${HOST}/x/': SSL: certificate verification failed (result: 5)`, { method: "https-token" })).toBe("bad-cert");
+    expect(classifyGit("clone", `fatal: unable to access 'https://${HOST}/x/': SSL peer certificate or SSH remote key was not OK`, { method: "https-token" })).toBe("bad-cert");
     expect(classifyGh("repo", { stderr: `error connecting to ${HOST}: Get "https://${HOST}/api/v3/": tls: failed to verify certificate: x509: certificate signed by unknown authority` }, "github-token")).toBe("bad-cert");
     expect(classifyGh("repo", { stderr: "error connecting to api.github.com" }, "github-token")).toBe("unreachable");
     expect(CODES).toContain("bad-cert");

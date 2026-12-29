@@ -4,6 +4,11 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2059): the follow-up findings of the reliability review of #2006. Git's certificate messages "certificate verification failed" and "SSL peer certificate" are now `bad-cert` too, so a wrong CA for a `code_platform_hosts` or `github_enterprise` host gives the certificate message. The CA file of a host is trusted on that host only, checked by real git over a local HTTPS server (`tests/platform-host-https.test.ts`), for the right CA, a wrong CA and an unlisted host. The `ca_file` check already refused the C1 control characters (U+0080 to U+009F) and the ASCII control characters; regression cases for them are now in `tests/platform-host.test.ts`, and the check itself is unchanged.
+  - Docs: `docs/USER_GUIDE.md` (the "Going back to an older version" steps of the plugin code platform section: stop, copy `config.yaml` aside, remove the `code_platform_hosts` block, and put it back by hand).
+  - Tests: a round trip with a strict pre-#2006 schema (`tests/platform-host.test.ts`): the block is refused, the file without it is accepted, and restoring the block keeps the other settings.
+  - Code: `src/repos/connect.ts` (`classifyGit`), `tests/helpers/https-git.ts` and `tests/helpers/self-signed-cert.ts` (test helpers).
+  - **Not checked here:** the real-git test needs `git-http-backend`. It is skipped locally without it, and it fails when `CI` is set. Whether the CI image has it is not confirmed.
 - Fixed (#1916): the reliability target "fault found in time" no longer uses up its error budget when the server, and so its monitor, was not running. A fault is left out when the server was down in any complete minute between when it could first be found and when the monitor first saw it, so a restart or an outage no longer makes faults count as late. Faults of every repository are judged this way, the other targets are unchanged.
   - **Unknown, not used up.** `fault_found` is shown as unknown when the up-minutes record (`reliability-up.json`) is damaged or was lost less than 7 days ago, so a record that was reset cannot clear a fault-budget alert.
   - **Still counted.** A fault whose up-minutes record has no first minute is judged as before. A fault whose monitor took longer than the limit while the server was up is still bad.

@@ -150,7 +150,7 @@ export function blockedResult(code: Code, method: RepoMethod): ConnectionResult 
 export function classifyGit(stage: "clone" | "push", text: string, opts: { method: RepoMethod; timedOut?: boolean }): Code {
   if (opts.timedOut) return "timeout";
   const t = text;
-  if (/SSL certificate problem|server certificate verification failed|error setting certificate|unable to get local issuer certificate/i.test(t)) return "bad-cert";
+  if (/SSL certificate problem|certificate verification failed|SSL peer certificate|error setting certificate|unable to get local issuer certificate/i.test(t)) return "bad-cert";
   const signIn = (): Code => (opts.method === "none" ? "no-sign-in" : opts.method === "ssh-deploy-key" ? "bad-key" : "bad-token");
   if (/Permission denied \(publickey/i.test(t)) return signIn();
   if (/REMOTE HOST IDENTIFICATION HAS CHANGED|host key .*has changed/i.test(t)) return "host-key-changed";

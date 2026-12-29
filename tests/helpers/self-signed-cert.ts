@@ -34,19 +34,25 @@ const utcTime = (d: Date): Buffer => {
   return der(0x17, Buffer.from(s, "ascii"));
 };
 
-export function selfSignedCert(): { key: string; cert: string } {
+/**
+ * `names` are the DNS names of the certificate (default `["localhost"]`); the subject CN is the first one. The certificate
+ * is its own CA (CA:TRUE) and allows server use (extended key usage serverAuth), so its PEM can be a CA file for git.
+ */
+export function selfSignedCert(o: { names?: readonly string[] } = {}): { key: string; cert: string } {
+  const dns = o.names && o.names.length > 0 ? o.names : ["localhost"];
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const algorithm = der(0x30, oid("1.2.840.10045.4.3.2")); // ecdsa-with-SHA256
-  const name = der(0x30, der(0x31, der(0x30, oid("2.5.4.3"), der(0x0c, Buffer.from("localhost", "ascii")))));
+  const name = der(0x30, der(0x31, der(0x30, oid("2.5.4.3"), der(0x0c, Buffer.from(dns[0] ?? "localhost", "ascii")))));
   const now = Date.now();
   const validity = der(0x30, utcTime(new Date(now - 86_400_000)), utcTime(new Date(now + 86_400_000)));
-  const names = der(0x30, der(0x82, Buffer.from("localhost", "ascii")), der(0x87, Buffer.from([127, 0, 0, 1])));
+  const names = der(0x30, ...dns.map((n) => der(0x82, Buffer.from(n, "ascii"))), der(0x87, Buffer.from([127, 0, 0, 1])));
   const extensions = der(
     0xa3,
     der(
       0x30,
       der(0x30, oid("2.5.29.17"), der(0x04, names)),
       der(0x30, oid("2.5.29.19"), der(0x04, der(0x30, Buffer.from([0x01, 0x01, 0xff])))),
+      der(0x30, oid("2.5.29.37"), der(0x04, der(0x30, oid("1.3.6.1.5.5.7.3.1")))), // extendedKeyUsage: serverAuth
     ),
   );
   const tbs = der(
