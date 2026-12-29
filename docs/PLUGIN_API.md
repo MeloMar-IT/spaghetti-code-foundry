@@ -762,6 +762,13 @@ The platform has six functions. Each takes an `AbortSignal` last and may return 
   first one stays.
 - **Removal.** When the plugin is disposed, or the start fails after this plugin, its platform is removed,
   and any handle kept from before refuses every call.
+- **Hosts (#2006).** The platform's own host is not known to the plugin API. The admin lists it in
+  `config.yaml` under `code_platform_hosts`, with the platform name and the host (and an optional `ca_file`).
+  The Foundry then connects a repository by the platform name and the repository path, as
+  `https://<host>/<name>` (or `git@<host>:<name>`). The CA file is given to git for that host only, in the
+  connection test. The plugin does not read the list and gets no CA file; a plugin that talks to its host
+  itself keeps its own `ca_file` option, as in [The GitLab plugin](#the-gitlab-plugin). Runs on such a
+  repository are not supported yet (#1969).
 
 ### Code platform contract tests
 

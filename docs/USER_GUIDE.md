@@ -8573,7 +8573,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/connectors` | yes | no | secret | the approved MCP connectors in `config.yaml` as the file is now (#1738, #1780): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path; `plugin`: the plugin's label), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; `applied` says whether new runs use this list yet (after a restart or a settings save; runs already started keep theirs); a file that is not valid gives 409 and its problems; nothing is connected yet |
 | `GET /api/plugins` | yes | no | secret | the plugins loaded at server start, in order (label, module, version, kind, the plugin API version it declared and what each registered, and the settings, secret names and hosts it declared), and plugin problems; never their options or a secret value |
 | `GET /api/plugins/ui` | yes | yes | secret | the pages and menu items that plugins added and your role may see (`pages`: plugin, id, title, module address, roles; `menu`: plugin, page, label); never a folder, a file path or a plugin option. With `?as=` the role of the viewed user |
-| `PUT /api/config` | yes | no | secret | change the settings (not `plugins`, `services` or `connectors`: a body with one of these keys is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
+| `PUT /api/config` | yes | no | secret | change the settings (not `plugins`, `services`, `connectors`, `github_enterprise` or `code_platform_hosts`: a body with one of these keys is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
 | `GET /api/settings` | yes | no | secret | the description of the settings (label, help, kind, range, default, when a change takes effect) and the start-up settings with their values; no secret |
 | `POST /api/settings/reset` | yes | no | secret | remove one described setting from `config.yaml` so it takes its default (a parent left empty goes too; comments above it stay). With an `X-Config-Version` header a stale version is refused with 409; the answer carries the new version and `removed`, and a `warning` when the folder flush failed; optional `?reason=`, kept with the backup of the change |
 | `GET /api/settings/backups` | yes | no | secret | the backups of settings changes, newest first (`limit`): who, when, why, the changed settings (never a secret) and whether each can be undone |
@@ -8755,7 +8755,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/audit/service-line` | yes | no | admin | for a service account only (a person, also an admin, gets 403): write one line of its own into the audit log (`event`, `result` ok, refused or failed, optional `code` and `detail` of at most 300 characters), with its client label and the person it acts for; the text is the program's claim; at most 120 lines a minute (429 with Retry-After); granted only by its own key |
 | `GET /api/repos` | yes | yes | summary | your repositories, each with its autonomy level |
 | `GET /api/repos/methods` | yes | yes | admin | the sign-in methods you may choose (`none` and `local` only for an admin), and the link to install the GitHub App |
-| `POST /api/repos` | yes | yes | admin | add a repository (a URL, and a token or a deploy key for it; an admin may also add `local`: the absolute path of a git repository on this machine, whose stories stay in `.scf/stories/`) |
+| `POST /api/repos` | yes | yes | admin | add a repository (a URL, and a token or a deploy key for it; an admin may also add `local`: the absolute path of a git repository on this machine, whose stories stay in `.scf/stories/`; or `platform` with `name` and `method` for a host listed under `code_platform_hosts`, see [Connect a repository on a plugin code platform host](#connect-a-repository-on-a-plugin-code-platform-host)) |
 | `PUT /api/repos/:id/auth` | yes | yes | admin | change the method, user name, token or address of your repository, or make a new deploy key |
 | `POST /api/repos/:id/move-to-github` | yes | no | admin | move your local project to GitHub: create a private repository with your GitHub token sign-in (or use one of your GitHub repositories), push all branches and tags (never forced), move the stories, then move the watchers and settings and remove the local record; `dryRun` changes nothing and answers a single-use `confirm` token (valid for 10 minutes, none when a story cannot go along); a real move needs that token and stops with 409 ("Nothing was published") when it is missing, used, expired, for another request, or when the branches, tags or stories changed since the check; safe to repeat |
 | `POST /api/repos/:id/publish-remote` | yes | no | secret | Yes, publish for the plain push to the folder's remote (only the owner of the local project): `{ dryRun: true, settings? }` shows the remote of the develop and of the main branch (addresses without sign-in), the branches and the tags, and answers a single-use `confirm` token; `{ confirm, settings? }` then saves the settings and turns `pushRemote` on in one step; 409 when the token does not fit, the remotes or the settings changed since the check, or the folder has no remote; writes an audit line |
@@ -9271,6 +9271,46 @@ The host is a lower-case host name, without `https://`, a path or a port. `githu
 **Which repositories count as Enterprise.** The Foundry keeps a separate record, `repo-enterprise.json` in the data folder, of the repositories it connected on an Enterprise host. Only those count. A GitLab or plain git repository with the same `owner/name` does not block a github.com run, and removing a host from `config.yaml` does not change which repositories are marked. Do not edit `repo-enterprise.json` by hand.
 
 **If the Foundry stops while a repository is being added.** The record is saved first, with its token after it. If the Foundry stops in between, the next time it reads My repositories it takes the half-saved record back, so the repository is not listed without its token. Add it again. If the record cannot be taken back (for example the disk is full), a new add answers "an earlier add was cut off and could not be taken back yet; try again once the disk is writable" until the disk is writable again.
+
+### Connect a repository on a plugin code platform host
+
+A plugin code platform, such as GitLab, can run on your own host. The admin lists that host in `config.yaml`
+with its CA certificate file, and a user can then connect a repository on it by the platform's name and the
+repository path. This is part 1 of the support for such hosts (#2006): **runs do not change yet**, so a repository
+connected this way is only connected and tested. Runs on these hosts follow later (#1969).
+
+**1. An admin lists the host in `config.yaml`.** Only the file can do this; the API and the Settings page never
+show the list, a save from the interface keeps it, and `PUT /api/config` with this key answers 400.
+
+```yaml
+code_platform_hosts:
+  - platform: gitlab                              # the name the plugin gives its code platform
+    host: gitlab.example.com                      # a lower-case host name, without https://, a path or a port
+    ca_file: /etc/ssl/certs/company-ca.pem        # optional; an absolute path on the server
+```
+
+`github` cannot be a platform here (its hosts are listed under `github_enterprise`), and `github.com` and
+`*.ghe.com` are refused. A platform or a host given twice is refused, a host that is also in `github_enterprise` is
+refused, and at most 20 entries can be listed. The CA file is used for that host only: the connection test passes
+it to git as `http.https://<host>/.sslCAInfo`. Other hosts are not affected. The path never appears in an answer or
+a log.
+
+**2. Connect the repository under My repositories.** Give the platform, the repository path and the sign-in
+method, for example `{"platform": "gitlab", "name": "group/app", "method": "https-token"}` to `POST /api/repos`.
+The address is then `https://gitlab.example.com/group/app`, or `git@gitlab.example.com:group/app` for
+`ssh-deploy-key`. The answer is 201.
+
+- The path has at least two parts, such as `group/app` or `group/sub/app`, and no empty part, `.`, `..`, `%`, `?`,
+  `#` or control characters.
+- The methods are `https-token`, `ssh-deploy-key` and `none`. The GitHub methods (`github-token`, `github-app`) work
+  only on GitHub. A body with both `url` and `platform` is refused with 400.
+- A platform that no host is listed for is refused with 400: ask an admin to add it under `code_platform_hosts`.
+
+The connection test checks git access to the repository. A certificate that cannot be verified gives the message
+"certificate could not be verified", and the message names `code_platform_hosts` as the place to check the CA file.
+
+**Before a rollback.** An older version of the Foundry does not read a `config.yaml` with `code_platform_hosts`.
+Before you go back, remove the entries from the list.
 
 ### Approved connectors
 
@@ -15655,6 +15695,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `connectors.*.tools` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
 | `connectors.*.credential` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
 | `github_enterprise` | GitHub Enterprise Server hosts and their CA certificate files are set in config.yaml only, and the API never shows them (#1729). |
+| `code_platform_hosts` | Hosts of self-hosted plugin code platforms and their CA certificate files are set in config.yaml only, and the API never shows them (#2006). |
 | `plugins.*.module` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
 | `plugins.*.options` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
 | `services.*.name` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
