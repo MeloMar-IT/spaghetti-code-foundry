@@ -531,7 +531,10 @@ steps:
       else
         park=""; extra=""
         case "$status" in
-          NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT" ;;
+          NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT"
+            if [ "${FACTORY_RAN_ALREADY_FIXED_GATE:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && printf '%s\n' "$FACTORY_OUT_ALREADY_FIXED_GATE" | head -1 | grep -qx "FIXED: check"; then
+              park="The Foundry did not close this issue as already fixed: the reviewer did not confirm it, or the issue changed during the check."; [ -n "$FACTORY_PARK_HINT" ] && park="$park $FACTORY_PARK_HINT"
+            fi ;;
           TOO_BIG) head="thinks this issue is too big for one change and proposes splitting it:" ;;
           WAITS_FOR) q=$(printf '%s\n' "$FACTORY_OUT_WAIT_FOR_STORY" | sed '/^QUESTION[[:space:]]*$/d')
             [ -n "$q" ] || { echo "planning failed: WAITS_FOR, but the wait was not checked"; exit 1; }

@@ -306,8 +306,11 @@ export const ROUND_CHECK_MAX_OUTPUT = 150_000;
 export const PLAN_GATE_MAX_OUTPUT = 60_000;
 /** The Jira ticket step prints the whole ticket text (the watcher cuts it at 90,000 bytes): the beginning must not be dropped (#1745). */
 export const TICKET_MAX_OUTPUT = 100_000;
+/** The already-fixed gate of issue-gitflow prints the snapshot of the issue for the reviewer: its own cap (OUTPUT_CAP in tools/already-fixed.mjs, 90,000) is below this, so nothing is cut (#1974). */
+export const ALREADY_FIXED_MAX_OUTPUT = 100_000;
 export const stepMaxOutput = (step: Pick<Step, "id">, depth: number, flowName: string): number | undefined => {
   if (depth !== 0) return undefined;
+  if (flowName === "issue-gitflow" && step.id === "already_fixed_gate") return ALREADY_FIXED_MAX_OUTPUT;
   if (flowName === "jira-story" && step.id === "pull_ticket") return TICKET_MAX_OUTPUT;
   if (flowName === "refine-round" && step.id === "check_round") return ROUND_CHECK_MAX_OUTPUT;
   if ((flowName === "issue-deliver" || flowName === "issue-gitflow") && step.id === "risk_gate") return PLAN_GATE_MAX_OUTPUT;

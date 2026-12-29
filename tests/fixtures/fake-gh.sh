@@ -601,6 +601,11 @@ fi
 # $FAKE_GH_GRAPHQL_FAIL_AFTER=<n>: the calls after the first n fail. $FAKE_GH_GRAPHQL_LOG=<file>: every request body (query and variables) is appended there, one JSON per line.
 # "pr close <n|url>" appends its argument to $FAKE_GH_LOG.prclosed.
 # "pr create" records the author of the PR: $FAKE_GH_PR_AUTHOR (another account got there first), else $FAKE_GH_LOGIN, default foundry-owner.
+# "api graphql … {viewerDidAuthor}": did the acting account write the issue? Prints $FAKE_GH_ISSUE_MINE (default true); "fail" exits 1.
+case "$all" in "api graphql"*"{viewerDidAuthor}"*)
+  if [ "$FAKE_GH_ISSUE_MINE" = fail ]; then echo "gh: HTTP 502" >&2; exit 1; fi
+  echo "${FAKE_GH_ISSUE_MINE-true}"; exit 0 ;;
+esac
 # "api graphql … editor{login} …": the author and last editor of an issue, as "<author> <editor>".
 # $FAKE_GH_ISSUE_AUTHOR (default foundry-owner; "fail" = the call prints an error on stdout and fails with HTTP 502), $FAKE_GH_ISSUE_EDITOR (default none).
 # An Issue has no field lastEditedBy: like GitHub, the fake answers it with the error (on stdout too) and exit 1.

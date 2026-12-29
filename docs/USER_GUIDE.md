@@ -87,6 +87,20 @@ cannot be reached signs nobody in. Sessions live in memory: a restart of the Fou
 Signing out also ends the provider's session where the provider supports it. Without the plugin, the sign-in
 works as before. See [PLUGIN_API.md](PLUGIN_API.md#redirect-sign-in).
 
+**Sign in with SAML 2.0 (#2056).** For a company without OIDC, an administrator can connect a SAML 2.0
+identity provider the same way as the OIDC plugin: list `plugins/saml/saml-plugin.js` in the Foundry's
+folder by its absolute path in `config.yaml` (a relative path is refused). The Foundry starts the sign-in,
+so the browser goes to the provider first and then back to the Foundry. The options are `sign_in_url` (the
+provider's sign-in address), `idp_certificate` (the provider's public certificate or public key; a private
+key is refused), `entity_id` (the Foundry's entity ID, the audience of the answer), `finish_url` (ending in
+`/api/identity/finish`, where the provider posts its answer), and optionally `groups_attribute` (the attribute
+with the group names, used by the group mapping below) and `clock_skew_seconds` (0 to 600, default 60).
+Every answer is checked for its signature, audience, time and the sign-in it answers; a wrong key, a tampered,
+expired, replayed or unsigned answer signs nobody in. An answer is accepted once. Sessions live in memory: a
+restart of the Foundry signs everyone out. Use a plain https address for every URL (http only to this
+computer), and do not set `NODE_DEBUG` to `node-saml`: the plugin refuses to start with it. Without the plugin,
+the sign-in works as before. See [PLUGIN_API.md](PLUGIN_API.md#redirect-sign-in).
+
 **Groups from the account system.** An administrator can map the groups your provider gives (Entra ID,
 Okta or another) to roles, per workspace or per repository, on the Settings page under **Identity provider
 groups** (setting `identity.group_roles`). Rows give a group, a role (`admin` names no place; any other role
@@ -5528,6 +5542,23 @@ asks, including the questions asked up front for a batch. A reply that says **ke
   the stopped run on its page. A resume clears the parked mark and the run continues; the labels
   stay off, so the watcher does not relabel the issue.
 
+**Already fixed.** Sometimes the planner finds that a point of the issue is already done in the code
+and answers "not a coding task", naming the commit or file that shows it. For a story the Foundry
+filed itself (a reliability follow-up or a monitor story, marked as such at the end of the issue)
+and written by the Foundry's own GitHub App account, an independent reviewer then checks that proof:
+
+- **What it checks.** The reviewer reads the files named in the code as they are now, and writes one
+  proof line for each point. A point is fixed only when all of it is in the code; if the reviewer is
+  not sure, it does not confirm. A commit id alone is not proof.
+- **When the issue is closed.** When the reviewer confirms every point, the Foundry posts a comment
+  that lists the points and the reviewer's proof, then closes the issue as completed. The check and
+  the close both stop when the issue's title, body, labels or comments changed in the meantime.
+- **When it is not closed.** Local repositories, stories written by people, and issues with the
+  review-plan label always get the usual question. If the reviewer does not confirm the point, the
+  question is asked as before, with a line that says the issue stays open.
+- **Reopen.** If the issue should stay open, reopen it and add the trigger label again: the Foundry
+  plans it again from the start.
+
 More options are set in `~/.spaghetti-code-foundry/config.yaml` (the form keeps them when you edit the
 watcher). This is the watcher for the [one-label pipeline](#the-label-pipeline-one-label--plan--code--one-pull-request):
 
@@ -8996,7 +9027,7 @@ How a grant applies:
 2. Do not unblock the blocked accounts on the older version: it does not know their grants and would give them the full role.
 3. Once you are back on this version, run `scf user downgrade-undo`. It puts the fields back on the accounts that are still person accounts and have none of them. It never changes a status, so each account that is still blocked is listed: check it, then unblock it with `scf user unblock <e-mail>`. An entry it cannot restore (the account is gone, is now an admin or a service account, or has grants again) is skipped and stays in `users-downgrade.json`; the command exits 1. Fix the account by hand, or give the entry up with `scf user downgrade-undo --discard <id>` (the id is printed).
 
-`scf user downgrade` refuses to run again while `users-downgrade.json` exists, while a role or grant change still waits for its audit line, and when `config.yaml` has an `identity` section (the older version rejects that section too: copy it aside, remove it, and put it back after `downgrade-undo`). While `users-downgrade.json` exists and `users.json` holds no grant, group access, hand grant or Jira account, this version refuses to write one of them, and `scf serve` and `scf ui` print a reminder to run `downgrade-undo`. This also holds while an undo that has put the fields back has not finished saving. Once `downgrade-undo` has finished, these writes work again, even if some entries stay in `users-downgrade.json`: service requests and other account changes are not blocked by those entries. The reminder then names the entries that are still kept and the `scf user downgrade-undo --discard <id>` command. Custom roles in `roles.json` are ignored by the older version.
+`scf user downgrade` refuses to run again while `users-downgrade.json` exists, while a role or grant change still waits for its audit line, and when `config.yaml` has an `identity` section (the older version rejects that section too: copy it aside, remove it, and put it back after `downgrade-undo`). While `users-downgrade.json` exists and no `downgrade-undo` has put the fields back, this version refuses to write a grant, group access, hand grant or Jira account, and `scf serve` and `scf ui` print a reminder to run `downgrade-undo`. This also holds while an undo that has put the fields back has not finished saving. Once `downgrade-undo` has finished, these writes work again, even if some entries stay in `users-downgrade.json`, and they keep working when the last grant, group access or Jira account is removed later: the finished undo is recorded in `users-downgrade-undone.json` in the data folder. Service requests and other account changes are not blocked by those entries. The reminder then names the entries that are still kept and the `scf user downgrade-undo --discard <id>` command. Custom roles in `roles.json` are ignored by the older version.
 
 **Jira accounts (#1947, part 1 of 3 of #1746).** An admin maps a Jira account id to a person account, so that later steps can tell who a Jira commenter is. `PUT /api/users/:id/jira-account` with `{"accountId":"<id>"}` maps it; `{"accountId":null}` removes the mapping. `GET /api/users/jira-accounts` lists the mapped accounts (`accounts`: id, name and `accountId`). Both are admin only. An id is 1 to 128 letters, digits, colons, dashes or underscores. The answers are 400 for a bad id or body, 404 for an unknown account, and 409 for a service account or an id that another account already has; the same value answers `changed: false` and writes nothing. A real change writes one `edit` audit line, which never holds the id. The mapping is stored as `jiraAccountId` in `users.json`; a file without it loads unchanged. The Jira plugin reads each comment's author id into `authorId`, so the id is there for a later step to use.
 
@@ -9320,8 +9351,18 @@ The address is then `https://gitlab.example.com/group/app`, or `git@gitlab.examp
 The connection test checks git access to the repository. A certificate that cannot be verified gives the message
 "certificate could not be verified", and the message names `code_platform_hosts` as the place to check the CA file.
 
-**Before a rollback.** An older version of the Foundry does not read a `config.yaml` with `code_platform_hosts`.
-Before you go back, remove the entries from the list.
+**Going back to an older version.** An older version of the Foundry does not read a `config.yaml` with
+`code_platform_hosts`: its configuration schema is strict, so it refuses the whole file. Before you go back, run these
+steps on this version. Only the `code_platform_hosts` block changes; the other settings stay as they are.
+
+1. Stop the server, so nothing writes `config.yaml` while you edit it.
+2. Copy `config.yaml` aside, for example to `config.yaml.before-downgrade` in the same folder. Keep the copy until you are back on this version. It holds the host list and every other setting.
+3. Open `config.yaml` and remove the `code_platform_hosts:` key and the lines under it. Leave `github_enterprise`, `code_platform` and the other settings as they are.
+4. Start the older version.
+
+To go back to this version: stop the older version, then put the `code_platform_hosts:` block from the copy back into `config.yaml`
+by hand, with the other settings as they are now. Start this version and check the list in `config.yaml`. Do not copy the whole
+old file over the new one, because that would undo any setting you changed since the copy was made.
 
 ### Runs on a plugin code platform host
 

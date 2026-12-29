@@ -4,12 +4,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { parse as parseYaml } from "yaml";
+import { z } from "zod";
 import { enterpriseIdsPath } from "../src/auth/repo-enterprise.js";
 import { parseRepoUrl, platformRepoAddress, platformRepoOf } from "../src/auth/repo-url.js";
 import { NEEDS_TOKEN, NO_RUN_OWNER, PLATFORM_CA_UNUSABLE, PLATFORM_ENTERPRISE_RECORD, PLATFORM_METHOD_REFUSED, TOKEN_UNREADABLE, addRepo, repoAccess, reposPath } from "../src/auth/repos.js";
 import { createUser } from "../src/auth/users.js";
 import { platformCaUsable, platformHostByName, platformHostForUrl, platformHostOf } from "../src/code-platforms/project.js";
-import { ConfigSchema } from "../src/config.js";
+import { ConfigSchema, parseConfigText } from "../src/config.js";
 import { ENTERPRISE_RUNS_LATER, HELPER, PLATFORM_HOST_MISMATCH, githubHostRefused, repoTokenEnv, stepRepoAccess } from "../src/engine/repo-access.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { selfSignedCert } from "./helpers/self-signed-cert.js";
@@ -41,12 +43,21 @@ describe("code_platform_hosts in ConfigSchema", () => {
     ["a control character in ca_file", [{ ...GL, ca_file: "/etc/\u0007x.pem" }]],
     ["a C1 control character in ca_file", [{ ...GL, ca_file: "/etc/ssl/ca\u0085.pem" }]],
     ["a DEL character in ca_file", [{ ...GL, ca_file: "/etc/ssl/ca\u007f.pem" }]],
+    ["a control-E character in ca_file", [{ ...GL, ca_file: "/etc/ssl/ca\u0005.pem" }]],
+    ["the first C1 character in ca_file", [{ ...GL, ca_file: "/etc/ssl/ca\u0080.pem" }]],
+    ["the last C1 character in ca_file", [{ ...GL, ca_file: "/etc/ssl/ca\u009f.pem" }]],
     ["an unknown key", [{ ...GL, token: "x" }]],
     ["the same platform twice", [GL, { ...GL, host: "other.example.com" }]],
     ["the same host twice", [GL, { ...GL, platform: "gitea" }]],
     ["21 entries", Array.from({ length: 21 }, (_, i) => ({ platform: `p${i}`, host: `h${i}.example.com` }))],
   ])("refuses %s", (_name, hosts) => {
     expect(parse(hosts).success).toBe(false);
+  });
+
+  it("refuses a C1 control character in the ca_file of github_enterprise, and accepts a plain path", () => {
+    const ghe = (ca_file: string) => ConfigSchema.safeParse({ github_enterprise: [{ host: "ghe.example.com", ca_file }] }).success;
+    expect(ghe("/etc/ssl/ca\u0085.pem")).toBe(false);
+    expect(ghe("/etc/ssl/ghe-ca.pem")).toBe(true);
   });
 
   it("refuses a host that is also in github_enterprise, at the path of the host", () => {
@@ -134,6 +145,36 @@ describe("connectHosts", () => {
     expect(connectHosts(config, "https://gitlab.example.com/group/app")).toEqual({ platformCa: { host: GL.host, caFile: GL.ca_file } });
     expect(connectHosts(config, "https://gitea.example.com/group/app")).toEqual({});
     expect(connectHosts(config, "https://other.example.com/group/app")).toEqual({});
+  });
+});
+
+describe("going back to an older version", () => {
+  // The top-level keys the config schema had before #2006 (commit 26a71a9c, the parent of ed58351a), cut down to the keys of
+  // this text. Like then, the object is strict: an unknown top-level key, such as code_platform_hosts, refuses the whole file.
+  const OLD_TOP_KEYS = z
+    .object({
+      concurrency: z.number(),
+      github_enterprise: z.array(z.object({ host: z.string(), ca_file: z.string().optional() }).strict()),
+      code_platform: z.object({ repositories: z.record(z.string(), z.string()) }).strict(),
+    })
+    .strict();
+  const TOP = "concurrency: 3\ngithub_enterprise:\n  - host: ghe.example.com\n";
+  const BLOCK = "code_platform_hosts:\n  - platform: gitlab\n    host: gitlab.example.com\n    ca_file: /etc/ssl/platform-ca.pem\n";
+  const BOTTOM = "code_platform:\n  repositories:\n    acme/app: gitlab\n";
+
+  it("is refused by the older schema with the block, accepted without it, and restoring the block keeps every other setting", () => {
+    const withBlock = OLD_TOP_KEYS.safeParse(parseYaml(TOP + BLOCK + BOTTOM));
+    expect(withBlock.success).toBe(false);
+    expect(JSON.stringify(withBlock.error?.issues)).toContain("code_platform_hosts");
+    expect(OLD_TOP_KEYS.safeParse(parseYaml(TOP + BOTTOM)).success).toBe(true);
+
+    const without = parseConfigText(TOP + BOTTOM);
+    expect(without.code_platform_hosts).toEqual([]);
+    const full = parseConfigText(TOP + BLOCK + BOTTOM);
+    expect(full.code_platform_hosts).toEqual([GL]);
+    expect({ ...full, code_platform_hosts: [] }).toEqual(without);
+    expect(full.concurrency).toBe(3);
+    expect(full.code_platform.repositories["acme/app"]).toBe("gitlab");
   });
 });
 

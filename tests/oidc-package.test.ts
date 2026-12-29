@@ -51,6 +51,8 @@ describe.skipIf(process.platform === "win32")("OIDC plugin in the packed package
     expect(pack.status, pack.output).toBe(0);
     const dir = join(install, "package/plugins/oidc");
     expect(readdirSync(dir).sort((a, b) => a.localeCompare(b))).toEqual(["oidc-plugin.js", "oidc-token.js", "package.json"]);
+    // the built-in SAML plugin (#2056) ships too; it is not loaded from the archive, which has no node_modules
+    expect(readdirSync(join(install, "package/plugins/saml")).sort((a, b) => a.localeCompare(b))).toEqual(["package.json", "saml-cache.js", "saml-plugin.js"]);
     expect(existsSync(join(install, "package/plugins/jira"))).toBe(false);
     expect(existsSync(join(install, "package/plugins/ldap"))).toBe(false);
   });

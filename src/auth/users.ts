@@ -17,6 +17,7 @@ import { WORKSPACE_ID_RE } from "../workspaces/list.js";
 import { WORK_AUTHOR_ID_RE } from "../work-sources/contract.js";
 import { settleRoleAuditsLocked } from "./role-pending.js";
 import { ViewSchema, viewsFor, type View } from "./views.js";
+import { markUndoneLocked, markedUndone } from "./users-downgrade-mark.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile, type StoreError } from "./store.js";
 import { RESET_MAIL_BOOT, ResetMailNotKept, addResetMailLocked, dropResetMail, holdResetMail, otherResetMailsLocked, readResetMails, releaseResetMail, storeResetMailToken } from "./reset-mails.js";
 import { passwordFingerprint, readResetLinks, writeResetLinks, type ResetLink } from "./reset-links.js";
@@ -280,23 +281,43 @@ export const holdsNewerFields = (u: User): boolean => holdsAccessFields(u) || u.
 export const holdsNewerData = (file: Pick<UsersFile, "users" | "pendingJiraAudit">): boolean =>
   file.users.some(holdsNewerFields) || file.pendingJiraAudit !== undefined;
 
-/** The `committed` flag of the sidecar. An unreadable sidecar counts as not committed (the safe side: writes are refused). */
-function sidecarCommitted(): boolean {
+/**
+ * The `committed` flag and the `prepared` time of the sidecar. An unreadable sidecar counts as not committed (the safe side:
+ * writes are refused); `prepared` is set only when it is a string.
+ */
+function sidecarHead(): { committed: boolean; prepared?: string } {
   try {
-    return (JSON.parse(readFileSync(usersDowngradePath(), "utf8")) as { committed?: unknown }).committed === true;
+    const raw = JSON.parse(readFileSync(usersDowngradePath(), "utf8")) as { committed?: unknown; prepared?: unknown };
+    return { committed: raw.committed === true, ...(typeof raw.prepared === "string" ? { prepared: raw.prepared } : {}) };
   } catch {
-    return false;
+    return { committed: false };
   }
 }
 
 /**
- * The compatibility mode of a prepared downgrade (#1958). It is on while a sidecar exists and either the current users.json holds
- * no newer data (the older version can still read it), or an undo stopped before its committed save (fields are back, the
- * sidecar does not say so yet). It ends once undo has committed, even if kept entries remain. Only inside withAuthLock.
+ * True when an undo of the prepared downgrade has put fields back (#2060): its mark exists, or (a sidecar from before the mark)
+ * users.json holds newer data. Read-only. False without a committed sidecar.
+ */
+export function downgradeUndone(current?: UsersFile): boolean {
+  const head = sidecarHead();
+  if (!head.committed || !head.prepared) return false;
+  return markedUndone(head.prepared) || holdsNewerData(current ?? read());
+}
+
+/**
+ * The compatibility mode of a prepared downgrade (#1958). It is on while a sidecar exists and either it is not committed (an undo
+ * stopped before its committed save), or no undo has put fields back yet. That is recorded in users-downgrade-undone.json (#2060),
+ * so removing the last newer field later does not turn the mode on again. Only inside withAuthLock.
  */
 export function downgradeCompatLocked(current?: UsersFile): boolean {
   if (!existsSync(usersDowngradePath())) return false;
-  return !holdsNewerData(current ?? read()) || !sidecarCommitted();
+  const head = sidecarHead();
+  if (!head.committed || !head.prepared) return true;
+  if (markedUndone(head.prepared)) return false;
+  if (!holdsNewerData(current ?? read())) return true;
+  // a sidecar from before #2060: newer data next to a committed sidecar can only come from an undo, so make that permanent now
+  markUndoneLocked(head.prepared);
+  return false;
 }
 
 /**
@@ -308,10 +329,12 @@ export function downgradeCompatLocked(current?: UsersFile): boolean {
 export function writeUsersFileLocked(file: UsersFile, opts: { downgradeUndo?: boolean; downgradePrepare?: boolean } = {}): void {
   if (!opts.downgradeUndo && existsSync(usersDowngradePath())) {
     const current = read();
-    if (!opts.downgradePrepare && holdsNewerData(current) && !sidecarCommitted()) {
+    if (!opts.downgradePrepare && holdsNewerData(current) && !sidecarHead().committed) {
       throw new Error("users.json has fields put back by an unfinished scf user downgrade-undo: run scf user downgrade-undo first");
     }
-    if (holdsNewerData(file) && downgradeCompatLocked(current)) {
+    // evaluated before the check of the new file, so a write that removes the last newer field still saves the mark first
+    const compat = downgradeCompatLocked(current);
+    if (holdsNewerData(file) && compat) {
       throw new Error("users.json is prepared for an older version: grants and group access cannot be written until scf user downgrade-undo has run");
     }
   }

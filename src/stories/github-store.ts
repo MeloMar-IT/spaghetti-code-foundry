@@ -32,7 +32,8 @@ const PLAIN_TEXT = String.raw`
     "# #\(.number): \(.title)\nLabels: \([.labels[].name] | join(", "))\n\n\(.body)\n"
     + ([.comments[] | "\n--- comment by \(.author.login):\n\(.body)"] | join("\n"))`;
 const AUTHORS_QUERY = String.raw`query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){author{login} editor{login}}}}`;
-const AUTHORS_JQ = String.raw`.data.repository.issue | [(.author.login // ""), (.editor.login // "")] | join(" ")`;
+const MINE_QUERY = String.raw`query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){viewerDidAuthor}}}`;
+const AUTHORS_JQ =String.raw`.data.repository.issue | [(.author.login // ""), (.editor.login // "")] | join(" ")`;
 const CI_RUN_TEXT = String.raw`"workflow: \(.workflowName)\ncommit: \(.headSha)\nbranch: \(.headBranch)\nurl: \(.url)"`;
 const CHANGE_TEXT =String.raw`"# PR #\(.number // "") \(.title)\n\(.body)\n"`;
 const REVIEW_COMMENTS = String.raw`.[] | select(.body | (contains("claude-factory") or contains("spaghetti-code-foundry")) | not) | "--- \(.user.login) on \(.path):\(.line // .original_line):\n\(.body)\n"`;
@@ -401,6 +402,31 @@ export class GitHubStore implements StoryStore {
     if (!id || !ours.url) throw new Error("our comment has no link, so it cannot be updated");
     if (!github.sameBody(ours.body, body)) await this.editCommentText(id, body, left());
     return `${ours.url.trim()}\n`;
+  }
+  /** Did the account gh acts as write the issue? "true" or "false" (GraphQL `viewerDidAuthor` of the issue). Rejects when GitHub does not say. */
+  async stepIssueMine(issue: number, timeoutMs?: number): Promise<string> {
+    number(issue, "an issue number");
+    const [owner, name] = this.repo.split("/");
+    const out = (await gh(["api", "graphql", "-F", `n=${issue}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-f", `query=${MINE_QUERY}`, "--jq", ".data.repository.issue.viewerDidAuthor"], undefined, timeoutMs)).trim();
+    if (out !== "true" && out !== "false") throw new Error("GitHub did not say who wrote the issue");
+    return `${out}\n`;
+  }
+  /** The strict writer (story comment --exact): posts `body` when no comment of ours ends with `marker`; does nothing when ours already holds
+   *  exactly `body`; throws when ours holds other text. It never edits a comment, so an edit by anyone is kept. Prints the comment's link (or gh's answer). */
+  async stepCommentExact(issue: number, body: string, marker: string, timeoutMs?: number): Promise<string> {
+    number(issue, "an issue number");
+    if (!RUN_MARKER.test(marker)) throw new Error("not a run marker of the Foundry");
+    if (lastLine(body) !== marker) throw new Error("the text does not end with its marker, so it is not posted");
+    const deadline = Date.now() + (timeoutMs ?? KEEP_COMMENT_BUDGET_MS);
+    const left = () => {
+      const ms = deadline - Date.now();
+      if (ms <= 0) throw new Error("out of time");
+      return ms;
+    };
+    const ours = await github.findOwnComment(await this.comments(issue, left()), (c) => lastLine(c.body) === marker, left());
+    if (!ours) return this.stepComment(issue, body, left());
+    if (!github.sameBody(ours.body, body)) throw new Error("our comment with this marker was changed: it is kept as it is and nothing is written");
+    return `${(ours.url ?? "").trim()}\n`;
   }
   /** Keeps one comment of ours on a pull request whose last line is `marker` (a run marker): updates it, or posts it when there is none.
    *  A resume after a lost answer updates the comment GitHub took instead of posting a second one (#1701). Prints nothing. */
