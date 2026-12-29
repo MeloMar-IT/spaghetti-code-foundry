@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tests (#2058): a provider's sign-in answer whose location Node cannot send as a header (such as "/你好") answers the fixed 503 and reports the bad answer on POST /api/identity/finish and GET /api/identity/start; a test checks that the location checker refuses everything Node's header check refuses.
 - Fixed (#1916): the reliability target "fault found in time" no longer uses up its error budget when the server, and so its monitor, was not running. A fault is left out when the server was down in any complete minute between when it could first be found and when the monitor first saw it, so a restart or an outage no longer makes faults count as late. Faults of every repository are judged this way, the other targets are unchanged.
   - **Unknown, not used up.** `fault_found` is shown as unknown when the up-minutes record (`reliability-up.json`) is damaged or was lost less than 7 days ago, so a record that was reset cannot clear a fault-budget alert.
   - **Still counted.** A fault whose up-minutes record has no first minute is judged as before. A fault whose monitor took longer than the limit while the server was up is still bad.
