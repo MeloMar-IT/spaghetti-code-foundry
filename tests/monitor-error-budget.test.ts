@@ -157,14 +157,16 @@ describe("each record is judged on its own", () => {
     expect(damagedTargets()).toEqual([]); // no file: no damage
     writeFileSync(file(), sound);
     expect(damagedTargets()).toEqual([]);
+    // fault_found also reads the up record (#1916), so a damaged up record makes both targets uncertain
+    const uncertain = id === "health_up" ? ["fault_found", "health_up"] : [id];
     for (const bad of ["{", partly]) {
       writeFileSync(file(), bad);
-      expect(damagedTargets()).toEqual([id]);
+      expect(damagedTargets()).toEqual(uncertain);
     }
     writeFileSync(file(), sound);
     if (process.getuid?.() === 0) return; // root reads every file
     chmodSync(file(), 0);
-    expect(damagedTargets()).toEqual([id]);
+    expect(damagedTargets()).toEqual(uncertain);
   });
 
   it("the writer of the minutes notes the loss before it replaces damaged data, once, and not for sound data", () => {
@@ -174,7 +176,7 @@ describe("each record is judged on its own", () => {
     writeFileSync(upFile(tmp), "{");
     new UpRecorder(upFile(tmp)).mark(new Date());
     expect(recordDamaged(upFile(tmp), "days")).toBe(false); // replaced
-    expect(damagedTargets()).toEqual(["health_up"]);
+    expect(damagedTargets()).toEqual(["fault_found", "health_up"]); // the faults are judged against the same minutes (#1916)
   });
 
   it("the writer of the releases notes the loss before it replaces a partly unusable file", () => {

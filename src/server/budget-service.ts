@@ -41,7 +41,7 @@ export function damagedTargets(now: Date = new Date()): TargetId[] {
   const dir = process.env.FACTORY_HOME ?? factoryHome();
   const sources: [TargetId, string, () => boolean][] = [
     ["branches_green", incidentsFile(), () => { const r = readIncidents(); return r.broken || !!r.partial; }],
-    ["fault_found", findingsFile(), () => readFindings().broken],
+    ["fault_found", findingsFile(), () => readFindings().broken || recordDamaged(upFile(dir), "days") || lostRecently(upFile(dir), now)], // reads the up record too (#1916)
     ["release_installed", releasesFile(dir), () => recordDamaged(releasesFile(dir), "releases")],
     ["health_up", upFile(dir), () => recordDamaged(upFile(dir), "days")],
   ];
