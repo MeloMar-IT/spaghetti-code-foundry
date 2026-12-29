@@ -51,7 +51,8 @@ import {
 import { type TokenRef, enterpriseIdsExist, enterpriseIdsPath, readEnterpriseIds, tokenKeys, tokenRefKey, tryReadEnterpriseIds, writeEnterpriseIdsLocked } from "./repo-enterprise.js";
 import { type PendingAdd, clearRepoAddPendingLocked, readRepoAddPending, repoAddPendingPath, writeRepoAddPendingLocked } from "./repo-add-pending.js";
 import { checkLocalPath, isLocalRepoName, localPathProblem, localRepoName } from "./local-repo.js";
-import { GITHUB_HOST, type ParsedRepoUrl, RepoError, type RepoErrorCode, githubKey, githubKeyOn, githubRepoOf, parseRepoUrl, tryParseRepoUrl, validGithubName } from "./repo-url.js";
+import { GITHUB_HOST, type ParsedRepoUrl, RepoError, type RepoErrorCode, githubKey, githubKeyOn, githubRepoOf, hasPort, parseRepoUrl, platformRepoOf, tryParseRepoUrl, validGithubName } from "./repo-url.js";
+import { platformCaUsable } from "../code-platforms/project.js";
 import { DEFAULT_WORKSPACE, WORKSPACE_ID_RE, validWorkspaceId } from "../workspaces/list.js";
 import { StoreError, authLockHeld, dataHome, jsonFileText, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
 import { type User, UserError, checkEmail, findUserByEmail, getUser } from "./users.js";
@@ -898,7 +899,7 @@ export const KEY_UNREADABLE = "the stored deploy key of this repository cannot b
  * with the server's own access, or not at all.
  */
 export type RepoAccess =
-  | { kind: "token"; token: string; url: string; username: string }
+  | { kind: "token"; token: string; url: string; username: string; gitOnly?: true; caFile?: string }
   | { kind: "key"; key: string; url: string }
   | { kind: "app"; installationId: string; url: string; github: string }
   | { kind: "server" }
@@ -913,13 +914,55 @@ function causeOf(e: unknown): string {
   return "error";
 }
 
+export const PLATFORM_ENTERPRISE_RECORD = "the record of this repository on the code platform host is marked as a GitHub Enterprise Server record; connect it again under My repositories with the platform and https-token or ssh-deploy-key";
+export const PLATFORM_METHOD_REFUSED = "a GitHub sign-in (github-token or github-app) cannot be used on a code platform host; connect the repository again with https-token or ssh-deploy-key";
+export const PLATFORM_CA_UNUSABLE = "the CA file of the code platform host cannot be read or is not a PEM certificate; ask an admin to check ca_file under code_platform_hosts";
+
+/**
+ * The access of a repository on a code platform host (#2007): only the owner's record on exactly that host, never a github.com
+ * namesake and never the server's own access. A token gives git access only. May throw; repoAccess catches it.
+ */
+function platformHostAccess(userId: string, name: string, host: { host: string; ca_file?: string }, unlisted: "refuse" | "admin-server" | undefined): RepoAccess {
+  const notYours: RepoAccess = unlisted === "refuse" ? refused(`"${name}" is not one of your repositories`) : refused(NEEDS_TOKEN);
+  if (platformRepoOf(name) === undefined) return notYours;
+  const key = githubKeyOn(host.host, name);
+  const rec = read().repos.find((r) => {
+    if (r.owner !== userId || r.method === "local") return false;
+    const p = tryParseRepoUrl(r.url);
+    return p !== undefined && p.host === host.host && p.key === key && !hasPort(p.url);
+  });
+  if (!rec) return notYours;
+  if (marksUnsettled()) return refused(TOKEN_UNREADABLE);
+  if (readEnterpriseIds().ids.has(rec.id)) return refused(PLATFORM_ENTERPRISE_RECORD);
+  if (rec.method === "github-token" || rec.method === "github-app") return refused(PLATFORM_METHOD_REFUSED);
+  if (rec.method === "ssh-deploy-key") {
+    try {
+      return { kind: "key", key: readRepoSecret(rec), url: rec.url };
+    } catch (e) {
+      return e instanceof RepoError && e.code === "no-credential" ? refused(KEY_MISSING) : refused(KEY_UNREADABLE, causeOf(e));
+    }
+  }
+  if (rec.method !== "https-token") return refused(NEEDS_TOKEN);
+  if (!rec.credentialId) return refused(TOKEN_MISSING);
+  if (host.ca_file !== undefined && !platformCaUsable(host.ca_file)) return refused(PLATFORM_CA_UNUSABLE);
+  let token: string;
+  try {
+    token = readSecret(userId, rec.credentialId);
+  } catch (e) {
+    if (e instanceof CredentialError && e.code === "not-found") return refused(TOKEN_MISSING);
+    throw e;
+  }
+  return { kind: "token", token, url: rec.url, username: rec.username ?? "", gitOnly: true, ...(host.ca_file !== undefined ? { caFile: host.ca_file } : {}) };
+}
+
 /**
  * What the account may use to read a GitHub repository: its stored token ("github-token" or "https-token"), the server's
  * access (method "none", admin only), or nothing, with a plain sentence. Sets `lastUsed` of a token. Never throws.
  */
-export function repoAccess(userId: string | undefined, githubName: string, opts: { unlisted?: "refuse" | "admin-server" } = {}): RepoAccess {
+export function repoAccess(userId: string | undefined, githubName: string, opts: { unlisted?: "refuse" | "admin-server"; host?: { host: string; ca_file?: string } } = {}): RepoAccess {
   if (!userId) return refused(NO_RUN_OWNER);
   try {
+    if (opts.host) return platformHostAccess(userId, githubName, opts.host, opts.unlisted);
     const isAdmin = () => getUser(userId)?.role === "admin";
     // a repository that is not in the list: a run (not a refinement) of an admin keeps the server's own access
     // (a user's run on a repository that is not listed is told to set a sign-in)

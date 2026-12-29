@@ -1,8 +1,13 @@
 // A repository whose code platform no plugin supplies (#1875): a run fails before any step, also on resume.
 // test-budget: one fake remote and one user per file; each case runs a flow of one or two steps.
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { addRepo, reposPath } from "../src/auth/repos.js";
+import { PLATFORM_CA_UNUSABLE } from "../src/auth/repos.js";
+import { PLATFORM_CA_IN_IMAGE, PLATFORM_HOST_MISMATCH, PLATFORM_HOST_NO_CONTAINER, PLATFORM_HOST_NO_SIGNING } from "../src/engine/repo-access.js";
+import { selfSignedCert } from "./helpers/self-signed-cert.js";
 import { createUser } from "../src/auth/users.js";
 import { ConfigSchema } from "../src/config.js";
 import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform } from "../src/code-platforms/contract.js";
@@ -139,5 +144,126 @@ describe("story pr-open and pr-merge in shell steps on a plugin platform (#1876)
     expect(s.status).toBe("failed");
     expect(s.history[0]?.output).toContain("story pr-find is not available on code platform fake yet");
     expect(readFileSync(join(gh.tmp, "gh.log"), "utf8")).toBe("");
+  });
+});
+
+describe("sign-in on a code platform host (#2007)", () => {
+  const PLATFORM_TOKEN = "fake-platform-token-1";
+  const repoStep = (run: string) => `${header}  - { id: a, type: shell, repo_access: true, run: ${JSON.stringify(run)} }\n`;
+  let caDir: string;
+  let ca: string;
+  const hostedConfig = (extra: object = {}, caFile: string = ca) =>
+    ConfigSchema.parse({
+      protected_branches: [],
+      code_platform: { repositories: { "acme/app": "fake" } },
+      code_platform_hosts: [{ platform: "fake", host: "gitlab.example.com", ca_file: caFile }],
+      ...extra,
+    });
+  const hostedRun = (flow: string, o: { config?: ReturnType<typeof hostedConfig>; owner?: string; vars?: Record<string, string> } = {}) =>
+    runFlow(parseFlow(flow), { task: "idea", repo: gh.tmp, runsDir: runsDir(), claudeBin, config: o.config ?? hostedConfig(), owner: o.owner ?? ann.id, vars: { github_repo: "acme/app", ...o.vars } });
+  const supply = () => {
+    const read = readCodePlatform(fakeCodePlatform().platform);
+    if ("problem" in read) throw new Error(read.problem);
+    expect(supplyCodePlatform({ owner: "test", plugin: "p1", platform: read.platform, report: () => undefined })).toBe("ok");
+  };
+  const connect = () => addRepo(ann.id, { url: "https://gitlab.example.com/acme/app", method: "https-token", username: "ann", token: PLATFORM_TOKEN });
+  const ghLog = () => readFileSync(join(gh.tmp, "gh.log"), "utf8");
+
+  beforeAll(() => {
+    caDir = mkdtempSync(join(tmpdir(), "runs-ca-"));
+    ca = join(caDir, "ca.pem");
+    writeFileSync(ca, selfSignedCert().cert);
+  });
+  afterAll(() => rmSync(caDir, { recursive: true, force: true }));
+  beforeEach(() => supply());
+  afterEach(() => rmSync(reposPath(), { force: true }));
+
+  it("fails a run with a github_host of another host before any step, and runs with the host itself", async () => {
+    const bad = await hostedRun(plain(), { vars: { github_host: "other.example.com" } });
+    expect(bad.status).toBe("failed");
+    expect(bad.reason).toBe(PLATFORM_HOST_MISMATCH);
+    expect(bad.history).toEqual([]);
+    expect(existsSync(marker())).toBe(false);
+    const ok = await hostedRun(plain(), { vars: { github_host: "gitlab.example.com" } });
+    expect(ok.status).toBe("succeeded");
+    expect(existsSync(marker())).toBe(true);
+  });
+
+  it("gives a step the git-only token: no GH_TOKEN, a helper for the host, the token and the CA path hidden", async () => {
+    // the github.com namesake: an https-token record with a fake token, which must never be used
+    addRepo(ann.id, { url: "https://github.com/acme/app", method: "https-token", username: "ann", token: "fake-namesake-token-1" });
+    connect();
+    const s = await hostedRun(repoStep("env"));
+    expect(s.status).toBe("succeeded");
+    const out = s.history[0]?.output ?? "";
+    expect(out).not.toMatch(/^GH_TOKEN=/m);
+    expect(out).not.toMatch(/^GITHUB_TOKEN=/m);
+    expect(out).toContain("credential.https://gitlab.example.com.helper");
+    expect(out).not.toContain(PLATFORM_TOKEN);
+    expect(out).not.toContain(ca);
+    expect(ghLog()).toBe("");
+  });
+
+  it("refuses a step for a missing or invalid CA file with a fixed text, and never starts its command", async () => {
+    connect();
+    const bad = join(caDir, "bad.pem");
+    writeFileSync(bad, "not a certificate");
+    for (const path of [join(caDir, "missing.pem"), bad]) {
+      const s = await hostedRun(repoStep(`touch ${marker()}`), { config: hostedConfig({}, path) });
+      expect(s.status).toBe("failed");
+      expect(s.history[0]?.output).toBe(PLATFORM_CA_UNUSABLE);
+      expect(JSON.stringify(s.history)).not.toContain(path);
+      expect(JSON.stringify(s.history)).not.toContain(PLATFORM_TOKEN);
+      expect(existsSync(marker())).toBe(false);
+    }
+  });
+
+  it("refuses a step of a run with no owner, with a bot token configured, and asks GitHub for nothing", async () => {
+    process.env.SCF_TEST_BOT_TOKEN = "fake-bot-token-1";
+    try {
+      const s = await hostedRun(repoStep(`touch ${marker()}`), { owner: "", config: hostedConfig({ bot: { gh_token_env: "SCF_TEST_BOT_TOKEN" } }) });
+      expect(s.status).toBe("failed");
+      expect(existsSync(marker())).toBe(false);
+      expect(ghLog()).toBe("");
+    } finally {
+      delete process.env.SCF_TEST_BOT_TOKEN;
+    }
+  });
+
+  it("runs a step on the host with a configured Docker image and a CA file (the image is used only by a sandboxed step)", async () => {
+    connect();
+    const s = await hostedRun(repoStep(`touch ${marker()}`), { config: hostedConfig({ sandbox: { docker_image: "example.invalid/image:1" } }) });
+    expect(s.history[0]?.output).not.toBe(PLATFORM_CA_IN_IMAGE);
+    expect(s.status).toBe("succeeded");
+    expect(existsSync(marker())).toBe(true);
+  });
+
+  it("gives a step without a sign-in no machine credential on a code platform host", async () => {
+    process.env.SCF_TEST_BOT_TOKEN = "fake-bot-token-1";
+    try {
+      const s = await hostedRun(`${header}  - { id: a, type: shell, run: "env" }\n`, { config: hostedConfig({ bot: { gh_token_env: "SCF_TEST_BOT_TOKEN" } }) });
+      expect(s.status).toBe("succeeded");
+      const out = s.history[0]?.output ?? "";
+      expect(out).not.toContain("fake-bot-token-1");
+      expect(out).not.toMatch(/^GH_TOKEN=/m);
+    } finally {
+      delete process.env.SCF_TEST_BOT_TOKEN;
+    }
+  });
+
+  it("refuses a step that signs on a code platform host before any key is looked up", async () => {
+    const s = await hostedRun(`${header}  - { id: a, type: shell, sign: true, run: ${JSON.stringify(`touch ${marker()}`)} }\n`);
+    expect(s.status).toBe("failed");
+    expect(s.history[0]?.output).toBe(PLATFORM_HOST_NO_SIGNING);
+    expect(existsSync(marker())).toBe(false);
+  });
+
+  it("fails a run with run containers on at its start, and asks GitHub for nothing", async () => {
+    connect();
+    const s = await hostedRun(plain(), { config: hostedConfig({ containers: { runs: "on", image: "example.invalid/run:1" } }) });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toBe(PLATFORM_HOST_NO_CONTAINER);
+    expect(existsSync(marker())).toBe(false);
+    expect(ghLog()).toBe("");
   });
 });

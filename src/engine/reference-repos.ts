@@ -4,6 +4,7 @@ import { isLocalRepoName } from "../auth/local-name.js";
 import { validGithubName } from "../auth/repo-url.js";
 import { findLocalRepo, findOwnedRepo, repoAccess, type RepoAccess } from "../auth/repos.js";
 import { referenceFolderName, referenceListProblem, type Config } from "../config.js";
+import { onPlatformHost } from "../code-platforms/project.js";
 import { CHECKOUT_TIMEOUT_MS, gitIn, shallowClone, type PreviewSource, type ShallowCloneOptions, type ShallowCloneResult } from "../preview/checkout.js";
 import { RULE_SAFE_PATH } from "./context-index.js";
 import type { RunPolicy } from "./policy-hooks.js";
@@ -27,7 +28,8 @@ const CACHE_MS = 10 * 60_000;
 const CLONE_PERMISSIONS = { contents: "read" } as const;
 
 export const REF_NO_ACCESS = "the run's owner cannot use this repository";
-export const REF_PRIVATE = "it is private (or its visibility is not known) and this repository is not known to be private; set reference_private_ok on the watcher to allow it";
+export const REF_PLATFORM_HOST = "the repository is on a code platform host; references are not fetched from there yet";
+export const REF_PRIVATE ="it is private (or its visibility is not known) and this repository is not known to be private; set reference_private_ok on the watcher to allow it";
 export const REF_FETCH_FAILED = "it could not be fetched";
 export const REF_POLICY = "a policy refused access to it";
 export const REF_PATH = "the reference folder of this run cannot be used";
@@ -46,7 +48,7 @@ export interface ReferenceDeps {
   /** The visibility of a reference. Default: an anonymous GitHub lookup. */
   visibility?: (repo: string) => Promise<Visibility>;
   /** Whether the run's own repository is known to be private. Asked only when a reference is not public. */
-  targetVisibility?: (summary: Pick<RunSummary, "vars" | "owner">, config: Pick<Config, "github_app" | "bot">) => Promise<"private" | "unknown">;
+  targetVisibility?: (summary: Pick<RunSummary, "vars" | "owner">, config: VisibilityConfig) => Promise<"private" | "unknown">;
   appToken?: (access: Extract<RepoAccess, { kind: "app" }>, config: Pick<Config, "github_app">) => Promise<AppTokenResult>;
   clone?: (o: ShallowCloneOptions) => Promise<ShallowCloneResult>;
   /** The commit of a fresh copy, after its remote is removed. */
@@ -114,13 +116,17 @@ export interface TargetDeps {
   env?: NodeJS.ProcessEnv;
 }
 
+export type VisibilityConfig = Pick<Config, "github_app" | "bot"> & Partial<Pick<Config, "code_platform" | "code_platform_hosts">>;
+
 /**
  * Whether the run's repository is private, on affirmative and current evidence only: a local project without a push remote,
  * or a GitHub repository whose lookup with its own sign-in says `private: true`. Not cached. Anything else is unknown. Never throws.
  */
-export async function targetVisibility(summary: Pick<RunSummary, "vars" | "owner">, config: Pick<Config, "github_app" | "bot">, deps: TargetDeps = {}): Promise<"private" | "unknown"> {
+export async function targetVisibility(summary: Pick<RunSummary, "vars" | "owner">, config: VisibilityConfig, deps: TargetDeps = {}): Promise<"private" | "unknown"> {
   const repo = summary.vars?.github_repo ?? "";
   try {
+    // a repository on a code platform host has no GitHub lookup; a github.com namesake says nothing about it (#2007)
+    if (onPlatformHost(config, repo)) return "unknown";
     if (isLocalRepoName(repo)) {
       const rec = (deps.findLocal ?? findLocalRepo)(repo);
       return rec && rec.settings?.pushRemote !== true ? "private" : "unknown";
@@ -261,7 +267,7 @@ export function newestBatch(summary: Pick<RunSummary, "references">): ReferenceR
  * Makes the copies of `summary.referenceRepos` and adds one record per reference to `summary.references` (all with the
  * same `at`). Leftovers of an earlier start are removed first. Does nothing for a run without references. Never throws.
  */
-export async function prepareReferences(summary: RunSummary, config: Pick<Config, "github_app" | "bot">, ctx: PrepareContext, deps: ReferenceDeps = {}): Promise<void> {
+export async function prepareReferences(summary: RunSummary, config: VisibilityConfig, ctx: PrepareContext, deps: ReferenceDeps = {}): Promise<void> {
   const refs = checkedReferences(summary.referenceRepos);
   if (!refs) return;
   const at = (deps.now ?? (() => new Date()))().toISOString();
@@ -297,6 +303,11 @@ export async function prepareReferences(summary: RunSummary, config: Pick<Config
     try {
       if (!usable) {
         skip(repo, REF_PATH);
+        continue;
+      }
+      // a reference on a code platform host is not fetched: its github.com namesake must never stand in for it (#2007)
+      if (onPlatformHost(config, repo)) {
+        skip(repo, REF_PLATFORM_HOST);
         continue;
       }
       const credential = (deps.credential ?? defaultCredential)(summary.owner, repo);

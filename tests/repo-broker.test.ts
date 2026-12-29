@@ -14,7 +14,9 @@ import { baselineEntry, RunPolicy } from "../src/engine/policy-hooks.js";
 import { FactsSchema } from "../src/policy/schema.js";
 import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform } from "../src/code-platforms/contract.js";
 import { missingPlatformText } from "../src/code-platforms/project.js";
-import { APP_PERMISSIONS, brokerRequest, containerRepoToken, MERGE_PLATFORM_ONLY, NO_CONTAINER_TOKEN, PLATFORM_MAY_EXIST, PLATFORM_NEEDS_MACHINE, PLATFORM_URL_REFUSED, type BrokerContext, type BrokerExec, type ExecResult, type RepoGrant } from "../src/engine/repo-broker.js";
+import { PLATFORM_HOST_NO_CONTAINER } from "../src/engine/repo-access.js";
+import { selfSignedCert } from "./helpers/self-signed-cert.js";
+import { APP_PERMISSIONS, brokerRequest, containerRepoToken, defaultExec, MERGE_PLATFORM_ONLY, NO_CONTAINER_TOKEN, PLATFORM_MAY_EXIST, PLATFORM_NEEDS_MACHINE, PLATFORM_URL_REFUSED, type BrokerContext, type BrokerExec, type ExecResult, type RepoGrant } from "../src/engine/repo-broker.js";
 import { otherRepository, REPO_OPERATIONS, RepoRequestSchema, tailBytes, unsafeGitSettings, validBranchName } from "../src/engine/repo-request.js";
 import { BASELINE_PACK, BASELINE_POLICY_ID, NO_BASELINE_CONTROLS } from "../src/policy/baseline.js";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
@@ -1320,5 +1322,135 @@ describe("a plugin code platform (#1875)", () => {
     const res = await brokerRequest(rig({ exec: f.exec, config: { code_platform: { repositories: { "acme/app": "github" } } } }).ctx, PR, prGrant());
     expect(f.calls.find((c) => c.cmd === "gh")!.args.slice(0, 3)).toEqual(["pr", "create", "--repo=acme/app"]);
     expect(res.pullRequest?.number).toBe(12);
+  });
+});
+
+describe("on a code platform host (#2007)", () => {
+  const PLATFORM_TOKEN = "fake-platform-token-1";
+  const PLATFORM_URL = "https://gitlab.example.com/acme/app";
+  const REFUSED = "no sign-in of this repository may be used for this operation";
+  let caDir: string;
+  let ca: string;
+  const hostedConfig = (extra: object = {}, caFile: string = ca) => ({
+    code_platform: { repositories: { "acme/app": "gitlab" } },
+    code_platform_hosts: [{ platform: "gitlab", host: "gitlab.example.com", ca_file: caFile }],
+    ...extra,
+  });
+  const platformRecord = () => addRepo(user.id, { url: PLATFORM_URL, method: "https-token", username: "ann", token: PLATFORM_TOKEN });
+  const namesake = () => addRepo(user.id, { url: "acme/app", method: "github-token", token: TOKEN });
+  const sslEntry = (env: Record<string, string | undefined>) => {
+    const count = Number.parseInt(env.GIT_CONFIG_COUNT ?? "0", 10);
+    for (let i = 0; i < count; i++) if (env[`GIT_CONFIG_KEY_${i}`] === "http.https://gitlab.example.com/.sslCAInfo") return env[`GIT_CONFIG_VALUE_${i}`];
+    return undefined;
+  };
+
+  beforeAll(() => {
+    caDir = mkdtempSync(join(tmpdir(), "broker-ca-"));
+    ca = join(caDir, "ca.pem");
+    writeFileSync(ca, selfSignedCert().cert);
+  });
+  afterAll(() => rmSync(caDir, { recursive: true, force: true }));
+
+  it("pushes to the platform address with the platform token only, and records a repository sign-in", async () => {
+    namesake();
+    platformRecord();
+    process.env.BROKER_BOT_TOKEN = BOT_TOKEN;
+    const f = fakeExec();
+    const r = rig({ owner: user.id, exec: f.exec, config: hostedConfig({ github_app: app.config() }) });
+    const res = await brokerRequest(r.ctx, { op: "push", branch: "feat/x" }, grant({ credential: "machine" }));
+    expect(res.outcome).toBe("done");
+    const push = f.ops();
+    expect(push).toHaveLength(1);
+    expect(push[0]!.args).toContain(PLATFORM_URL);
+    expect(push[0]!.args.join(" ")).not.toContain("github.com");
+    const env = push[0]!.env;
+    for (const k of ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"]) expect(env[k]).toBeUndefined();
+    expect(env.SCF_GIT_PASSWORD).toBe(PLATFORM_TOKEN);
+    expect(sslEntry(env)).toBe(ca);
+    expect(push[0]!.pinnedSecrets).toEqual([PLATFORM_TOKEN, ca]);
+    expect(repoEvents(r)[0]).toMatchObject({ credential: "repository", outcome: "done" });
+    expect(app.calls).toEqual([]);
+  });
+
+  it("refuses every operation with no platform record, whatever a github.com record, the bot, the App and a machine grant hold", async () => {
+    namesake();
+    process.env.BROKER_BOT_TOKEN = BOT_TOKEN;
+    for (const body of [{ op: "push", branch: "feat/x" }, { op: "clone" }, { op: "status" }, { op: "fetch" }] as const) {
+      const f = fakeExec();
+      const r = rig({ owner: user.id, exec: f.exec, config: hostedConfig({ github_app: app.config() }) });
+      const res = await brokerRequest(r.ctx, body, grant({ credential: "machine" }));
+      expect(res, body.op).toMatchObject({ outcome: "refused", refusal: "no-credential", output: REFUSED });
+      expect(f.calls, body.op).toEqual([]);
+    }
+    expect(app.calls).toEqual([]);
+    expect(app.tokens).toEqual([]);
+  });
+
+  it("hides the token and the CA path in what git says", async () => {
+    platformRecord();
+    const f = fakeExec((c) => (c.args[0] === "push" ? { exitCode: 1, stderr: `fatal: ${PLATFORM_TOKEN} rejected, ca ${ca}` } : undefined));
+    const r = rig({ owner: user.id, exec: f.exec, config: hostedConfig() });
+    const res = await brokerRequest(r.ctx, { op: "push", branch: "feat/x" }, grant());
+    expect(res.outcome).toBe("failed");
+    expect(res.output).toContain("fatal:");
+    expect(res.output).not.toContain(PLATFORM_TOKEN);
+    expect(res.output).not.toContain(ca);
+  });
+
+  it("keeps the token and the CA path out of the process log of the real exec path", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "broker-fakegit-"));
+    try {
+      const script = join(bin, "git");
+      writeFileSync(script, '#!/bin/sh\necho "password $SCF_GIT_PASSWORD"\necho "ca $CA_PATH" >&2\n', { mode: 0o755 });
+      const logFile = join(bin, "process.log");
+      const res = await defaultExec(logFile)("git", ["status"], {
+        cwd: bin,
+        env: { PATH: `${bin}:${process.env.PATH ?? ""}`, SCF_GIT_PASSWORD: PLATFORM_TOKEN, CA_PATH: ca },
+        cleanEnv: false,
+        pinnedSecrets: [PLATFORM_TOKEN, ca],
+        timeoutMs: 30_000,
+        ownGroup: true,
+      });
+      expect(res.exitCode).toBe(0);
+      const text = readFileSync(logFile, "utf8");
+      expect(text).toContain("password");
+      expect(text).not.toContain(PLATFORM_TOKEN);
+      expect(text).not.toContain(ca);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses with a fixed text, and no process, when the CA file is missing or not a certificate", async () => {
+    platformRecord();
+    const bad = join(caDir, "bad.pem");
+    writeFileSync(bad, "not a certificate");
+    for (const path of [join(caDir, "missing.pem"), bad]) {
+      const f = fakeExec();
+      const r = rig({ owner: user.id, exec: f.exec, config: hostedConfig({}, path) });
+      const res = await brokerRequest(r.ctx, { op: "push", branch: "feat/x" }, grant());
+      expect(res).toMatchObject({ outcome: "refused", refusal: "no-credential", output: REFUSED });
+      expect(res.output).not.toContain(path);
+      expect(f.calls).toEqual([]);
+    }
+  });
+
+  it("refuses in a run container, before any process", async () => {
+    platformRecord();
+    const f = fakeExec();
+    const r = rig({ owner: user.id, exec: f.exec, config: hostedConfig() });
+    (r.engine as unknown as { container: object }).container = {};
+    const res = await brokerRequest(r.ctx, { op: "push", branch: "feat/x" }, grant());
+    expect(res).toMatchObject({ outcome: "refused", refusal: "no-credential", output: PLATFORM_HOST_NO_CONTAINER });
+    expect(f.calls).toEqual([]);
+  });
+
+  it("gives a local operation its CA file when the grant allows no sign-in", async () => {
+    platformRecord();
+    const f = fakeExec();
+    const r = rig({ owner: user.id, exec: f.exec, config: hostedConfig() });
+    const res = await brokerRequest(r.ctx, { op: "status" }, grant());
+    expect(res.outcome).toBe("done");
+    expect(f.ops()).toHaveLength(1);
   });
 });
