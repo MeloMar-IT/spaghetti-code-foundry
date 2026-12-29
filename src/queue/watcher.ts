@@ -71,6 +71,7 @@ import { suppliedWorkSource } from "../work-sources/contract.js";
 import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
 import { fixSource } from "../review/pr-fix.js";
 import { PostResumeStarts, postResumesFile } from "./pr-review-resumes.js";
+import { RetryAsks, retryAsksFile } from "./retry-asks.js";
 import { MAX_POST_RESUME_STARTS, POST_STEP, postResumeCountFate, pullsToLookUp, type CountedRun, type OpenHeads, budgetStoppedReview, failedRunsForHead, postAttempts, postRecovery, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
 import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
@@ -2034,6 +2035,7 @@ export class Watcher {
         } catch {
           return false;
         }
+        if (this.retryAsks().unavailable || this.retryAsks().has(issue, runId)) return false; // a retry asked for (#2063)
         return !!run && run.status === "failed" && labelFor(run, this.L) === this.L.failed && !this.issueBusy(issue, run);
       };
       /** Exactly one status label, and it is the working or the queued one. */
@@ -2560,7 +2562,26 @@ export class Watcher {
         : running || queuedId !== undefined || (!!run && this.d.scheduler.isQueued(run.runId)) ? "queued" : undefined;
       // The failed label of a story whose usage limit retries are used up is right, though its run only says "stopped".
       const gaveUp = !job && !!run && status === this.L.failed && this.limitSpent(run);
-      const off = gaveUp ? undefined : worn.map((l) => labelLies(l, job, run, this.L)).find((x) => x !== undefined);
+      // A retry asked for by removing the failed label (#2063): kept while it is the same failed run, nothing of it runs or
+      // waits, and the story has no status label or only the waiting one. Otherwise it is forgotten.
+      const askedFor = this.retryAsks().get(n);
+      const failedNow = !!run && labelFor(run, this.L) === this.L.failed;
+      const kept = !!askedFor && run?.runId === askedFor && !job && queuedId === undefined && run.status !== "running" && failedNow
+        && (worn.length === 0 || (worn.length === 1 && status === this.L.queued));
+      if (askedFor && !kept) {
+        // Started (a newer run or a job) → forgotten. Otherwise the list may lag: forgotten only when GitHub confirms the
+        // retry was cancelled; when that cannot be read or the story still waits, nothing changes in this check.
+        const started = run?.runId !== askedFor || !!job || queuedId !== undefined || run?.status === "running";
+        if (!started && (await this.retryCancelled(n)) !== true) continue;
+        this.forgetRetry(n);
+      }
+      const retrying = kept && status === this.L.queued;
+      // The file of retries cannot be read or is damaged: a waiting label on a failed run may be a retry, so it is left alone (and said once).
+      if (!askedFor && status === this.L.queued && worn.length === 1 && failedNow && !job && this.retryAsks().unavailable) {
+        this.reportRetryProblem();
+        continue;
+      }
+      const off = gaveUp || retrying ? undefined : worn.map((l) => labelLies(l, job, run, this.L)).find((x) => x !== undefined);
       if (off) {
         const checks = (this.labelOff.get(n) ?? 0) + 1;
         offNow.set(n, checks);
@@ -2903,10 +2924,10 @@ export class Watcher {
             }
             holds.push(this.heldRun(issue, run));
           }
-        } else if (this.cfg.one_at_a_time && (!status || answeredEarly)) {
+        } else if (this.cfg.one_at_a_time && (!status || answeredEarly || retrying)) {
           holds.push(this.held("one_at_a_time", issue, { blockingRun }));
           // the lock holds it: it waits for its turn, the label says so
-          if (status !== this.L.queued) {
+          if (status !== this.L.queued && await this.rememberRetry(n, run)) {
             await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
             this.act(`#${n} label → ${this.L.queued} (it waits for its turn)`);
             status = this.L.queued;
@@ -2923,11 +2944,13 @@ export class Watcher {
         continue;
       }
 
-      if (!status || (isBusyLabel(status, this.L) && !run) || answeredEarly) {
+      if (!status || (isBusyLabel(status, this.L) && !run) || answeredEarly || retrying) {
         /** A hold of an issue with no run: the label says it waits for its turn (not working, not left empty). */
         const waitLabel = async () => {
           // an answered question keeps its own rule (dropAnsweredLabels removes needs-info): only fresh issues get the label
           if (status === this.L.queued || answeredEarly) return;
+          // a retry of a failed story is saved first: without it the waiting label would be corrected back to the failed one
+          if (!(await this.rememberRetry(n, run))) return;
           await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           this.act(`#${n} label → ${this.L.queued} (it waits for its turn)`);
           status = this.L.queued;
@@ -2951,10 +2974,11 @@ export class Watcher {
         if (await holdForBase(issue, run?.runId)) { await waitLabel(); continue; }
         // It ran before: GitHub's issue list can lag behind (a just-failed or just-finished issue still
         // listed without its new label, or as open). Ask for this issue directly before starting again.
-        if (run && run.status !== "running" && !(await this.reallyStartable(n))) continue;
+        if (run && run.status !== "running" && !(await this.reallyStartable(n, retrying))) continue;
         if (early.length && !(await this.ackOverrules(n, early, alive))) continue;
         alive();
         const runId = this.startNew(issue, first);
+        this.forgetRetry(n);
         if (early.length) this.plannedAgain(n, runId, early);
         track.runId = runId;
         await this.followJob(n, runId, undefined);
@@ -3524,13 +3548,58 @@ export class Watcher {
   }
 
   /** The issue as GitHub has it right now (not the search list): open, and without a status label. */
-  private async reallyStartable(n: number): Promise<boolean> {
+  private async reallyStartable(n: number, queuedOk = false): Promise<boolean> {
     try {
-      const fresh = await this.store.stateAndLabels(n);
-      return fresh.state.toUpperCase() === "OPEN" && !fresh.labels.some((l) => this.allStatus.includes(l.name));
+      const fresh = await this.store.stateAndLabels(n, OVERRULE_GH_MS);
+      return fresh.state.toUpperCase() === "OPEN" && !fresh.labels.some((l) => this.allStatus.includes(l.name) && !(queuedOk && l.name === this.L.queued));
     } catch {
       return false; // can't tell: try again at the next check rather than start twice
     }
+  }
+
+  /**
+   * Whether a remembered retry was cancelled, read from GitHub now (the issue list can lag): closed, or a status label other
+   * than the waiting one is on it. undefined when the read fails or times out: then nothing is decided.
+   */
+  private async retryCancelled(n: number): Promise<boolean | undefined> {
+    try {
+      const fresh = await this.store.stateAndLabels(n, OVERRULE_GH_MS);
+      if (fresh.state.toUpperCase() !== "OPEN") return true;
+      // the waiting label of a held retry is the queued one (factory:waiting); the approval label is another status
+      return fresh.labels.some((l) => this.allStatus.includes(l.name) && l.name !== this.L.queued);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private retryAskFile?: RetryAsks;
+  /** The retries of failed stories asked for by removing the failed label (#2063). */
+  private retryAsks(): RetryAsks {
+    this.retryAskFile ??= new RetryAsks(retryAsksFile(this.d.runsDir, this.cfg.id), this.repo);
+    return this.retryAskFile;
+  }
+
+  /** Says the problem of the retry file once in the activity. */
+  private reportRetryProblem(): void {
+    const problem = this.retryAsks().problem;
+    if (problem && !this.status.lastActions.some((a) => a.endsWith(problem))) this.act(problem);
+  }
+
+  /**
+   * Before the waiting label goes on a failed story whose start is held, the retry is saved (and the story is read again:
+   * the issue list can lag). False: the label must not go on, the story stays without a status label and the retry stays asked for.
+   */
+  private async rememberRetry(n: number, run: RunSummary | undefined): Promise<boolean> {
+    if (!run || labelFor(run, this.L) !== this.L.failed) return true;
+    if (!(await this.reallyStartable(n))) return false;
+    const ok = this.retryAsks().remember(n, run.runId, new Date().toISOString());
+    if (!ok) this.reportRetryProblem();
+    return ok;
+  }
+
+  private forgetRetry(n: number): void {
+    this.retryAsks().forget(n);
+    this.reportRetryProblem();
   }
 
   /** May this comment's author decide (approve, reject, park)? An app has no user: its own comment (gh says so) counts as written with write access. */
