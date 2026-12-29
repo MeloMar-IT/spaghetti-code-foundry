@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { MERGE_MARKERS_GITFLOW_DIGEST, upgradeGitflowSteps } from "../src/engine/gitflow-upgrade.js";
+import { INDEX_CHECK_GITFLOW_DIGEST, MERGE_MARKERS_GITFLOW_DIGEST, upgradeGitflowSteps } from "../src/engine/gitflow-upgrade.js";
 import { RISKY_STALE_FILE } from "../src/engine/risky-approval.js";
 import { loadFlow, parseFlow } from "../src/flow/load.js";
 import type { Flow, ShellStep } from "../src/flow/schema.js";
@@ -329,9 +329,12 @@ describe("finish_back gives up on the second refusal", () => {
   });
 });
 
-describe("a run saved before the count rule", () => {
+describe.each([
+  { name: "the count rule", file: "gitflow-before-merge-markers.json", digest: MERGE_MARKERS_GITFLOW_DIGEST, hasTool: false },
+  { name: "the index check", file: "gitflow-before-index-check.json", digest: INDEX_CHECK_GITFLOW_DIGEST, hasTool: true },
+])("a run saved before $name", ({ file, digest, hasTool }) => {
   const ids = ["finish_merge", "finish_back", "check_merge", "check_merge_back"];
-  const before: { steps: string[] } = JSON.parse(readFileSync(resolve("tests/fixtures/gitflow-before-merge-markers.json"), "utf8"));
+  const before: { steps: string[] } = JSON.parse(readFileSync(resolve("tests/fixtures", file), "utf8"));
   const current = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
   const shell = (f: Flow, id: string): ShellStep => {
     const s = f.steps.find((x) => x.id === id);
@@ -347,8 +350,9 @@ describe("a run saved before the count rule", () => {
   };
 
   it("the fingerprint is the one of the shipped steps before the change", () => {
-    expect(createHash("sha256").update(JSON.stringify(before.steps)).digest("hex")).toBe(MERGE_MARKERS_GITFLOW_DIGEST);
-    expect(before.steps.every((s) => !s.includes("merge-markers.mjs"))).toBe(true);
+    expect(createHash("sha256").update(JSON.stringify(before.steps)).digest("hex")).toBe(digest);
+    expect(before.steps.some((s) => s.includes("merge-markers.mjs"))).toBe(hasTool);
+    expect(before.steps.some((s) => s.includes("git diff --cached --quiet"))).toBe(false);
   });
 
   it("the exact old steps get the current ones, once", () => {

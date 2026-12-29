@@ -6460,7 +6460,9 @@ flowchart LR
   work tree (`check_merge`, or `check_merge_back` in a hotfix). It goes on only when all of these
   hold: no file is still unmerged; no file gets a new conflict marker from the merge (see "The conflict
   agent finishes" above; a marker that was already there does not count); no tracked file is changed but not staged; and the merge is
-  committed (a pending merge is committed by the check). The merge is never aborted. Then the run goes
+  committed (a pending merge is committed by the check). When the merge is already committed, nothing may be
+  staged beyond it either: a file staged after the commit stops the check (`staged but not committed:`), and
+  nothing is committed by the check (#2031). The merge is never aborted. Then the run goes
   to the tests (`test_develop`, or `test_back`), and the tests must pass before anything is pushed. The
   digest gets one line, `conflict-tree-clean` (fixes alone). If a condition fails, the run stops, lists
   the files left, and one **Needs you** item asks you to resolve them (`conflict-tree-left`, asks you

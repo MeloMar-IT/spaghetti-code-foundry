@@ -3764,7 +3764,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // It passes only when nothing is unmerged, nothing is changed but not staged, the merge result (what is committed: the index
   // of a pending merge, or the commits since develop-before) holds no conflict marker line more often than both sides together
   // minus the base (tools/merge-markers.mjs: a marker line that was already there may stay), and the merge is committed (a pending
-  // merge is committed here). Files are read from git's own output, never split by spaces. The merge is never aborted.
+  // merge is committed here). When the merge is already committed, nothing may be staged beyond HEAD (#2031). Files are read from git's own output, never split by spaces. The merge is never aborted.
   const checkTree = (id, mergedRef, next, description) => ({
     id,
     type: "shell",
@@ -3783,21 +3783,26 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       UNMERGED + ' || stop "cannot read the unmerged files" "git failed"',
       'git diff --quiet; unstaged=$?',
       'pending=no; git rev-parse -q --verify MERGE_HEAD >/dev/null && pending=yes',
+      'staged=0',
       'if [ "$pending" = yes ]; then',
       '  [ "$(git rev-parse MERGE_HEAD)" = "$(git rev-parse "$m^{commit}")" ] || stop "the merge in progress is not the merge of $m" "another merge is pending"',
       'else',
       '  before=$(cat "$d/develop-before" 2>/dev/null)',
       '  { [ -n "$before" ] && git rev-parse -q --verify "$before^{commit}" >/dev/null; } || stop "no merge is pending, and the commit before the merge is not recorded" "no merge to check"',
+      '  # the merge is committed: the index must equal HEAD, nothing is committed here (#2031)',
+      '  git diff --cached --quiet; staged=$?',
+      '  [ "$staged" -le 1 ] || stop "cannot read the staged files" "git failed"',
       'fi',
       '# merge-markers counts the marker lines of the merge result (the index, or the commits) from git, never from working files:',
       '# a file may hold each marker line at most as often as both sides together, minus the base (#1923). 0 clean, 3 markers left.',
       'if [ "$pending" = yes ]; then markers=$(' + MERGE_MARKERS + ' staged); mc=$?; else markers=$(' + MERGE_MARKERS + ' committed "$before" "$m"); mc=$?; fi',
       '[ "$mc" -eq 0 ] || [ "$mc" -eq 3 ] || { printf "%s\\n" "$markers"; stop "cannot scan the merge result for conflict markers" "scan failed"; }',
       '[ "$mc" -eq 3 ] || markers=""',
-      'if [ -n "$left" ] || [ -n "$markers" ] || [ "$unstaged" -ne 0 ]; then',
+      'if [ -n "$left" ] || [ -n "$markers" ] || [ "$unstaged" -ne 0 ] || [ "$staged" -ne 0 ]; then',
       '  [ -z "$left" ] || { echo "still unresolved:"; printf "%s\\n" "$left"; }',
       '  [ -z "$markers" ] || { echo "conflict markers left in:"; printf "%s\\n" "$markers"; }',
       '  [ "$unstaged" -eq 0 ] || { echo "changed but not staged:"; git diff --name-only | head -20; }',
+      '  [ "$staged" -eq 0 ] || { echo "staged but not committed:"; git diff --cached --name-only | head -20; }',
       '  stop "the merge is not finished" "files with conflicts or markers"',
       'fi',
       '[ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"',
