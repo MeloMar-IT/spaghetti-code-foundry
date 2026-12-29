@@ -811,6 +811,35 @@ describe("gitlab code platform", () => {
 The Foundry's own tests run the same ten cases against a test fake. The built-in `github` code platform
 is not built on this contract yet.
 
+### The GitLab plugin
+
+`plugins/gitlab/` supplies a work source and a code platform, both named `gitlab`. Its tests run both
+contract suites (`workSourceContract` and `codePlatformContract`) against its own fake,
+`tests/fixtures/fake-gitlab.ts`. Its mapping of GitLab to the Foundry's terms:
+
+| Foundry | GitLab |
+|---|---|
+| work item | issue (`iid`), its labels as statuses, its notes as comments; system notes are left out |
+| `repo` | project path, URL-encoded in the request |
+| change id | merge request `iid` |
+| `checks` | jobs of the newest pipeline of the ref |
+| `reviews` | approvals (`approved_by`), with state `approved` |
+| `comment` | merge request note |
+
+- **Merges.** `mergeChange` reads the merge request first and merges only when it is open and its head is
+  valid. It sends the head it read as `sha`, so a head that moved answers `merged: false`. A `rebase` merge is
+  refused before any request, since GitLab does the rebase in the background.
+- **Job states.** A failed job that is allowed to fail is `neutral`; a blocking `manual` job is `pending`; a
+  non-blocking `manual` job is `skipped`. An unknown job state is `pending`.
+- **Transport.** Requests use `node:https` only when the plugin has a `ca_file`, with that PEM added to the
+  system roots for its requests. Otherwise they use `fetch`. Redirects and `http:` URLs are refused, and
+  certificate checks are never turned off.
+- **Writes.** A write is sent once and never repeated. If its answer is lost, the caller sees only the
+  generic failure, so the write may have happened in GitLab.
+
+Its options, the start rules and the user steps are in the user guide under "GitLab work source and code
+platform".
+
 ## Secrets
 
 `api.secret(name)` (plugin API `0.6`) reads one stored token by its name, so a plugin can call a
