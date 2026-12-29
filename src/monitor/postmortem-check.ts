@@ -68,14 +68,23 @@ const refused = new Set<string>();
 const fair = (tried: (i: Incident) => string | undefined) => (a: Incident, b: Incident) =>
   (Date.parse(tried(a) ?? "") || 0) - (Date.parse(tried(b) ?? "") || 0) || Date.parse(a.start) - Date.parse(b.start);
 
+/**
+ * One run record: undefined when it is absent; throws a fixed message (never the raw error, which can hold a local path)
+ * when it cannot be read or looked up, so the step stays pending (#2029).
+ */
+function loadRecord(c: Context, dirName: string): RunSummary | undefined {
+  try {
+    return c.load(dirName);
+  } catch {
+    throw new Error("a run record of the incident cannot be read; it is read again at the next check");
+  }
+}
+
+/** A removed record is left out; one that cannot be read throws, so the write, the issue and the gap listing stay pending. */
 function runsOf(c: Context, i: Incident): { dirName: string; run: RunSummary }[] {
   return (i.evidence.runs ?? []).flatMap((dirName) => {
-    try {
-      const run = c.load(dirName);
-      return run ? [{ dirName, run }] : [];
-    } catch {
-      return [];
-    }
+    const run = loadRecord(c, dirName);
+    return run ? [{ dirName, run }] : [];
   });
 }
 
@@ -152,7 +161,7 @@ export async function gapEvidence(c: Context, i: Incident): Promise<GapEvidence>
   const ref = i.postmortem;
   const wanted = i.evidence.runs ?? [];
   const runs = wanted.flatMap((dirName) => {
-    const run = c.load(dirName); // throws when the record cannot be read now
+    const run = loadRecord(c, dirName); // throws when the record cannot be read now
     return run ? [{ dirName, run }] : [];
   });
   if (ref && runs.length === wanted.length && ref.runsMissingSince !== undefined) {

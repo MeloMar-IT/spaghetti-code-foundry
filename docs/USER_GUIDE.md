@@ -5113,6 +5113,9 @@ cause. Every value is cleaned first: tokens and secrets are removed, the names o
 home folder are taken out, and a value that cannot be cleaned with certainty is shown as `(left out)`.
 Nothing of the text goes out that the cleaner would not have allowed.
 
+When a run record of the incident is there but cannot be read, the postmortem, its issue and the
+listing of its gaps wait and are tried again at the next check. A run record that was removed is left out.
+
 The same write-up is filed as one issue, labelled `postmortem`, in the repository of bug stories:
 `monitor.report_to`, or the Foundry's own connected repository when that is not set (see
 [Bug stories from the monitor](#bug-stories-from-the-monitor)). Each issue has a hidden marker. Before a
