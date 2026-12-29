@@ -1,10 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { chmodSync, existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { dataHome } from "./auth/store.js";
 import { prunePlanRecords } from "./skills/plan-record.js";
-import { unlockRunContext } from "./engine/run-context.js";
-import { removeReferences } from "./engine/reference-repos.js";
 import { runDriverHolder } from "./engine/run-driver.js";
 import { restartInterrupted } from "./engine/running.js";
 import { RUN_ID_RE, allRunsDirs, listAllRunIds, loadRun, runFile, type RunSummary } from "./engine/state.js";
@@ -34,6 +32,8 @@ export interface CleanResult {
   runs: string[];
   freedMb: number;
   kept: { runId: string; why: string }[];
+  /** Runs that could not be removed or cleaned, with the error; the others are still handled. */
+  failed: { runId: string; why: string }[];
   /** Plan records removed (or counted, on a dry run); set with `purge` when plan records are cleaned. */
   planRecords?: number;
   /** The plan records could not be cleaned (the store is locked or cannot be written). */
@@ -86,9 +86,58 @@ function sizeMb(path: string): number {
   }
 }
 
+/**
+ * Gives the owner write access to every folder under `path`: a run can hold read-only folders (wrapper copies, reference
+ * copies, the context bundle), and what is in them cannot be removed. Never follows a link, never throws.
+ */
+function unlockFolders(path: string): void {
+  try {
+    const st = lstatSync(path);
+    if (!st.isDirectory()) return;
+    if ((st.mode & 0o700) !== 0o700) chmodSync(path, (st.mode & 0o7777) | 0o700);
+    for (const name of readdirSync(path)) unlockFolders(join(path, name));
+  } catch {
+    // gone, or not ours: the removal that follows says so
+  }
+}
+
+function removeTree(path: string): void {
+  unlockFolders(path);
+  rmSync(path, { recursive: true, force: true });
+}
+
+/**
+ * Removes a run folder, run.json last: when something in it cannot be removed the run is still listed, and the next
+ * purge tries again. Throws the first error, after everything else that can go is gone.
+ */
+function removeRunFolder(dir: string): void {
+  unlockFolders(dir);
+  removeEvidence(dir); // the manifest first; what stays is tried again below
+  let failure: unknown;
+  for (const name of readdirSync(dir)) {
+    if (name === basename(runFile(dir))) continue;
+    try {
+      rmSync(join(dir, name), { recursive: true, force: true });
+    } catch (e) {
+      failure ??= e;
+    }
+  }
+  if (failure) throw failure;
+  rmSync(dir, { recursive: true, force: true });
+}
+
+const whyOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** The time in a run id made by the Foundry (`newRunId`); undefined for any other folder name. */
+function runIdTime(id: string): number | undefined {
+  const m = /^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)-[0-9a-f]{4}$/.exec(id);
+  return m ? Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, +m[6]!) : undefined;
+}
+
 /** Remove a run's workspace; worktrees are unregistered from their repo (the branch is kept). */
 function removeWorkspace(s: RunSummary) {
   const wd = s.workdir!;
+  unlockFolders(wd);
   if (s.branch && s.repo && existsSync(s.repo)) {
     try {
       execFileSync("git", ["-C", s.repo, "worktree", "remove", "--force", wd], { stdio: "ignore" });
@@ -96,7 +145,7 @@ function removeWorkspace(s: RunSummary) {
       // not registered anymore — fall through to a plain delete
     }
   }
-  rmSync(wd, { recursive: true, force: true });
+  removeTree(wd);
   if (s.branch && s.repo && existsSync(s.repo)) {
     try {
       execFileSync("git", ["-C", s.repo, "worktree", "prune"], { stdio: "ignore" });
@@ -125,10 +174,11 @@ function missing(p: string): boolean {
 }
 
 /**
- * The workspace of a run folder that has no run.json (the run no longer exists) goes when it is older than the limit and no
- * live driver holds the folder. Links are never followed; a failed removal is not listed as removed and is tried again later.
+ * Run folders without run.json (the run no longer exists), older than the limit and held by no live driver. Their
+ * workspace goes; with `purge` the whole folder goes when its name is a run id, so what an earlier purge left half removed
+ * does not stay. Links are never followed; a failed removal is reported and tried again later.
  */
-function cleanLeftWorkspaces(o: CleanOptions, cutoff: number, res: CleanResult): void {
+function cleanLeftFolders(o: CleanOptions, cutoff: number, res: CleanResult): void {
   for (const base of allRunsDirs(o.runsDir)) {
     let names: string[];
     try {
@@ -141,18 +191,23 @@ function cleanLeftWorkspaces(o: CleanOptions, cutoff: number, res: CleanResult):
       const dir = join(base, id);
       const ws = join(dir, "workspace");
       try {
-        if (!isRealDir(dir) || !missing(runFile(dir)) || !isRealDir(ws)) continue;
-        if (lstatSync(ws).mtimeMs > cutoff) continue;
+        if (!isRealDir(dir) || !missing(runFile(dir))) continue;
+        // by the id, not the folder's time: a failed removal changes that
+        const made = o.purge ? runIdTime(id) : undefined;
+        const target = made === undefined ? ws : dir;
+        if (made === undefined && !isRealDir(ws)) continue;
+        if ((made ?? lstatSync(ws).mtimeMs) > cutoff) continue;
         if (o.isActive?.(id) || runDriverHolder(dir) !== undefined) {
           res.kept.push({ runId: id, why: "running" });
           continue;
         }
-        const mb = sizeMb(ws);
-        if (!o.dryRun) rmSync(ws, { recursive: true, force: true });
+        const mb = sizeMb(target);
+        if (!o.dryRun) removeTree(target);
         res.freedMb += mb;
-        res.workspaces.push(ws);
-      } catch {
-        res.kept.push({ runId: id, why: "its workspace could not be removed" });
+        if (made === undefined) res.workspaces.push(ws);
+        else res.runs.push(id);
+      } catch (e) {
+        res.failed.push({ runId: id, why: whyOf(e) });
       }
     }
   }
@@ -164,48 +219,55 @@ function cleanLeftWorkspaces(o: CleanOptions, cutoff: number, res: CleanResult):
  */
 export function cleanRuns(o: CleanOptions): CleanResult {
   const cutoff = Date.now() - o.olderThanDays * 86_400_000;
-  const res: CleanResult = { workspaces: [], runs: [], freedMb: 0, kept: [], evidence: [] };
+  const res: CleanResult = { workspaces: [], runs: [], freedMb: 0, kept: [], failed: [], evidence: [] };
   const evidenceDays = o.evidenceOlderThanDays;
   const evidenceCutoff = evidenceDays !== undefined && evidenceDays >= 0 ? Date.now() - evidenceDays * 86_400_000 : undefined;
-  for (const { id, runsDir: folder } of listAllRunIds(o.runsDir)) {
-    const dir = join(folder, id); // the folder it was found in, never the one run.json names
+  const cleanRun = (id: string, dir: string): void => {
     const s = loadRun(o.runsDir, id);
-    if (!s) continue;
+    if (!s) return;
     const when = new Date(s.finishedAt ?? s.startedAt).getTime();
-    if (when > cutoff) continue;
+    if (when > cutoff) return;
     if (o.isActive?.(id)) {
       res.kept.push({ runId: id, why: "running" });
-      continue;
+      return;
     }
     if (PAUSED.includes(s.status) && !o.includePaused) {
       res.kept.push({ runId: id, why: `${s.status} (can be resumed)` });
-      continue;
+      return;
     }
     if (restartInterrupted(s) && !o.includePaused) {
       res.kept.push({ runId: id, why: "interrupted (can be resumed)" });
-      continue;
+      return;
     }
     const ownWorkspace = !!s.workdir && s.workdir.startsWith(dir) && existsSync(s.workdir);
     if (o.purge) {
-      res.freedMb += sizeMb(dir);
-      res.runs.push(id);
+      const mb = sizeMb(dir);
       if (!o.dryRun) {
         if (ownWorkspace) removeWorkspace(s);
-        unlockRunContext(dir);
-        removeReferences(dir); // a crash can leave a locked reference copy (#878)
-        rmSync(dir,{ recursive: true, force: true });
+        removeRunFolder(dir);
       }
+      res.freedMb += mb;
+      res.runs.push(id);
     } else if (ownWorkspace) {
-      res.freedMb += sizeMb(s.workdir!);
-      res.workspaces.push(s.workdir!);
+      const mb = sizeMb(s.workdir!);
       if (!o.dryRun) removeWorkspace(s);
+      res.freedMb += mb;
+      res.workspaces.push(s.workdir!);
     }
     // The run stays: its evidence goes when it is past its own age. (A purge removed it with the run.)
     if (!o.purge && evidenceCutoff !== undefined && when <= evidenceCutoff && hasEvidence(dir)) {
       if (o.dryRun || removeEvidence(dir)) res.evidence.push(id);
     }
+  };
+  for (const { id, runsDir: folder } of listAllRunIds(o.runsDir)) {
+    const dir = join(folder, id); // the folder it was found in, never the one run.json names
+    try {
+      cleanRun(id, dir);
+    } catch (e) {
+      res.failed.push({ runId: id, why: whyOf(e) });
+    }
   }
-  cleanLeftWorkspaces(o, cutoff, res);
+  cleanLeftFolders(o, cutoff, res);
   const home = o.planRecordsHome ?? (resolve(o.runsDir) === resolve(join(dataHome(), "runs")) ? dataHome() : undefined);
   if (o.purge && home) {
     try {

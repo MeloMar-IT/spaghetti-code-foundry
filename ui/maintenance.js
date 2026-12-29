@@ -16,6 +16,7 @@ export async function renderMaintenance(main) {
       mount(out, h("p", { class: dryRun ? "muted flush" : "status ok flush" },
         `${dryRun ? "Would remove" : "Removed"} ${r.workspaces.length} workspace(s)${r.runs.length ? ` and ${r.runs.length} run(s)` : ""}${r.planRecords ? ` and ${r.planRecords} plan record(s)` : ""} · ${r.freedMb} MB`,
         r.kept.length ? ` · keeping ${r.kept.length} paused/running` : "",
+        r.failed?.length ? ` · could not remove ${r.failed.length}: ${r.failed.map((f) => `${f.runId} (${f.why})`).join(", ")}` : "",
         r.planRecordsFailed ? " · plan records could not be cleaned (try again later)" : ""));
     } catch (e) {
       toast(e.message, "error");

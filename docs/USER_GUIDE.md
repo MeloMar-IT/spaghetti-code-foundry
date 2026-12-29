@@ -7865,6 +7865,10 @@ After the first save with a name, an older build of the Foundry rejects the new 
 **Disk** — every run keeps its workspace so you can inspect or resume it. Remove old ones on the
 **Maintenance** page (Administration › System › **Maintenance**, `#/maintenance`; it is not on Settings) or with `scf clean` (branches in your repositories are kept). **Preview** lists what would go; **Clean up** asks first in a dialog.
 
+A run that cannot be removed or cleaned (for example a folder that another user owns) does not stop the clean-up: it is
+named with the error, the other runs are handled, and `scf clean` exits 1. A purge removes `run.json` last, so such a run
+is tried again next time. A purge also removes old run folders that have no `run.json` any more.
+
 **Accounts.** `scf user` keeps accounts in `users.json` in the data folder. Each account has an id,
 name, e-mail, role (`admin` or `user`), status (`active` or `blocked`), password hash, created time
 and last sign-in. An account can have no password yet: it has no hash, it cannot sign in, and it may
