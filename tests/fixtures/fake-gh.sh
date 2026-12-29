@@ -485,6 +485,9 @@ case "$1 $2" in
   "api repos/"*"/actions/runs?"*)
     if [ -z "${FAKE_GH_ACTION_RUNS:-}" ]; then echo '{"total_count":0,"workflow_runs":[]}'; exit 0; fi
     node -e 'const b=new URLSearchParams(process.argv[1].split("?")[1]).get("branch");const l=JSON.parse(process.env.FAKE_GH_ACTION_RUNS)[b]||[];console.log(JSON.stringify({total_count:l.length,workflow_runs:l}))' "$2"; exit $? ;;
+  # "actions/runs/<id>/artifacts?…" (src/environments/deploy-github.ts) prints $FAKE_GH_RUN_ARTIFACTS, else {"total_count":0,"artifacts":[]}; fails through $FAKE_GH_FAIL_ON=artifacts.
+  "api repos/"*"/actions/runs/"[0-9]*"/artifacts?"*)
+    if [ -n "${FAKE_GH_RUN_ARTIFACTS:-}" ]; then printf '%s\n' "$FAKE_GH_RUN_ARTIFACTS"; else echo '{"total_count":0,"artifacts":[]}'; fi; exit 0 ;;
   "api repos/"*"/actions/runs/"[0-9]*"/jobs"*)
     if [ -n "${FAKE_GH_ACTION_JOBS:-}" ]; then printf '%s\n' "$FAKE_GH_ACTION_JOBS"; else echo '{"jobs":[]}'; fi; exit 0 ;;
   "api repos/"*"/actions/jobs/"[0-9]*"/logs")

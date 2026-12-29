@@ -1905,7 +1905,8 @@ An admin sets the list with `PUT /api/admin/repos/:id/environments`, or in the *
     workflow: smoke.yml          # optional: the workflow file that runs the check
 ```
 
-- `workflow`, `smoke`, `watch_minutes` and `production` are checked and stored; later parts of the Foundry use them. They change nothing on this page yet.
+- `workflow`, `watch_minutes` and `production` are checked and stored; later parts of the Foundry use them. They change nothing on this page yet.
+- `smoke` makes the Foundry check the running app after each successful deploy, and after each ready preview, once per deploy or preview. It requests the address and each path, one after another, with a 15 second limit per request, and keeps the status and time of each. A path that does not answer 200 to 399 makes the result `failed`. Addresses that are not https (except http to 127.0.0.1), addresses with a user name or password, and private, loopback or link-local hosts are not requested. With `smoke.workflow`, the Foundry starts that workflow for the deployed commit, follows it, and keeps its link and up to 20 artifacts. The results are stored in `environment-checks.json` in the data folder. The run page that shows them comes in a later change.
 - A bad list gets 400 with the field that is wrong, for example `environments.0.name: …`. `null`, `[]` or empty text clears the list.
 - A save that finishes a leftover change from an earlier save checks the audit log first, for at most 5 seconds in all. If that check runs out of time or reads more than 32 MB, the save answers 503 "try again in a moment" and the leftover change stays pending; the next save checks again.
 - The list covers every record of the same GitHub repository, and each save writes an audit line.

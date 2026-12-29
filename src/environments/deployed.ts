@@ -6,6 +6,7 @@ import { mirrorDir, mirrorIdentity } from "../engine/repo-mirror.js";
 import type { StepRecord } from "../engine/state.js";
 import { fixCommitOf } from "../monitor/fix.js";
 import type { EnvironmentsAnswer } from "./read.js";
+import type { SmokeView } from "./smoke-store.js";
 
 /**
  * Is the change of a run in an environment (#1814)? It joins three answers it already has: the run's commit, the commit
@@ -204,6 +205,8 @@ export interface DeployedWhere {
   deployed: boolean | null;
   reason: string;
   sha?: string;
+  /** The check of the running app after the deploy (#1933); filled by a later part. */
+  check?: SmokeView;
 }
 
 export interface RunEnvironmentsAnswer {
