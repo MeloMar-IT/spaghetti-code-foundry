@@ -121,3 +121,60 @@ describe("testConnection on an Enterprise host", () => {
     expect(lines(hostLog)).toEqual([]);
   });
 });
+
+// a plugin code platform host (#2006): the CA file goes to git for that host only, and never into an answer
+describe("testConnection on a plugin platform host", () => {
+  const PHOST = "gitlab.example.com";
+  const CA2 = "/etc/ssl/platform-ca-private.pem";
+  const PCA = { host: PHOST, caFile: CA2 };
+  let tools: string;
+  let caLog: string;
+  let wrapper: string;
+  let certFail: string;
+
+  beforeAll(() => {
+    tools = mkdtempSync(join(tmpdir(), "platform-git-"));
+    wrapper = join(tools, "git-wrapper");
+    writeFileSync(wrapper, '#!/bin/sh\nprintf \'%s\\t%s\\n\' "${GIT_CONFIG_KEY_0:-}" "${GIT_CONFIG_VALUE_0:-}" >> "$GITCA_LOG"\nexec git "$@"\n', { mode: 0o700 });
+    certFail = join(tools, "git-cert-fail");
+    writeFileSync(certFail, `#!/bin/sh\nprintf '%s\\t%s\\n' "\${GIT_CONFIG_KEY_0:-}" "\${GIT_CONFIG_VALUE_0:-}" >> "$GITCA_LOG"\necho "fatal: unable to access: error setting certificate file: ${CA2}" >&2\nexit 128\n`, { mode: 0o700 });
+  });
+  afterAll(() => {
+    rmSync(tools, { recursive: true, force: true });
+  });
+  beforeEach(() => {
+    caLog = join(logs, "ca.log");
+    writeFileSync(caLog, "");
+    process.env.GITCA_LOG = caLog;
+  });
+  afterEach(() => {
+    delete process.env.GITCA_LOG;
+  });
+
+  it("gives every git process the CA file of that host only, and runs no gh", async () => {
+    const r = await run({ url: `https://${PHOST}/group/app`, method: "https-token", username: "bob", secret: TOKEN }, { platformCa: PCA, git: wrapper });
+    expect(r.checks.map((c) => [c.check, c.ok])).toEqual([["clone", true], ["push", true]]);
+    const seen = lines(caLog);
+    expect(seen.length).toBeGreaterThan(0);
+    for (const l of seen) expect(l).toBe(`http.https://${PHOST}/.sslCAInfo\t${CA2}`);
+    expect(lines(hostLog)).toEqual([]);
+    expect(JSON.stringify(r)).not.toContain(CA2);
+  });
+
+  it("gives git no CA file for another host", async () => {
+    const r = await run({ url: "https://other.example.com/group/app", method: "https-token", username: "bob", secret: TOKEN }, { platformCa: PCA, git: wrapper });
+    expect(r.ok).toBe(true);
+    const seen = lines(caLog);
+    expect(seen.length).toBeGreaterThan(0);
+    for (const l of seen) expect(l).toBe("\t");
+  });
+
+  it("a certificate error naming the CA path is bad-cert and the path is not in the result", async () => {
+    const r = await run({ url: `https://${PHOST}/group/app`, method: "https-token", username: "bob", secret: TOKEN }, { platformCa: PCA, git: certFail });
+    expect(r.ok).toBe(false);
+    expect(r.checks[0]).toMatchObject({ check: "clone", ok: false, code: "bad-cert" });
+    expect(lines(caLog)[0]).toBe(`http.https://${PHOST}/.sslCAInfo\t${CA2}`);
+    expect(JSON.stringify(r)).not.toContain(CA2);
+    expect(r.checks[0]?.message).toContain("code_platform_hosts");
+  });
+});

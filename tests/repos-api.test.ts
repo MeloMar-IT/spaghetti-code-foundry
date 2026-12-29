@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { readAutonomy } from "../src/governance/autonomy-store.js";
 import { addRepo } from "../src/auth/repos.js";
 import { localRepoName } from "../src/auth/local-name.js";
@@ -14,6 +14,7 @@ import { signInAs, type TestSession } from "./helpers/session.js";
 import { fakeKeygen, type FakeKeygen } from "./helpers/ssh-keygen.js";
 
 let base: string;
+const PLATFORM_CA = "/etc/ssl/platform-ca-private.pem";
 const TOKEN = ["github", "pat", ""].join("_") + "Zx9".repeat(12);
 const TOKEN2 = ["github", "pat", ""].join("_") + "Qq7".repeat(12);
 let tmp: string;
@@ -31,6 +32,8 @@ beforeAll(async () => {
   saved = process.env.FACTORY_HOME;
   tmp = mkdtempSync(join(tmpdir(), "repos-api-"));
   process.env.FACTORY_HOME = join(tmp, "home");
+  mkdirSync(join(tmp, "home"), { recursive: true });
+  writeFileSync(join(tmp, "home", "config.yaml"), `code_platform_hosts:\n  - platform: gitlab\n    host: gitlab.example.com\n    ca_file: ${PLATFORM_CA}\n`);
   kc = fakeKeychain();
   kg = fakeKeygen();
   ({ close, base } = await startTestServer({ repo: tmp, runsDir: join(tmp, "runs"), claudeBin: resolve("tests/fixtures/fake-claude.mjs"), watchers: false, log: (m) => void logs.push(m) }));
@@ -577,5 +580,45 @@ describe("SSH deploy key API", () => {
     for (const p of pairs) {
       for (const line of p.privateKey.split("\n").filter((l) => l.length > 20 && !l.includes("-----"))) expect(all).not.toContain(line);
     }
+  });
+});
+
+describe("connecting a repository by platform name (#2006)", () => {
+  type Rec = { id: string; url: string; github?: string; publicKey?: string };
+  const fields = { platform: "gitlab", method: "https-token", username: "me", token: TOKEN };
+
+  it("adds a repository on the listed host, over https and with a deploy key", async () => {
+    const https = await call(ann, "POST", "/api/repos", { ...fields, name: "group/sub/app" });
+    expect(https.status).toBe(201);
+    expect((https.json() as Rec).url).toBe("https://gitlab.example.com/group/sub/app");
+    expect(https.json()).not.toHaveProperty("github");
+    expect(https.text).not.toContain(PLATFORM_CA);
+    const keyed = await call(ann, "POST", "/api/repos", { platform: "gitlab", name: "group/keyed", method: "ssh-deploy-key" });
+    expect(keyed.status).toBe(201);
+    expect((keyed.json() as Rec).url).toBe("git@gitlab.example.com:group/keyed");
+    expect((keyed.json() as Rec).publicKey).toMatch(PUBLIC_KEY_RE);
+    expect(keyed.text).not.toContain(PLATFORM_CA);
+    for (const r of [https, keyed]) expect((await call(ann, "DELETE", `/api/repos/${(r.json() as Rec).id}`)).status).toBe(200);
+  });
+
+  it("refuses what is not allowed with a 400 and adds nothing", async () => {
+    const before = await list(bob);
+    const bad: Record<string, unknown>[] = [
+      { ...fields, platform: "jira", name: "group/app" },
+      { ...fields, platform: "github", name: "group/app" },
+      { ...fields, platform: null, name: "group/app" },
+      { ...fields, platform: 7, name: "group/app" },
+      { ...fields, name: "group/app", url: "https://gitlab.example.com/group/app" },
+      { ...fields, name: "group/app", method: "github-token" },
+      { ...fields, name: "group/app", method: "github-app" },
+      ...["app", "a//b", "/a/b", "a/../b", "a/%2e/b", "a/b\u0001", 7].map((name) => ({ ...fields, name })),
+    ];
+    for (const body of bad) {
+      const r = await call(bob, "POST", "/api/repos", body);
+      expect([r.status, JSON.stringify(body)]).toEqual([400, JSON.stringify(body)]);
+    }
+    const unknown = await call(bob, "POST", "/api/repos", { ...fields, platform: "jira", name: "group/app" });
+    expect(unknown.error()).not.toContain("jira");
+    expect(await list(bob)).toEqual(before);
   });
 });

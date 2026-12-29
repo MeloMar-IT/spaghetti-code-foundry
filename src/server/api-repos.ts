@@ -11,9 +11,11 @@ import { acceptanceAuditDetail, acceptanceView, checkAcceptanceSettings, readAcc
 import { localHasRemote, localRepoName } from "../auth/local-repo.js";
 import { RecipeError, parseRecipe } from "../release/recipe.js";
 import { readyView } from "../refinement/ready-list.js";
-import { enterpriseHostOf, githubKey, githubNameOf, tryParseRepoUrl } from "../auth/repo-url.js";
+import { enterpriseHostOf, githubKey, githubNameOf, platformRepoAddress, platformRepoOf, tryParseRepoUrl } from "../auth/repo-url.js";
+import type { Config } from "../config.js";
+import { platformHostByName, platformHostForUrl } from "../code-platforms/project.js";
 import { type InstallProblem, type RepoApp, installUrl, repoApp, repoInstallation } from "../github-app.js";
-import { type Code, ConnectError, TEST_TIMEOUT_MS, blockedResult, testConnection } from "../repos/connect.js";
+import { type Code, type ConnectOpts, ConnectError, TEST_TIMEOUT_MS, blockedResult, testConnection } from "../repos/connect.js";
 import { StoreError } from "../auth/store.js";
 import { readControllerOff, setRepoController } from "../repos/controller-limits.js";
 import { idsOfRecord, readRunDockerAllowed, recordRunDockerOn, setRepoRunDocker } from "../containers/run-docker.js";
@@ -130,6 +132,31 @@ export function refuseWhileGranted(rec: Pick<RepoRecord, "id">): void {
   if (listUsers().some((u) => u.grants?.some((g) => "repo" in g && g.repo === rec.id))) {
     throw new HttpError(409, "a role is granted for this repository; take the grant away first");
   }
+}
+
+/**
+ * The CA options of a connection test for an address: the GitHub Enterprise Server host wins; else the plugin platform host
+ * when it has a CA file (#2006); else none.
+ */
+export function connectHosts(config: Pick<Config, "github_enterprise" | "code_platform_hosts">, url: string): Pick<ConnectOpts, "enterprise" | "platformCa"> {
+  const listed = enterpriseHostOf(url, config.github_enterprise ?? []);
+  if (listed) return { enterprise: { host: listed.host, ...(listed.ca_file ? { caFile: listed.ca_file } : {}) } };
+  const platform = platformHostForUrl(config, url);
+  return platform?.ca_file ? { platformCa: { host: platform.host, caFile: platform.ca_file } } : {};
+}
+
+const PLATFORM_METHODS = "a plugin platform uses \"https-token\", \"ssh-deploy-key\" or \"none\"; the GitHub methods work only on GitHub";
+
+/** The address of POST /api/repos { platform, name, method }, or a 400. The messages never quote the input. */
+function platformUrlOf(config: Pick<Config, "code_platform_hosts">, body: Record<string, unknown>): string {
+  if (given(body, "url") !== undefined) throw new HttpError(400, 'give either "url", or "platform" with "name"');
+  const method = body.method;
+  if (method !== "https-token" && method !== "ssh-deploy-key" && method !== "none") throw new HttpError(400, PLATFORM_METHODS);
+  const host = platformHostByName(config, body.platform);
+  if (!host) throw new HttpError(400, "no host is listed for this code platform (code_platform_hosts in config.yaml); ask an admin to add it");
+  const name = platformRepoOf(body.name);
+  if (!name) throw new HttpError(400, 'the name must be a repository path such as "group/app": at least two parts, without empty parts, ".", "..", "%", "?", "#" or control characters');
+  return platformRepoAddress(host.host, name, method);
 }
 
 /** A value of the body: missing or null is "not given"; anything else goes to the store, which checks it. */
@@ -634,9 +661,8 @@ export async function testRepo(ctx: ApiContext, user: User, id: string): Promise
     try {
       // one limit for the whole test: what the lookup used is not given to the checks again
       // the CA file of an Enterprise host stays on the server: it goes to the test, never into an answer
-      const listed = enterpriseHostOf(rec.url, ctx.config().github_enterprise ?? []);
-      const enterprise = listed ? { host: listed.host, ...(listed.ca_file ? { caFile: listed.ca_file } : {}) } : undefined;
-      result = blocked ?? (await testConnection({ url: rec.url, method: rec.method, username: rec.username, secret }, { timeoutMs: Math.max(1, started + TEST_TIMEOUT_MS - Date.now()), ...(enterprise ? { enterprise } : {}) }));
+      // the same for the CA file of a listed plugin platform host (#2006)
+      result = blocked ?? (await testConnection({ url: rec.url, method: rec.method, username: rec.username, secret }, { timeoutMs: Math.max(1, started + TEST_TIMEOUT_MS - Date.now()), ...connectHosts(ctx.config(), rec.url) }));
     } catch (e) {
       if (!(e instanceof ConnectError)) throw e;
       ctx.diagLog?.(`repos: test ${e.code}`);
@@ -763,7 +789,9 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
     const body = await readJson(req);
     checkRepoMethod(user, body.method);
     const start = startLevelOf(user, body);
-    const input = { url: given(body, "url") ?? given(body, "name"), method: given(body, "method"), username: given(body, "username"), token: given(body, "token") };
+    // a "platform" key (even null) is always handled here: given() would read null as "not given" and fall through to the url path
+    const platformUrl = Object.hasOwn(body, "platform") ? platformUrlOf(ctx.config(), body) : undefined;
+    const input = { url: platformUrl ?? given(body, "url") ?? given(body, "name"), method: given(body, "method"), username: given(body, "username"), token: given(body, "token") };
     const enterpriseHosts = (ctx.config().github_enterprise ?? []).map((e) => e.host);
     let installationId: string | undefined;
     let authorize: (() => void) | undefined;
