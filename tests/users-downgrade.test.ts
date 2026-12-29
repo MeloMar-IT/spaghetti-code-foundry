@@ -19,6 +19,7 @@ import { exactItem, matchItem } from "../src/data/catalogue.js";
 import { writeBundle } from "../src/data/bundle.js";
 import { DEFAULT_SELECTION } from "../src/data/selection.js";
 import { readTar } from "../src/data/tar.js";
+import { usersDowngradeMarkPath } from "../src/auth/users-downgrade-mark.js";
 import { OLD_ACCOUNT_FIELDS, OldUsersFileSchema } from "./fixtures/users-schema-2026-12-21.js";
 
 // A write that fails on purpose: `fail.file` names the file (by its last path part) and `fail.nth` which write of it throws.
@@ -589,6 +590,138 @@ describe("compatibility mode and replay (#1958)", () => {
     expect(hint).toContain("--discard");
     expect(hint).toContain("1 entry");
     expect(hint).not.toContain("prepared for an older version");
+  });
+});
+
+describe("the undo mark (#2060)", () => {
+  const sidecarIds = (): string[] => (JSON.parse(readFileSync(downgradePath(), "utf8")) as { entries: { id: string }[] }).entries.map((e) => e.id);
+  const withWorkspaces = (run: () => void) => {
+    supplyWorkspaces({ owner: "test", plugin: "test", store: { list: () => [{ id: "default", name: "Default", members: [] }] }, report: () => {} });
+    try {
+      run();
+    } finally {
+      disposeWorkspaces("test");
+    }
+  };
+  const two = () => [person(ADMIN, "Admin", { role: "admin" }), person(ANN, "Ann", { grants: [GRANT] }), person(BOB, "Bob", { grants: [GRANT] })];
+  /** Prepare, delete Ann the way the older version would, undo: Bob is restored and Ann's entry is kept. */
+  const partialUndo = () => {
+    put(two());
+    prepareDowngrade();
+    olderVersionWrites(onDisk().users.filter((u) => u.id !== ANN));
+    const r = undoDowngrade();
+    expect(r.restored.map((x) => x.id)).toEqual([BOB]);
+    expect(r.skipped.map((x) => x.id)).toEqual([ANN]);
+  };
+
+  it("removing the last newer field after a partial undo keeps the mode off, and the sidecar keeps its format", () => {
+    withWorkspaces(() => {
+      partialUndo();
+      expect(Object.keys(JSON.parse(readFileSync(downgradePath(), "utf8")) as object).sort()).toEqual(["committed", "entries", "pendingAudit", "prepared", "version"]);
+      expect(existsSync(usersDowngradeMarkPath())).toBe(true);
+      setGrants(BOB, [], { by: "cli" });
+      expect(stored(BOB)?.grants).toBeUndefined();
+      setGrants(BOB, [GRANT], { by: "cli" });
+      expect(stored(BOB)?.grants).toEqual([GRANT]);
+      setGrants(BOB, [], { by: "cli" });
+      setJiraAccount(BOB, "557058:abc-1", { by: ADMIN });
+      expect(stored(BOB)?.jiraAccountId).toBe("557058:abc-1");
+      expect(sidecarIds()).toEqual([ANN]);
+      setJiraAccount(BOB, null, { by: ADMIN });
+      const hint = downgradeHint() ?? "";
+      expect(hint).toContain("--discard");
+      expect(hint).toContain("1 entry");
+      expect(hint).not.toContain("prepared for an older version");
+    });
+  });
+
+  it("a failed mark write stops the undo: account writes stay refused until a second undo", () => {
+    withWorkspaces(() => {
+      put(two());
+      prepareDowngrade();
+      olderVersionWrites(onDisk().users.filter((u) => u.id !== ANN));
+      fail.file = "users-downgrade-undone.json";
+      fail.nth = 1;
+      fail.seen = 0;
+      expect(() => undoDowngrade()).toThrow();
+      fail.file = "";
+      expect(stored(BOB)?.grants).toEqual([GRANT]);
+      expect(existsSync(usersDowngradeMarkPath())).toBe(false);
+      expect(() => setGrants(BOB, [], { by: "cli" })).toThrow(/downgrade-undo/);
+      undoDowngrade();
+      expect(existsSync(usersDowngradeMarkPath())).toBe(true);
+      setGrants(BOB, [], { by: "cli" });
+      setGrants(BOB, [GRANT], { by: "cli" });
+      expect(stored(BOB)?.grants).toEqual([GRANT]);
+    });
+  });
+
+  it("a sidecar from before the mark gets it at the write that removes the last newer field; a failed mark write keeps the field", () => {
+    withWorkspaces(() => {
+      partialUndo();
+      rmSync(usersDowngradeMarkPath());
+      fail.file = "users-downgrade-undone.json";
+      fail.nth = 1;
+      fail.seen = 0;
+      expect(() => setGrants(BOB, [], { by: "cli" })).toThrow();
+      fail.file = "";
+      expect(stored(BOB)?.grants).toEqual([GRANT]);
+      setGrants(BOB, [], { by: "cli" });
+      expect(existsSync(usersDowngradeMarkPath())).toBe(true);
+      setGrants(BOB, [GRANT], { by: "cli" });
+      expect(stored(BOB)?.grants).toEqual([GRANT]);
+    });
+  });
+
+  it("a stale or damaged mark does not end the mode after a prepare", () => {
+    withWorkspaces(() => {
+      for (const text of [JSON.stringify({ version: 1, prepared: "2000-01-01T00:00:00.000Z" }), "not json"]) {
+        put(two());
+        prepareDowngrade();
+        writeFileSync(usersDowngradeMarkPath(), text);
+        expect(() => setGrants(BOB, [GRANT], { by: "cli" })).toThrow(/downgrade-undo/);
+        expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(true);
+        undoDowngrade();
+        for (const id of [ANN, BOB]) setGrants(id, [], { by: "cli" });
+        rmSync(usersDowngradeMarkPath(), { force: true });
+      }
+    });
+  });
+
+  it("discarding the last entry removes the sidecar and the mark; the next prepare starts without a mark", () => {
+    withWorkspaces(() => {
+      partialUndo();
+      discardEntry(ANN);
+      expect(existsSync(downgradePath())).toBe(false);
+      expect(existsSync(usersDowngradeMarkPath())).toBe(false);
+      setGrants(BOB, [GRANT], { by: "cli" });
+      prepareDowngrade();
+      expect(existsSync(usersDowngradeMarkPath())).toBe(false);
+      expect(() => setGrants(BOB, [GRANT], { by: "cli" })).toThrow(/downgrade-undo/);
+    });
+  });
+
+  it("an undo that restored nothing writes no mark", () => {
+    put(two());
+    prepareDowngrade();
+    olderVersionWrites(onDisk().users.filter((u) => u.role === "admin"));
+    expect(undoDowngrade().skipped).toHaveLength(2);
+    expect(existsSync(usersDowngradeMarkPath())).toBe(false);
+  });
+
+  it("the catalogue lists the mark as essential, and a bundle without state includes it", async () => {
+    expect(exactItem("users-downgrade-undone.json", "file")?.kind).toBe("essential");
+    withWorkspaces(() => partialUndo());
+    const outDir = mkdtempSync(join(tmpdir(), "users-downgrade-mark-out-"));
+    const paths: string[] = [];
+    try {
+      const out = join(outDir, "bundle.tar");
+      await writeBundle({ home, out, selection: { ...DEFAULT_SELECTION, state: false }, stateIncluded: false, now: Date.now(), foundry: { version: "1", commit: null }, host: "box" });
+      for await (const m of readTar(createReadStream(out), { keep: () => true })) paths.push(m.path);
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
+    expect(paths).toContain("data/users-downgrade-undone.json");
   });
 });
 

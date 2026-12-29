@@ -5,7 +5,8 @@ import { auditPath, prepareAuditBatchLocked } from "./audit.js";
 import { grantText, replayAuditsLocked } from "./roles.js";
 import { removeSessionsLocked } from "./sessions.js";
 import { withAuthLock, writeJsonFile } from "./store.js";
-import { NewerAccountFieldsSchema, holdsAccessFields, holdsNewerData, holdsNewerFields, readUsersFile, settleJiraAuditLocked, usersDowngradePath, usersFileProblem, writeUsersFileLocked, type User, type UsersFile } from "./users.js";
+import { clearUndoneMarkLocked, markUndoneLocked } from "./users-downgrade-mark.js";
+import { NewerAccountFieldsSchema, downgradeUndone, holdsAccessFields, holdsNewerFields, readUsersFile, settleJiraAuditLocked, usersDowngradePath, usersFileProblem, writeUsersFileLocked, type User, type UsersFile } from "./users.js";
 
 /**
  * Going back to the version before grants (release-2026-12-21, #1795).
@@ -15,9 +16,10 @@ import { NewerAccountFieldsSchema, holdsAccessFields, holdsNewerData, holdsNewer
  * accounts that had them, because only a block narrows access on the older version. `scf user downgrade-undo` puts the fields
  * back. Undo never changes a status: an admin unblocks each account by hand after checking it.
  *
- * Compatibility mode: while a sidecar exists and users.json holds no newer data, writeUsersFileLocked refuses any newer field, so
+ * Compatibility mode: while a sidecar exists and no undo has put fields back, writeUsersFileLocked refuses any newer field, so
  * the older version stays readable. An undo that stopped before its committed save also refuses account writes, so a retry
- * cannot restore a grant removed in between. The mode ends once undo has committed, even if kept entries remain in the sidecar.
+ * cannot restore a grant removed in between. The mode ends once undo has committed, even if kept entries remain in the sidecar;
+ * the end is recorded in users-downgrade-undone.json (#2060), so it stays when the last newer field is removed later.
  * Crash safety: the sidecar is written before users.json changes and holds the audit lines not written yet. Once users.json
  * has changed, `committed` is set: the lines are then true whatever the state is later. A line already in the audit log is
  * not written again (matched by time, actor, action, account and detail), so every step can run again.
@@ -170,8 +172,10 @@ function writePending(list: readonly Pending[]): void {
 
 /** Saves the sidecar with `pending` and `entries` (default: those of `base`), or removes it when nothing is left. Only inside withAuthLock. */
 function settle(base: Sidecar, pending: readonly Pending[], entries: readonly Entry[] = base.entries): void {
-  if (!entries.length && !pending.length) rmSync(downgradePath(), { force: true });
-  else saveSidecar({ ...base, entries: [...entries], pendingAudit: [...pending] });
+  if (!entries.length && !pending.length) {
+    rmSync(downgradePath(), { force: true });
+    clearUndoneMarkLocked(); // after the sidecar: a stop in between leaves a stale mark, which matches no later sidecar
+  } else saveSidecar({ ...base, entries: [...entries], pendingAudit: [...pending] });
 }
 
 /**
@@ -251,6 +255,7 @@ export function prepareDowngrade(now = new Date()): DowngradeResult {
     if (problem) throw new Error(`users.json would not be valid after the downgrade (${problem}); nothing was changed`);
     // 1. the sidecar with the lines, 2. the sessions, 3. users.json, 4. committed, 5. the lines, 6. the lines cleared
     const side: Sidecar = { version: 1, prepared: time, committed: false, entries, pendingAudit };
+    clearUndoneMarkLocked(); // a mark of an earlier downgrade
     saveSidecar(side);
     const ids = new Set(blocked.map((u) => u.id));
     removeSessionsLocked((s) => ids.has(s.userId));
@@ -303,11 +308,13 @@ export function undoDowngrade(now = new Date()): UndoResult {
     if (todo.size) {
       saveSidecar({ ...side, committed: false, pendingAudit: lines });
       writeUsersFileLocked({ ...file, users: file.users.map((u) => ({ ...u, ...fieldsOf(todo.get(u.id) ?? {}) })) }, { downgradeUndo: true });
+      // the mark before the committed save: if it cannot be written, the sidecar stays uncommitted and account writes stay refused
+      markUndoneLocked(side.prepared);
       // only the skipped entries stay listed: a retry must not restore a grant an admin removed since (#1958). Until this save is
       // in place, the sidecar is uncommitted and writeUsersFileLocked refuses other account writes.
       saveSidecar({ ...committed, entries: keep, pendingAudit: lines });
       writePending(lines);
-    }
+    } else if (done.length) markUndoneLocked(side.prepared);
     settle(committed, [], keep);
     for (const e of [...done, ...todo.values()]) {
       const u = byId.get(e.id)!;
@@ -343,7 +350,7 @@ export function downgradeHint(): string | undefined {
   try {
     if (!hasSidecar()) return undefined;
     const side = readSidecar();
-    if (holdsNewerData(readUsersFile())) {
+    if (downgradeUndone()) {
       const k = side.entries.length;
       return `${k} ${k === 1 ? "entry" : "entries"} of scf user downgrade could not be restored; run: scf user downgrade-undo, or give one up with: scf user downgrade-undo --discard <id>`;
     }
