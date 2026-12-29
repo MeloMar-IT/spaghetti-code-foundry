@@ -105,6 +105,18 @@ export interface AccessInput {
   peer: string | undefined;
   method: string;
   headers: IncomingHttpHeaders;
+  /** The request target (path and query). Optional, so older callers still compile; without it no path is exempt from the Origin check. */
+  url?: string;
+}
+
+/** The one route that a provider's site posts to from another site (#2055). Only this path skips the Origin check. */
+export const POSTED_SIGN_IN_PATH = "/api/identity/finish";
+
+/** True for a POST to exactly the posted sign-in path (before any `?`). Any other spelling keeps the Origin check. */
+function crossSitePost(method: string, url: string | undefined): boolean {
+  if (method !== "POST" || url === undefined) return false;
+  const q = url.indexOf("?");
+  return (q < 0 ? url : url.slice(0, q)) === POSTED_SIGN_IN_PATH;
 }
 
 const first = (v: string | string[] | undefined) => (Array.isArray(v) ? v.join(",") : v);
@@ -120,7 +132,7 @@ export function access(req: AccessInput, cfg: ServerConfig, port: number, gatewa
   const local = loop && !forwarded && isLocalHost(host, port);
   if (!local && !https && !cfg.allow_insecure_http) return { local, https, refusal: "HTTPS required" };
   const origin = req.headers.origin;
-  if (req.method !== "GET" && origin && !sameOrigin(origin, https ? "https" : "http", host)) {
+  if (req.method !== "GET" && origin && !crossSitePost(req.method, req.url) && !sameOrigin(origin, https ? "https" : "http", host)) {
     return { local, https, refusal: "forbidden origin" };
   }
   return { local, https };
@@ -128,7 +140,7 @@ export function access(req: AccessInput, cfg: ServerConfig, port: number, gatewa
 
 /** The access of a request, from the live settings. */
 export const requestAccess = (req: IncomingMessage, cfg: ServerConfig, port: number): Access =>
-  access({ peer: req.socket.remoteAddress, method: req.method ?? "GET", headers: req.headers }, cfg, port, localGateway());
+  access({ peer: req.socket.remoteAddress, method: req.method ?? "GET", headers: req.headers, ...(req.url !== undefined ? { url: req.url } : {}) }, cfg, port, localGateway());
 
 /** Why the server must not listen on this address, or undefined. Only non-local addresses need an admin account,
  * and not in a container: there the first admin may only be creatable once the server runs. */

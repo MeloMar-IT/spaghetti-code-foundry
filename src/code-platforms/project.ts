@@ -1,4 +1,5 @@
-import type { Config } from "../config.js";
+import type { CodePlatformHost, Config } from "../config.js";
+import { tryParseRepoUrl } from "../auth/repo-url.js";
 import { GITHUB_PLATFORM_NAME, suppliedCodePlatform, type CodePlatformHandle } from "./contract.js";
 
 /**
@@ -37,6 +38,21 @@ export function projectPlatform(config: PlatformConfig, repo: string | undefined
   if (name === GITHUB_PLATFORM_NAME) return { kind: "github" };
   const handle = lookup(name);
   return handle ? { kind: "plugin", name, handle } : { kind: "missing", name, reason: missingPlatformText(name) };
+}
+
+type PlatformHosts = Pick<Config, "code_platform_hosts">;
+
+/** The host the admin listed for a plugin platform name (#2006); undefined for an unknown name or a value that is not text. */
+export function platformHostByName(config: PlatformHosts, name: unknown): CodePlatformHost | undefined {
+  if (typeof name !== "string") return undefined;
+  return (config.code_platform_hosts ?? []).find((h) => h.platform === name);
+}
+
+/** The listed plugin platform host of a repository address (#2006); undefined for another host or an address that does not parse. */
+export function platformHostForUrl(config: PlatformHosts, url: string): CodePlatformHost | undefined {
+  const host = tryParseRepoUrl(url)?.host;
+  if (host === undefined) return undefined;
+  return (config.code_platform_hosts ?? []).find((h) => h.host === host);
 }
 
 /** Why a run on this repository may not start; undefined when its platform is usable. */

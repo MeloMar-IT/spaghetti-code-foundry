@@ -7442,6 +7442,16 @@ removes). While the disk of the data folder is under `monitor.disk_low.percent` 
 is 1 day instead, so the folder goes sooner; the log of the clean-up says so. A failed or stopped run that ended within
 that time keeps its workspace, so it can be resumed as before. A `git worktree` command that does not answer within
 30 s is stopped, and the folder is removed anyway.
+
+**Home caches are removed too.** A run's `home/` folder is where its tools write (the `HOME` of a sandboxed step), and
+it often holds more than the workspace. The same clean-up, on the same keep time, removes what is in `home/` of an
+ended run, including a run whose `workspace/` is already gone and an archived run in `runs-archive/` (its keep time
+counts from the end time in `run.json`). Only the names that stay are kept: `.claude`, `.claude.json`, `.codex`,
+`.config`, `.ssh`, `.gnupg`, `.gitconfig`, `.netrc` and `.git-credentials`, so the agents' sessions and your sign-in
+and credential files are not touched. The run record, logs and evidence stay. Each entry is first renamed into
+`home.removing/` of the run, under the run's lock, and then deleted; a removal that did not finish is deleted by the
+next clean-up or at start-up. A `home/` or run folder that is a link is skipped and the log says so. A tool that keeps
+its data under another name in `home/` loses it after the keep time.
 Never touched: a run that is running, queued, waiting for a decision, driven by another process, interrupted by a
 restart (it can be resumed; `scf clean --include-paused` removes it anyway), or holding a code area, and a run whose work folder is not its own `workspace/` folder (a run in place works in the folder of a
 project, also a local project's own folder). The clean-up reads the run list from the run index and opens a
@@ -8590,7 +8600,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/connectors` | yes | no | secret | the approved MCP connectors in `config.yaml` as the file is now (#1738, #1780): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path; `plugin`: the plugin's label), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; `applied` says whether new runs use this list yet (after a restart or a settings save; runs already started keep theirs); a file that is not valid gives 409 and its problems; nothing is connected yet |
 | `GET /api/plugins` | yes | no | secret | the plugins loaded at server start, in order (label, module, version, kind, the plugin API version it declared and what each registered, and the settings, secret names and hosts it declared), and plugin problems; never their options or a secret value |
 | `GET /api/plugins/ui` | yes | yes | secret | the pages and menu items that plugins added and your role may see (`pages`: plugin, id, title, module address, roles; `menu`: plugin, page, label); never a folder, a file path or a plugin option. With `?as=` the role of the viewed user |
-| `PUT /api/config` | yes | no | secret | change the settings (not `plugins`, `services` or `connectors`: a body with one of these keys is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
+| `PUT /api/config` | yes | no | secret | change the settings (not `plugins`, `services`, `connectors`, `github_enterprise` or `code_platform_hosts`: a body with one of these keys is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
 | `GET /api/settings` | yes | no | secret | the description of the settings (label, help, kind, range, default, when a change takes effect) and the start-up settings with their values; no secret |
 | `POST /api/settings/reset` | yes | no | secret | remove one described setting from `config.yaml` so it takes its default (a parent left empty goes too; comments above it stay). With an `X-Config-Version` header a stale version is refused with 409; the answer carries the new version and `removed`, and a `warning` when the folder flush failed; optional `?reason=`, kept with the backup of the change |
 | `GET /api/settings/backups` | yes | no | secret | the backups of settings changes, newest first (`limit`): who, when, why, the changed settings (never a secret) and whether each can be undone |
@@ -8687,6 +8697,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/live` | yes | yes | summary | liveness check of a container (`scf live` calls it): needs no session, answers only `{"ok":true}`; a service token is refused |
 | `GET /api/identity/start` | yes | yes | summary | start an identity provider sign-in (#1706): needs no session; 404 without a provider that redirects; 503 when the provider fails; a service token is refused |
 | `GET /api/identity/callback` | yes | yes | summary | finish an identity provider sign-in (#1706): the provider sends the browser back here; needs no session; 404 without a provider that redirects; 503 when the provider fails; a service token is refused |
+| `POST /api/identity/finish` | yes | yes | summary | take the sign-in answer that the identity provider's site posts (#2055): needs no session and is open to a POST from another site; only application/x-www-form-urlencoded, at most 64 KiB and 20 fields (413, 415); 303 to the provider's location; 404 without a provider that takes posted answers; 503 when the provider fails; a service token is refused |
 | `POST /api/forgot-password` | yes | yes | summary | ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused |
 | `POST /api/product-signals/:owner/:name` | yes | yes | summary | a product's signed alert for the repository `owner/name` (#1799): needs no session; JSON with `title` (and optional `text`, `stack`), or a health result `{ "kind": "health", "ok": false }` (#1806; a failed one is noted, `ok: true` stores nothing; 200 `{ ok, health }`), and the header `X-Signature: sha256=<hex>`, the HMAC-SHA256 of the body with the token the repository's `product_signals` setting names; 200 `{ ok, id, count, created }`; 400 for a body that is not an object with a `title`; 401 for a bad or missing signature or a repository without the setting (one text for all); 413 over 64 KB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret or the data folder cannot be used; 507 when the fault record is full (a new fault is refused, known faults still count); a service token is refused |
 | `GET /api/scim/v2/Users` | yes | yes | secret | SCIM 2.0 (#1709): list the accounts the directory manages (`filter=userName eq "…"` or `externalId eq`, `startIndex`, `count`); needs no session, a SCIM bearer token (`scf_scim_…`, made by `scf user scim token`) and HTTPS (or this computer); 401 for a missing or wrong token or when SCIM is not set up; a service token is refused |
@@ -8772,7 +8783,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/audit/service-line` | yes | no | admin | for a service account only (a person, also an admin, gets 403): write one line of its own into the audit log (`event`, `result` ok, refused or failed, optional `code` and `detail` of at most 300 characters), with its client label and the person it acts for; the text is the program's claim; at most 120 lines a minute (429 with Retry-After); granted only by its own key |
 | `GET /api/repos` | yes | yes | summary | your repositories, each with its autonomy level |
 | `GET /api/repos/methods` | yes | yes | admin | the sign-in methods you may choose (`none` and `local` only for an admin), and the link to install the GitHub App |
-| `POST /api/repos` | yes | yes | admin | add a repository (a URL, and a token or a deploy key for it; an admin may also add `local`: the absolute path of a git repository on this machine, whose stories stay in `.scf/stories/`) |
+| `POST /api/repos` | yes | yes | admin | add a repository (a URL, and a token or a deploy key for it; an admin may also add `local`: the absolute path of a git repository on this machine, whose stories stay in `.scf/stories/`; or `platform` with `name` and `method` for a host listed under `code_platform_hosts`, see [Connect a repository on a plugin code platform host](#connect-a-repository-on-a-plugin-code-platform-host)) |
 | `PUT /api/repos/:id/auth` | yes | yes | admin | change the method, user name, token or address of your repository, or make a new deploy key |
 | `POST /api/repos/:id/move-to-github` | yes | no | admin | move your local project to GitHub: create a private repository with your GitHub token sign-in (or use one of your GitHub repositories), push all branches and tags (never forced), move the stories, then move the watchers and settings and remove the local record; `dryRun` changes nothing and answers a single-use `confirm` token (valid for 10 minutes, none when a story cannot go along); a real move needs that token and stops with 409 ("Nothing was published") when it is missing, used, expired, for another request, or when the branches, tags or stories changed since the check; safe to repeat |
 | `POST /api/repos/:id/publish-remote` | yes | no | secret | Yes, publish for the plain push to the folder's remote (only the owner of the local project): `{ dryRun: true, settings? }` shows the remote of the develop and of the main branch (addresses without sign-in), the branches and the tags, and answers a single-use `confirm` token; `{ confirm, settings? }` then saves the settings and turns `pushRemote` on in one step; 409 when the token does not fit, the remotes or the settings changed since the check, or the folder has no remote; writes an audit line |
@@ -9002,7 +9013,7 @@ How a grant applies:
 2. Do not unblock the blocked accounts on the older version: it does not know their grants and would give them the full role.
 3. Once you are back on this version, run `scf user downgrade-undo`. It puts the fields back on the accounts that are still person accounts and have none of them. It never changes a status, so each account that is still blocked is listed: check it, then unblock it with `scf user unblock <e-mail>`. An entry it cannot restore (the account is gone, is now an admin or a service account, or has grants again) is skipped and stays in `users-downgrade.json`; the command exits 1. Fix the account by hand, or give the entry up with `scf user downgrade-undo --discard <id>` (the id is printed).
 
-`scf user downgrade` refuses to run again while `users-downgrade.json` exists, while a role or grant change still waits for its audit line, and when `config.yaml` has an `identity` section (the older version rejects that section too: copy it aside, remove it, and put it back after `downgrade-undo`). While `users-downgrade.json` exists, this version refuses to write a grant to `users.json`, and `scf serve` and `scf ui` print a reminder to run `downgrade-undo`. Custom roles in `roles.json` are ignored by the older version.
+`scf user downgrade` refuses to run again while `users-downgrade.json` exists, while a role or grant change still waits for its audit line, and when `config.yaml` has an `identity` section (the older version rejects that section too: copy it aside, remove it, and put it back after `downgrade-undo`). While `users-downgrade.json` exists and `users.json` holds no grant, group access, hand grant or Jira account, this version refuses to write one of them, and `scf serve` and `scf ui` print a reminder to run `downgrade-undo`. This also holds while an undo that has put the fields back has not finished saving. Once `downgrade-undo` has finished, these writes work again, even if some entries stay in `users-downgrade.json`: service requests and other account changes are not blocked by those entries. The reminder then names the entries that are still kept and the `scf user downgrade-undo --discard <id>` command. Custom roles in `roles.json` are ignored by the older version.
 
 **Jira accounts (#1947, part 1 of 3 of #1746).** An admin maps a Jira account id to a person account, so that later steps can tell who a Jira commenter is. `PUT /api/users/:id/jira-account` with `{"accountId":"<id>"}` maps it; `{"accountId":null}` removes the mapping. `GET /api/users/jira-accounts` lists the mapped accounts (`accounts`: id, name and `accountId`). Both are admin only. An id is 1 to 128 letters, digits, colons, dashes or underscores. The answers are 400 for a bad id or body, 404 for an unknown account, and 409 for a service account or an id that another account already has; the same value answers `changed: false` and writes nothing. A real change writes one `edit` audit line, which never holds the id. The mapping is stored as `jiraAccountId` in `users.json`; a file without it loads unchanged. The Jira plugin reads each comment's author id into `authorId`, so the id is there for a later step to use.
 
@@ -9288,6 +9299,46 @@ The host is a lower-case host name, without `https://`, a path or a port. `githu
 **Which repositories count as Enterprise.** The Foundry keeps a separate record, `repo-enterprise.json` in the data folder, of the repositories it connected on an Enterprise host. Only those count. A GitLab or plain git repository with the same `owner/name` does not block a github.com run, and removing a host from `config.yaml` does not change which repositories are marked. Do not edit `repo-enterprise.json` by hand.
 
 **If the Foundry stops while a repository is being added.** The record is saved first, with its token after it. If the Foundry stops in between, the next time it reads My repositories it takes the half-saved record back, so the repository is not listed without its token. Add it again. If the record cannot be taken back (for example the disk is full), a new add answers "an earlier add was cut off and could not be taken back yet; try again once the disk is writable" until the disk is writable again.
+
+### Connect a repository on a plugin code platform host
+
+A plugin code platform, such as GitLab, can run on your own host. The admin lists that host in `config.yaml`
+with its CA certificate file, and a user can then connect a repository on it by the platform's name and the
+repository path. This is part 1 of the support for such hosts (#2006): **runs do not change yet**, so a repository
+connected this way is only connected and tested. Runs on these hosts follow later (#1969).
+
+**1. An admin lists the host in `config.yaml`.** Only the file can do this; the API and the Settings page never
+show the list, a save from the interface keeps it, and `PUT /api/config` with this key answers 400.
+
+```yaml
+code_platform_hosts:
+  - platform: gitlab                              # the name the plugin gives its code platform
+    host: gitlab.example.com                      # a lower-case host name, without https://, a path or a port
+    ca_file: /etc/ssl/certs/company-ca.pem        # optional; an absolute path on the server
+```
+
+`github` cannot be a platform here (its hosts are listed under `github_enterprise`), and `github.com` and
+`*.ghe.com` are refused. A platform or a host given twice is refused, a host that is also in `github_enterprise` is
+refused, and at most 20 entries can be listed. The CA file is used for that host only: the connection test passes
+it to git as `http.https://<host>/.sslCAInfo`. Other hosts are not affected. The path never appears in an answer or
+a log.
+
+**2. Connect the repository under My repositories.** Give the platform, the repository path and the sign-in
+method, for example `{"platform": "gitlab", "name": "group/app", "method": "https-token"}` to `POST /api/repos`.
+The address is then `https://gitlab.example.com/group/app`, or `git@gitlab.example.com:group/app` for
+`ssh-deploy-key`. The answer is 201.
+
+- The path has at least two parts, such as `group/app` or `group/sub/app`, and no empty part, `.`, `..`, `%`, `?`,
+  `#` or control characters.
+- The methods are `https-token`, `ssh-deploy-key` and `none`. The GitHub methods (`github-token`, `github-app`) work
+  only on GitHub. A body with both `url` and `platform` is refused with 400.
+- A platform that no host is listed for is refused with 400: ask an admin to add it under `code_platform_hosts`.
+
+The connection test checks git access to the repository. A certificate that cannot be verified gives the message
+"certificate could not be verified", and the message names `code_platform_hosts` as the place to check the CA file.
+
+**Before a rollback.** An older version of the Foundry does not read a `config.yaml` with `code_platform_hosts`.
+Before you go back, remove the entries from the list.
 
 ### Approved connectors
 
@@ -11721,6 +11772,77 @@ you repeat the step. An answer larger than 10 MB, or one of the wrong shape, is 
 **Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
 `work source "jira": read() failed`. Nothing from Jira's answer or from the token is shown.
 
+#### GitLab work source and code platform
+
+The GitLab plugin lets the Foundry use a GitLab project as a source of work items and as the code platform
+for its merge requests. It is in the repository at `plugins/gitlab/`, with no dependencies, so you load it
+by its path. It works with gitlab.com and with a self-hosted GitLab that uses https.
+
+**What it does in this release.** It checks its settings, signs in with an access token, and supplies a work
+source and a code platform, both named `gitlab`. A repository that names `gitlab` under
+`code_platform.repositories` gets its merge requests opened and merged through it (`story pr-open` and
+`story pr-merge`). **No watcher reads GitLab issues yet, and flows cannot run their checks or CI commands on
+GitLab, so a story cannot yet run end to end on GitLab.** Those parts follow in later releases.
+
+1. **Create an access token** in GitLab with the `api` scope, for an account that may read and write the
+   project.
+2. **Store the token** as an admin, as a `token` credential, with the credentials API. Choose a name, such
+   as `gitlab-token`:
+
+   ```
+   POST /api/credentials
+   {"type": "token", "name": "gitlab-token", "secret": "<your token>"}
+   ```
+
+   The token is not written to `config.yaml`, logs or responses. If no token is stored under the name, the
+   plugin warns at start and its calls fail until one is.
+3. **Put the plugin folder outside the runs folders and the repositories the Foundry works on.** A plugin
+   inside one of those folders is refused. Copy `plugins/gitlab/` to another folder.
+4. **List it in `config.yaml`** with the absolute path of `gitlab-plugin.js`:
+
+   ```yaml
+   plugins:
+     - module: /opt/scf/plugins/gitlab/gitlab-plugin.js
+       options:
+         base_url: https://gitlab.example.com        # https, a host name in lower case, no port or path
+         token_secret: gitlab-token                  # the name from step 2, not the token
+         project: group/app                          # the project path, such as group/sub/app
+         ca_file: /etc/scf/gitlab-ca.pem             # optional: a PEM certificate of a private CA
+   ```
+
+   - `base_url` must be `https://` with a host name in lower case. It may not have a port, a path, a user or
+     a query, and an IP address or `localhost` is refused.
+   - `ca_file` is for a self-hosted GitLab whose certificate comes from a private CA. It must be an absolute
+     path to a PEM certificate file of at most 1 MB. It is read once, when the plugin starts, and it is added
+     to the trusted certificates for this plugin's requests only. Certificate checks are never turned off.
+   - An option that would hold a token, a password or a key is refused: the token is only ever named by
+     `token_secret`.
+   - A wrong option stops the start. The message names the option, never its value.
+5. **Restart the server**, because a change to `plugins` is read at start. Then run `scf plugins`: the GitLab
+   plugin is listed with its version and with the work source and code platform `gitlab`.
+6. **Choose it for a repository** in `code_platform.repositories`, for example
+   `"group/app": gitlab`. The repository name is the project path.
+
+**What it sends to GitLab.** Requests go to the GitLab REST v4 API of your `base_url` only, and no redirect is
+followed. Each call has a 30-second limit. A read that fails on the network is tried once more; a write is
+never tried again. Lists are read 100 at a time. An answer larger than 10 MB, or one of the wrong shape, is a
+failure. A merge request is merged only when its state is open; a merge that GitLab refuses (for example
+because the head moved) answers "not merged", and the Foundry does not try again.
+
+**After a failed write.** The generic failure does not say whether GitLab acted. A lost answer to a write
+(a comment, a merge request, a merge or a label change) may still have happened. Before you repeat the step,
+check the issue, the merge request or its notes in GitLab. Comments and merge requests are not safe to repeat.
+A merge can be repeated only after you have checked that the merge request is still open.
+
+**How GitLab's states are shown.** A CI job that is `failed` and allowed to fail is `neutral`; a `manual` job
+that blocks the pipeline is `pending`, and one that does not block it is `skipped`. A job state the plugin does
+not know is `pending`, never a success. Rebase merges are refused, because GitLab does the rebase in the
+background and the result cannot be checked.
+
+**Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
+`code platform "gitlab": mergeChange() failed`. Nothing from GitLab's answer or from the token is shown. A
+malformed answer is reported as `GitLab gave an answer that is not valid`.
+
 ### Directory sign-in (LDAP and Active Directory)
 
 The LDAP plugin (`plugins/ldap/`, #1708) checks passwords against an LDAP or Active Directory server and
@@ -12052,6 +12174,10 @@ makes an incident for a red branch only after an hour.
   are not counted, and the current minute is not counted. A restart that takes longer than a minute counts as down.
 - **What is left out.** Each target says in its definition what it does not count (stories still in progress, a commit still
   within its limit, a fault with no time it could first be found). The Table view has the definition of each target.
+  For fault found in time, a fault is also left out when the server was not running in any complete minute between its
+  first possible time and the moment the monitor first saw it (a restart or an outage), so the monitor is not charged for
+  time it could not work. If the up-minutes record is damaged, or was lost less than 7 days ago, the target shows unknown
+  instead of using up its budget.
 - **When a fault could first be found** is the time its detector says the fault became one: when its condition passed the
   detector's limit, when the N-th event happened, or when the later event that makes it a fault happened. A detector that gives
   no such time uses the earliest time of its evidence that is not in the future. The monitor works this out when it first sees
@@ -15176,7 +15302,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | --- | --- | --- | --- | --- | --- |
 | `limits.issue_cost_usd` | **Spending limit per issue ($):** The most one issue may cost, with its split parts and retries, after which the run stops and waits for a person; empty means no limit. | not set | number, more than 0 | when a run starts or resumes | Settings |
 | `limits.monthly_budget_usd` | **Monthly budget ($):** When this month's spending (UTC) of all runs reaches this, new runs wait until next month; empty means no limit. | not set | number, more than 0 | at once | Settings |
-| `limits.workspace_keep_days` | **Keep a run's workspace (days):** A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space (while the disk is nearly full, under monitor.disk\_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it. | `3` | whole number from 0 to 3650 | at once | Settings |
+| `limits.workspace_keep_days` | **Keep a run's workspace (days):** A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space, and so are the caches and downloads in the run's home folder (the agents' sessions, the Codex login and credential files stay) (while the disk is nearly full, under monitor.disk\_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it. | `3` | whole number from 0 to 3650 | at once | Settings |
 | `limits.min_free_gb` | **Least free disk space (GB):** No new run starts while less than this much disk space is free on the disk of the data folder; runs that work go on; 0 turns the check off. | `3` | number from 0 to 100000 | at once | Settings |
 
 ### Settings: approvals
@@ -15601,6 +15727,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `connectors.*.tools` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
 | `connectors.*.credential` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
 | `github_enterprise` | GitHub Enterprise Server hosts and their CA certificate files are set in config.yaml only, and the API never shows them (#1729). |
+| `code_platform_hosts` | Hosts of self-hosted plugin code platforms and their CA certificate files are set in config.yaml only, and the API never shows them (#2006). |
 | `plugins.*.module` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
 | `plugins.*.options` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
 | `services.*.name` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |

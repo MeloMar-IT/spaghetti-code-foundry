@@ -1,13 +1,13 @@
 import { YAMLParseError } from "yaml";
 import { ZodError } from "zod";
-import { ConfigIssuesError, type Config, type ConnectorConfig, type EnterpriseHost, type PluginConfig, type ServiceConfig } from "../config.js";
+import { ConfigIssuesError, type Config, type ConnectorConfig, type CodePlatformHost, type EnterpriseHost, type PluginConfig, type ServiceConfig } from "../config.js";
 
-type View = Omit<Config, "notify" | "plugins" | "services" | "connectors" | "github_enterprise"> & { notify: Omit<Config["notify"], "slack_webhook"> & { slack_webhook_set: boolean } };
+type View = Omit<Config, "notify" | "plugins" | "services" | "connectors" | "github_enterprise" | "code_platform_hosts"> & { notify: Omit<Config["notify"], "slack_webhook"> & { slack_webhook_set: boolean } };
 
 /** The settings as the API shows them: no Slack webhook, only whether one is set. */
 export function configView(c: Config): View {
   const { slack_webhook, ...notify } = c.notify;
-  const { plugins: _plugins, services: _services, connectors: _connectors, github_enterprise: _enterprise, ...rest } = c;
+  const { plugins: _plugins, services: _services, connectors: _connectors, github_enterprise: _enterprise, code_platform_hosts: _platformHosts, ...rest } = c;
   return { ...rest, notify: { ...notify, slack_webhook_set: typeof slack_webhook === "string" && slack_webhook !== "" } };
 }
 
@@ -49,6 +49,12 @@ export function withStoredConnectors(body: unknown, stored: readonly ConnectorCo
 export function withStoredEnterprise(body: unknown, stored: readonly EnterpriseHost[]): unknown {
   if (!isObj(body) || !stored.length) return body;
   return { ...body, github_enterprise: stored };
+}
+
+/** The body of a save with the stored plugin code platform hosts put back (#2006), so a save from the interface never removes them. Never changes `body`. */
+export function withStoredPlatformHosts(body: unknown, stored: readonly CodePlatformHost[]): unknown {
+  if (!isObj(body) || !stored.length) return body;
+  return { ...body, code_platform_hosts: stored };
 }
 
 /** Why the stored file cannot be read, for an API answer. Never the YAML parser's own words: they quote the lines around the error. */

@@ -242,6 +242,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET live": { path: "live", user: 200, admin: 200 },
   "GET identity/start": { path: "identity/start", user: 404, admin: 404 },
   "GET identity/callback": { path: "identity/callback", user: 404, admin: 404 },
+  "POST identity/finish": { path: "identity/finish", body: {}, user: 404, admin: 404 },
   "POST forgot-password": { path: "forgot-password", body: { email: "nobody@example.invalid" }, user: 404, admin: 404 },
   "GET governor": no("governor", 200),
   "GET board": no("board", 200),

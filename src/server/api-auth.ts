@@ -15,7 +15,7 @@ import { asParam } from "./view-as.js";
 import { findServiceByToken } from "../auth/service-accounts.js";
 import { clientLabel, refuseBearer, resolveActing, serviceBearer } from "./service-requests.js";
 import { directorySignIn, identityRequest, providerSignIn, recheckDirectorySession, recheckProviderSession, type SessionCheck } from "./identity-session.js";
-import { identityRedirectRoute, providerCookieLines } from "./identity-redirect.js";
+import { identityFinishRoute, identityRedirectRoute, providerCookieLines } from "./identity-redirect.js";
 import { isView, viewOf, viewsFor } from "../auth/views.js";
 import { SESSION_TTL_MS, csrfToken, findSession, revokeSession, sessionId } from "../auth/sessions.js";
 import { StoreError } from "../auth/store.js";
@@ -552,7 +552,7 @@ async function setup(ctx: ApiContext, req: IncomingMessage, res: ServerResponse)
   });
 }
 
-/** The routes that need no session: GET /api/live and /api/ready, GET/POST/DELETE /api/session, POST /api/setup, POST /api/set-password and POST /api/forgot-password. */
+/** The routes that need no session: POST /api/identity/finish (#2055), GET /api/live and /api/ready, GET/POST/DELETE /api/session, POST /api/setup, POST /api/set-password and POST /api/forgot-password. */
 export async function authRoutes(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string): Promise<boolean> {
   // POST /api/session/second-factor (#1704) finishes a sign-in that asked for a code; it needs no session
   if (seg.length === 2 && seg[0] === "session" && seg[1] === "second-factor" && method === "POST") return await secondFactorSignIn(ctx, req, res), true;
@@ -561,6 +561,12 @@ export async function authRoutes(ctx: ApiContext, req: IncomingMessage, res: Ser
     notMoved();
     const step = seg[1];
     await guarded(ctx, () => identityRedirectRoute(ctx, req, res, step, cookieName(ctx)));
+    return true;
+  }
+  // POST /api/identity/finish (#2055): the sign-in answer that the provider's site posts as a form; no session
+  if (seg.length === 2 && seg[0] === "identity" && seg[1] === "finish" && method === "POST") {
+    notMoved();
+    await guarded(ctx, () => identityFinishRoute(ctx, req, res, cookieName(ctx)));
     return true;
   }
   if (seg.length !== 1) return false;

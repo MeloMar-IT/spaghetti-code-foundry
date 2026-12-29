@@ -9,7 +9,7 @@ import { inContainer, partLevel } from "../platform/setup.js";
 import { emptyRegistry, pluginsView, readFilePlugins } from "../plugins/load.js";
 import { codePlatformProblems } from "../code-platforms/project.js";
 import { pluginSettingsProblem, settingSections, uiView } from "../plugins/ui.js";
-import { configIssues, configView, storedConfigProblem, withStoredConnectors, withStoredEnterprise, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
+import { configIssues, configView, storedConfigProblem, withStoredConnectors, withStoredEnterprise, withStoredPlatformHosts, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
 import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin } from "../auth/users.js";
 import { KeyError } from "../credentials/keychain.js";
@@ -172,7 +172,10 @@ export function saveConfigBody(ctx: Parameters<Route>[0], req: IncomingMessage, 
   if (typeof body === "object" && body !== null && Object.hasOwn(body, "github_enterprise")) {
     throw new HttpError(400, "github_enterprise is set in config.yaml only: edit the file");
   }
-  const merged = withStoredEnterprise(withStoredConnectors(withStoredServices(withStoredPlugins(withStoredWebhook(body, before.notify.slack_webhook), before.plugins), before.services), before.connectors), before.github_enterprise);
+  if (typeof body === "object" && body !== null && Object.hasOwn(body, "code_platform_hosts")) {
+    throw new HttpError(400, "code_platform_hosts is set in config.yaml only: edit the file");
+  }
+  const merged = withStoredPlatformHosts(withStoredEnterprise(withStoredConnectors(withStoredServices(withStoredPlugins(withStoredWebhook(body, before.notify.slack_webhook), before.plugins), before.services), before.connectors), before.github_enterprise), before.code_platform_hosts);
   try {
     // Do not let a change shut out the browser that sends it (or the proxy it comes through).
     // The monitor goes through the one watcher validator first: plain messages, and only what changed is checked.

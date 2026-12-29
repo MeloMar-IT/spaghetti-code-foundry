@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { removeCredentialsLocked } from "../credentials/store.js";
@@ -276,13 +276,44 @@ export const holdsAccessFields = (u: Pick<User, "grants" | "groupAccess" | "hand
 /** True for an account that holds a field the older version does not know (grants, group access, hand grants, owed audit lines, SCIM state, Jira account). */
 export const holdsNewerFields = (u: User): boolean => holdsAccessFields(u) || u.jiraAccountId !== undefined;
 
+/** True when the file holds data the older version rejects: an account with a newer field, or a pending Jira audit line. */
+export const holdsNewerData = (file: Pick<UsersFile, "users" | "pendingJiraAudit">): boolean =>
+  file.users.some(holdsNewerFields) || file.pendingJiraAudit !== undefined;
+
+/** The `committed` flag of the sidecar. An unreadable sidecar counts as not committed (the safe side: writes are refused). */
+function sidecarCommitted(): boolean {
+  try {
+    return (JSON.parse(readFileSync(usersDowngradePath(), "utf8")) as { committed?: unknown }).committed === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Writes users.json. Only inside withAuthLock. While a downgrade is prepared, no account may hold a newer field: the older
- * version would then reject the whole file again. `downgradeUndo` is the one writer that restores them.
+ * The compatibility mode of a prepared downgrade (#1958). It is on while a sidecar exists and either the current users.json holds
+ * no newer data (the older version can still read it), or an undo stopped before its committed save (fields are back, the
+ * sidecar does not say so yet). It ends once undo has committed, even if kept entries remain. Only inside withAuthLock.
  */
-export function writeUsersFileLocked(file: UsersFile, opts: { downgradeUndo?: boolean } = {}): void {
-  if (!opts.downgradeUndo && file.users.some(holdsNewerFields) && existsSync(usersDowngradePath())) {
-    throw new Error("users.json is prepared for an older version: grants and group access cannot be written until scf user downgrade-undo has run");
+export function downgradeCompatLocked(current?: UsersFile): boolean {
+  if (!existsSync(usersDowngradePath())) return false;
+  return !holdsNewerData(current ?? read()) || !sidecarCommitted();
+}
+
+/**
+ * Writes users.json. Only inside withAuthLock. While the compatibility mode is on, no account may hold a newer field: the older
+ * version would then reject the whole file. While an undo is unfinished, no other writer may change accounts that it restored
+ * (a retried undo would otherwise restore a grant removed in between). `downgradeUndo` is the undo writer; `downgradePrepare`
+ * is the prepare writer, which strips the fields and so may run while the file still holds them.
+ */
+export function writeUsersFileLocked(file: UsersFile, opts: { downgradeUndo?: boolean; downgradePrepare?: boolean } = {}): void {
+  if (!opts.downgradeUndo && existsSync(usersDowngradePath())) {
+    const current = read();
+    if (!opts.downgradePrepare && holdsNewerData(current) && !sidecarCommitted()) {
+      throw new Error("users.json has fields put back by an unfinished scf user downgrade-undo: run scf user downgrade-undo first");
+    }
+    if (holdsNewerData(file) && downgradeCompatLocked(current)) {
+      throw new Error("users.json is prepared for an older version: grants and group access cannot be written until scf user downgrade-undo has run");
+    }
   }
   writeJsonFile(usersPath(), file);
 }
@@ -436,7 +467,7 @@ export function setJiraAccount(id: string, accountId: string | null, opts?: Chan
   const by = opts?.by;
   return withAuthLock(() => {
     // An older version rejects this field and the owed mark: nothing is written while users.json is prepared for it.
-    if (existsSync(usersDowngradePath())) throw new UserError("changed", "users.json is prepared for an older version: Jira accounts cannot be changed until scf user downgrade-undo has run");
+    if (downgradeCompatLocked()) throw new UserError("changed", "users.json is prepared for an older version: Jira accounts cannot be changed until scf user downgrade-undo has put the saved fields back");
     const file = settleJiraAuditLocked();
     const u = file.users.find((o) => o.id === id);
     if (!u) throw new UserError("not-found", "no such account");

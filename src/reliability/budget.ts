@@ -170,6 +170,8 @@ export function inputForRepo(input: ReliabilityInput, repo: string, selfRepo: st
     incidents: input.incidents.filter((i) => mine((i as { repo?: string }).repo)),
     findings: input.findings.filter((f) => mine((f as { repo?: string }).repo)),
     up: own ? input.up : { version: 1, days: {} },
+    // the up-minutes count as health_up for the own repository only, but every repository's faults are judged against them (#1916)
+    monitorUp: input.monitorUp ?? input.up,
   };
 }
 

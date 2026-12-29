@@ -235,6 +235,19 @@ describe("going back to the older version (scf user downgrade)", () => {
     expect(JSON.stringify(audit())).not.toContain(JIRA);
   });
 
+  it("a mapping works after a partial undo, while an entry is still kept (#1958)", async () => {
+    const ann = await person("Ann");
+    const bob = await person("Bob");
+    setJiraAccount(ann, JIRA, { by: ADMIN });
+    setJiraAccount(bob, "557058:abc-9", { by: ADMIN });
+    prepareDowngrade();
+    const file = rawUsers();
+    writeFileSync(usersPath(), JSON.stringify({ ...file, users: file.users.filter((u) => u.id !== bob) }));
+    expect(undoDowngrade().skipped.map((s) => s.id)).toEqual([bob]);
+    expect(() => setJiraAccount(ann, "557058:abc-2", { by: ADMIN })).not.toThrow();
+    expect(getUser(ann)?.jiraAccountId).toBe("557058:abc-2");
+  });
+
   it("settles an owed audit line first, so the file the older version reads has no mark", async () => {
     const ann = await person("Ann");
     flags.failAppend = true;

@@ -9,7 +9,8 @@ import { intentsPath } from "../src/auth/role-pending.js";
 import { addSessionLocked, readSessions } from "../src/auth/sessions.js";
 import { withAuthLock } from "../src/auth/store.js";
 import { setGrants } from "../src/auth/roles.js";
-import { ACCOUNT_FIELDS, readUsersFile, usersPath, writeUsersFileLocked, type User } from "../src/auth/users.js";
+import { createServiceAccount, recordServiceUse } from "../src/auth/service-accounts.js";
+import { ACCOUNT_FIELDS, readUsersFile, setJiraAccount, usersPath, writeUsersFileLocked, type User } from "../src/auth/users.js";
 import { disposeWorkspaces, supplyWorkspaces } from "../src/workspaces/list.js";
 import {
   NEWER_ACCOUNT_FIELDS, discardEntry, downgradeHint, downgradePath, prepareDowngrade, replayDowngradeAuditsLocked, undoDowngrade,
@@ -21,11 +22,22 @@ import { readTar } from "../src/data/tar.js";
 import { OLD_ACCOUNT_FIELDS, OldUsersFileSchema } from "./fixtures/users-schema-2026-12-21.js";
 
 // A write that fails on purpose: `fail.file` names the file (by its last path part) and `fail.nth` which write of it throws.
-const fail = vi.hoisted(() => ({ file: "", nth: 0, seen: 0 }));
+// `fail.append` n: the n-th audit line appended since `fail.appended` was reset throws (0 = never).
+const fail = vi.hoisted(() => ({ file: "", nth: 0, seen: 0, append: 0, appended: 0 }));
 vi.mock("../src/auth/store.js", async (orig) => {
   const real = await orig<typeof import("../src/auth/store.js")>();
   return {
     ...real,
+    openAppendLocked: (path: string) => {
+      const file = real.openAppendLocked(path);
+      return {
+        append: (line: string) => {
+          if (fail.append && ++fail.appended === fail.append) throw new real.StoreError("cannot-write", path, "cannot be written (ENOSPC)");
+          file.append(line);
+        },
+        close: () => file.close(),
+      };
+    },
     writeJsonFile: (path: string, data: unknown, before?: (tmp: string) => void) => {
       if (fail.file && path.endsWith(fail.file) && ++fail.seen === fail.nth) throw new real.StoreError("cannot-write", path, "cannot be written (ENOSPC)");
       real.writeJsonFile(path, data, before);
@@ -75,6 +87,8 @@ beforeEach(() => {
   fail.file = "";
   fail.nth = 0;
   fail.seen = 0;
+  fail.append = 0;
+  fail.appended = 0;
 });
 afterEach(() => {
   if (saved === undefined) delete process.env.FACTORY_HOME;
@@ -401,6 +415,180 @@ describe("audit lines that cannot be written yet", () => {
     } finally {
       disposeWorkspaces("test");
     }
+  });
+});
+
+describe("compatibility mode and replay (#1958)", () => {
+  const PREPARED = "none (prepared for an older version)";
+  const sidecarIds = (): string[] => (JSON.parse(readFileSync(downgradePath(), "utf8")) as { entries: { id: string }[] }).entries.map((e) => e.id);
+  const withWorkspaces = (run: () => void) => {
+    supplyWorkspaces({ owner: "test", plugin: "test", store: { list: () => [{ id: "default", name: "Default", members: [] }] }, report: () => {} });
+    try {
+      run();
+    } finally {
+      disposeWorkspaces("test");
+    }
+  };
+  /** The lines an undo wrote for one account (not the prepare line, and not the "none" of a hand change). */
+  const restoredLines = (id: string) => auditLines().filter((l) => l.action === "grant-change" && l.target === id && l.detail !== PREPARED && l.detail !== "none");
+
+  it("a partial undo ends the compatibility mode: a service request writes its time of use", () => {
+    put(standard());
+    const svc = createServiceAccount({ name: "Robot", scope: ["GET runs"] }).account.id;
+    prepareDowngrade();
+    olderVersionWrites(onDisk().users.filter((u) => u.id !== ANN));
+    expect(undoDowngrade().skipped.map((s) => s.id)).toEqual([ANN]);
+    expect(recordServiceUse(svc, { result: "ok", target: "GET runs" }, { touch: true })).toBe(true);
+    expect((stored(svc) as unknown as { token: { used?: string } }).token.used).toBeDefined();
+    expect(sidecarIds()).toEqual([ANN]);
+  });
+
+  it("after a partial undo, setGrants on another account and a Jira mapping work", () => {
+    withWorkspaces(() => {
+      put(standard());
+      prepareDowngrade();
+      olderVersionWrites(onDisk().users.filter((u) => u.id !== ANN));
+      undoDowngrade();
+      setGrants(BOB, [GRANT], { by: "cli" });
+      expect(stored(BOB)?.grants).toEqual([GRANT]);
+      setJiraAccount(BOB, "557058:abc-1", { by: ADMIN });
+      expect(stored(BOB)?.jiraAccountId).toBe("557058:abc-1");
+      expect(sidecarIds()).toEqual([ANN]);
+    });
+  });
+
+  it("an undo that restored nothing keeps the compatibility mode until the entries are discarded", () => {
+    withWorkspaces(() => {
+      put(standard());
+      prepareDowngrade();
+      olderVersionWrites(onDisk().users.filter((u) => ![ANN, CARL, PIA].includes(u.id)));
+      expect(undoDowngrade().skipped).toHaveLength(3);
+      expect(() => setGrants(BOB, [GRANT], { by: "cli" })).toThrow(/downgrade-undo/);
+      expect(() => setJiraAccount(BOB, "557058:abc-1", { by: ADMIN })).toThrow(expect.objectContaining({ code: "changed" }));
+      expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(true);
+      for (const id of [ANN, CARL, PIA]) discardEntry(id);
+      setGrants(BOB, [GRANT], { by: "cli" });
+      expect(stored(BOB)?.grants).toEqual([GRANT]);
+    });
+  });
+
+  it("right after prepare, a write that adds a grant or a pending Jira mark is refused", () => {
+    put(standard());
+    prepareDowngrade();
+    const users = onDisk().users;
+    expect(() => withAuthLock(() => writeUsersFileLocked({ version: 1, users: users.map((u) => (u.id === BOB ? { ...u, grants: [GRANT] } : u)) }))).toThrow(/downgrade-undo/);
+    expect(() => withAuthLock(() => writeUsersFileLocked({ version: 1, users, pendingJiraAudit: { by: "cli", time: new Date().toISOString(), userId: BOB } }))).toThrow(/downgrade-undo/);
+    expect(OldUsersFileSchema.safeParse(onDisk()).success).toBe(true);
+  });
+
+  it("a failed 3rd append of a prepare: the replay leaves every line in the log once", () => {
+    put(standard());
+    fail.append = 3;
+    expect(() => prepareDowngrade()).toThrow();
+    fail.append = 0;
+    expect(withAuthLock(() => replayDowngradeAuditsLocked())).toBe(0);
+    expect(auditLines().filter((l) => l.action === "block")).toHaveLength(2);
+    expect(auditLines().filter((l) => l.action === "grant-change" && l.detail === PREPARED)).toHaveLength(3);
+    expect(sidecarIds()).toHaveLength(3);
+  });
+
+  it("a stop after the lines and before the sidecar is settled writes nothing twice", () => {
+    put(standard());
+    fail.file = "users-downgrade.json";
+    fail.nth = 3;
+    expect(() => prepareDowngrade()).toThrow();
+    fail.file = "";
+    withAuthLock(() => replayDowngradeAuditsLocked());
+    undoDowngrade();
+    expect(auditLines().filter((l) => l.action === "block")).toHaveLength(2);
+    expect(auditLines().filter((l) => l.detail === PREPARED)).toHaveLength(3);
+    for (const id of [ANN, CARL, PIA]) expect(restoredLines(id)).toHaveLength(1);
+    expect(existsSync(downgradePath())).toBe(false);
+  });
+
+  it("a failed append of an undo line: service writes work at once, and a second undo writes each line once", () => {
+    put(standard());
+    const svc = createServiceAccount({ name: "Robot", scope: ["GET runs"] }).account.id;
+    prepareDowngrade();
+    fail.append = 2;
+    fail.appended = 0;
+    expect(() => undoDowngrade()).toThrow();
+    fail.append = 0;
+    expect(recordServiceUse(svc, { result: "ok", target: "GET runs" }, { touch: true })).toBe(true);
+    expect(onDisk().users.filter((u) => u.grants !== undefined)).toHaveLength(3);
+    undoDowngrade();
+    for (const id of [ANN, CARL, PIA]) expect(restoredLines(id)).toHaveLength(1);
+    expect(existsSync(downgradePath())).toBe(false);
+  });
+
+  it("a failed committed save of the sidecar: account writes are refused, and a retried undo does not restore a removed grant", () => {
+    withWorkspaces(() => {
+      put(standard());
+      prepareDowngrade();
+      // the 2nd sidecar write of an undo is the committed save (the 1st is the uncommitted one)
+      fail.file = "users-downgrade.json";
+      fail.nth = 2;
+      fail.seen = 0;
+      expect(() => undoDowngrade()).toThrow();
+      fail.file = "";
+      expect(stored(ANN)?.grants).toEqual([GRANT]); // users.json was written
+      expect(() => setGrants(ANN, [], { by: "cli" })).toThrow(/downgrade-undo/);
+      expect(stored(ANN)?.grants).toEqual([GRANT]);
+      undoDowngrade();
+      expect(stored(ANN)?.grants).toEqual([GRANT]);
+      expect(restoredLines(ANN)).toHaveLength(1);
+      expect(existsSync(downgradePath())).toBe(false);
+    });
+  });
+
+  it("after a failed committed save, discarding another entry does not lift the guard: a removed grant is not restored", () => {
+    withWorkspaces(() => {
+      put(standard());
+      prepareDowngrade();
+      olderVersionWrites(onDisk().users.filter((u) => u.id !== CARL)); // CARL is deleted: its entry is skipped
+      fail.file = "users-downgrade.json";
+      fail.nth = 2;
+      fail.seen = 0;
+      expect(() => undoDowngrade()).toThrow();
+      fail.file = "";
+      expect(() => discardEntry(CARL)).toThrow(/downgrade-undo/);
+      expect(() => setGrants(ANN, [], { by: "cli" })).toThrow(/downgrade-undo/);
+      expect(stored(ANN)?.grants).toEqual([GRANT]);
+      undoDowngrade();
+      expect(stored(ANN)?.grants).toEqual([GRANT]);
+      expect(restoredLines(ANN)).toHaveLength(1);
+      expect(sidecarIds()).toEqual([CARL]);
+      discardEntry(CARL); // once undo has committed, the discard works
+      expect(existsSync(downgradePath())).toBe(false);
+    });
+  });
+
+  it("a restored grant removed after a failed undo stays removed", () => {
+    withWorkspaces(() => {
+      put(standard());
+      prepareDowngrade();
+      fail.append = 2;
+      fail.appended = 0;
+      expect(() => undoDowngrade()).toThrow();
+      fail.append = 0;
+      setGrants(ANN, [], { by: "cli" });
+      expect(stored(ANN)?.grants ?? []).toEqual([]);
+      undoDowngrade();
+      expect(stored(ANN)?.grants ?? []).toEqual([]);
+      expect(restoredLines(ANN)).toHaveLength(1);
+      expect(existsSync(downgradePath())).toBe(false);
+    });
+  });
+
+  it("the hint names the kept entries and --discard after a partial undo", () => {
+    put(standard());
+    prepareDowngrade();
+    olderVersionWrites(onDisk().users.filter((u) => u.id !== ANN));
+    undoDowngrade();
+    const hint = downgradeHint() ?? "";
+    expect(hint).toContain("--discard");
+    expect(hint).toContain("1 entry");
+    expect(hint).not.toContain("prepared for an older version");
   });
 });
 

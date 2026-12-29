@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.14`):
+The public names are (plugin API `0.15`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.14"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.15"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -82,7 +82,8 @@ for sign-in at another site (see [Redirect sign-in](#redirect-sign-in)); the bui
 a user name and password for sign-in and says which groups the person is in (see [Directory](#directory)).
 Version `0.13` added `api.connector(server)`, a read-only connector a
 plugin supplies (see [Connectors](#connectors)). Version `0.14` added `api.auditSink(sink)` (see
-[Audit sinks](#audit-sinks)).
+[Audit sinks](#audit-sinks)). Version `0.15` added the optional `finish()` of an identity provider (see
+[Posted sign-in answer](#posted-sign-in-answer-finish)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -106,12 +107,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.14") throw new Error("needs plugin API 0.14");
+  if (api.version !== "0.15") throw new Error("needs plugin API 0.15");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.14"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.15"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -199,7 +200,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.14"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.15"` in this release.
 
 ## Usage events
 
@@ -446,6 +447,27 @@ api.identityProvider({
   that names no provider detail; nothing of your provider's text reaches responses, logs or problems.
 - **Sign-in.** After the callback, the browser's next `GET /api/session` calls `resolve` as usual, so the
   identity rules above (groups, roles, workspace, the mirror record) apply unchanged.
+
+#### Posted sign-in answer: `finish`
+
+A provider whose own site posts the sign-in answer as a form (SAML) can add an optional
+`finish(request, form, signal)` (#2055). `form` is a frozen object of the posted fields. It returns the same
+`{ location, cookies? }` as `redirect`, checked by the same code.
+
+- **Route.** `POST /api/identity/finish` needs no session. It answers 404 when there is no provider or the
+  provider has no `finish`, 415 for any content type other than `application/x-www-form-urlencoded`, and 413
+  for a body over 64 KiB or more than 20 fields. A field named twice gives 400. A good answer is a 303 to the
+  `location`, with the `scf_idp_*` cookies set as for `redirect`. A throw, a timeout, an invalid answer or 8
+  calls already waiting gives the same fixed 503 text. `finish` has 5 seconds and its own 8 places.
+- **Same site.** The `location` must be a path on this server (one `/`, not `//` or `/\`). An absolute address
+  is refused, so the route cannot be used as an open redirect.
+- **Other sites may post.** The route skips the Origin check, on this one path only. The host and https checks
+  stay. The provider must verify the posted answer itself (for SAML, the signature).
+- **Cookies and Lax.** A cross-site POST does not carry the `SameSite=Lax` cookies that `start` set. Set the
+  cookies you need in the `finish` answer and point the `location` at `GET /api/identity/callback`, where the
+  Lax flow cookie is sent again.
+- **Contract test.** The last case of `identityProviderContract` checks that `finish` is a function when given.
+  When the subject has `finish: { request, form }`, `finish` must answer a valid same-site redirect.
 
 ### Identity contract tests
 
@@ -762,6 +784,13 @@ The platform has six functions. Each takes an `AbortSignal` last and may return 
   first one stays.
 - **Removal.** When the plugin is disposed, or the start fails after this plugin, its platform is removed,
   and any handle kept from before refuses every call.
+- **Hosts (#2006).** The platform's own host is not known to the plugin API. The admin lists it in
+  `config.yaml` under `code_platform_hosts`, with the platform name and the host (and an optional `ca_file`).
+  The Foundry then connects a repository by the platform name and the repository path, as
+  `https://<host>/<name>` (or `git@<host>:<name>`). The CA file is given to git for that host only, in the
+  connection test. The plugin does not read the list and gets no CA file; a plugin that talks to its host
+  itself keeps its own `ca_file` option, as in [The GitLab plugin](#the-gitlab-plugin). Runs on such a
+  repository are not supported yet (#1969).
 
 ### Code platform contract tests
 
@@ -810,6 +839,35 @@ describe("gitlab code platform", () => {
 
 The Foundry's own tests run the same ten cases against a test fake. The built-in `github` code platform
 is not built on this contract yet.
+
+### The GitLab plugin
+
+`plugins/gitlab/` supplies a work source and a code platform, both named `gitlab`. Its tests run both
+contract suites (`workSourceContract` and `codePlatformContract`) against its own fake,
+`tests/fixtures/fake-gitlab.ts`. Its mapping of GitLab to the Foundry's terms:
+
+| Foundry | GitLab |
+|---|---|
+| work item | issue (`iid`), its labels as statuses, its notes as comments; system notes are left out |
+| `repo` | project path, URL-encoded in the request |
+| change id | merge request `iid` |
+| `checks` | jobs of the newest pipeline of the ref |
+| `reviews` | approvals (`approved_by`), with state `approved` |
+| `comment` | merge request note |
+
+- **Merges.** `mergeChange` reads the merge request first and merges only when it is open and its head is
+  valid. It sends the head it read as `sha`, so a head that moved answers `merged: false`. A `rebase` merge is
+  refused before any request, since GitLab does the rebase in the background.
+- **Job states.** A failed job that is allowed to fail is `neutral`; a blocking `manual` job is `pending`; a
+  non-blocking `manual` job is `skipped`. An unknown job state is `pending`.
+- **Transport.** Requests use `node:https` only when the plugin has a `ca_file`, with that PEM added to the
+  system roots for its requests. Otherwise they use `fetch`. Redirects and `http:` URLs are refused, and
+  certificate checks are never turned off.
+- **Writes.** A write is sent once and never repeated. If its answer is lost, the caller sees only the
+  generic failure, so the write may have happened in GitLab.
+
+Its options, the start rules and the user steps are in the user guide under "GitLab work source and code
+platform".
 
 ## Secrets
 
@@ -1093,7 +1151,7 @@ export function register(api) {
 - A second call, a call after `register(api)` ended, or an invalid connector stops the start, with the
   plugin named in the message.
 - Two plugins that supply the same name: the first keeps it, and the second is listed as a plugin problem.
-- `api.version` is `"0.14"` in this release. A step that names the connector reaches `call()` through the
+- `api.version` is `"0.15"` in this release. A step that names the connector reaches `call()` through the
   run's broker and a per-run endpoint on 127.0.0.1 (#1942, see [Approved connectors](USER_GUIDE.md#approved-connectors)).
   A step whose plugin is not loaded, or which offers none of its read tools, is refused with `[connector-plugin]`.
   The health page lists a config entry whose plugin is missing, supplies another name, or does not offer its tool.
