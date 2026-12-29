@@ -5,7 +5,7 @@ import { auditPath, prepareAuditBatchLocked } from "./audit.js";
 import { grantText, replayAuditsLocked } from "./roles.js";
 import { removeSessionsLocked } from "./sessions.js";
 import { withAuthLock, writeJsonFile } from "./store.js";
-import { NewerAccountFieldsSchema, holdsAccessFields, holdsNewerFields, readUsersFile, settleJiraAuditLocked, usersDowngradePath, usersFileProblem, writeUsersFileLocked, type User, type UsersFile } from "./users.js";
+import { NewerAccountFieldsSchema, holdsAccessFields, holdsNewerData, holdsNewerFields, readUsersFile, settleJiraAuditLocked, usersDowngradePath, usersFileProblem, writeUsersFileLocked, type User, type UsersFile } from "./users.js";
 
 /**
  * Going back to the version before grants (release-2026-12-21, #1795).
@@ -15,7 +15,9 @@ import { NewerAccountFieldsSchema, holdsAccessFields, holdsNewerFields, readUser
  * accounts that had them, because only a block narrows access on the older version. `scf user downgrade-undo` puts the fields
  * back. Undo never changes a status: an admin unblocks each account by hand after checking it.
  *
- * While a sidecar exists, writeUsersFileLocked refuses any account with a newer field, so the older version stays readable.
+ * Compatibility mode: while a sidecar exists and users.json holds no newer data, writeUsersFileLocked refuses any newer field, so
+ * the older version stays readable. An undo that stopped before its committed save also refuses account writes, so a retry
+ * cannot restore a grant removed in between. The mode ends once undo has committed, even if kept entries remain in the sidecar.
  * Crash safety: the sidecar is written before users.json changes and holds the audit lines not written yet. Once users.json
  * has changed, `committed` is set: the lines are then true whatever the state is later. A line already in the audit log is
  * not written again (matched by time, actor, action, account and detail), so every step can run again.
@@ -252,7 +254,7 @@ export function prepareDowngrade(now = new Date()): DowngradeResult {
     saveSidecar(side);
     const ids = new Set(blocked.map((u) => u.id));
     removeSessionsLocked((s) => ids.has(s.userId));
-    writeUsersFileLocked(next);
+    writeUsersFileLocked(next, { downgradePrepare: true });
     const committed: Sidecar = { ...side, committed: true };
     saveSidecar(committed);
     writePending(pendingAudit);
@@ -297,14 +299,16 @@ export function undoDowngrade(now = new Date()): UndoResult {
     const time = now.toISOString();
     const lines = [...todo.values()].map((e): Pending => ({ by: BY, time, expect: "restored", event: { action: "grant-change", result: "ok", target: e.id, detail: restoredText(e) } }));
     // 1. the sidecar with the lines (uncommitted), 2. users.json, 3. committed, 4. the lines, 5. the finished entries leave the sidecar
+    const committed: Sidecar = { ...side, committed: true };
     if (todo.size) {
       saveSidecar({ ...side, committed: false, pendingAudit: lines });
       writeUsersFileLocked({ ...file, users: file.users.map((u) => ({ ...u, ...fieldsOf(todo.get(u.id) ?? {}) })) }, { downgradeUndo: true });
-      const committed: Sidecar = { ...side, committed: true, pendingAudit: lines };
-      saveSidecar(committed);
+      // only the skipped entries stay listed: a retry must not restore a grant an admin removed since (#1958). Until this save is
+      // in place, the sidecar is uncommitted and writeUsersFileLocked refuses other account writes.
+      saveSidecar({ ...committed, entries: keep, pendingAudit: lines });
       writePending(lines);
     }
-    settle(side, [], keep);
+    settle(committed, [], keep);
     for (const e of [...done, ...todo.values()]) {
       const u = byId.get(e.id)!;
       result.restored.push(ref(u));
@@ -321,6 +325,9 @@ export function discardEntry(id: string, now = new Date()): void {
     if (replayDowngradeAuditsLocked() > 0) throw new Error(PENDING_MESSAGE);
     if (!hasSidecar()) throw new Error("no downgrade is prepared");
     const side = readSidecar();
+    // an uncommitted sidecar may list entries that an unfinished undo has already restored: committing it here would lift the write
+    // guard while those entries still exist, so the next undo would restore a grant removed in between (#1958)
+    if (!side.committed) throw new Error("an unfinished scf user downgrade-undo must finish first: run scf user downgrade-undo, then discard the entry");
     if (!side.entries.some((e) => e.id === id)) throw new Error(`no entry for the account ${id}`);
     const line: Pending = { by: BY, time: now.toISOString(), expect: "discarded", event: { action: "grant-change", result: "ok", target: id, detail: "discarded (downgrade-undo)" } };
     // the entry leaves the sidecar together with its line: a stop in between writes the line again at the next start, never twice
@@ -335,7 +342,12 @@ export function discardEntry(id: string, now = new Date()): void {
 export function downgradeHint(): string | undefined {
   try {
     if (!hasSidecar()) return undefined;
-    const n = readSidecar().entries.filter((e) => e.blocked).length;
+    const side = readSidecar();
+    if (holdsNewerData(readUsersFile())) {
+      const k = side.entries.length;
+      return `${k} ${k === 1 ? "entry" : "entries"} of scf user downgrade could not be restored; run: scf user downgrade-undo, or give one up with: scf user downgrade-undo --discard <id>`;
+    }
+    const n = side.entries.filter((e) => e.blocked).length;
     return `users.json is prepared for an older version and ${n} account(s) are blocked; run: scf user downgrade-undo`;
   } catch {
     return "users.json is prepared for an older version; run: scf user downgrade-undo";
