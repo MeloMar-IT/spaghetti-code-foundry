@@ -1,7 +1,7 @@
 import { mkdirSync, readdirSync } from "node:fs";
-import { repoAccess } from "../auth/repos.js";
+import { repoAccess, type RepoAccess } from "../auth/repos.js";
 import { isPlainHttpsUrl, PullRequestIdentitySchema, RepositorySchema, type PullRequestIdentity, type StepIdentity } from "../evidence/identity.js";
-import { projectPlatform } from "../code-platforms/project.js";
+import { platformHostOf, projectPlatform } from "../code-platforms/project.js";
 import { validGithubName } from "../auth/repo-url.js";
 import { makeRedactor } from "../credentials/redact.js";
 import { combineDecisions } from "../policy/compose.js";
@@ -16,7 +16,7 @@ import { declaredToolProfile } from "../tool-profile/session.js";
 import { autonomyStop, refuseByPolicy, stepEnv, type Engine, type Scope } from "./execute.js";
 import { heldWorkspace, stepIsolated, stepIsolation, noMachineSignIn } from "./isolation.js";
 import { repositoryFact } from "./policy-hooks.js";
-import { appTokenAccess, ghConfigDir, removeGhConfigDir, repoNoCredentialEnv, repoTokenEnv } from "./repo-access.js";
+import { PLATFORM_HOST_NO_CONTAINER, appTokenAccess, ghConfigDir, removeGhConfigDir, repoNoCredentialEnv, repoTokenEnv } from "./repo-access.js";
 import { BROKER_OPERATIONS, LOCAL_OPERATIONS, otherRepository, REPO_OPERATIONS, RepoRequestSchema, repoToolOf, tailBytes, unsafeGitSettings, type BrokerOperation, type RepoEvidenceOperation, type RepoRefusal, type RepoRequest } from "./repo-request.js";
 import { MERGE_PLATFORM_ONLY, mergeWithPlatform, openWithPlatform, PLATFORM_NEEDS_MACHINE } from "./repo-broker-platform.js";
 import { CONTAINER_NO_CLONE_FETCH, containerLocalOp, containerPush, pullRequestInScratch, pullRequestOf, type ContainerBroker, type ContainerTest } from "./repo-broker-container.js";
@@ -92,8 +92,8 @@ const REFUSAL_TEXT: Record<RepoRefusal, string> = {
 };
 
 type Cred =
-  | { level: "none" }
-  | { level: Credential; source: "token"; token: string; username: string; url: string }
+  | { level: "none"; url?: string; caFile?: string }
+  | { level: Credential; source: "token"; token: string; username: string; url: string; gitOnly?: true; caFile?: string }
   | { level: Credential; source: "app"; access: Parameters<typeof appTokenAccess>[0] }
   | { level: "machine"; source: "bot-app" }
   | { level: "machine"; source: "bot-env"; token: string }
@@ -122,7 +122,12 @@ interface State {
   repository?: string;
   policy?: "allow" | "warn" | "require_approval" | "deny";
   token?: string;
+  /** The CA file of a code platform host (#2007): redacted like the token. */
+  caFile?: string;
 }
+
+/** What is hidden in a reply and in a process: the token, and the CA path of a code platform host. */
+const secretsOf = (st: Pick<State, "token" | "caFile">): string[] => [st.token, st.caFile].filter((s): s is string => Boolean(s));
 
 const branchOf = (r: RepoRequest): string | undefined => (r.op === "push" ? r.branch : r.op === "branch" ? r.name : r.op === "fetch" ? r.branch : r.op === "pull-request" || r.op === "merge" ? r.head : undefined);
 
@@ -151,7 +156,7 @@ export async function brokerRequest(ctx: BrokerContext, request: unknown, grant:
       result = await attempt(ctx, parsed.data, grant, st, () => (ghDir ??= ghConfigDir()));
     } catch (e) {
       const text = `the operation could not run: ${e instanceof Error ? e.message : "error"}`;
-      result = { outcome: "failed", output: tailBytes(clean(text, st.token), grant?.outputCapBytes ?? DEFAULT_CAP_BYTES) };
+      result = { outcome: "failed", output: tailBytes(clean(text, secretsOf(st)), grant?.outputCapBytes ?? DEFAULT_CAP_BYTES) };
     } finally {
       if (ghDir) {
         try {
@@ -182,9 +187,9 @@ export async function brokerRequest(ctx: BrokerContext, request: unknown, grant:
   return result;
 }
 
-const clean = (text: string, token: string | undefined): string => {
+const clean = (text: string, secrets: readonly string[]): string => {
   const plain = text.replace(ANSI, "");
-  return token ? makeRedactor([token]).redact(plain) : plain;
+  return secrets.length > 0 ? makeRedactor([...secrets]).redact(plain) : plain;
 };
 
 /** What each operation needs from the autonomy level (`status` reads nothing that matters). */
@@ -212,7 +217,7 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
   const reply = (outcome: "done" | "failed", text: string, prefix = "", pullRequest?: PullRequestIdentity): BrokerResult => {
     const head = prefix ? `${prefix}\n` : "";
     const room = cap - Buffer.byteLength(head);
-    const output = room <= 0 ? tailBytes(head, cap) : head + tailBytes(clean(text, st.token), room);
+    const output = room <= 0 ? tailBytes(head, cap) : head + tailBytes(clean(text, secretsOf(st)), room);
     return { outcome, output, ...(pullRequest ? { pullRequest } : {}) };
   };
 
@@ -280,8 +285,14 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
   // is still checked the same way (a repository the owner may not use, or a deploy key, is refused as today).
   const local = (LOCAL_OPERATIONS as readonly string[]).includes(req.op);
   let cred: Cred;
+  // a repository on a code platform host (#2007): only the owner's record on that host, never a github.com namesake or a machine credential
+  const hosted = platformHostOf(engine.config, target.fact) !== undefined;
+  if (hosted && engine.container) {
+    engine.log(`    ! repository broker: a ${req.op} request was refused (${PLATFORM_HOST_NO_CONTAINER})`);
+    return refuse("no-credential", PLATFORM_HOST_NO_CONTAINER);
+  }
   if (platform?.kind === "plugin") {
-    const access = repoAccess(engine.summary.owner, target.fact, { unlisted: "admin-server" });
+    const { access } = targetAccess(engine, target);
     if (access.kind === "key") return refuse("deploy-key");
     if (access.kind === "refused") return refuse("no-credential");
     // the plugin signs in with a credential the server holds, not the owner's: that is a machine credential, so the grant must allow one
@@ -293,6 +304,7 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
     cred = picked;
   }
   st.credential = cred.level;
+  if ("caFile" in cred && cred.caFile) st.caFile = cred.caFile;
 
   // 5. the workspace
   const cwd = engine.summary.workdir;
@@ -300,7 +312,7 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
   const short = shortEnvRun(owner);
   const plain = (o: Record<string, string | undefined>) => (short ? shortEnv(o, engine.config) : o);
   const run = (cmd: "git" | "gh", args: string[], env: Record<string, string | undefined>, stdin?: string, dir = cwd) =>
-    exec(cmd, args, { cwd: dir, env, ...(stdin !== undefined ? { stdin } : {}), cleanEnv: short, ...(st.token ? { pinnedSecrets: [st.token] } : {}), timeoutMs, signal, ownGroup: true });
+    exec(cmd, args, { cwd: dir, env, ...(stdin !== undefined ? { stdin } : {}), cleanEnv: short, ...(secretsOf(st).length > 0 ? { pinnedSecrets: secretsOf(st) } : {}), timeoutMs, signal, ownGroup: true });
   if (req.op === "clone") {
     mkdirSync(cwd, { recursive: true });
     if (readdirSync(cwd).length > 0) return refuse("not-empty");
@@ -349,7 +361,9 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
     const call = { handle: platform.handle, platform: platform.name, repository: target.fact, runId: engine.summary.runId, timeoutMs, signal, reply };
     return req.op === "merge" ? mergeWithPlatform(call, req) : openWithPlatform(call, req);
   }
-  const access = accessOf(cred, st.token, username, target);
+  const access = accessOf(cred, st.token, username, target, hosted);
+  // on a code platform host there is no github.com address to fall back to: no stored https address, no network operation
+  if (!access && !local) return refuse("no-credential");
   const env = brokerEnv(ctx, gh(), local ? undefined : access, who);
   const exact = plain(env);
   const net = (cmd: "git" | "gh", args: string[], stdin?: string) => run(cmd, args, exact, stdin);
@@ -369,7 +383,7 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
 
   // a run container: git runs in the container, a push goes from a bundle through a bare repository of the server
   if (engine.container) {
-    const cb: ContainerBroker = { container: engine.container, workdir: cwd, runDir: engine.summary.runDir, timeoutMs, signal: engine.signal, who, url: access.url, pushEnv: exact, plain, server: (cmd, args, e, o) => run(cmd, args, e, o.stdin, o.cwd), log: engine.log, test: ctx.containerTest };
+    const cb: ContainerBroker = { container: engine.container, workdir: cwd, runDir: engine.summary.runDir, timeoutMs, signal: engine.signal, who, url: access?.url ?? "", pushEnv: exact, plain, server: (cmd, args, e, o) => run(cmd, args, e, o.stdin, o.cwd), log: engine.log, test: ctx.containerTest };
     if (req.op === "push") return finish(await containerPush(cb, req.branch));
     if (req.op === "pull-request") {
       const { r, pr } = await pullRequestInScratch(cb, req, target.fact);
@@ -381,7 +395,7 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
     }
   }
 
-  const u = access.url;
+  const u = access?.url ?? ""; // only a local operation has no address, and it does not use one
   switch (req.op) {
     case "clone":
       return finish(await net("git", ["clone", "-q", "--", u, "."]));
@@ -465,7 +479,7 @@ export async function containerRepoToken(o: { engine: Pick<Engine, "config" | "s
     if ("refusal" in picked) {
       if (picked.refusal === "deploy-key") return signIn(NO_CONTAINER_TOKEN.deployKey, "repository");
       // only the server's own access gives something to ask with; a repository the owner may not use has nothing
-      const server = repoAccess(engine.summary.owner, target.fact, { unlisted: "admin-server" }).kind === "server";
+      const server = targetAccess(engine, target).access.kind === "server";
       return server ? signIn(NO_CONTAINER_TOKEN.noApp, "machine") : { none: NO_CONTAINER_TOKEN.noApp };
     }
     if (picked.level !== "repository" || picked.source !== "app") return signIn(NO_CONTAINER_TOKEN.personalToken, "repository");
@@ -477,11 +491,29 @@ export async function containerRepoToken(o: { engine: Pick<Engine, "config" | "s
   }
 }
 
+/** The owner's access to the run's repository; on a code platform host (#2007) only the record on that host. */
+function targetAccess(engine: { config: Engine["config"]; summary: Pick<Engine["summary"], "owner"> }, t: Target): { access: RepoAccess; hosted: boolean } {
+  const host = platformHostOf(engine.config, t.fact);
+  return { access: repoAccess(engine.summary.owner, t.fact, { unlisted: "admin-server", ...(host ? { host } : {}) }), hosted: host !== undefined };
+}
+
 /** The narrowest sign-in the grant allows, without making a token yet. */
 function pickCredential(engine: { config: Engine["config"]; summary: Pick<Engine["summary"], "owner"> }, t: Target, ceiling: Credential): Cred | { refusal: RepoRefusal } {
-  if (ceiling === "none") return { level: "none" };
   const { owner: runOwner } = engine.summary;
-  const access = repoAccess(runOwner, t.fact, { unlisted: "admin-server" });
+  if (platformHostOf(engine.config, t.fact)) {
+    // a code platform host (#2007): the owner's record on that host and nothing else, whatever the grant or the machine holds
+    const { access: hostedAccess } = targetAccess(engine, t);
+    if (hostedAccess.kind === "token") {
+      const ca = hostedAccess.caFile ? { caFile: hostedAccess.caFile } : {};
+      return ceiling === "none"
+        ? { level: "none", url: hostedAccess.url, ...ca }
+        : { level: "repository", source: "token", token: hostedAccess.token, username: hostedAccess.username, url: hostedAccess.url, gitOnly: true, ...ca };
+    }
+    if (hostedAccess.kind === "key") return ceiling === "none" ? { level: "none" } : { refusal: "deploy-key" };
+    return { refusal: "no-credential" };
+  }
+  if (ceiling === "none") return { level: "none" };
+  const access = targetAccess(engine, t).access;
   if (access.kind === "key") return { refusal: "deploy-key" };
   if (access.kind === "token") return { level: "repository", source: "token", token: access.token, username: access.username, url: access.url };
   if (access.kind === "app") return { level: "repository", source: "app", access };
@@ -510,10 +542,16 @@ async function issueToken(engine: Engine, cred: Exclude<Cred, { level: "none" } 
   }
 }
 
-type Access = { kind: "token"; token: string; url: string; username: string } | { kind: "none"; url: string };
-function accessOf(cred: Cred, token: string | undefined, username: string, t: Target): Access {
-  const fallback = `https://github.com/${t.owner}/${t.name}.git`;
+type Access = Extract<RepoAccess, { kind: "token" }> | { kind: "none"; url: string; caFile?: string };
+function accessOf(cred: Cred, token: string | undefined, username: string, t: Target, hosted: boolean): Access | undefined {
   const stored = "access" in cred ? cred.access.url : "url" in cred ? cred.url : undefined;
+  if (hosted) {
+    // a code platform host: only the stored address of the record, never the github.com one (#2007)
+    if (!stored || !isPlainHttpsUrl(stored)) return undefined;
+    const ca = "caFile" in cred && cred.caFile ? { caFile: cred.caFile } : {};
+    return token ? { kind: "token", token, url: stored, username, gitOnly: true, ...ca } : { kind: "none", url: stored, ...ca };
+  }
+  const fallback = `https://github.com/${t.owner}/${t.name}.git`;
   const url = stored && isPlainHttpsUrl(stored) ? stored : fallback;
   return token ? { kind: "token", token, url, username } : { kind: "none", url };
 }
@@ -539,5 +577,13 @@ function brokerEnv(ctx: BrokerContext, ghDir: string, access: Access | undefined
   addConfig(env, "user.useConfigOnly", "true");
   if (who) Object.assign(env, { GIT_AUTHOR_NAME: who.name, GIT_COMMITTER_NAME: who.name, GIT_AUTHOR_EMAIL: who.email, GIT_COMMITTER_EMAIL: who.email });
   if (access) Object.assign(env, access.kind === "token" ? repoTokenEnv(access, env as Record<string, string>, ghDir) : repoNoCredentialEnv(env as Record<string, string>, ghDir));
+  // a code platform host with no token for this operation still needs its CA file to check the host's certificate
+  if (access?.kind === "none" && access.caFile) {
+    try {
+      addConfig(env, `http.${new URL(access.url).origin}/.sslCAInfo`, access.caFile);
+    } catch {
+      // an address that does not parse has no origin to name
+    }
+  }
   return env;
 }

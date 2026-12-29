@@ -1,6 +1,6 @@
 {
   "name": "@melomar-it/scf-core",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "AI coding factory: run custom YAML flows of headless Claude Code CLI and shell steps",
   "license": "FSL-1.1-MIT",
   "repository": {
@@ -36,6 +36,7 @@
     "tools",
     "images/local",
     "plugins/oidc",
+    "plugins/saml",
     "plugins/docs-site",
     "plugins/github-issues",
     "evals",
@@ -48,7 +49,7 @@
     "flows": "node scripts/build-flows.mjs",
     "prepack": "node scripts/flow-output.mjs prepack $PPID",
     "postpack": "node scripts/flow-output.mjs postpack $PPID",
-    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js dist/factory.js tools/agent-bin/security tools/agent-bin/factory-check",
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js dist/factory.js tools/agent-bin/security tools/agent-bin/factory-check tools/agent-bin/conflict-pick",
     "dev": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit -p tsconfig.build.json",
     "test": "vitest run",
@@ -63,6 +64,7 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@node-saml/node-saml": "^5.2.0",
     "yaml": "^2.9.1",
     "zod": "^4.6.5"
   },

@@ -276,7 +276,7 @@ function plan() {
       return 0;
     }
     remove(own("batch-alone-red"));
-    write(own("batch.json"), { id: runId, items, lo: 0, results: {}, started: Date.now(), runs: { github: 0, here: 0, reused: 0 }, ledgerBase: 0, tests: 0, ...(env.FACTORY_SIGNING === "on" ? { signed: true } : {}) });
+    write(own("batch.json"), { id: runId, items, lo: 0, results: {}, started: Date.now(), runs: { github: 0, here: 0, reused: 0 }, ledgerBase: 0, ledgerTries: 0, tests: 0, ...(env.FACTORY_SIGNING === "on" ? { signed: true } : {}) });
   } catch (e) {
     // Anything that failed since the own merge: develop goes back to it, and no half-written batch record stays (#1910).
     const why = String(e?.message ?? e).split("\n")[0];

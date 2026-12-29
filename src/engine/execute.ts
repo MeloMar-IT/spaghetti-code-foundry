@@ -28,7 +28,8 @@ import { DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, APP_REFUSED_RUN, APP_
 import { IDENTITY_VARS, heldWorkspace, isolationEnv, stepIsolation } from "./isolation.js";
 import { proxyEnv, shellHosts, sshProxyOption, startEgress, type Egress } from "./egress.js";
 import { stepMirror } from "./repo-mirror.js";
-import { appTokenAccess, ghConfigDir, githubHostRefused, ghStandInCalled, prepareKeyStep, removeGhConfigDir, removeSignInDir, repoTokenEnv, stepRepoAccess, wantsRepoAccess } from "./repo-access.js";
+import { platformHostOf } from "../code-platforms/project.js";
+import { PLATFORM_CA_IN_IMAGE, PLATFORM_HOST_NO_CONTAINER, PLATFORM_HOST_NO_SIGNING, appTokenAccess, ghConfigDir, githubHostRefused, ghStandInCalled, prepareKeyStep, removeGhConfigDir, removeSignInDir, repoTokenEnv, stepRepoAccess, wantsRepoAccess } from "./repo-access.js";
 import { RELEASE_SIGN_IN_VAR, releaseSignInAccess, releaseSignInRefused, wantsReleaseSignIn } from "./release-sign-in.js";
 import { claimRiskyReport, finishRiskyStep, removeRiskyReport, riskyStepRecord } from "./risky-step.js";
 import { raiseCommand } from "../governance/run-autonomy.js";
@@ -595,8 +596,8 @@ export async function githubTestsBefore(step: Step, scope: Scope, engine: Engine
   if (step.type === "shell" && step.github_tests === "unless_quick" && !/^(|off|no|none)$/i.test((scope.ctx.vars.quick_test_cmd ?? "").trim())) return;
   const helper = githubHelperStep(step);
   // Only a step that can sign in: a refusal would end the run, and here it only means that GitHub is not asked.
-  const access = stepRepoAccess(helper, scope.depth, scope.flow.name, engine.summary, scope.ctx.vars);
-  if (access?.kind !== "token" && access?.kind !== "app") {
+  const access = stepRepoAccess(helper, scope.depth, scope.flow.name, engine.summary, scope.ctx.vars, engine.config);
+  if ((access?.kind !== "token" && access?.kind !== "app") || (access.kind === "token" && access.gitOnly)) {
     engine.log(`    · ${step.id}: the tests do not run on GitHub (no sign-in for the repository); they run here`);
     return;
   }
@@ -611,6 +612,12 @@ export async function githubTestsBefore(step: Step, scope: Scope, engine: Engine
   }
 }
 
+/** The read paths of a sandboxed step: the admin's own, and the CA file of a code platform host (#2007) so that git can read it. */
+function caRead(userRead: string[] | undefined, caFile: string | undefined): string[] | undefined {
+  if (!caFile) return userRead;
+  return [...(userRead ?? []), caFile];
+}
+
 /** The branches of a `parallel` step: together, or one after another. */
 async function runParallel<T>(branches: (() => Promise<T>)[], oneByOne: boolean): Promise<T[]> {
   if (!oneByOne) return Promise.all(branches.map((b) => b()));
@@ -621,8 +628,8 @@ async function runParallel<T>(branches: (() => Promise<T>)[], oneByOne: boolean)
 
 const heavyLimit = (engine: Engine) => ({ slots: heavySteps, limit: engine.config.containers.heavy_steps });
 
-/** The built-in steps that only wait for the merge turn (#1590). */
-const TURN_WAITS: ReadonlySet<string> = new Set(["wait_develop", "wait_back"]);
+/** The built-in steps that only wait: for the merge turn (#1590), or for develop to move (#1972). */
+const TURN_WAITS: ReadonlySet<string> = new Set(["wait_develop", "wait_back", "wait_develop_move"]);
 
 /**
  * A step that only waits for the merge turn takes no place for heavy steps: the run that holds the turn may need that very
@@ -630,6 +637,14 @@ const TURN_WAITS: ReadonlySet<string> = new Set(["wait_develop", "wait_back"]);
  */
 export function waitsForTurn(step: Pick<Step, "id">, scope: Pick<Scope, "depth" | "flow">): boolean {
   return scope.depth === 0 && scope.flow.name === "issue-gitflow" && TURN_WAITS.has(step.id);
+}
+
+/**
+ * A shell step in a run container whose token is an App's takes a place for heavy steps before it runs (the token lives one
+ * hour). A turn wait takes none, here as in executeStep's other path (#1972).
+ */
+export function takesAppPlaceFirst(step: Pick<Step, "id">, scope: Pick<Scope, "depth" | "flow">, appToken: boolean): boolean {
+  return appToken && !waitsForTurn(step, scope);
 }
 
 /**
@@ -651,7 +666,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // First, before this step takes a place for heavy steps: the helper is a step of its own that needs one too.
       if (!placed && step.github_tests) await githubTestsBefore(step, scope, engine, logFile, meter);
       // The App's token lives one hour from when it is made: a step that gets one waits for its place for heavy steps first.
-      if (!placed && engine.container && !wantsReleaseSignIn(step, scope.depth, scope.flow.name, ctx.vars) && stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars)?.kind === "app") {
+      const appToken = !placed && engine.container !== undefined && !wantsReleaseSignIn(step, scope.depth, scope.flow.name, ctx.vars) && stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars, engine.config)?.kind === "app";
+      if (takesAppPlaceFirst(step, scope, appToken)) {
         // While it waits, the run is not held by a restart (safe-restart reads isPlaceWaiting); once the place is granted the step is held again.
         const runId = engine.summary.runId;
         const cancelled = (): StepResult => ({ ok: false, output: "", error: "cancelled" });
@@ -697,8 +713,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       Object.assign(env, SECURITY_NAMES_OFF);
       // The stored token of the repository, looked up now, only for a step with repo_access (or the old grant by name).
       // The release sign-in (#1688) takes its place for release_pr of the built-in release-daily: the owner's token, or a refusal.
-      const release = releaseSignInAccess(step, scope.depth, scope.flow, engine.summary, ctx.vars);
-      const access = release ?? stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars);
+      // On a code platform host (#2007) the release sign-in is not used: the step signs in with the owner's record on that host.
+      const release = platformHostOf(engine.config, ctx.vars.github_repo) ? undefined : releaseSignInAccess(step, scope.depth, scope.flow, engine.summary, ctx.vars);
+      const access = release ?? stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars, engine.config);
       // A step that cannot sign in ends the run there: `on_failure` is not followed.
       const refuse = (reason: string): StepResult => {
         engine.accessFailed = true;
@@ -708,13 +725,17 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         if (access.detail) engine.log(`    ! ${step.id}: the stored ${access.reason === KEY_UNREADABLE ? "deploy key" : "token"} could not be read: ${access.detail}`);
         return refuse(access.reason);
       }
+      // On a code platform host (#2007) every step is isolated, and no signing key of a GitHub namesake is ever read.
+      const hostedPlatform = platformHostOf(engine.config, ctx.vars.github_repo) !== undefined;
       // The repository's signing key (#1819), only for a step marked `sign`; a key that cannot be used stops the run before the script.
+      if (hostedPlatform && step.sign === true) return refuse(PLATFORM_HOST_NO_SIGNING);
       const signing = step.sign === true ? signingFor(engine.summary.owner, ctx.vars.github_repo) : SIGNING_OFF;
       const signStop = signRefusal(signing, { container: Boolean(engine.container), dockerImage: Boolean(step.sandbox && image) });
       if (signStop) return refuse(signStop);
       // A step of an isolated run never sees the machine's login or the bot's token (see isolation.ts).
       const holds = access?.kind === "token" || access?.kind === "app" || access?.kind === "key";
-      const iso = stepIsolation(engine, ctx.vars, holds);
+      // A step on a code platform host is always isolated (#2007): the machine's GitHub credentials never reach it, sign-in or not.
+      const iso = stepIsolation(engine, ctx.vars, holds || hostedPlatform);
       if (iso && "refused" in iso) return refuse(iso.refused);
       // The step works in the repository's checkout, with a sign-in or without one (policy: a mandatory policy that cannot be used stops it).
       const identity = stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1);
@@ -752,6 +773,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         tokenAccess = { kind: "token", token: t.token, url: access.url, username: "x-access-token" };
         appExpires = t.expires;
       }
+      if (tokenAccess?.gitOnly && engine.container) return refuse(PLATFORM_HOST_NO_CONTAINER);
+      // only a sandboxed step runs in the Docker image (the launch below): a plain step on the host reads the CA file itself
+      if (tokenAccess?.gitOnly && tokenAccess.caFile && step.sandbox && image) return refuse(PLATFORM_CA_IN_IMAGE);
       const keyAccess = access?.kind === "key" ? access : undefined;
       const refinement = isRefinementRun(engine.summary.source);
       const ghDir = iso ? ghConfigDir() : undefined;
@@ -772,7 +796,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       Object.assign(env, readEnv);
       const signs = signing.kind === "on";
       // The local mirror of this repository for this owner and credential (#1325): an id the tool turns into a folder; undefined removes an inherited one.
-      const mirror = stepMirror({ owner: engine.summary.owner, githubRepo: ctx.vars.github_repo, access, held, contained: Boolean(step.sandbox && image) });
+      const mirror = stepMirror({ owner: engine.summary.owner, githubRepo: ctx.vars.github_repo, access: tokenAccess?.gitOnly ? undefined : access, held, contained: Boolean(step.sandbox && image) });
       delete env.FACTORY_MIRROR_ID;
       if (mirror) env.FACTORY_MIRROR_ID = mirror.id;
       const readNames = Object.keys(readEnv).filter((k) => readEnv[k] !== undefined);
@@ -851,7 +875,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
             Object.assign(team, { network: { proxyPort: egress.port, localPorts: [] }, shared: [cache.dir], slots: workspaceSlotsDir(engine.runsDir, ws) });
           }
           sandbox = await openStepSandbox(
-            stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), mirrorDir: mirror?.dir, platformRequestsOwn: plat.own, securityRequestsOwn: secReq?.own, ...(launch ? { enginePorts: [launch.port] } : {}), ...team }),
+            stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: caRead(held ? undefined : engine.config.sandbox.user_read, tokenAccess?.caFile), runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), mirrorDir: mirror?.dir, platformRequestsOwn: plat.own, securityRequestsOwn: secReq?.own, ...(launch ? { enginePorts: [launch.port] } : {}), ...team }),
           );
           sandboxProfileText = stepProfile(sandbox.paths);
         }
@@ -868,7 +892,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         } else if (step.run.includes("test-slot")) {
           engine.log(`    · ${step.id}: ${uncheckedLeftoversLine(step.sandbox && image ? "the step runs in a Docker container, which ends its processes itself" : "the folder for the report could not be made")}`);
         }
-        const pinned = [...(tokenAccess ? [tokenAccess.token] : keyAccess ? [keyAccess.key] : []), ...(signing.kind === "on" ? [signing.key] : [])];
+        const pinned = [...(tokenAccess ? [tokenAccess.token, ...(tokenAccess.caFile ? [tokenAccess.caFile] : [])] : keyAccess ? [keyAccess.key] : []), ...(signing.kind === "on" ? [signing.key] : [])];
         const command: Parameters<typeof runShell>[0] = {
           slotWaits,
           command: renderTrusted(step.run, ctx, stepTypesOf(scope.flow), SHELL_TEMPLATE_ROOTS),
@@ -1063,7 +1087,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       const vars = { ...flow.vars, ...ctx.vars };
       for (const [k, v] of Object.entries(step.vars ?? {})) vars[k] = renderTrusted(v, ctx, stepTypesOf(scope.flow), SHELL_TEMPLATE_ROOTS);
       // a sub-flow cannot introduce an Enterprise host or repository (#1729): its own variables are checked as the run's are
-      const hostGate = githubHostRefused(vars, engine.summary.owner, undefined, engine.summary.source);
+      const hostGate = githubHostRefused(vars, engine.summary.owner, undefined, engine.summary.source, platformHostOf(engine.config, vars.github_repo)?.host);
       if (hostGate) return { ok: false, output: "", error: hostGate };
       const subScope: Scope = {
         flow,

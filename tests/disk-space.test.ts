@@ -112,10 +112,10 @@ describe("reading du", () => {
   });
 
   it("sums the parts of the run folders", () => {
-    const runs = parseDu("/d/runs", "100\t/d/runs/a/workspace\n7\t/d/runs/a/workspace.removing\n10\t/d/runs/b/home\n5\t/d/runs/b/tmp\n122\t/d/runs\n");
+    const runs = parseDu("/d/runs", "100\t/d/runs/a/workspace\n7\t/d/runs/a/workspace.removing\n10\t/d/runs/b/home\n4\t/d/runs/b/home.removing\n5\t/d/runs/b/tmp\n122\t/d/runs\n");
     const data = parseDu("/d", "122\t/d/runs\n2\t/d/locks\n160\t/d\n");
     const s = sizesOf(runs, data, "runs", parseDu("/d/runs-archive", "30\t/d/runs-archive\n"));
-    expect(s.runParts).toEqual({ workspaceBytes: 107 * 1024, homeBytes: 10 * 1024, tmpBytes: 5 * 1024, workspaces: 1 });
+    expect(s.runParts).toEqual({ workspaceBytes: 107 * 1024, homeBytes: 14 * 1024, tmpBytes: 5 * 1024, workspaces: 1 });
     expect(s.archiveBytes).toBe(30 * 1024);
     expect(s.dataBytes).toBe(160 * 1024);
     expect(s.runsBytes).toBe(122 * 1024);

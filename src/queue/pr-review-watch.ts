@@ -1,6 +1,6 @@
 // The pr-review watcher's decisions as plain functions: which pull request gets a review run, and when the
 // watcher must stop starting them. No server, git or child process, so they are cheap to test.
-import { isDailyBudgetStop, isProjectBudgetStop, isUserBudgetStop } from "../engine/state.js";
+import { isDailyBudgetStop, isProjectBudgetStop, isUserBudgetStop, type RunPlace } from "../engine/state.js";
 import { isReleasePrBody } from "./release-tags.js";
 
 /** What the watcher reads of an open pull request (checked: gh's answer is unknown data). */
@@ -106,6 +106,18 @@ export function resumeAtPost(run: { status: string; history?: readonly { id: str
   return n >= 1 && n < MAX_ATTEMPTS_PER_HEAD;
 }
 
+/** At most this many starts of a resume at the posting step for one run and posting count (a start that never reaches the step leaves no record). */
+export const MAX_POST_RESUME_STARTS = 3;
+
+/** What to do with a failed run of a head: resume it at the posting step, leave it to a person (starts used up), or only hold the head. */
+export function postRecovery(
+  run: { status: string; history?: readonly { id: string }[]; flowDef?: unknown; state?: unknown },
+  starts: number,
+): "resume" | "exhausted" | "hold" {
+  if (!resumeAtPost(run)) return "hold";
+  return starts < MAX_POST_RESUME_STARTS ? "resume" : "exhausted";
+}
+
 /** How many records of the posting step a run has (each time it reached that step). */
 export function postAttempts(run: { history?: readonly { id: string }[] }): number {
   return (run.history ?? []).filter((h) => h.id === POST_STEP).length;
@@ -163,6 +175,71 @@ export function parseReviewSource(source: string | undefined, watcherId: string)
   if (!m) return undefined;
   const pr = Number.parseInt(m[1]!, 10);
   return Number.isSafeInteger(pr) && pr >= 1 ? { pr, head: m[2]! } : undefined;
+}
+
+/** What the watcher knows of a run that has a kept count of resume starts (#2051). */
+export interface CountedRun {
+  /** Queued or running in this scheduler. */
+  busy: boolean;
+  /** undefined: the run is in no run list. */
+  brief?: { status: string; source?: string; archived?: boolean; githubRepo?: string };
+  /** Looked at only when there is no brief. */
+  place?: RunPlace;
+}
+
+/**
+ * The open pull requests of this check (number → head), the ones looked up alone and found closed, and whether the
+ * whole list was read.
+ */
+export interface OpenHeads {
+  heads: Map<number, string>;
+  closed: Set<number>;
+  complete: boolean;
+}
+
+/** How many pull requests one check looks up alone (#2051): a few calls, however many counts there are. */
+export const PULL_LOOKUPS_PER_CHECK = 10;
+
+/**
+ * The pull requests of counted runs (their sources; busy runs left out by the caller) that the open list does not settle:
+ * none when the list is complete, else at most PULL_LOOKUPS_PER_CHECK. They are taken in ascending order starting after
+ * `after` (the last number the previous check picked) and wrapping around, so every one is looked up in time even when
+ * some lookups keep failing (#2052).
+ */
+export function pullsToLookUp(sources: readonly (string | undefined)[], watcherId: string, open: OpenHeads, after: number): number[] {
+  if (open.complete) return [];
+  const unique = new Set<number>();
+  for (const source of sources) {
+    const parsed = parseReviewSource(source, watcherId);
+    if (parsed && !open.heads.has(parsed.pr) && !open.closed.has(parsed.pr)) unique.add(parsed.pr);
+  }
+  const nums = [...unique].sort((a, b) => a - b);
+  return [...nums.filter((n) => n > after), ...nums.filter((n) => n <= after)].slice(0, PULL_LOOKUPS_PER_CHECK);
+}
+
+/** What happens to the count of a run: it stays, it is parked (kept apart, for a pull request that may come back), or it is dropped. */
+export type CountFate = "keep" | "park" | "drop";
+
+/**
+ * What to do with the count of resume starts of a run. It is dropped only when the run can never be a recovery target again.
+ * It is parked when it can be one again if its pull request comes back (another head, closed, or missing from a complete
+ * list): a head that returns or a reopened pull request must not get fresh starts. Anything unknown keeps it (#2051, #2052).
+ */
+export function postResumeCountFate(run: CountedRun, o: { watcherId: string; repo: string; open: OpenHeads }): CountFate {
+  if (run.busy) return "keep";
+  const b = run.brief;
+  if (!b) return run.place !== "archive" && run.place !== "absent" ? "keep" : "drop";
+  if (b.archived) return "drop";
+  if (b.status === "succeeded" || b.status === "cancelled") return "drop";
+  // a damaged but readable file without this metadata is unknown, not ineligible
+  if (b.githubRepo === undefined || b.source === undefined) return "keep";
+  if (b.githubRepo !== o.repo) return "drop";
+  const parsed = parseReviewSource(b.source, o.watcherId);
+  if (!parsed) return "drop";
+  const head = o.open.heads.get(parsed.pr);
+  if (head !== undefined) return head === parsed.head ? "keep" : "park";
+  if (o.open.closed.has(parsed.pr)) return "park";
+  return o.open.complete ? "park" : "keep";
 }
 
 /** What a stopped run's file says that decides a resume. */

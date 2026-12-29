@@ -123,6 +123,15 @@ describe("a provider with redirect()", () => {
     expect(logs.join("\n") + problems.join("\n")).not.toContain("SECRET-TEXT");
   });
 
+  it("start: a location that is not ASCII answers the fixed 503 and reports the bad answer once, not a 500", async () => {
+    supply({ resolve: () => null, redirect: () => ({ location: "/\u4f60\u597d" }) });
+    const r = await get("/api/identity/start");
+    expect(r.status).toBe(503);
+    expect(await r.text()).toBe(FIXED_503);
+    expect(r.headers.get("cache-control")).toBe("no-store");
+    expect(problems.filter((p) => p.includes("redirect() gave an answer that is not valid"))).toHaveLength(1);
+  });
+
   it("refuses a service token on the identity routes with 403", async () => {
     supply({ resolve: () => null, redirect: () => ({ location: "/" }) });
     const token = `scf_svc_${"A".repeat(43)}`;

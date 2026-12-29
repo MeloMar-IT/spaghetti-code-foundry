@@ -23,7 +23,11 @@ export interface FakeIssue {
 }
 
 /** A review thread as the fake gh prints it (the shape the store reads). */
-export interface FakeThread { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number; mine?: boolean }
+export interface FakeThread {
+  id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number; mine?: boolean;
+  /** The feedback fields of #1737, as the store's jq prints them (all optional). */
+  resolvedBy?: string; minimized?: boolean; up?: string[]; down?: string[]; replies?: { author: string; body: string }[];
+}
 
 /** A planted thread: one comment by `foundry-owner` in review 1, unresolved, unless `o` says otherwise. */
 export function fakeThread(id: string, o: Partial<FakeThread> = {}): FakeThread {

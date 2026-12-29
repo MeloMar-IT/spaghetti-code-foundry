@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { testGateEnv } from "../src/agents/run.js";
+import { TOOLS_DIR } from "../src/engine/guards.js";
 import { parseFlow } from "../src/flow/load.js";
 
 // check_merge and check_merge_back: the work tree is checked after a conflict agent ended without a result.
@@ -38,6 +40,28 @@ describe("check_merge", () => {
     writeFileSync(join(runDir, "feature-branch"), "feature/6-x\n");
   });
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+
+  it.each(["finish_merge", "check_merge"])("passes a real conflict that conflict-pick (on the agent PATH) resolved, staged, through %s", (id) => {
+    conflict();
+    // The environment an agent step gives its Bash: tools/agent-bin first on the PATH. The tool is run by name, as the agent does.
+    const agentEnv = { ...env, ...testGateEnv(process.env.PATH, runDir, join(tmp, "no-jdk")) };
+    const sh = (cmd: string, ...a: string[]) => spawnSync("sh", ["-c", cmd, "agent-sh", ...a], { cwd: work, encoding: "utf8", env: agentEnv, timeout: 10_000 });
+    const found = sh("command -v conflict-pick");
+    expect(found.stdout.trim()).toBe(join(TOOLS_DIR, "agent-bin", "conflict-pick"));
+    const list = sh('conflict-pick "$@"', "list", "a.txt");
+    expect(list.status, list.stderr).toBe(0);
+    const rev = /^revision ([0-9a-f]{16})$/m.exec(list.stdout)?.[1];
+    expect(rev, list.stdout).toBeDefined();
+    const pick = sh('conflict-pick "$@"', "a.txt", "all", "both", rev ?? "");
+    expect(pick.status, pick.stdout + pick.stderr).toBe(0);
+    expect(readFileSync(join(work, "a.txt"), "utf8")).toBe("develop\nfeature\n");
+    git("add", "a.txt");
+    const r = check(id);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toMatch(id === "finish_merge" ? /merge committed after resolving conflicts/ : /^MERGE_CHECKED:/m);
+    expect(out("rev-parse", "HEAD^2")).toBe(out("rev-parse", "feature/6-x"));
+    expect(git("rev-parse", "-q", "--verify", "MERGE_HEAD").status).not.toBe(0);
+  });
 
   it("commits a resolved and staged merge, and schedules the static checks", () => {
     conflict();
@@ -222,6 +246,17 @@ describe("the conflict prompts", () => {
   it("keep the build and test hints", () => {
     for (const id of ids) {
       for (const text of ["npm run flows", "npm test -- <file>", "npm run build"]) expect(prompt(id)).toContain(text);
+    }
+  });
+
+  it("tell both steps to pick a side with conflict-pick, and to fall back to Edit", () => {
+    for (const id of ids) {
+      const p = prompt(id);
+      for (const text of ["conflict-pick list <file>", "ours|theirs|both", "keep one side whole", "If `conflict-pick` is not found, use Edit", "the one exception is `conflict-pick` above"]) {
+        expect(p, `${id}: ${text}`).toContain(text);
+      }
+      const step = flow.steps.find((s) => s.id === id);
+      expect(step?.type === "claude" ? step.allowed_tools : [], id).toContain("Bash(conflict-pick *)");
     }
   });
 

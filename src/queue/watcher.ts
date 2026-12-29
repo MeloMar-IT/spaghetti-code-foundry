@@ -5,7 +5,7 @@ import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
-import { OVERRULED_REASON, appendLiveLog, isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
+import { OVERRULED_REASON, appendLiveLog, isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, runPlace, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.js";
 import { activeRefusals, refusalFor, refusalLifted, refusalOf, type ActiveRefusal, type RefusalCheck } from "../governance/refusals.js";
 import { signInRetry } from "../auth/ai-sign-in.js";
@@ -65,11 +65,12 @@ import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { checkFixCommands } from "./pr-fix-watch.js";
 import { FixBacklogFile, prFixBacklogFile, type FixBacklog } from "./pr-fix-backlog.js";
-import { JIRA_SOURCE_NAME, JiraPostLog, checkJira, jiraLockKey, jiraPostsFile, jiraRunSource, jiraRuns, jiraTrigger } from "./jira-watch.js";
+import { JIRA_SOURCE_NAME, JiraPostLog, type JiraDiscovery, checkJira, jiraLockKey, jiraPostsFile, jiraRunSource, jiraRuns, jiraTrigger } from "./jira-watch.js";
 import { suppliedWorkSource } from "../work-sources/contract.js";
 import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
 import { fixSource } from "../review/pr-fix.js";
-import { MAX_ATTEMPTS_PER_HEAD, POST_STEP, budgetStoppedReview, failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
+import { PostResumeStarts, postResumesFile } from "./pr-review-resumes.js";
+import { MAX_POST_RESUME_STARTS, POST_STEP, postResumeCountFate, pullsToLookUp, type CountedRun, type OpenHeads, budgetStoppedReview, failedRunsForHead, postAttempts, postRecovery, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
 import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
@@ -144,6 +145,8 @@ export { parseInterval } from "./interval.js";
 
 /** Pages of 100 open pull requests that a pr-review check reads (the oldest first). */
 const REVIEW_PAGES = 10;
+/** Tickets a signed webhook may have waiting for the next check of one watcher (#1751). */
+export const MAX_PENDING_TICKETS = 20;
 
 /** The newest run per issue or pull request number. */
 type LatestRuns = Pick<Map<string, RunSummary>, "get" | "has">;
@@ -173,6 +176,8 @@ export interface WatcherDeps {
   peers?: () => { watcher: WatcherConfig; status: WatcherStatus; issues: TrackedIssue[] }[];
   /** Called after every check, good or failed (the monitor's request-limit reading). A rejection is ignored. */
   afterCheck?: () => Promise<void> | void;
+  /** A check that looked at this webhook ticket ended well (#1751). Must not throw. */
+  ticketDone?: (ticket: string) => void;
   /** The sign-in of the watcher's repository (stored watchers); without it the watcher uses the host's `gh` login. */
   gh?: RepoGhIdentity;
   /** The sign-in of another stored repository, for cross-repository dependencies; without it their issues cannot be read. */
@@ -559,10 +564,33 @@ export class Watcher {
   }
 
   /** Check now (e.g. a run just finished): no human needed means no waiting for the next interval. */
-  kick() {
-    if (this.stopped) return;
+  kick(ticket?: string): boolean {
+    if (this.stopped) return false;
+    if (ticket !== undefined) {
+      if (!this.pendingTickets.has(ticket) && this.pendingTickets.size >= MAX_PENDING_TICKETS) return false;
+      this.pendingTickets.set(ticket, ++this.ticketCalls);
+    }
     if (this.ticking) this.kickAgain = true;
     else void this.tick();
+    return true;
+  }
+
+  /**
+   * Issue numbers a signed webhook (#1751) named, each with the number of its newest call. A ticket stays here until a whole check that
+   * took it has ended well and the ticket is not needed any more (see `keepTickets`). At most MAX_PENDING_TICKETS.
+   */
+  private pendingTickets = new Map<string, number>();
+  private ticketCalls = 0;
+  /** The pending tickets the running check looks at. One that is still needed is taken out, so it stays pending. */
+  private takenTickets = new Map<string, number>();
+
+  /** The check ended well: the tickets still taken are done, except those named again since it began. */
+  private settleTickets() {
+    for (const [ticket, call] of this.takenTickets) {
+      if (this.pendingTickets.get(ticket) !== call) continue;
+      this.pendingTickets.delete(ticket);
+      this.d.ticketDone?.(ticket);
+    }
   }
 
   async tick(): Promise<void> {
@@ -571,10 +599,14 @@ export class Watcher {
     const token = ++this.tickToken;
     const checkStartedAt = Date.now();
     let timer: NodeJS.Timeout | undefined;
+    let looked = false; // false while another install does the work: the tickets wait
+    this.takenTickets = new Map(this.pendingTickets);
     try {
       await Promise.race([
         this.asRepo(async () => {
-          if (!(await this.d.otherInstall?.())) await this.check(token, checkStartedAt);
+          if (await this.d.otherInstall?.()) return;
+          await this.check(token, checkStartedAt);
+          looked = true;
         }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
@@ -584,6 +616,7 @@ export class Watcher {
         }),
       ]);
       if (token === this.tickToken) {
+        if (looked && !this.stopped) this.settleTickets();
         this.status.lastError = undefined;
         this.status.errorSince = undefined;
         this.status.errorCount = undefined;
@@ -642,7 +675,7 @@ export class Watcher {
     else if (this.cfg.source === "pr-feedback") await this.tickPrs();
     else if (this.cfg.source === "ci-failures") await this.tickCi();
     else if (this.cfg.source === "pr-review") await this.tickPrReviews(token);
-    else if (this.cfg.source === "jira") await this.tickJira(token);
+    else if (this.cfg.source === "jira") await this.tickJira(token, checkStartedAt);
     else if (this.cfg.source === "work-source") await this.tickWorkSource(token);
     else await this.tickSchedule(token);
   }
@@ -2054,6 +2087,55 @@ export class Watcher {
     }
   }
 
+  /**
+   * Adds the issues a signed webhook named (#1751) that the list (cut at 100) does not have. A ticket is a hint, not a way around the
+   * gates: the issue must be open with the watcher's label, and then goes through the same gates as the listed ones. A ticket that
+   * cannot be read now waits for the next check.
+   */
+  private async addTicketIssues(tickets: readonly string[], issues: Issue[], alive: () => void): Promise<void> {
+    for (const t of tickets) {
+      const n = Number.parseInt(t, 10);
+      if (issues.some((i) => i.number === n)) continue;
+      let got: Awaited<ReturnType<typeof this.store.get>>;
+      try {
+        got = await this.store.get(n, 20_000);
+      } catch (e) {
+        alive();
+        if (!/HTTP 410/i.test((e as Error).message)) { // 410: the issue was deleted, it is not ready like a missing one
+          this.takenTickets.delete(t);
+          this.d.log(`[${this.cfg.id}] ! webhook ticket #${n} could not be read, the next check tries again: ${errorLine((e as Error).message)}`);
+          continue;
+        }
+      }
+      alive();
+      const names = got ? issueLabelNames(got) : [];
+      const isPull = (got as { pull_request?: unknown } | undefined)?.pull_request;
+      if (got && !isPull && got.state === "open" && names.includes(this.cfg.label)) {
+        issues.push({ number: got.number, title: got.title, labels: names.map((name) => ({ name })), body: got.body ?? "", createdAt: got.created_at } as Issue);
+      } else {
+        this.d.log(`[${this.cfg.id}] webhook ticket #${n} is not ready: it is not an open issue with the label "${this.cfg.label}"; nothing is started for it`);
+      }
+    }
+  }
+
+  /**
+   * A ticket the list does not show is the only way this watcher sees its issue: a check that could not read something of it, a story
+   * that waits (dependency, limit, release, answer, approval, retry) and a run that was started must all find it again. So it stays
+   * pending until the issue is not ready any more (closed, without the label: see `addTicketIssues`), is excluded, is an epic or is
+   * done. A ticket in a complete list (`seen`) is finished at once: every later check reads that issue anyway.
+   */
+  private keepTickets(issues: readonly Issue[], seen: ReadonlySet<number>, unread: ReadonlySet<number>): void {
+    for (const t of [...this.takenTickets.keys()]) {
+      const n = Number.parseInt(t, 10);
+      const issue = issues.find((i) => i.number === n);
+      if (!issue || seen.has(n)) continue;
+      const names = issue.labels.map((l) => l.name);
+      // Not finished while something of it could not be read, also with a `done` label: that label can stand beside a waiting one.
+      const finished = !unread.has(n) && (names.some((l) => this.cfg.exclude_labels.includes(l)) || isTrackingEpic(issue) || (names.includes(this.L.done) && !this.workOf(n)));
+      if (!finished) this.takenTickets.delete(t);
+    }
+  }
+
   private async tickIssues(mine: number, checkStartedAt: number) {
     // A check that was given up (timeout) must not start runs or store holds next to a newer check.
     // `mine` is the token of the tick itself, so a check whose sign-in or setup outlasted the timeout is already given up here.
@@ -2062,8 +2144,12 @@ export class Watcher {
     const closedFrom = closedMark();
     const closedNow = (n: number) => () => seenClosedAfter(this.repo, n, closedFrom);
     alive();
+    const tickets = [...this.takenTickets.keys()];
     const issues = await this.store.listOpenWithLabel(this.cfg.label, { limit: 100 });
     alive();
+    const whole = issues.length < 100; // before the tickets are added: is the list complete?
+    const seen = new Set(whole ? issues.map((i) => i.number) : []);
+    await this.addTicketIssues(tickets, issues, alive);
     // All issues, read once per check and shared with the other watchers of this repository; also saved as the issue list file.
     let everyIssue: Issue[] | undefined; // all issues, for the dependency check
     const list = await freshIssueList(this.repo, { since: checkStartedAt, pages: this.issueListPages, wanted: () => mine === this.tickToken && !this.retired });
@@ -2079,7 +2165,6 @@ export class Watcher {
       this.d.log(`[${this.cfg.id}] ! issue list: ${list.error}`);
     }
     const wholeList = list.ok && !list.cut ? everyIssue : undefined; // before allIssues can replace everyIssue
-    const whole = issues.length < 100;
     const prioLabels = this.cfg.priority_labels.filter((l) => l.trim());
     // The list is cut at 100 and has no order we can use: ask for the bug stories on their own, so none is missed.
     if (!whole && prioLabels.length) {
@@ -3216,6 +3301,7 @@ export class Watcher {
     if (statesError) throw new Error(`checking closed issues: ${errorLine(statesError.message)}`); // first: this prefix is the contract
     if (tidyError) throw new Error(`tidying closed issues: ${errorLine(tidyError.message)}`);
     if (labelError) throw new Error(`correcting labels: ${errorLine(labelError.message)}`);
+    this.keepTickets(issues, seen, unknown);
   }
 
   /** Stores which issues with an unfinished run are open or closed: one batched call for those not in the open list. */
@@ -3531,17 +3617,27 @@ export class Watcher {
   }
 
   /**
-   * Resumes this process queued at a posting step, per run id. A resume that never starts leaves no record, so it is
-   * counted here (not persisted: a restart gives the run new tries).
+   * Starts of a resume at a posting step, per run id and posting count, kept on disk. A resume that never starts leaves
+   * no record, so it is counted here. A start is saved before it is queued: if the process stops in between, that start
+   * stays used (the safe side: the limit is never exceeded).
    */
-  private postResumeTries = new Map<string, number>();
+  private postResumes?: PostResumeStarts;
+  private postResumeStore(): PostResumeStarts {
+    if (!this.postResumes) {
+      this.postResumes = new PostResumeStarts(postResumesFile(this.cfg.id));
+      this.postResumes.load();
+      const problem = this.postResumes.problem;
+      if (problem && !this.status.lastActions.some((a) => a.endsWith(problem))) this.act(problem);
+    }
+    return this.postResumes;
+  }
 
   /**
    * For the newest failed run of this head: `resume` when it goes on at its posting step now, and `hold` when it reached
    * that step at all. A held head gets no fresh run: a fresh run would stop at ALREADY_REVIEWED and record success
    * while the fixed comments stay open.
    */
-  private postRecoveryFor(history: ReviewHistoryEntry[], pr: { number: number; headRefOid: string }): { resume?: RunSummary; hold: boolean } {
+  private postRecoveryFor(history: ReviewHistoryEntry[], pr: { number: number; headRefOid: string }): { resume?: RunSummary; posts?: number; starts?: number; hold: boolean; exhausted?: string } {
     try {
       const sch = this.d.scheduler;
       const id = failedRunsForHead(history, this.cfg.id, pr.number, pr.headRefOid)[0];
@@ -3549,7 +3645,13 @@ export class Watcher {
       const run = sch.get(id);
       if (!run || run.archivedAt || flowRetired(run) || run.vars?.github_repo !== this.repo) return { hold: false };
       if (sch.isActive(id) || sch.isQueued(id) || postAttempts(run) === 0) return { hold: false };
-      if (resumeAtPost(run) && (this.postResumeTries.get(id) ?? 0) < MAX_ATTEMPTS_PER_HEAD) return { resume: run, hold: true };
+      const counts = this.postResumeStore();
+      if (counts.memoryOnly) return { hold: true }; // the count cannot be trusted across a restart: no resume (no fresh run either)
+      const posts = postAttempts(run);
+      const starts = counts.starts(id, posts);
+      const what = postRecovery(run, starts);
+      if (what === "resume") return { resume: run, posts, starts, hold: true };
+      if (what === "exhausted") return { hold: true, exhausted: id };
       return { hold: true };
     } catch (e) {
       this.d.log(`[${this.cfg.id}] ! could not look at a failed review run of PR #${pr.number}: ${errorLine((e as Error).message)}`);
@@ -3561,6 +3663,8 @@ export class Watcher {
   // (The list is read in pages of 100, at most REVIEW_PAGES of them, every check: a check costs that many calls at most.
   // A longer list is read in windows: the next check starts where this one stopped, and after the end at page 1.)
   private reviewPage = 1;
+  // the last pull request number a check looked up alone; the next check goes on after it. Kept in memory: 0 after a restart.
+  private lookupAfter = 0;
   private resumedBudgetStops = new Set<string>();
 
   /** The reviews of this watcher that a global or owner daily budget stopped, oldest first, for pull requests in `listed`. */
@@ -3581,6 +3685,26 @@ export class Watcher {
       }
     }
     return out;
+  }
+
+  /**
+   * Looks up, a few at a time, the counted pull requests that an incomplete list does not settle: an open one gets its head,
+   * a closed or merged one is marked closed. A failed look settles nothing, so its count stays (#2051).
+   */
+  private async lookUpPulls(open: OpenHeads, sources: (string | undefined)[]): Promise<void> {
+    const look = this.store.changeForFix;
+    if (!look) return;
+    const picked = pullsToLookUp(sources, this.cfg.id, open, this.lookupAfter);
+    this.lookupAfter = picked.at(-1) ?? 0; // moves on whether the lookups succeed or fail (#2052)
+    await Promise.all(picked.map(async (pr) => {
+      try {
+        const v = await look.call(this.store, pr, 30_000);
+        if (v.state === "OPEN") open.heads.set(pr, v.headRefOid);
+        else if (v.state === "CLOSED" || v.state === "MERGED") open.closed.add(pr);
+      } catch (e) {
+        this.d.log(`[${this.cfg.id}] ! could not look up pull request #${pr}: ${errorLine((e as Error).message)}`);
+      }
+    }));
   }
 
   private async tickPrReviews(token: number) {
@@ -3613,6 +3737,23 @@ export class Watcher {
     }
     const history = this.runHistory(`watcher ${this.cfg.id} pr #`);
     const today = reviewsToday(history, this.cfg.id);
+    // a count goes only when its run is confirmed no longer a recovery target (see postResumeCountFate); a count whose pull request may come back is parked, an unknown run keeps it
+    const sch = this.d.scheduler;
+    if (this.postResumes?.memoryOnly) this.postResumes = undefined; // read again: the file may be repaired or removed (#2051)
+    const counts = this.postResumeStore();
+    const open: OpenHeads = {
+      heads: new Map(prs.map((p) => [p.number, p.headRefOid])),
+      closed: new Set(),
+      complete: reviewListComplete(first, listed.more) && prs.length === listed.entries.length,
+    };
+    const briefOf = new Map(sch.briefs().map((b) => [b.runId, b]));
+    await this.lookUpPulls(open, counts.runIds().filter((id) => !sch.isActive(id) && !sch.isQueued(id)).map((id) => briefOf.get(id)?.source));
+    if (token !== this.tickToken || this.retired) throw new Error("this check was given up");
+    counts.retain((id) => {
+      const b = briefOf.get(id);
+      const run: CountedRun = { busy: sch.isActive(id) || sch.isQueued(id), ...(b ? { brief: b } : { place: runPlace(this.d.runsDir, id) }) };
+      return postResumeCountFate(run, { watcherId: this.cfg.id, repo: this.repo, open });
+    });
     let started = 0; // all runs and resumes queued by this check (max_per_tick)
     let fresh = 0; // new reviews only (max_reviews_per_day); a resume is not a new review
     let freshStopped = false;
@@ -3620,6 +3761,10 @@ export class Watcher {
       if (resumed + started >= this.cfg.max_per_tick) break;
       const recovery = this.postRecoveryFor(history, pr);
       const resume = recovery.resume;
+      if (recovery.exhausted) {
+        const msg = `PR #${pr.number} head ${pr.headRefOid.slice(0, 12)} → review run ${recovery.exhausted} could not be resumed at ${POST_STEP} after ${MAX_POST_RESUME_STARTS} starts; it is left to a person`;
+        if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+      }
       const verdict = shouldReview(pr, { excludeLabels: this.cfg.exclude_labels, headNeedsRun: !!resume || (!recovery.hold && headNeedsRun(history, this.cfg.id, pr.number, pr.headRefOid)) });
       if (!verdict.review) continue;
       if (freshStopped && !resume) continue;
@@ -3638,15 +3783,25 @@ export class Watcher {
       const { flow } = loadFlow(this.flowName(), this.d.repo);
       if (refusalFor(this.refusals(), this.repo, flow.name)) continue; // it would be refused again (#922)
       if (resume) {
+        const counts = this.postResumeStore();
+        const posts = recovery.posts ?? postAttempts(resume);
+        const starts = recovery.starts ?? 0;
+        // the start is saved before it is queued; when it cannot be saved nothing is queued
+        if (!counts.record(resume.runId, posts, new Date())) {
+          const msg = `PR #${pr.number}: review run ${resume.runId} was not resumed: ${counts.problem ?? "its count of starts cannot be saved"}`;
+          if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+          continue;
+        }
         try {
           this.queue({ kind: "resume", runId: resume.runId, from: POST_STEP }, { lockKey, source: reviewSource(this.cfg.id, pr.number, pr.headRefOid) });
         } catch (e) {
+          // the queue may have kept the job before it failed to save it: then the start is used
+          if (!sch.isQueued(resume.runId) && !sch.isActive(resume.runId)) counts.undo(resume.runId, posts);
           const msg = `PR #${pr.number}: review run ${resume.runId} could not be resumed at ${POST_STEP}: ${errorLine((e as Error).message)}`;
           if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
           continue;
         }
-        this.postResumeTries.set(resume.runId, (this.postResumeTries.get(resume.runId) ?? 0) + 1);
-        this.act(`PR #${pr.number} head ${pr.headRefOid.slice(0, 12)} → review run ${resume.runId} goes on at ${POST_STEP} (its posting step failed)`);
+        this.act(`PR #${pr.number} head ${pr.headRefOid.slice(0, 12)} → review run ${resume.runId} goes on at ${POST_STEP} (its posting step failed; start ${starts + 1} of ${MAX_POST_RESUME_STARTS})`);
         started++;
         continue;
       }
@@ -3658,7 +3813,8 @@ export class Watcher {
       started++;
       fresh++;
     }
-    await this.tickFixCommands(token, prs, reviewListComplete(first, listed.more));
+    // the sweep reads on past the window only when the window began at page 1: later windows are read by the review check itself
+    await this.tickFixCommands(token, prs, reviewListComplete(first, listed.more), first === 1 ? REVIEW_PAGES : 0);
   }
 
   /** Replies `/fix` to the Foundry's line comments (see pr-fix-watch.ts). A problem here never stops the reviews. */
@@ -3666,9 +3822,9 @@ export class Watcher {
   private fixReported = new Set<string>();
   private fixBacklogFile?: FixBacklogFile;
   private fixBacklog?: FixBacklog;
-  private async tickFixCommands(token: number, prs: Parameters<typeof checkFixCommands>[0]["openPrs"], complete: boolean) {
-    const { recentReviewComments, reviewComment, changeReviewById, replyToReviewComment, stepLogin, changeReviewComments, changeForFix } = this.store;
-    if (!recentReviewComments || !reviewComment || !changeReviewById || !replyToReviewComment || !stepLogin || !changeReviewComments || !changeForFix) return;
+  private async tickFixCommands(token: number, prs: Parameters<typeof checkFixCommands>[0]["openPrs"], complete: boolean, listPages: number) {
+    const { recentReviewComments, reviewComment, changeReviewById, replyToReviewComment, stepLogin, changeReviewComments, changeForFix, openChangesForReview } = this.store;
+    if (!recentReviewComments || !reviewComment || !changeReviewById || !replyToReviewComment || !stepLogin || !changeReviewComments || !changeForFix || !openChangesForReview) return;
     const store = this.store;
     const once = (msg: string) => {
       if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
@@ -3682,7 +3838,7 @@ export class Watcher {
     const backlog = this.fixBacklog;
     try {
       await checkFixCommands({
-        repo: this.repo, maxPerTick: this.cfg.max_per_tick, now: Date.now(), openPrs: prs, openPrsComplete: complete, backlog,
+        repo: this.repo, maxPerTick: this.cfg.max_per_tick, now: Date.now(), openPrs: prs, openPrsComplete: complete, openPrsPages: listPages, backlog,
         saveBacklog: () => {
           file.save(backlog);
           if (file.problem) once(file.problem);
@@ -3697,6 +3853,7 @@ export class Watcher {
           stepLogin: (t) => stepLogin.call(store, t),
           changeReviewComments: (pr, pages, t, from) => changeReviewComments.call(store, pr, pages, t, from),
           changeForFix: (pr, t) => changeForFix.call(store, pr, t),
+          openChangesForReview: (pages, t, from) => openChangesForReview.call(store, pages, t, from),
         },
         writer: (login, t) => this.access.writer(login, t),
         limitReason: () => reviewLimitReason({ today: 0, repoLeft: this.projectLeftNow(), ownerLeft: this.ownerBudgetLeft(), budgetLeft: this.budgetLeft() }),
@@ -3723,9 +3880,12 @@ export class Watcher {
   private jiraSeen = new Map<string, string>();
   private jiraRetry = new Map<string, { n: number; until: number }>();
   private jiraPosts?: JiraPostLog;
+  /** Tickets whose read failed (a wait that lasts across checks) and the place where discovery goes on; both are lost at a restart. */
+  private jiraReadRetry = new Map<number, { n: number; until: number }>();
+  private jiraDiscovery: JiraDiscovery = {};
 
   /** One check of a Jira watcher (#1745): the posts that are due, then new `jira-story` runs for the tickets with the label or assignee. */
-  private async tickJira(token: number) {
+  private async tickJira(token: number, checkStartedAt: number) {
     const source = suppliedWorkSource(JIRA_SOURCE_NAME);
     if (!source) throw new Error(`no plugin supplies the work source "${JIRA_SOURCE_NAME}": load the Jira plugin (see the user guide, "Jira watcher")`);
     const posts = (this.jiraPosts ??= new JiraPostLog(jiraPostsFile(this.cfg.id)));
@@ -3752,6 +3912,7 @@ export class Watcher {
         }, { lockKey: jiraLockKey(this.repo, ticketId), source: jiraRunSource(this.cfg.id, ticketId) });
       },
       posts, seen: this.jiraSeen, retry: this.jiraRetry,
+      readRetry: this.jiraReadRetry, discovery: this.jiraDiscovery, deadline: checkStartedAt + this.checkTimeoutMs,
       act: (m) => this.act(m), actOnce: once,
       runLink: (id) => appLink(this.d.publicUrl?.(), `#/runs/${id}`),
       alive: () => token === this.tickToken && !this.retired,

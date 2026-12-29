@@ -1,4 +1,5 @@
 import type { CheckRun } from "../delivery/handoff.js";
+import type { ThreadSignals } from "../review/acceptance.js";
 import type { Comment, Issue, RestIssue, UpsertOptions, UpsertResult } from "../github.js";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { GitHubStore } from "./github-store.js";
@@ -17,7 +18,7 @@ export interface ChangeForReview { number: number; state: string; title: string;
 /** A review of a pull request: its text, the commit it was made for and its author. */
 export interface ChangeReview { body: string; commitId: string; login: string; id?: number; mine?: boolean }
 /** A review thread of a pull request; only its first comment is read. `reviewId` is the id of the review that comment belongs to (0 when none). */
-export interface ReviewThread { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number; mine?: boolean }
+export interface ReviewThread extends ThreadSignals { id: string; path: string; line: number; comments: number; author: string; body: string; reviewId: number; mine?: boolean }
 /** One review to post: a line comment is on a line of the new file (`RIGHT`). */
 export interface ReviewToPost { commitId: string; body: string; comments: { path: string; line: number; side: "RIGHT"; body: string }[] }
 /** A commit status to set (the merge check of the pr-review flow). */
@@ -116,7 +117,11 @@ export interface StoryStore {
   searchOverrules(o: { since: string; limit: number; timeoutMs?: number }): Promise<{ number: number; updatedAt?: string }[]>;
   listOpenByLabelPages(label: string, o: { fromPage: number; pages: number; timeoutMs?: number }): Promise<{ pages: Map<number, RestIssue[]>; next: number }>;
   listOpen(o: { pages: number; timeoutMs?: number }): Promise<{ issues: RestIssue[]; cut: boolean }>;
-  listAll(o: { pages: number; timeoutMs?: number }): Promise<{ issues: RestIssue[]; cut: boolean }>;
+  /**
+   * `fromPage` (default 1) is the first page read, 100 per page; `pages` pages are read from there. `cut`: there is more after the last
+   * page read. `pulls`: a GitHub store keeps pull requests in the answer (marked by `pull_request`).
+   */
+  listAll(o: { pages: number; fromPage?: number; pulls?: boolean; timeoutMs?: number }): Promise<{ issues: RestIssue[]; cut: boolean }>;
   listNewest(timeoutMs?: number): Promise<RestIssue[]>;
   listNewestCut(timeoutMs?: number): Promise<{ issues: RestIssue[]; cut: boolean }>;
   get(issue: number, timeoutMs?: number): Promise<RestIssue | undefined>;
@@ -160,6 +165,10 @@ export interface StoryStore {
   stepKeepCommentOnChange?(pr: number, body: string, marker: string, timeoutMs?: number): Promise<string>;
   /** Keeps one comment of ours on the issue whose last line is `marker` (story comment --marker): updates it, or posts it. Prints its link. GitHub only. */
   stepKeepComment?(issue: number, body: string, marker: string, timeoutMs?: number): Promise<string>;
+  /** Did the account the tool acts as write the issue? "true" or "false" (story issue-mine). GitHub only. */
+  stepIssueMine?(issue: number, timeoutMs?: number): Promise<string>;
+  /** The strict writer (story comment --exact): posts when no comment of ours ends with `marker`, does nothing when it holds exactly `body`, throws when it holds other text; never edits. GitHub only. */
+  stepCommentExact?(issue: number, body: string, marker: string, timeoutMs?: number): Promise<string>;
   stepSetReady(pr: ChangeId, ready: boolean, timeoutMs?: number): Promise<string>;
   stepChangeText(pr: number, timeoutMs?: number): Promise<string>;
   stepReviewComments(pr: number, timeoutMs?: number): Promise<string>;
@@ -172,7 +181,7 @@ export interface StoryStore {
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number>;
   /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
-  /** The open pull requests for the pr-review watcher: up to `pages` pages of 100, oldest first, entries unchecked (the caller checks each one). `more`: the bound stopped the reading. `firstPage` (default 1): the first page to read. GitHub only. */
+  /** The open pull requests for the pr-review watcher: up to `pages` pages of 100, oldest first, entries unchecked (the caller checks each one). `more`: the bound stopped the reading. `firstPage` (default 1): the first page to read, so the watcher and the /fix sweep read a long list in windows. GitHub only. */
   openChangesForReview?(pages: number, timeoutMs?: number, firstPage?: number): Promise<{ entries: unknown[]; more: boolean }>;
   /** The review threads of a pull request (up to 1000), malformed entries left out. GitHub only. The timeout is not optional. */
   reviewThreads?(pr: number, timeoutMs: number): Promise<ReviewThread[]>;

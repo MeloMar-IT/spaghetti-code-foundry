@@ -143,7 +143,7 @@ if(what==="threads"){if(e.FAKE_GH_FAIL_API==="threads"){console.error(e.FAKE_GH_
 if(what==="resolve"){const a=process.argv.slice(2);let id="";a.forEach((x,i)=>{if(a[i-1]==="-f"&&x.startsWith("id="))id=x.slice(3)});const mode=e.FAKE_GH_FAIL_API;const cf=e.FAKE_GH_LOG+".resolves";const n=fs.existsSync(cf)?Number(fs.readFileSync(cf,"utf8")):0;
  if(mode==="resolve"||(mode==="resolve-after-one"&&n>=1)){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
  const p=e.FAKE_GH_LOG+".pr-threads.json";const l=read(p,[]);const t=l.find((x)=>x.id===id);if(!t){console.error("Could not resolve to a node with the global id of \x27"+id+"\x27");process.exit(1)}
- t.isResolved=true;fs.writeFileSync(p,JSON.stringify(l));fs.writeFileSync(cf,String(n+1));fs.appendFileSync(e.FAKE_GH_LOG,"--- resolve thread "+id+"\n");
+ t.isResolved=true;t.resolvedBy=e.FAKE_GH_LOGIN||"foundry-owner";fs.writeFileSync(p,JSON.stringify(l));fs.writeFileSync(cf,String(n+1));fs.appendFileSync(e.FAKE_GH_LOG,"--- resolve thread "+id+"\n");
  if(e.FAKE_GH_HEAD_AFTER_RESOLVE){const vp=e.FAKE_GH_LOG+".pr-view.json";if(fs.existsSync(vp)){const v=read(vp,{});v.headRefOid=e.FAKE_GH_HEAD_AFTER_RESOLVE;fs.writeFileSync(vp,JSON.stringify(v))}}
  if(e.FAKE_GH_LOSE_RESPONSE==="resolve"){console.error("connection lost");process.exit(1)}console.log("true")}
 if(what==="post"){const j=JSON.parse(fs.readFileSync(0,"utf8"));const mode=e.FAKE_GH_FAIL_API;if(mode==="review"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
@@ -247,9 +247,10 @@ if(what==="pulls"){if(a.includes("--search"))die("fake gh: --search is not suppo
  const pool=head===undefined?all:all.concat(Object.keys(read("FAKE_GH_LOOKUP_PULLS")).filter(k=>k.startsWith(repo+"#")).map(k=>read("FAKE_GH_LOOKUP_PULLS")[k]));
  const l=pool.filter(x=>(state==="all"||String(x.state).toLowerCase()===state)&&(head===undefined||x.headRefName===head)).slice(0,Number(opt("--limit")||30));
  console.log(JSON.stringify(l.map(x=>Object.fromEntries(fields.map(f=>[f,x[f]])))))}'
-# $FAKE_GH_PULLS (JSON {"owner/name": [pull requests in REST form, oldest first]}): "api repos/R/pulls?…" answers one page (per_page, page).
+# $FAKE_GH_PULLS (JSON {"owner/name": [pull requests in REST form, oldest first]}, or "@<file>" holding it: an environment variable is
+# limited to 128 KB): "api repos/R/pulls?…" answers one page (per_page, page).
 PULLS_JS='const u=new URL("https://x/"+process.argv[2]);const repo=u.pathname.replace(/^\/repos\//,"").replace(/\/pulls$/,"");const per=Number(u.searchParams.get("per_page")||30),page=Number(u.searchParams.get("page")||1);
-const all=JSON.parse(process.env.FAKE_GH_PULLS||"{}")[repo]||[];console.log(JSON.stringify(all.slice((page-1)*per,page*per)))'
+const raw=process.env.FAKE_GH_PULLS||"{}";const all=JSON.parse(raw[0]==="@"?require("fs").readFileSync(raw.slice(1),"utf8"):raw)[repo]||[];console.log(JSON.stringify(all.slice((page-1)*per,page*per)))'
 case "$1 $2 $*" in
   "api repos/"*"/pulls?state=open&sort=created&direction=asc&per_page="*) node -e "$PULLS_JS" "$@"; exit $? ;;
   "issue view "*"--json number,title,state,labels,comments"|"issue view "*"--json closedByPullRequestsReferences") node -e "$LOOKUP_JS" view "$@"; exit $? ;;
@@ -600,6 +601,11 @@ fi
 # $FAKE_GH_GRAPHQL_FAIL_AFTER=<n>: the calls after the first n fail. $FAKE_GH_GRAPHQL_LOG=<file>: every request body (query and variables) is appended there, one JSON per line.
 # "pr close <n|url>" appends its argument to $FAKE_GH_LOG.prclosed.
 # "pr create" records the author of the PR: $FAKE_GH_PR_AUTHOR (another account got there first), else $FAKE_GH_LOGIN, default foundry-owner.
+# "api graphql … {viewerDidAuthor}": did the acting account write the issue? Prints $FAKE_GH_ISSUE_MINE (default true); "fail" exits 1.
+case "$all" in "api graphql"*"{viewerDidAuthor}"*)
+  if [ "$FAKE_GH_ISSUE_MINE" = fail ]; then echo "gh: HTTP 502" >&2; exit 1; fi
+  echo "${FAKE_GH_ISSUE_MINE-true}"; exit 0 ;;
+esac
 # "api graphql … editor{login} …": the author and last editor of an issue, as "<author> <editor>".
 # $FAKE_GH_ISSUE_AUTHOR (default foundry-owner; "fail" = the call prints an error on stdout and fails with HTTP 502), $FAKE_GH_ISSUE_EDITOR (default none).
 # An Issue has no field lastEditedBy: like GitHub, the fake answers it with the error (on stdout too) and exit 1.

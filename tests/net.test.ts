@@ -114,6 +114,28 @@ describe("access", () => {
     expect(post("http://evil.example").refusal).toBe("forbidden origin");
     expect(access(req("127.0.0.1", "foundry.test", { ...proxied, origin: "http://evil.example" }), listed, PORT).refusal).toBeUndefined();
   });
+  describe("the posted sign-in answer (#2055)", () => {
+    const IDP = "https://idp.example.invalid";
+    const send = (method: string, url: string | undefined, host = "foundry.test") =>
+      access({ ...req("127.0.0.1", host, { ...proxied, origin: IDP }, method), ...(url !== undefined ? { url } : {}) }, listed, PORT);
+
+    it("lets a POST from another site pass the origin check on that path only", () => {
+      expect(send("POST", "/api/identity/finish").refusal).toBeUndefined();
+      expect(send("POST", "/api/identity/finish?x=1").refusal).toBeUndefined();
+    });
+    it("keeps the origin check for every other path, spelling and method", () => {
+      for (const url of ["/api/forgot-password", "/api/identity/finish/x", "/api/identity/%66inish", "//api/identity/finish", "/api/identity/finish2", undefined]) {
+        expect(send("POST", url).refusal, String(url)).toBe("forbidden origin");
+      }
+      expect(send("PUT", "/api/identity/finish").refusal).toBe("forbidden origin");
+      expect(send("DELETE", "/api/identity/finish").refusal).toBe("forbidden origin");
+    });
+    it("keeps the host check and the HTTPS check on that path", () => {
+      expect(send("POST", "/api/identity/finish", "evil.example").refusal).toBe("forbidden host");
+      const plain = access({ ...req("192.168.1.50", "foundry.test", { origin: IDP }, "POST"), url: "/api/identity/finish" }, listed, PORT);
+      expect(plain.refusal).toBe("HTTPS required");
+    });
+  });
   it("an origin of another listed host is refused", () => {
     const c = cfg({ allowed_hosts: ["a.test", "b.test"] });
     const r = req("127.0.0.1", "a.test", { ...proxied, origin: "https://b.test" }, "POST");

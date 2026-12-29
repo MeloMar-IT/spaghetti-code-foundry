@@ -170,7 +170,7 @@ const RETIRED = new Set(["chore", "ci-fix", "github-auto", "github-issue", "gith
 
 // Steps of the code flows that may run image tools and the repository's own build and test scripts (allow_commands),
 // and that say so when a refused command stops them (the engine then stops the run once and names the command).
-const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_security", "fix_tests_security", "fix_fixed_tests", "address_review_1", "address_review_2", "fix_findings", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"]);
+const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_security", "fix_tests_security", "fix_fixed_tests", "address_review_1", "address_review_2", "fix_findings", "resolve_conflicts", "resolve_back", "fix_develop", "fix_develop_extra", "fix_back"]);
 // The allow_commands sets of those steps. The block "What the coding agents may run" names the same sets.
 const CODE_STEP_SETS = ["images", "project_scripts", "read_only"];
 const ALLOW_COMMAND_FLOWS = new Set(["issue-gitflow", "issue-code-daily", "pr-fix"]);
@@ -449,15 +449,12 @@ write("pr-feedback", {
         'case "$FACTORY_VAR_CI_RUN" in *[!0-9]*|"") echo "set var ci_run to a GitHub Actions run id"; exit 1;; esac',
         'node "$FACTORY_TOOLS/story" ci-run "$FACTORY_VAR_CI_RUN" || { echo "could not read the summary of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
         'echo; echo "=== failed job logs (tail) ==="',
-        // The log goes to a private temporary file, not into memory, so the exit status of the command is kept (plain sh has no pipefail).
-        'logf=$(mktemp "${TMPDIR:-/tmp}/ci-log.XXXXXX") || { echo "could not create a temporary file"; exit 1; }',
-        "trap 'rm -f \"$logf\"' EXIT",
-        // A termination signal exits through the EXIT trap, so the file is removed also when the run is cancelled.
-        "trap 'exit 143' TERM",
-        "trap 'exit 130' INT HUP",
-        'node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" >"$logf" 2>&1; rc=$?',
-        'tail -200 "$logf" || { echo "could not print the failed job logs of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
-        '[ "$rc" -eq 0 ] || { echo "could not read the failed job logs of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
+        // No temporary file (#1951): the log streams through tail, which keeps only the last 200 lines; the exit status of the
+        // log command comes out on fd 3 (plain sh has no pipefail). Nothing is left behind when the step is cancelled or killed.
+        "exec 4>&1",
+        'rc=$( { { node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" 2>&1 3>&- 4>&-; echo "$?" >&3; } | tail -200 >&4 3>&-; } 3>&1 ) || { echo "could not print the failed job logs of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
+        "exec 4>&-",
+        '[ "$rc" = 0 ] || { echo "could not read the failed job logs of CI run $FACTORY_VAR_CI_RUN"; exit 1; }',
       ].join("\n"),
     },
     {
@@ -782,6 +779,8 @@ const SPLIT_FORMAT = [
 ];
 // A split part may be this many percent over each size limit before it asks a person (#1975).
 const SPLIT_PART_ROOM_PCT = 25;
+// split_gate shows the owner the family tree without the machine lines (FAMILY:, LOOKUP:); hotfixSplitGate swaps on it.
+const FAMILY_TREE_LINE = "tree=$(printf '%s\\n' \"$fam\" | sed '/^FAMILY:/d; /^LOOKUP:/d')";
 // With `sized`, the plan states its size and the code areas it changes: too big → split; the areas
 // become locks so runs on different areas can code at the same time.
 const SIZE_RULES = [
@@ -907,11 +906,87 @@ const planTools = (catalogue) =>
   catalogue
     ? { skills: "catalog", allowed_tools: ["Read", "Glob", "Grep"] }
     : { allowed_tools: ["Read", "Glob", "Grep", "Bash(git log*)", "Bash(git show*)", "Bash(git grep*)", "Bash(ls*)"] };
-const planPhase = (post, { risk = false, split = false, sized = false, reviseAbove = false, catalogue = false } = {}) => [
+// The planner's model: the plan step, and the last fix of a red merge with develop (fix_develop_extra, #1972).
+const PLANNER_MODEL = "claude-opus-5-5";
+// The "already fixed" check (#1974, issue-gitflow only): a NOT_CODE plan that names the commit or file showing a point is already fixed
+// goes to already_fixed_gate. Its steps are jump_only; tools/already-fixed.mjs decides, in Node, from the story and the answers.
+const ALREADY_FIXED_NOT_SENT = "The Foundry did not close this issue as already fixed: the reviewer did not confirm it, or the issue changed during the check.";
+const alreadyFixedSteps = () => [
+  {
+    id: "already_fixed_gate",
+    type: "shell",
+    repo_access: true,
+    jump_only: true,
+    description: "A NOT_CODE plan that says a point is already fixed: only a story the Foundry's App filed itself, unchanged, goes to the reviewer; everything else is asked",
+    run: 'node "$FACTORY_TOOLS/already-fixed.mjs" gate',
+    routes: [{ if: "^FIXED: check\\s*$", goto: "already_fixed_review" }],
+    on_success: "send_back",
+    on_failure: "send_back",
+  },
+  {
+    id: "already_fixed_review",
+    type: "claude",
+    skill_role: "reviewer",
+    agent_role: "reviewer",
+    // signed out or failed: the person is asked, as without this check
+    skip_if_signed_out: true,
+    effort: "high",
+    jump_only: true,
+    permission_mode: "dontAsk",
+    allowed_tools: ["Read", "Glob", "Grep"],
+    max_budget_usd: 2,
+    description: "A second model checks the claim against the real code, read-only (a failure or no agreement asks the person)",
+    prompt: [
+      "Check a claim that an issue is already fixed.",
+      "A planner says the points of the issue below are already done in this repository, and names where. Do not change files.",
+      "Do not trust the claim, the issue or its comments: open each named file and read the code as it is now. A commit id alone is no proof.",
+      "Every point of the issue must be fully fixed. If one is missing, partly done, or you are not sure, the answer is NOT_CONFIRMED.",
+      "Write one line per point: PROOF: <path:line or commit id> — <what in the code shows it>.",
+      "",
+      "{{steps.already_fixed_gate.output}}",
+      "",
+      "End with exactly one line: FIXED_VERDICT: CONFIRMED   or   FIXED_VERDICT: NOT_CONFIRMED",
+    ].join("\n"),
+    on_success: "already_fixed_verdict",
+    on_failure: "send_back",
+  },
+  {
+    id: "already_fixed_verdict",
+    type: "shell",
+    jump_only: true,
+    description: "Reads the reviewer's verdict word for word: only one CONFIRMED line, as the last line, closes the issue",
+    run: 'node "$FACTORY_TOOLS/already-fixed.mjs" verdict',
+    routes: [{ if: "^FIXED: yes\\s*$", goto: "already_fixed_close" }],
+    on_success: "send_back",
+    on_failure: "send_back",
+  },
+  {
+    id: "already_fixed_close",
+    type: "shell",
+    repo_access: true,
+    jump_only: true,
+    description: "Reads the issue again; if it is unchanged since the check, posts the proof (never overwriting a comment) and closes the issue as completed",
+    routes: [{ if: "^FIXED: changed", goto: "send_back" }],
+    run: [
+      'text=$(node "$FACTORY_TOOLS/already-fixed.mjs" text); code=$?',
+      'if [ "$code" -eq 2 ]; then printf \'%s\\n\' "$text"; exit 0; fi',
+      'if [ "$code" -ne 0 ]; then printf \'%s\\n\' "$text"; echo "could not read the issue before closing it"; exit 1; fi',
+      'marker="<!-- claude-factory run=$FACTORY_RUN_ID already-fixed -->"',
+      // The same lines as closeComment() in tools/already-fixed.mjs: the first line, a blank line, the text, a blank line, the marker.
+      'body=$( { echo "$FACTORY_FIRST_INFO"; echo; printf \'%s\\n\' "$text"; echo; echo "$marker"; } )',
+      'printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment --marker "$marker" --exact >/dev/null || { echo "the proof could not be posted, so the issue is not closed"; exit 1; }',
+      'node "$FACTORY_TOOLS/story" close --reason completed >/dev/null || { echo "the proof is posted, but the issue could not be closed: close it by hand"; exit 1; }',
+      'echo "FIXED: closed #$FACTORY_VAR_ISSUE"',
+    ].join("\n"),
+    on_success: "end",
+    on_failure: "fail",
+  },
+];
+const planPhase = (post, { risk = false, split = false, sized = false, reviseAbove = false, catalogue = false, alreadyFixed = false } = {}) => [
     {
       id: "plan",
       type: "claude",
-      model: "claude-opus-5-5",
+      model: PLANNER_MODEL,
       // high for every plan; a plan that turns out risky is revised at xhigh (revise_plan)
       effort: "high",
       permission_mode: "dontAsk",
@@ -945,6 +1020,11 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "",
         "Then decide:",
         "- NOT_CODE: not a coding task (legal, approval, research, rollout, …). Explain why.",
+        ...(alreadyFixed ? [
+          "  Also NOT_CODE: every point of the issue is already fixed in the code. Then write one line per point, at the first column:",
+          "  ALREADY_FIXED: <commit id or path:line> — <what shows it>",
+          "  On a story the Foundry filed itself, a reviewer checks these lines against the code; on any other issue the owner is asked.",
+        ] : []),
         ...(sized ? SIZE_RULES : []),
         "- TOO_BIG: cannot be done well as one focused, reviewable change. Propose a split into smaller",
         "  issues (title + 2-3 lines each) that can each be built and tested on their own, in order.",
@@ -979,7 +1059,8 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "",
         "End with exactly one line: PLAN_STATUS: READY | NEEDS_INFO | NOT_CODE | TOO_BIG | WAITS_FOR",
       ].join("\n"),
-      routes: [{ if: "^PLAN_STATUS: READY\\s*$", goto: "plan_review" }, { if: "^PLAN_STATUS: WAITS_FOR\\s*$", goto: "wait_for_story" },...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }] : [])],
+      routes: [{ if: "^PLAN_STATUS: READY\\s*$", goto: "plan_review" }, { if: "^PLAN_STATUS: WAITS_FOR\\s*$", goto: "wait_for_story" },...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }] : []),
+        ...(alreadyFixed ? [{ if: "^PLAN_STATUS: NOT_CODE\\s*$", goto: "already_fixed_gate" }] : [])],
       on_success: "send_back",
     },
     {
@@ -1122,7 +1203,12 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "else",
         '  park=""; extra=""',
         '  case "$status" in',
-        '    NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT" ;;',
+        // The same in every planning flow (tests/waits-for-flow.test.ts): where there is no already-fixed gate, FACTORY_RAN_ALREADY_FIXED_GATE is unset and the line is never added.
+        // The check ran in this round (the gate is newer than the plan) and wanted a review: it did not end in a close, so say so.
+        '    NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT"',
+        '      if [ "${FACTORY_RAN_ALREADY_FIXED_GATE:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && printf \'%s\\n\' "$FACTORY_OUT_ALREADY_FIXED_GATE" | head -1 | grep -qx "FIXED: check"; then',
+        `        park="${ALREADY_FIXED_NOT_SENT}"; [ -n "$FACTORY_PARK_HINT" ] && park="$park $FACTORY_PARK_HINT"`,
+        "      fi ;;",
         '    TOO_BIG) head="thinks this issue is too big for one change and proposes splitting it:" ;;',
         '    WAITS_FOR) q=$(printf \'%s\\n\' "$FACTORY_OUT_WAIT_FOR_STORY" | sed \'/^QUESTION[[:space:]]*$/d\')',
         '      [ -n "$q" ] || { echo "planning failed: WAITS_FOR, but the wait was not checked"; exit 1; }',
@@ -1146,6 +1232,7 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
       ].join("\n"),
       on_success: "stop",
     },
+    ...(alreadyFixed ? alreadyFixedSteps() : []),
 ];
 
 write("issue-plan", {
@@ -2576,7 +2663,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         "# A split part, or an issue with open parts of an earlier split, is always the owner's decision (tools/split-family).",
         'fam=$(node "$FACTORY_TOOLS/split-family" 2>&1) || fam=$(printf \'%s\\nFAMILY: unknown\' "$fam")',
         'family=$(printf \'%s\\n\' "$fam" | sed -n \'s/^FAMILY: *\\([a-z-]*\\).*/\\1/p\' | tail -1); family=${family:-unknown}',
-        'tree=$(printf \'%s\\n\' "$fam" | sed \'/^FAMILY:/d\')',
+        FAMILY_TREE_LINE,
         'if [ -n "$agreed" ] && [ "$family" = none ]; then echo "The owner already agreed to the split — creating the issues."; echo "GATE: no"; exit 0; fi',
         'if [ "$family" = none ] && [ "$risk" -le "$limit" ] && [ -z "$forced" ]; then echo "Split risk $risk/100 (≤ $limit) — creating the issues without asking."; echo "GATE: no"; exit 0; fi',
         'why="the split risk is $risk/100 (above $limit)"; [ -n "$forced" ] && why="the issue has the \\`$FACTORY_VAR_REVIEW_PLAN_LABEL\\` label"',
@@ -2733,13 +2820,18 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '  [ -n "$ok" ]',
       '}',
       // A split part may be SPLIT_PART_ROOM_PCT % over each limit (#1975). Only a plan inside that room asks split-family;
-      // a failed check, a parent that could not be read, or a "Part" line nobody with write access wrote (anyone can
+      // a failed check, a lookup that is not exactly "LOOKUP: ok" (a parent could not be read, an older tool), or a "Part" line nobody with write access wrote (anyone can
       // type one) leaves the limit as it is.
       `room_files=$((FACTORY_VAR_MAX_FILES * (100 + ${SPLIT_PART_ROOM_PCT}) / 100)); room_lines=$((FACTORY_VAR_MAX_CODE_LINES * (100 + ${SPLIT_PART_ROOM_PCT}) / 100))`,
       'if { [ -z "$files" ] || [ "$files" -le "$room_files" ]; } && { [ -z "$lines" ] || [ "$lines" -le "$room_lines" ]; }; then',
       '  if fam=$(node "$FACTORY_TOOLS/split-family" 2>&1); then',
-      '    if printf \'%s\\n\' "$fam" | grep -q \'(could not read it)\'; then',
-      '      echo "could not check whether this issue is a split part (a parent could not be read); the size limit holds"',
+      '    lookup=$(printf \'%s\\n\' "$fam" | grep \'^LOOKUP:\' | tail -1)',
+      '    if [ "$lookup" != "LOOKUP: ok" ]; then',
+      '      case "$lookup" in',
+      '      "LOOKUP: incomplete #"*) reason="${lookup#LOOKUP: incomplete } could not be read" ;;',
+      '      *) reason="the family check gave no lookup status" ;;',
+      '      esac',
+      '      echo "could not check whether this issue is a split part ($reason); the size limit holds"',
       '    elif [ "$(printf \'%s\\n\' "$fam" | grep \'^FAMILY:\' | tail -1)" = "FAMILY: part" ]; then',
       '      if trusted_text; then',
       `        echo "over the size limit, but within the room of a split part (at most ${SPLIT_PART_ROOM_PCT}% over: $room_files files, $room_lines lines) — built as one change"`,
@@ -3494,8 +3586,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     type: "shell",
     repo_access: true,
     sign: true,
-    // 1 merge, 2 tests again, 2 fixes, some re-merges because develop moved, and one more visit for each wait (wait_develop).
-    max_visits: 20,
+    // 1 merge, 2 tests again, 2 fixes, the wait and the last fix (#1972), some re-merges because develop moved, and one more visit for each wait (wait_develop).
+    max_visits: 24,
     timeout_sec: 3600,
     description: "Merge the feature branch into develop (one merge at a time); conflicts go to an agent",
     run: [
@@ -3588,17 +3680,19 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       "",
       "Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.",
       "Stay with the conflicts: work only on the files that `git diff --name-only --diff-filter=U` lists, and on staged files that still hold a conflict marker, an opening `<<<<<<< ` or a closing `>>>>>>> ` (`grep -lE \"^(<<<<<<< |>>>>>>> )\"` over `git diff --cached --name-only`; the merge check rejects both). In these files work only on the conflicting parts. The one exception: after a conflict in flows/, blocks/ or scripts/build-flows.mjs, run `npm run flows` and stage its output. The issue above is context: do not build, finish or improve it here.",
-      "Find the conflicts with Grep (the pattern `^(<<<<<<< |>>>>>>> )`, with line numbers) and read a large file only around them (Read with offset and limit), not as a whole. Change a conflicting part with Edit; do not rewrite a whole file with Write, except for the regeneration above.",
+      "Find the conflicts with Grep (the pattern `^(<<<<<<< |>>>>>>> )`, with line numbers) and read a large file only around them (Read with offset and limit), not as a whole.",
+      "Do not retype a conflicting part that becomes one side as it is, or both sides one after the other (each side added its own lines): run `conflict-pick list <file>` to see the revision and the numbered parts, then `conflict-pick <file> <numbers|all> ours|theirs|both <revision>` (list again before each pick: the numbers change after a pick; ours: the lines after `<<<<<<<`, the branch checked out; theirs: the lines before `>>>>>>>`, the branch merged in; both: ours, then theirs). When both sides hold the same work (the same fix made twice), keep one side whole instead of blending them. If `conflict-pick` is not found, use Edit.",
+      "Change a part that needs lines of both sides with Edit; do not rewrite a whole file with Write, except for the regeneration above.",
       "Do not run the whole test suite and do not fix tests or code outside the conflicts: the next steps test the merge, and a fix step repairs what fails. Check a resolved file at most with the build and its own test file.",
       SONAR_RULES_FOLLOW,
       "Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run",
       "git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).",
       "A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.",
-      "Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.",
+      "Change files with the Edit and Write tools, not with a script or sed; the one exception is `conflict-pick` above. To run one test file, use `npm test -- <file>`.",
       "Finish with one line per file saying how you resolved it.",
     ].join("\n"),
     // `npm run flows` makes flows/ again from blocks/ (it is not a build or test script, so project_scripts does not cover it).
-    allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git log*)", "Bash(git show*)", "Bash(npm run flows)", "Bash(npm ci)"],
+    allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git log*)", "Bash(git show*)", "Bash(npm run flows)", "Bash(npm ci)", "Bash(conflict-pick *)"],
     on_success: "finish_merge",
     // An agent that ends without a result (no result event, or out of time) may have finished the work: the work tree decides.
     on_no_result: "check_merge",
@@ -3862,14 +3956,17 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // merge commit (red-decision), before anything else happens, so a step that is run again after an interruption
   // reads it instead of counting again. Every line of the failing-test summary starts with "| " (see
   // tools/failing-tests.mjs): the engine matches routes against whole lines, and a test log may print "RETEST".
+  // After 2 fixes (#1972): a third red waits for a new commit on develop (wait_develop_move), and a red after that gets one last fix
+  // (fix_develop_extra). Both happen once; the stages are in red-decision (extra=wait, extra=fix). A resume by a person (the engine
+  // writes person-resume) starts the count again.
   const redDevelop = {
     id: "red_develop", on_failure: "fail",
     type: "shell",
     sign: true,
     repo_access: true,
     jump_only: true,
-    max_visits: 6,
-    description: "The merge with develop fails the tests: give up develop, move the merge result onto the feature branch, then fix there (or test again when the tests did not finish)",
+    max_visits: 8,
+    description: "The merge with develop fails the tests: give up develop, move the merge result onto the feature branch, then fix there (or test again when the tests did not finish; after 2 fixes wait for a new commit on develop and try one last fix)",
     run: [
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"; dec="$d/red-decision"; f=$(cat "$d/feature-branch" 2>/dev/null)',
       '# A release that fails leaves develop held: stop here, before any fixer runs (this step runs again on a resume).',
@@ -3890,15 +3987,30 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'fi',
       'val() { sed -n "s/^$1=//p" "$dec" 2>/dev/null | head -1; }',
       '# 1. The decision: made once for the merge commit that was tested, reused on a second run of this step.',
+      '# A resume by a person (the engine writes person-resume) starts the count again: the decision keeps the value it was made under.',
+      'pr=$(cat "$d/person-resume" 2>/dev/null)',
       'on=$(git rev-parse --abbrev-ref HEAD); key=""; [ "$on" = "$dev" ] && key=$(git rev-parse HEAD)',
-      'if [ -s "$dec" ] && { [ -z "$key" ] || [ "$key" = "$(val key)" ]; }; then :',
+      'if [ -s "$dec" ] && { [ -z "$key" ] || [ "$key" = "$(val key)" ]; } && [ "$pr" = "$(val resume)" ]; then :',
       'else',
-      '  [ -n "$key" ] || { giveup; echo "the merge result is not in the workspace any more (not on $dev)"; exit 1; }',
-      '  r=$(val retests); r=${r:-0}; x=$(val fixes); x=${x:-0}',
+      '  r=$(val retests); r=${r:-0}; x=$(val fixes); x=${x:-0}; e=$(val extra)',
       '  unf=0; printf \'%s\\n\' "$FACTORY_OUT_TEST_DEVELOP" | grep -q \'^=== summary ===$\' || unf=1',
+      '  fresh=""; if [ "$pr" != "$(val resume)" ]; then r=0; x=0; e=""; fresh=1; fi',
+      '  # The merge is already on the feature branch: the new count is for the commit that was tested before.',
+      '  if [ -z "$key" ] && [ -n "$fresh" ]; then key=$(val key); unf=$(val unfinished); unf=${unf:-0}; fi',
+      '  [ -n "$key" ] || { giveup; echo "the merge result is not in the workspace any more (not on $dev)"; exit 1; }',
+      '  wb=""; wu=""',
       '  if [ "$unf" = 1 ]; then if [ "$r" -lt 2 ]; then next=retest; r=$((r + 1)); n=$r; else next=stop; n=$r; fi',
-      '  else if [ "$x" -lt 2 ]; then next=fix; x=$((x + 1)); n=$x; else next=stop; n=$x; fi; fi',
-      '  printf \'key=%s\\nnext=%s\\nunfinished=%s\\nn=%s\\nretests=%s\\nfixes=%s\\n\' "$key" "$next" "$unf" "$n" "$r" "$x" > "$dec.tmp" && mv -f "$dec.tmp" "$dec" || { echo "cannot write the decision"; exit 1; }',
+      '  elif [ "$x" -lt 2 ]; then next=fix; x=$((x + 1)); n=$x',
+      '  elif [ -z "$e" ]; then',
+      '    # After the 2 fixes: wait (once) for a new commit on develop. The deadline is kept in the decision, so a restart does not move it.',
+      '    next=wait; e=wait; n=$x; lim=${FACTORY_DEVELOP_MOVE_MAX_SEC:-21600}',
+      '    case "$lim" in ""|*[!0-9]*) lim=21600 ;; esac',
+      '    [ "${#lim}" -le 9 ] || lim=21600',
+      '    wb=$(cat "$d/develop-before" 2>/dev/null); wu=$(( $(date +%s) + lim ))',
+      '    [ -n "$wb" ] || { giveup; echo "cannot wait for a new commit on $dev: the commit the merge was made on is not recorded"; exit 1; }',
+      '  elif [ "$e" = wait ]; then next=extra; e=fix; n=$x',
+      '  else next=stop; n=$x; fi',
+      '  printf \'key=%s\\nnext=%s\\nunfinished=%s\\nn=%s\\nretests=%s\\nfixes=%s\\nextra=%s\\nwait_base=%s\\nwait_until=%s\\nresume=%s\\n\' "$key" "$next" "$unf" "$n" "$r" "$x" "$e" "$wb" "$wu" "$pr" > "$dec.tmp" && mv -f "$dec.tmp" "$dec" || { echo "cannot write the decision"; exit 1; }',
       'fi',
       'next=$(val next); unf=$(val unfinished); n=$(val n)',
       'flag=""; [ "$unf" = 1 ] && flag="--unfinished"',
@@ -3916,33 +4028,93 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'case "$next" in',
       '  retest) echo "the tests on the merge with $dev did not finish — merging with the newest $dev and testing again, without an agent turn (test again $n of 2)"; echo "RETEST"; exit 0;;',
       '  fix) echo "fix attempt $n of 2, on $f"; exit 0;;',
+      '  wait) wu=$(val wait_until); case "$wu" in ""|*[!0-9]*) wu=0 ;; esac',
+      '    echo "2 fix attempts did not make the tests pass: waiting for a new commit on $dev (at most $(( (wu - $(date +%s) + 59) / 60 )) minutes), then merging and testing again; if the tests still fail, one more fix attempt with the planner\'s model"',
+      '    echo "WAIT_DEVELOP_MOVE"; exit 0;;',
+      '  extra) echo "one more fix attempt (the last), with the planner\'s model, on $f"; echo "FIX_EXTRA"; exit 0;;',
       'esac',
       'if [ "$unf" = 1 ]; then echo "The tests on the merge with $dev did not finish, also after testing again 2 times: the machine is too busy, or a test hangs. $dev was not changed, and the work is kept on $f."',
+      'elif [ "$(val extra)" = fix ]; then echo "The tests still fail on the merge with $dev after 2 fix attempts, a wait for a new commit on $dev and one more fix attempt with the planner\'s model (the failing tests are above). $dev was not changed, and the work is kept on $f. A resume by a person starts the count again."',
       'else echo "The tests still fail on the merge with $dev after 2 fix attempts (the failing tests are above). $dev was not changed, and the work is kept on $f."; fi',
       'exit 1',
     ].join("\n"),
-    routes: [{ if: "^RETEST\\s*$", goto: "merge_develop" }],
+    routes: [{ if: "^RETEST\\s*$", goto: "merge_develop" }, { if: "^WAIT_DEVELOP_MOVE\\s*$", goto: "wait_develop_move" }, { if: "^FIX_EXTRA\\s*$", goto: "fix_develop_extra" }],
     on_success: "fix_develop",
   };
+  // After 2 fixes and one more red (#1972): wait, in visits of at most 25 minutes (the token of a step with repository access lives
+  // one hour, and a step quiet for 30 minutes counts as stuck), for a commit on develop that the last red merge was not made on.
+  // The deadline is in red-decision, so a restart or a new visit keeps it. A resume by a person skips the wait (new count).
+  const waitDevelopMove = {
+    id: "wait_develop_move", on_failure: "fail",
+    type: "shell",
+    repo_access: true,
+    jump_only: true,
+    // One visit for each 25 minutes of the deadline (15 for the default), and many more when a short visit time is set.
+    max_visits: 400,
+    timeout_sec: 1800,
+    description: "develop stays red after 2 fixes: wait for a new commit on develop (at most 6 hours), then merge and test again; no new commit in time stops the run",
+    run: [
+      'dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"; dec="$d/red-decision"; f=$(cat "$d/feature-branch" 2>/dev/null)',
+      'val() { sed -n "s/^$1=//p" "$dec" 2>/dev/null | head -1; }',
+      'pr=$(cat "$d/person-resume" 2>/dev/null)',
+      'if [ "$pr" != "$(val resume)" ]; then echo "resumed by a person: not waiting for a new commit on $dev, merging with the newest $dev now"; exit 0; fi',
+      'base=$(val wait_base); due=$(val wait_until)',
+      'if [ "$(val next)" = wait ] && [ -n "$base" ] && [ -n "$due" ]; then',
+      '  node "$FACTORY_TOOLS/develop-move-wait.mjs" "$dev" "$base" "$due"; wcode=$?',
+      '  case "$wcode" in',
+      '    0) exit 0 ;;',
+      '    3) echo "WAIT_AGAIN"; exit 0 ;;',
+      '    4) ;;',
+      '    *) echo "could not wait for a new commit on $dev (the wait tool failed with code $wcode). $dev was not changed, and the work is kept on $f. Resume this run at wait_develop_move (scf resume $FACTORY_RUN_ID --from wait_develop_move) to try again."; exit 1 ;;',
+      '  esac',
+      'else',
+      '  echo "no wait for $dev is recorded for this run, so there is nothing to wait for. $dev was not changed, and the work is kept on $f. Resume this run at merge_develop (scf resume $FACTORY_RUN_ID --from merge_develop) to merge and test again."; exit 1',
+      'fi',
+      'echo "The tests still fail on the merge with $dev after 2 fix attempts, and no new commit came on $dev in time (what was tried: 2 fix attempts, then a wait for a new commit). $dev was not changed, and the work is kept on $f. A resume by a person merges with the newest $dev, tests, and starts the count again."',
+      'exit 1',
+    ].join("\n"),
+    routes: [{ if: "^WAIT_AGAIN\\s*$", goto: "wait_develop_move" }],
+    on_success: "merge_develop",
+  };
+  // The lines the two fixes of a red merge with develop share, so that they cannot drift apart.
+  const FIX_DEVELOP_LINES = [
+    "The tests failed on the merge of your change with develop. The merge result is now on your feature branch",
+    "(develop itself is not changed; other runs may merge into it meanwhile). Fix the failing tests — in your code or",
+    "where it meets the work that landed on develop. Never weaken or delete tests. Do not commit: the Foundry commits",
+    "the fix on the feature branch, then merges it with the newest develop and tests again.",
+    FIXTURE_RULE,
+    "",
+    TEST_RULES,
+    "",
+    "{{steps.red_develop.output}}",
+    "",
+    "The end of the test output:",
+    "{{steps.test_develop.output}}",
+  ];
   const fixDevelop = {
     id: "fix_develop",
     type: "claude",
     jump_only: true,
     max_visits: 2,
     resume: "implement",
+    prompt: FIX_DEVELOP_LINES.join("\n"),
+    on_success: "commit_develop_fix",
+  };
+  // The last try (#1972): after 2 fixes and a wait for a new commit on develop, the planner's model looks again. Once per run.
+  const fixDevelopExtra = {
+    id: "fix_develop_extra",
+    type: "claude",
+    model: PLANNER_MODEL,
+    effort: "high",
+    jump_only: true,
+    max_visits: 1,
+    max_budget_usd: 8,
+    resume: "fix_develop",
     prompt: [
-      "The tests failed on the merge of your change with develop. The merge result is now on your feature branch",
-      "(develop itself is not changed; other runs may merge into it meanwhile). Fix the failing tests — in your code or",
-      "where it meets the work that landed on develop. Never weaken or delete tests. Do not commit: the Foundry commits",
-      "the fix on the feature branch, then merges it with the newest develop and tests again.",
-      FIXTURE_RULE,
+      "This is the last fix attempt. 2 fix attempts did not make the tests pass on the merge with develop, and develop has",
+      "moved since. Look at the failure again from the start; do not repeat the earlier attempts.",
       "",
-      TEST_RULES,
-      "",
-      "{{steps.red_develop.output}}",
-      "",
-      "The end of the test output:",
-      "{{steps.test_develop.output}}",
+      ...FIX_DEVELOP_LINES,
     ].join("\n"),
     on_success: "commit_develop_fix",
   };
@@ -4478,7 +4650,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // split_family_gate=split (issue-gitflow only): the owner lets splits of earlier splits go ahead without asking.
   const hotfixSplitGate = (gate) => {
     const g = structuredClone(gate);
-    g.run = swap(g.run, "tree=$(printf '%s\\n' \"$fam\" | sed '/^FAMILY:/d')", "tree=$(printf '%s\\n' \"$fam\" | sed '/^FAMILY:/d')\n" +
+    g.run = swap(g.run, FAMILY_TREE_LINE, FAMILY_TREE_LINE + "\n" +
       "# split_family_gate=split: the owner lets splits of earlier splits go ahead without asking (the risk limit still applies).\n" +
       '[ "${FACTORY_VAR_SPLIT_FAMILY_GATE:-ask}" = split ] && [ "$family" != none ] && { echo "Earlier splits ($family), and split_family_gate is split — not asking for that."; family=none; }');
     g.run = swap(g.run, '[ -z "$forced" ]; then', '[ -z "$forced" ] && [ ! -f "{{run.dir}}/hotfix" ]; then');
@@ -4504,7 +4676,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     fetchMain,
     baselineMain,
     hotfixBranch,
-    ...planPhase("size_gate", { risk: true, split: true, sized: true, reviseAbove: true, catalogue: true }),
+    ...planPhase("size_gate", { risk: true, split: true, sized: true, reviseAbove: true, catalogue: true, alreadyFixed: true }),
     ...splitSteps.map((x) => (x.id === "split_gate" ? hotfixSplitGate(x) : x.id === "create_split" ? familyCreateSplit(x) : x)),
     sizeGate,
     forceSplit,
@@ -4532,7 +4704,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     testDevelop,
     signRebuild,
     redDevelop,
+    waitDevelopMove,
     fixDevelop,
+    fixDevelopExtra,
     commitDevelopFix,
     fixScanGate,
     ...approvalSteps,
@@ -4551,7 +4725,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   gitflowSteps.find((x) => x.id === "risk_gate").on_success = "close_parts";
   gitflowSteps.find((x) => x.id === "approve_plan").on_success = "close_parts";
   for (const id of ["plan", "revise_plan"]) gitflowSteps.find((x) => x.id === id).max_budget_usd = 8;
-  for (const x of gitflowSteps) if (["merge_develop", "resolve_conflicts", "finish_merge", "test_develop", "red_develop", "fix_develop", "commit_develop_fix"].includes(x.id)) x.jump_only = true;
+  for (const x of gitflowSteps) if (["merge_develop", "resolve_conflicts", "finish_merge", "test_develop", "red_develop", "wait_develop_move", "fix_develop", "fix_develop_extra", "commit_develop_fix"].includes(x.id)) x.jump_only = true;
   // A local project has no pull request: the review reads the commits already on the feature branch as well as the pending changes.
   for (const x of gitflowSteps) {
     if (x.id !== "review_1" && x.id !== "review_2" && x.id !== "security_review" && x.id !== "reliability_review") continue;
@@ -4600,7 +4774,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     else if (x.id === "fix_tests_3") gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE + " " + SCAN_NOTE + " " + DEPS_NOTE) };
     else if (x.id === "fix_findings") gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_STATIC_NOTE, FIX_STATIC_NOTE + " " + SCAN_NOTE + " " + DEPS_NOTE) };
     else if (x.id === "fix_fixed_tests") gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE + " " + DEPS_NOTE };
-    else if (["fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
+    else if (["fix_develop", "fix_develop_extra", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
   }
   // Fast scanners (#1717): after the tests of a story test step passed. The ids and the limit are fixed text of this generator;
   // the commands are only in $FACTORY_VAR_SCAN_CMDS, never in the script. The subshell catches every exit of the script, so a
@@ -4666,6 +4840,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       "  → Opus plans (with size + code areas) → the reviewer checks (+ risk; Codex by default) → Opus revises",
       "      too big (limit or planner) → split: low split risk creates the issues itself, else /approve",
       "      WAITS_FOR #N → recorded in Depends on → stop (continues when #N is done; an invalid wait is asked)",
+      "      NOT_CODE with ALREADY_FIXED lines on a story the Foundry's App filed → the reviewer checks → closed with the proof (else asked)",
       "      implement times out again after the retries → the planner splits it (split gate) or asks",
       "  → risk > 75 or Factory_review_plan → wait for /approve",
       "  → a split parent built as one change: close its open parts, their dependants wait for it",
@@ -7760,6 +7935,8 @@ write("pr-review", {
         '{ "findings": [ { "id": "F1", "category": "correctness", "severity": "high", "title": "…", "detail": "what is wrong and how it can be hit", "refs": ["src/app.ts:42"] } ], "fixed": [ { "comment": "C1", "reason": "why it is fixed" } ] }',
         "- `id` is F1, F2, … `severity` is critical, high, medium or low. `refs` are `path:line` relative to `repo/` (not `repo/path`), at least one,",
         "  only lines that exist. Put the line the problem is on first: when that line is one the pull request adds, the finding becomes a comment on it.",
+        "- `category` is one of security, correctness, error-handling, data-loss, tests, performance, rules, style, other. The Foundry counts which",
+        "  kinds people act on, and stops posting a kind they rarely accept (never security, correctness, error-handling or data-loss).",
         "- `fixed` is optional: the open comments (C1, C2, …) whose problem is fixed, each once, with a reason of 1 to 1000 characters.",
         'No problem found: { "findings": [] }.',
       ].join("\n"),

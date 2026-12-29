@@ -18,7 +18,7 @@ import { claudeBin, closing, fakeGithub, first } from "./helpers/fake-github.js"
 const REPO = "acme/app";
 const LABELS = { working: "Factory_working", done: "Factory_done", needs_info: "Factory_needs_info", waiting: "Factory_waiting", failed: "Factory_ERROR" };
 const VARS = { test_cmd: "! grep -q BUG feature.txt 2>/dev/null", docs_required: "docs/CHANGELOG.md", union_merge_files: "docs/CHANGELOG.md" };
-const FAKES = ["FAKE_CODEX_VERDICT", "FAKE_CODEX_PLAN_VERDICT", "FAKE_CODEX_CODE_VERDICT", "FAKE_SIZE", "FAKE_AREAS", "FAKE_RISK", "FAKE_GH_COMMENTS", "FAKE_GH_ISSUE_LABELS", "FAKE_ISSUE_PLAN", "FAKE_SKILL_REQUEST", "FAKE_PLAN_REWRITE"];
+const FAKES = ["FAKE_CODEX_VERDICT", "FAKE_CODEX_PLAN_VERDICT", "FAKE_CODEX_CODE_VERDICT", "FAKE_SIZE", "FAKE_AREAS", "FAKE_RISK", "FAKE_GH_COMMENTS", "FAKE_GH_ISSUE_LABELS", "FAKE_ISSUE_PLAN", "FAKE_SKILL_REQUEST", "FAKE_PLAN_REWRITE", "FAKE_RESOLVE_PICK"];
 
 beforeAll(() => {
   process.env.FACTORY_CODEX_BIN = resolve("tests/fixtures/fake-codex.mjs");
@@ -390,12 +390,17 @@ describe("gitflow pipeline", { timeout: 180_000 }, () => {
     writeFileSync(join(wc, "feature.txt"), "other work that landed on develop\n");
     git("add", "."); git("commit", "-q", "-m", "Merge #9: other work"); git("push", "-q", "origin", "develop");
 
+    // The fake resolver resolves through `conflict-pick`, found by name on the PATH of the agent step.
+    process.env.FAKE_RESOLVE_PICK = "1";
+    onTestFinished(() => { delete process.env.FAKE_RESOLVE_PICK; });
     issues(5);
     await watcher().tick();
     await settle();
     const run = runOf("5")!;
     expect(run.status, run.reason).toBe("succeeded");
     const ids = run.history.map((h) => h.id);
+    expect(run.history.find((h) => h.id === "resolve_conflicts")!.output).toContain("feature.txt: kept both with conflict-pick");
+    expect(gh.remoteGit("show", "develop:feature.txt")).toBe("other work that landed on develop\nimplemented #5 by the earlier run\n");
     expect(run.history.find((h) => h.id === "feature_branch")!.output).toContain("its work is finished and committed by an earlier run");
     for (const no of ["baseline_tests", "plan", "implement", "review_1", "push_feature"]) expect(ids, no).not.toContain(no);
     expect(ids).toEqual(expect.arrayContaining(["pretest_merge", "merge_develop", "resolve_conflicts", "finish_merge", "test_develop", "push_develop", "report"]));
@@ -409,7 +414,8 @@ describe("gitflow pipeline", { timeout: 180_000 }, () => {
     if (step?.type !== "claude") throw new Error("resolve_conflicts is not a claude step");
     expect(step.allowed_tools).toContain("Bash(npm run flows)");
     // Only these two commands (making the flows, and installing what the lock file names): no other script, no interpreter, no sed.
-    expect(step.allowed_tools!.filter((t) => t.startsWith("Bash(") && !t.startsWith("Bash(git "))).toEqual(["Bash(npm run flows)", "Bash(npm ci)"]);
+    expect(step.allowed_tools!.filter((t) => t.startsWith("Bash(") && !t.startsWith("Bash(git "))).toEqual(["Bash(npm run flows)", "Bash(npm ci)", "Bash(conflict-pick *)"]);
+    expect(step.prompt).toContain("conflict-pick");
     expect(step.prompt).toContain("npm run flows");
     expect(step.prompt).toContain("npm test -- <file>");
   });

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,13 +14,14 @@ import { prepareDowngrade } from "../src/auth/users-downgrade.js";
 import { getUser, publicUser, readUsersFile, usersPath, type Grant } from "../src/auth/users.js";
 
 // A write that fails on purpose: `fail.file` names the file (by its last path part) and `fail.nth` which write of it throws.
-const fail = vi.hoisted(() => ({ file: "", nth: 0, seen: 0 }));
+// With `sticky` every write of it from the nth on throws, not only the nth.
+const fail = vi.hoisted(() => ({ file: "", nth: 0, seen: 0, sticky: false }));
 vi.mock("../src/auth/store.js", async (orig) => {
   const real = await orig<typeof import("../src/auth/store.js")>();
   return {
     ...real,
     writeJsonFile: (path: string, data: unknown, before?: (tmp: string) => void) => {
-      if (fail.file && path.endsWith(fail.file) && ++fail.seen === fail.nth) throw new real.StoreError("cannot-write", path, "cannot be written (ENOSPC)");
+      if (fail.file && path.endsWith(fail.file) && (++fail.seen === fail.nth || (fail.sticky && fail.seen > fail.nth))) throw new real.StoreError("cannot-write", path, "cannot be written (ENOSPC)");
       real.writeJsonFile(path, data, before);
     },
   };
@@ -30,6 +31,7 @@ const ANN = "11111111-1111-4111-8111-111111111111";
 const BOB = "22222222-2222-4222-8222-222222222222";
 const A: Grant = { role: "user", workspace: "default" };
 const B: Grant = { role: "user", workspace: "team-b" };
+const oldLine = JSON.stringify({ time: "2020-01-01T00:00:00.000Z", by: BOB, action: "sign-in", result: "ok", target: "identity-provider" });
 
 let home: string;
 let saved: string | undefined;
@@ -60,6 +62,7 @@ beforeEach(() => {
   fail.file = "";
   fail.nth = 0;
   fail.seen = 0;
+  fail.sticky = false;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -213,8 +216,7 @@ describe("a write that fails", () => {
   });
 
   it("does not write a line twice when a clean-up moved it after a failed removal of its entry", () => {
-    const old = JSON.stringify({ time: "2020-01-01T00:00:00.000Z", by: BOB, action: "sign-in", result: "ok", target: "identity-provider" });
-    writeFileSync(auditPath(), `${old}\n`.repeat(20));
+    writeFileSync(auditPath(), `${oldLine}\n`.repeat(20));
     const key = signIn(ANN);
     const before = grantLines(ANN).length;
     fail.file = "users.json";
@@ -226,6 +228,40 @@ describe("a write that fails", () => {
     replayRoleAudits();
     expect(owed(ANN)).toEqual([]);
     expect(grantLines(ANN)).toHaveLength(before + 1);
+  });
+
+  it("writes the line once through repeated failed clean-ups, and reports auditFailed on unchanged refreshes until users.json can be written", () => {
+    const key = signIn(ANN);
+    const before = grantLines(ANN).length;
+    fail.file = "users.json";
+    fail.nth = 2; // the record with its entry is written; the clean-up and every later write fail
+    fail.sticky = true;
+    expect(refreshProviderSession(key, who(ANN, [A]))).toMatchObject({ kind: "ok", auditFailed: true });
+    expect(grantLines(ANN)).toHaveLength(before + 1);
+    expect(owed(ANN)).toHaveLength(1);
+    for (let n = 0; n < 2; n++) {
+      expect(refreshProviderSession(key, who(ANN, [A]))).toMatchObject({ kind: "ok", auditFailed: true });
+      expect(grantLines(ANN)).toHaveLength(before + 1);
+    }
+    fail.file = "";
+    const after = refreshProviderSession(key, who(ANN, [A]));
+    expect(after.kind === "ok" && after.auditFailed).toBeFalsy();
+    expect(owed(ANN)).toEqual([]);
+    expect(grantLines(ANN)).toHaveLength(before + 1);
+  });
+
+  it("writes the line of a first sign-in once when its clean-up fails; the next sign-in only removes the entry", () => {
+    fail.file = "users.json";
+    fail.nth = 2;
+    expect(startProviderSession(who(ANN, [A, B]))).toMatchObject({ kind: "ok", auditFailed: true });
+    expect(grantLines(ANN)).toHaveLength(1);
+    expect(owed(ANN)).toHaveLength(1);
+    fail.file = "";
+    const next = startProviderSession(who(ANN, [A, B]));
+    expect(next.kind).toBe("ok");
+    expect(next.kind === "ok" && next.auditFailed).toBeFalsy();
+    expect(grantLines(ANN)).toHaveLength(1);
+    expect(owed(ANN)).toEqual([]);
   });
 
   it("does not wait on a log that is a named pipe: the change applies and its line stays owed", () => {
@@ -318,5 +354,56 @@ describe("the bounded read of the audit log", () => {
     replayRoleAudits();
     expect(owed(ANN)).toEqual([]);
     expect(lines().filter((l) => l.target === ANN && l.action === "grant-change")).toHaveLength(before);
+  });
+
+  /**
+   * An owed line whose stored mark moved forward through old lines; the line is then appended but its entry stays; recent lines follow it;
+   * then retention removes the old ones. The file is a new one, still larger than the stored offset, so only its identity can tell.
+   */
+  function purgedAfterMarkMoved() {
+    const key = signIn(ANN);
+    const before = grantLines(ANN).length;
+    lockLog();
+    refreshProviderSession(key, who(ANN, [A])); // the log is down: the line is owed
+    unlockLog();
+    const from = owed(ANN)[0]?.logAt ?? 0;
+    appendFileSync(auditPath(), `${oldLine}\n`.repeat(3000));
+    expect(withAuthLock(() => replayGrantLinesLocked({ bytes: 100_000 }))).toEqual({ left: 1, more: true });
+    const moved = owed(ANN)[0]?.logAt ?? 0;
+    expect(moved).toBeGreaterThan(from);
+    fail.file = "users.json";
+    fail.nth = 1;
+    fail.seen = 0;
+    expect(() => withAuthLock(() => replayGrantLinesLocked())).toThrow(); // appended, entry stays
+    fail.file = "";
+    expect(grantLines(ANN)).toHaveLength(before + 1);
+    const recent = JSON.stringify({ time: new Date().toISOString(), by: BOB, action: "sign-in", result: "ok", target: "identity-provider" });
+    appendFileSync(auditPath(), `${recent}\n`.repeat(3000));
+    const oldFile = auditMark().logFile;
+    expect(purgeAudit(180)).toBe(3000);
+    return { key, before, moved, oldFile };
+  }
+
+  it("does not write a line again when a clean-up removed old lines after the stored mark had moved forward", () => {
+    const { before, moved, oldFile } = purgedAfterMarkMoved();
+    const now = auditMark();
+    expect(now.logFile).not.toBe(oldFile);
+    expect(now.logAt).toBeGreaterThan(moved); // a size check alone would not restart the search
+    expect(readFileSync(auditPath()).lastIndexOf('"grant-change"')).toBeLessThan(moved); // the line is below the stored offset
+    expect(owed(ANN)[0]?.logAt).toBe(moved);
+    replayRoleAudits();
+    expect(owed(ANN)).toEqual([]);
+    expect(grantLines(ANN)).toHaveLength(before + 1);
+  });
+
+  it("clears the entry through an unchanged refresh after such a clean-up, with no new line", () => {
+    const { key, before, moved, oldFile } = purgedAfterMarkMoved();
+    expect(auditMark().logFile).not.toBe(oldFile);
+    expect(auditMark().logAt).toBeGreaterThan(moved);
+    expect(readFileSync(auditPath()).lastIndexOf('"grant-change"')).toBeLessThan(moved);
+    const r = refreshProviderSession(key, who(ANN, [A]));
+    expect(r.kind === "ok" && r.auditFailed).toBeFalsy();
+    expect(owed(ANN)).toEqual([]);
+    expect(grantLines(ANN)).toHaveLength(before + 1);
   });
 });

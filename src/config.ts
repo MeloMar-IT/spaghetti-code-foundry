@@ -15,7 +15,7 @@ import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
 import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
-import { CODE_PLATFORM_NAME_RE } from "./code-platforms/contract.js";
+import { CODE_PLATFORM_NAME_RE, GITHUB_PLATFORM_NAME } from "./code-platforms/contract.js";
 import { GITHUB_SOURCE_NAME, WORK_SOURCE_NAME_RE } from "./work-sources/contract.js";
 import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/rules.js";
 import { ConnectorIdListSchema, WorkspaceListSchema } from "./workspaces/list.js";
@@ -601,22 +601,43 @@ const ServiceSchema = z
   .strict();
 export type ServiceConfig = z.infer<typeof ServiceSchema>;
 
+/** The host-name rule of a self-hosted code platform (#1729, #1730): lower case, no scheme, port or path. */
+export const PLATFORM_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
+export const PLATFORM_HOST_MESSAGE = "a host name in lower case, without scheme or port";
+/** The problem with a host name, or undefined when it passes the rule. */
+export function platformHostProblem(host: string): string | undefined {
+  return PLATFORM_HOST_RE.test(host) ? undefined : PLATFORM_HOST_MESSAGE;
+}
+
 /** A GitHub Enterprise Server host the admin lists (#1729), with the CA certificate file its TLS certificate is checked against. */
+const PlatformHostNameSchema = z.string().regex(PLATFORM_HOST_RE, PLATFORM_HOST_MESSAGE);
+const notGithubHost = (h: string): boolean => h !== "github.com" && !h.endsWith(".ghe.com");
+const CaFileSchema = z
+  .string()
+  .max(1024)
+  .refine((p) => isAbsolute(p), "must be an absolute path")
+  .refine((p) => !/[\u0000-\u001f\u007f-\u009f]/.test(p), "no control characters");
+
 const EnterpriseHostSchema = z
   .object({
-    host: z
-      .string()
-      .regex(/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/, "a host name in lower case, without scheme or port")
-      .refine((h) => h !== "github.com" && !h.endsWith(".ghe.com"), "github.com and *.ghe.com are not GitHub Enterprise Server hosts"),
-    ca_file: z
-      .string()
-      .max(1024)
-      .refine((p) => isAbsolute(p), "must be an absolute path")
-      .refine((p) => !/[\u0000-\u001f\u007f]/.test(p), "no control characters")
-      .optional(),
+    host: PlatformHostNameSchema.refine(notGithubHost, "github.com and *.ghe.com are not GitHub Enterprise Server hosts"),
+    ca_file: CaFileSchema.optional(),
   })
   .strict();
 export type EnterpriseHost = z.infer<typeof EnterpriseHostSchema>;
+
+/** A host of a self-hosted plugin code platform the admin lists (#2006), with the CA file git checks its certificate against. */
+const CodePlatformHostSchema = z
+  .object({
+    platform: z
+      .string()
+      .regex(CODE_PLATFORM_NAME_RE, "must be the name of a code platform a plugin supplies (1 to 40 lower-case letters, digits or dashes, starting with a letter)")
+      .refine((p) => p !== GITHUB_PLATFORM_NAME, '"github" is the built-in platform: list GitHub Enterprise Server hosts under github_enterprise'),
+    host: PlatformHostNameSchema.refine(notGithubHost, "github.com and *.ghe.com are GitHub hosts, not hosts of a plugin platform"),
+    ca_file: CaFileSchema.optional(),
+  })
+  .strict();
+export type CodePlatformHost = z.infer<typeof CodePlatformHostSchema>;
 
 /** The id of a starter (the name of its folder). */
 export const STARTER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -1308,6 +1329,13 @@ export const ConfigSchema = z
       .max(20, "at most 20 hosts")
       .refine((l) => new Set(l.map((h) => h.host)).size === l.length, "names the same host twice")
       .default([]),
+    /** Hosts of self-hosted plugin code platforms and their CA files (#2006). Set in config.yaml only; the API never shows them. */
+    code_platform_hosts: z
+      .array(CodePlatformHostSchema)
+      .max(20, "at most 20 hosts")
+      .refine((l) => new Set(l.map((h) => h.platform)).size === l.length, "names the same platform twice")
+      .refine((l) => new Set(l.map((h) => h.host)).size === l.length, "names the same host twice")
+      .default([]),
     /**
      * Product alerts (#1799): per repository ("owner/name", lower case), the signed webhook a product calls. `secret` is the
      * name of a stored token credential (never its value); `owner` is the e-mail of the account that holds it (default: the first admin).
@@ -1375,6 +1403,10 @@ export const ConfigSchema = z
   })
   .strict()
   .superRefine((c, ctx) => {
+    const enterpriseHosts = new Set(c.github_enterprise.map((e) => e.host));
+    c.code_platform_hosts.forEach((p, i) => {
+      if (enterpriseHosts.has(p.host)) ctx.addIssue({ code: "custom", message: "this host is also in github_enterprise; a host belongs to one platform", path: ["code_platform_hosts", i, "host"] });
+    });
     const monitors = c.watchers.filter((w) => w.source === "monitor");
     if (monitors.length > 1) ctx.addIssue({ code: "custom", message: "only one monitor watcher is allowed", path: ["watchers"] });
     const m = monitors[0];

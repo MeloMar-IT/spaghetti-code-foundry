@@ -5,27 +5,30 @@
 // (pr-fix-backlog.ts), and a sweep reads the comments of a few open pull requests at every check, so a command is not lost when the
 // window of newest comments moved on (#1872).
 import {
-  failedReply, fixMarks, foundryBranchReply, forkReply, isFoundryReview, parseFixCommand, parseFixSource, queuedReply, reviewCommentFacts,
+  fixMarks, foundryBranchReply, forkReply, isFoundryReview, parseFixCommand, parseFixSource, queuedReply, reviewCommentFacts,
   type ReviewCommentFacts,
 } from "../review/pr-fix.js";
 import type { StoryStore } from "../stories/store.js";
 import { FIX_MAX_PENDING, type FixBacklog } from "./pr-fix-backlog.js";
-import type { ReviewCandidate, ReviewHistoryEntry } from "./pr-review-watch.js";
+import { FIX_CALL_TIMEOUT_MS, FIX_PR_PAGES, firstLine, GaveUp, isGone, reportFailures, scanThread, threadMinPageMs, threadPageMs, type Call, type ThreadMarks } from "./pr-fix-thread.js";
+import { reviewCandidate, type ReviewCandidate, type ReviewHistoryEntry } from "./pr-review-watch.js";
+
+export { FIX_CALL_TIMEOUT_MS, FIX_PR_CHUNKS, FIX_PR_PAGES, FIX_REPORT_READS_PER_CHECK } from "./pr-fix-thread.js";
 
 export const FIX_LOOKBACK_MS = 3 * 24 * 3600_000;
 export const FIX_PAGES = 3;
 export const FIX_LOOKUPS_PER_CHECK = 10;
 export const FIX_DEADLINE_MS = 60_000;
-export const FIX_CALL_TIMEOUT_MS = 15_000;
-/** Pages of 100 for one read of a pull request; a complete read goes on up to FIX_PR_CHUNKS times that many. */
-export const FIX_PR_PAGES = 3;
-export const FIX_PR_CHUNKS = 4;
-export const FIX_PENDING_READS_PER_CHECK = 2;
+/** Waiting commands that are looked up by their id at one check. */
+export const FIX_PENDING_LOOKUPS_PER_CHECK = 10;
 export const FIX_SWEEP_READS_PER_CHECK = 2;
-export const FIX_REPORT_READS_PER_CHECK = 2;
+/** Pages of the open-pull-request listing, past the ones the watcher reads, that the sweep reads at one check. */
+export const FIX_LIST_PAGES_PER_CHECK = 2;
+/** The share of the deadline in which the lookups and the sweep start calls and wait for them; the rest is for deciding the commands. */
+export const FIX_READ_SHARE = 0.5;
 const MAX_IGNORED = 1000;
 
-export type FixStore = Required<Pick<StoryStore, "recentReviewComments" | "reviewComment" | "changeReviewById" | "replyToReviewComment" | "stepLogin" | "changeReviewComments" | "changeForFix">>;
+export type FixStore = Required<Pick<StoryStore, "recentReviewComments" | "reviewComment" | "changeReviewById" | "replyToReviewComment" | "stepLogin" | "changeReviewComments" | "changeForFix" | "openChangesForReview">>;
 export type FixPr = Pick<ReviewCandidate, "number" | "fork" | "headRefName">;
 
 export interface FixCheckDeps {
@@ -35,6 +38,8 @@ export interface FixCheckDeps {
   openPrs: readonly ReviewCandidate[];
   /** False when the list of open pull requests was cut off by its limit: a pull request missing from it may still be open. */
   openPrsComplete: boolean;
+  /** The pages of 100 that `openPrs` covers from page 1: when it was cut off, the sweep goes on with the next page of the listing. 0: `openPrs` is a later window, the sweep does not read on. */
+  openPrsPages: number;
   /** Kept by the caller between checks, changed in place by the check, and saved at its end. */
   backlog: FixBacklog;
   saveBacklog: () => void;
@@ -60,11 +65,14 @@ export interface FixCheckDeps {
   deadlineMs?: number;
 }
 
-class GaveUp extends Error {}
-type Call = <T>(f: () => Promise<T>) => Promise<T>;
+/** The time for reading (lookups, the sweep) is over: the check goes on with deciding the commands. */
+class ReadOver extends Error {}
 
 /** The refusals being posted right now, by repository and command: two watchers of one repository post one refusal. */
 const refusing = new Set<string>();
+
+/** Repositories whose last check skipped a thread read for lack of time: the next check reads the failure reports first, with its full time. */
+const owedReads = new Set<string>();
 
 const handledByHistory = (history: readonly ReviewHistoryEntry[]): Set<number> => {
   const out = new Set<number>();
@@ -77,16 +85,24 @@ const handledByHistory = (history: readonly ReviewHistoryEntry[]): Set<number> =
 
 const byId = (a: ReviewCommentFacts, b: ReviewCommentFacts): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 const isCommand = (f: ReviewCommentFacts): boolean => f.inReplyTo !== undefined && !f.bot && parseFixCommand(f.body) !== undefined;
-const firstLine = (e: unknown): string => String(e instanceof Error ? e.message : e).split("\n")[0]!.slice(0, 200);
 
 /** One check for fix commands. Throws only when the first reads fail; a failure for one command is a line of activity. */
 export async function checkFixCommands(d: FixCheckDeps): Promise<void> {
   let expired = false;
+  let readExpired = false;
   let onDeadline: (e: Error) => void = () => undefined;
+  let onReadDeadline: (e: Error) => void = () => undefined;
   const deadline = new Promise<never>((_, reject) => { onDeadline = reject; });
+  const readDeadline = new Promise<never>((_, reject) => { onReadDeadline = reject; });
   deadline.catch(() => undefined); // nobody may be racing it when it fires
-  const timer = setTimeout(() => { expired = true; onDeadline(new GaveUp("the check ran out of time")); }, d.deadlineMs ?? FIX_DEADLINE_MS);
-  const alive = () => !expired && d.alive();
+  readDeadline.catch(() => undefined);
+  const total = d.deadlineMs ?? FIX_DEADLINE_MS;
+  const startedAt = Date.now();
+  const timeLeft = () => (alive() ? total - (Date.now() - startedAt) : 0);
+  const timer = setTimeout(() => { expired = true; onDeadline(new GaveUp("the check ran out of time")); }, total);
+  const readTimer = setTimeout(() => { readExpired = true; onReadDeadline(new ReadOver("the time for reading is over")); }, Math.max(1, Math.floor(total * FIX_READ_SHARE)));
+  function alive(): boolean { return !expired && d.alive(); }
+  const readTime = () => !readExpired && alive();
   // every answer after the deadline (or after the watcher gave the check up) is dropped
   const call: Call = async (f) => {
     if (!alive()) throw new GaveUp("given up");
@@ -94,12 +110,21 @@ export async function checkFixCommands(d: FixCheckDeps): Promise<void> {
     if (!alive()) throw new GaveUp("given up");
     return r;
   };
+  // a read: it also stops at the end of the reading time, so one that never answers cannot take the time for deciding the commands
+  const readCall: Call = async (f) => {
+    if (!alive()) throw new GaveUp("given up");
+    if (readExpired) throw new ReadOver("the time for reading is over");
+    const r = await Promise.race([f(), deadline, readDeadline]);
+    if (!alive()) throw new GaveUp("given up");
+    return r;
+  };
   try {
-    await run(d, call, alive);
+    await run(d, call, readCall, readTime, alive, { timeLeft, pageMs: threadPageMs(total), minPageMs: threadMinPageMs(total) });
   } catch (e) {
     if (!(e instanceof GaveUp)) throw e;
   } finally {
     clearTimeout(timer);
+    clearTimeout(readTimer);
     try {
       d.saveBacklog(); // also after the deadline: what was found is kept with the place of the sweep
     } catch (e) {
@@ -108,17 +133,13 @@ export async function checkFixCommands(d: FixCheckDeps): Promise<void> {
   }
 }
 
-interface Read { entries: unknown[]; facts: ReviewCommentFacts[]; more: boolean }
-
-async function run(d: FixCheckDeps, call: Call, alive: () => boolean): Promise<void> {
+async function run(d: FixCheckDeps, call: Call, readCall: Call, readTime: () => boolean, alive: () => boolean, time: { timeLeft: () => number; pageMs: number; minPageMs: number }): Promise<void> {
   const t = FIX_CALL_TIMEOUT_MS;
   const login = (await call(() => d.store.stepLogin(t))).trim();
   if (!login) return d.actOnce("fix commands are not looked for: the account gh acts as is not known");
   const b = d.backlog;
   const floor = new Date(d.now - FIX_LOOKBACK_MS).toISOString();
   b.since ??= floor;
-  const listing = await call(() => d.store.recentReviewComments({ since: floor, pages: FIX_PAGES }, t));
-  if (listing.more) d.actOnce(`more than ${FIX_PAGES * 100} review comments in 3 days: the older ones are found by reading the open pull requests one by one`);
 
   const facts = new Map<number, ReviewCommentFacts>();
   const add = (entries: readonly unknown[]): ReviewCommentFacts[] => {
@@ -163,86 +184,143 @@ async function run(d: FixCheckDeps, call: Call, alive: () => boolean): Promise<v
       b.pending.set(f.id, f.pr);
     }
   };
+  // a thread read to its end over as many checks as it takes (see pr-fix-thread.ts); the finished ones are kept for the rest of this check
+  const finished = new Map<number, ThreadMarks>();
+  const scan = async (pr: number, reuse: boolean): Promise<ThreadMarks | undefined> => {
+    const hit = reuse ? finished.get(pr) : undefined;
+    if (hit) return hit;
+    // the comments a thread read finds are enrolled here, not only by the listing or the sweep: `add` leaves out the ones already seen
+    const m = await scanThread(pr, { backlog: b, login, call, read: (n, page, pages, ms) => d.store.changeReviewComments(n, pages, Math.min(t, time.pageMs, ms), page), minPageMs: time.minPageMs, add: (entries) => { const fresh = add(entries); enrol(fresh, false); return fresh; }, failed: (msg) => d.actOnce(msg), timeLeft: time.timeLeft, pageMs: time.pageMs, onTimeShort: () => { owedReads.add(d.repo); } });
+    if (m?.complete) finished.set(pr, m);
+    return m;
+  };
+  // a check that skipped a read for lack of time reads the saved threads of the waiting commands and the failure reports first, before the
+  // listing: the discovery cannot use up their time. A read that is still short of time marks the next check the same way.
+  const reportsFirst = owedReads.delete(d.repo);
+  if (reportsFirst) {
+    for (const pr of new Set(b.pending.values())) if (b.scans.has(pr)) await scan(pr, true);
+    await reportFailures(d, call, { facts, marksNow, scan: (pr) => scan(pr, true) });
+  }
+  const listing = await call(() => d.store.recentReviewComments({ since: floor, pages: FIX_PAGES }, t));
+  if (listing.more) d.actOnce(`more than ${FIX_PAGES * 100} review comments in 3 days: the older ones are found by reading the open pull requests one by one`);
   enrol(add(listing.entries), true);
 
-  // one pull request read to the end (or to the limit: `more`), by chunks of pages; a failure is a line of activity
-  const full = new Map<number, Read>();
-  const readFull = async (n: number, fresh = false): Promise<Read | undefined> => {
-    const cached = fresh ? undefined : full.get(n);
-    if (cached) return cached;
+  // 1. commands that wait and are not in the window: each is looked up by its comment id (one call), the ones tried longest ago first.
+  // It goes to the back before the call, so a lookup that runs out of time still gives the others their turn.
+  let lookedUp = 0;
+  for (const id of [...b.pending.keys()]) {
+    if (facts.has(id)) continue;
+    if (lookedUp >= FIX_PENDING_LOOKUPS_PER_CHECK || !readTime()) break;
+    lookedUp++;
+    defer(id);
     try {
-      const entries: unknown[] = [];
-      let more = true;
-      for (let chunk = 0; chunk < FIX_PR_CHUNKS && more; chunk++) {
-        const from = chunk * FIX_PR_PAGES + 1;
-        const r = await call(() => d.store.changeReviewComments(n, FIX_PR_PAGES, t, from));
-        entries.push(...r.entries);
-        more = r.more;
+      const found = await readCall(() => d.store.reviewComment(id, t));
+      if (reviewCommentFacts(found)?.id !== id) { // not a usable answer: the comment is gone
+        b.pending.delete(id);
+        continue;
       }
-      const read: Read = { entries, facts: entries.flatMap((e) => reviewCommentFacts(e) ?? []), more };
-      if (!fresh) full.set(n, read);
-      return read;
+      enrol(add([found]), false);
     } catch (e) {
       if (e instanceof GaveUp) throw e;
-      d.actOnce(`the review comments of pull request #${n} could not be read: ${firstLine(e)}`);
-      return undefined;
-    }
-  };
-
-  // 1. commands that wait and are not in the window: read their pull requests, the ones tried longest ago first
-  const wanted: number[] = [];
-  for (const [id, n] of b.pending) if (!facts.has(id) && !wanted.includes(n)) wanted.push(n);
-  for (const n of wanted.slice(0, FIX_PENDING_READS_PER_CHECK)) {
-    const read = await readFull(n);
-    const waiting = [...b.pending].filter(([, p]) => p === n).map(([id]) => id);
-    if (!read) {
-      for (const id of waiting) defer(id); // the others get their turn
-      continue;
-    }
-    // the commands this read finds are enrolled too: their dedup must not hide them from the sweep
-    enrol(add(read.entries), false);
-    for (const id of waiting) {
-      // a complete read without the command: the comment is gone; otherwise it goes to the back, so the next read is another pull request
-      if (!read.more && !facts.has(id)) b.pending.delete(id);
-      else defer(id);
+      if (e instanceof ReadOver) break;
+      if (isGone(e)) {
+        b.pending.delete(id);
+        continue;
+      }
+      d.actOnce(`the /fix command ${id} could not be looked up: ${firstLine(e)}`);
     }
   }
 
-  // 2. the sweep: a few open pull requests in the order of their numbers, then on from the saved place
+  // 2. the sweep: a few open pull requests in the order of their numbers, then on from the saved place. A cut-off list goes on page by page.
   const open = d.openPrs.map((p) => p.number).sort((x, y) => x - y);
+  const maxOpen = open.at(-1) ?? 0;
+  const extra = new Map<number, ReviewCandidate>(); // pull requests found in the listing past the open list: they count as open at this check
+  let candidates: number[] = []; // the numbers of the listing page being read, ascending
+  let listed: { page: number; more: boolean } | undefined;
+  let listReads = 0;
+  let listFailed = false;
+  type Next = { n: number } | { end: true } | { stop: true };
+  const nextPr = async (): Promise<Next> => {
+    const inList = open.find((x) => x >= b.cursor);
+    if (inList !== undefined) return { n: inList };
+    if (d.openPrsComplete || d.openPrsPages === 0) return { end: true };
+    for (;;) {
+      // a page stays the current one until every pull request on it is swept
+      const c = candidates.find((x) => x >= b.cursor);
+      if (c !== undefined) return { n: c };
+      if (listed && !listed.more) return { end: true };
+      if (listed) {
+        b.listPage = listed.page + 1;
+        listed = undefined;
+        candidates = [];
+      }
+      if (listReads >= FIX_LIST_PAGES_PER_CHECK || !readTime()) return { stop: true };
+      listReads++;
+      const page = b.listPage ?? d.openPrsPages + 1;
+      try {
+        const r = await readCall(() => d.store.openChangesForReview(1, t, page));
+        const found = r.entries.flatMap((e) => reviewCandidate(e, d.repo) ?? []).filter((p) => p.number > maxOpen);
+        for (const p of found) extra.set(p.number, p);
+        candidates = found.map((p) => p.number).sort((x, y) => x - y);
+        listed = { page, more: r.more };
+        b.listPage = page;
+      } catch (e) {
+        if (e instanceof GaveUp) throw e;
+        if (e instanceof ReadOver) return { stop: true };
+        d.actOnce(`the open pull requests past the first ${d.openPrsPages * 100} could not be listed: ${firstLine(e)}`);
+        listFailed = true;
+        return { end: true };
+      }
+    }
+  };
   let sweeps = 0;
-  for (;;) {
-    const n = open.find((x) => x >= b.cursor);
-    if (n === undefined) {
+  sweep: for (;;) {
+    const next = await nextPr();
+    if ("stop" in next) break;
+    if ("end" in next) {
       const start = Date.parse(b.sweepStart ?? new Date(d.now).toISOString());
-      const next = new Date(start - FIX_LOOKBACK_MS).toISOString();
+      const since = new Date(start - FIX_LOOKBACK_MS).toISOString();
+      // a pull request read in part that left the list has comments nobody read: the pass proves nothing
+      if (b.pagePr !== undefined) b.sweepGap = true;
       // a pass over a cut-off list, or with an unread pull request, does not prove that nothing was missed
-      if (!b.sweepGap && d.openPrsComplete && next > (b.since ?? floor)) b.since = next;
+      if (!b.sweepGap && d.openPrsComplete && since > (b.since ?? floor)) b.since = since;
       b.cursor = 0;
       b.page = 1;
       b.pagePr = undefined;
-      b.sweepGap = overflowed; // a command left out in this check must be found again by the next pass
+      delete b.listPage;
+      b.sweepGap = overflowed || listFailed; // a command left out in this check must be found again by the next pass
       delete b.sweepStart;
       break;
     }
+    const n = next.n;
     if (sweeps >= FIX_SWEEP_READS_PER_CHECK) break;
     sweeps++;
     b.sweepStart ??= new Date(d.now).toISOString();
-    // the saved page belongs to one pull request: when another is read, it starts at its first page
-    const from = b.pagePr === n ? b.page : 1;
+    // the saved page belongs to one pull request: when another is read, it starts at its first page. A pull request that was read
+    // in part and is gone from the list may have comments nobody read, so the pass proves nothing.
+    if (b.pagePr !== undefined && b.pagePr !== n) b.sweepGap = true;
+    let page = b.pagePr === n ? b.page : 1;
+    b.pagePr = n;
+    b.page = page;
     try {
-      const r = await call(() => d.store.changeReviewComments(n, FIX_PR_PAGES, t, from));
-      enrol(add(r.entries), false);
-      if (r.more) {
-        b.pagePr = n;
-        b.page = from + FIX_PR_PAGES; // the next check goes on in the same thread
-      } else {
-        b.cursor = n + 1;
-        b.page = 1;
-        b.pagePr = undefined;
+      // one page to a call, the place saved after each: running out of time keeps what was read
+      for (let i = 0; i < FIX_PR_PAGES; i++) {
+        if (!readTime()) break sweep;
+        const at = page;
+        const r = await readCall(() => d.store.changeReviewComments(n, 1, t, at));
+        enrol(add(r.entries), false);
+        if (!r.more) {
+          b.cursor = n + 1;
+          b.page = 1;
+          b.pagePr = undefined;
+          break;
+        }
+        page++;
+        b.page = page; // the next check goes on in the same thread
       }
     } catch (e) {
       if (e instanceof GaveUp) throw e;
+      if (e instanceof ReadOver) break;
       d.actOnce(`the review comments of pull request #${n} could not be read: ${firstLine(e)}`);
       b.sweepGap = true; // the pull request is read again in the next pass; the others go on
       b.cursor = n + 1;
@@ -251,9 +329,18 @@ async function run(d: FixCheckDeps, call: Call, alive: () => boolean): Promise<v
     }
   }
 
+  // the thread reads kept for pull requests that nothing waits for any more (a command edited, a failure reported) are dropped, so they
+  // do not hold the places of the others (the admission limit of pr-fix-thread.ts)
+  const needed = new Set<number>(b.pending.values());
+  for (const h of d.history()) {
+    const s = parseFixSource(h.source);
+    if (h.status === "failed" && s && !d.reported.has(h.runId)) needed.add(s.pr);
+  }
+  for (const pr of [...b.scans.keys()]) if (!needed.has(pr)) b.scans.delete(pr);
+
   // 3. decide the waiting commands
   const marks = marksNow();
-  const prs = new Map(d.openPrs.map((p) => [p.number, p] as const));
+  const prs = new Map<number, FixPr>([...d.openPrs, ...extra.values()].map((p) => [p.number, p] as const));
   const resolved = new Map<number, FixPr | undefined>();
   let lookups = 0;
   let started = 0;
@@ -283,6 +370,7 @@ async function run(d: FixCheckDeps, call: Call, alive: () => boolean): Promise<v
         defer(id);
         continue;
       }
+      defer(id); // before the first call: a check that runs out of time here still gives the others their turn
       let root = facts.get(command.inReplyTo!);
       if (!root) {
         lookups++;
@@ -357,7 +445,7 @@ async function run(d: FixCheckDeps, call: Call, alive: () => boolean): Promise<v
       defer(id);
     }
   }
-  await reportFailures(d, call, { facts, add, marksNow, readFull });
+  if (!reportsFirst) await reportFailures(d, call, { facts, marksNow, scan: (pr) => scan(pr, true) });
 
   /** Posts a refusal once for the command: claimed per repository and command, and only when the whole thread shows no marker yet. */
   async function refuse(command: ReviewCommentFacts, rootId: number, text: string): Promise<boolean> {
@@ -366,76 +454,13 @@ async function run(d: FixCheckDeps, call: Call, alive: () => boolean): Promise<v
     refusing.add(claim);
     try {
       lookups++;
-      const read = await readFull(command.pr, true);
-      // a thread that cannot be read to its end may hold the marker on a page we did not see
-      if (!read || read.more) return false;
-      if (!fixMarks(read.facts, login).commands.has(command.id)) await call(() => d.store.replyToReviewComment(command.pr, rootId, text, t));
+      const read = await scan(command.pr, true); // a thread read to its end earlier in this check is used as it is
+      // a thread that cannot be read to its end (yet) may hold the marker on a page we did not see
+      if (!read?.complete) return false;
+      if (!read.commands.has(command.id) && !marksNow().commands.has(command.id)) await call(() => d.store.replyToReviewComment(command.pr, rootId, text, t));
       return true;
     } finally {
       refusing.delete(claim);
-    }
-  }
-}
-
-interface Late {
-  facts: Map<number, ReviewCommentFacts>;
-  add: (entries: readonly unknown[]) => ReviewCommentFacts[];
-  marksNow: () => ReturnType<typeof fixMarks>;
-  readFull: (n: number) => Promise<Read | undefined>;
-}
-
-/** One failure reply for each failed fix run that has no `done` or `failed` marker in its thread, also when its command left the window. */
-async function reportFailures(d: FixCheckDeps, call: Call, c: Late): Promise<void> {
-  const tries = d.backlog.reportTries;
-  const seen = new Set<string>();
-  const due = d.history()
-    .filter((h) => {
-      if (h.status !== "failed" || seen.has(h.runId) || d.reported.has(h.runId) || parseFixSource(h.source) === undefined) return false;
-      seen.add(h.runId);
-      return true;
-    })
-    .sort((x, y) => (tries.get(x.runId) ?? 0) - (tries.get(y.runId) ?? 0)); // a run whose thread cannot be read does not hold up the others
-  let reads = 0;
-  for (const h of due) {
-    const s = parseFixSource(h.source);
-    if (!s) continue;
-    if (c.marksNow().runs.has(h.runId)) {
-      d.reported.add(h.runId); // the thread has its outcome already
-      continue;
-    }
-    // the marker may sit on any page of the thread, also when the command was found early: the whole thread is read before a reply
-    if (reads >= FIX_REPORT_READS_PER_CHECK) continue;
-    reads++;
-    const read = await c.readFull(s.pr);
-    if (!read) {
-      tries.set(h.runId, (tries.get(h.runId) ?? 0) + 1);
-      continue;
-    }
-    c.add(read.entries);
-    if (c.marksNow().runs.has(h.runId)) {
-      d.reported.add(h.runId); // the thread has its outcome already
-      continue;
-    }
-    if (read.more) { // a marker may be on a page that was not read
-      tries.set(h.runId, (tries.get(h.runId) ?? 0) + 1);
-      d.actOnce(`the failure of fix run ${h.runId} is not reported yet: the thread of pull request #${s.pr} is too long to read to its end`);
-      continue;
-    }
-    const command = c.facts.get(s.command);
-    if (!command?.inReplyTo) {
-      d.reported.add(h.runId);
-      d.act(`fix run ${h.runId} failed, but its command ${s.command} is gone from pull request #${s.pr}: no reply`);
-      continue;
-    }
-    const inReplyTo = command.inReplyTo;
-    try {
-      await call(() => d.store.replyToReviewComment(s.pr, inReplyTo, failedReply(s.command, h.runId, d.runLink(h.runId)), FIX_CALL_TIMEOUT_MS));
-      d.reported.add(h.runId);
-      d.act(`fix run ${h.runId} failed: told the thread of comment ${s.command}`);
-    } catch (e) {
-      if (e instanceof GaveUp) throw e;
-      tries.set(h.runId, (tries.get(h.runId) ?? 0) + 1);
-      d.actOnce(`the failure of fix run ${h.runId} was not reported: ${firstLine(e)}`);
     }
   }
 }

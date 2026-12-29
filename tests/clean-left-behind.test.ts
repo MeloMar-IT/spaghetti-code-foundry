@@ -107,7 +107,7 @@ describe("run folders without a run.json", () => {
       const r = cleanRuns({ runsDir: runsDir(), olderThanDays: 2 });
       expect(r.workspaces).toEqual([good.ws]);
       expect(existsSync(bad.ws)).toBe(true);
-      expect(r.kept.some((k) => k.runId === "n6")).toBe(true);
+      expect(r.failed.map((f) => f.runId)).toEqual(["n6"]);
     } finally {
       chmodSync(bad.dir, 0o700);
     }

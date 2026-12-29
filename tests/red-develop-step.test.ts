@@ -118,16 +118,16 @@ describe("red_develop", () => {
     expect(git("ls-remote", "origin", "refs/heads/feature/6-x").split("\t")[0]).toBe(git("rev-parse", "HEAD"));
   });
 
-  it("stops after 2 fix attempts that did not make it green, and says develop was not changed", async () => {
+  it("after 2 fix attempts the third red waits for develop to move (#1972), and develop is not changed", async () => {
     const develop = git("ls-remote", "origin", "refs/heads/develop");
     expect((await red(FINISHED)).output).toContain("fix attempt 1 of 2");
     merge(2);
     expect((await red(FINISHED)).output).toContain("fix attempt 2 of 2");
     merge(3);
     const last = await red(FINISHED);
-    expect(last.exitCode).toBe(1);
-    expect(last.output).toContain("after 2 fix attempts");
-    expect(last.output).toContain("develop was not changed, and the work is kept on feature/6-x");
+    expect(last.exitCode, last.output).toBe(0);
+    expect(last.output).toMatch(/^WAIT_DEVELOP_MOVE\s*$/m);
+    expect(last.output).not.toMatch(/fix attempt \d of 2/);
     expect(git("ls-remote", "origin", "refs/heads/develop")).toBe(develop);
     expect(held()).not.toContain("@develop");
   });

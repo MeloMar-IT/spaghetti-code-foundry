@@ -25,13 +25,13 @@ describe("the time budget step from test-slot to the slow-step verdict (#1660)",
   const git = (...a: string[]) => spawnSync("git", a, { cwd: work, encoding: "utf8" });
 
   /** Runs the budget step over `files` new test files and returns the run as the engine saved it. */
-  const budget = async (files: number, before = ""): Promise<RunSummary> => {
+  const budget = async (files: number, before = "", seconds = "60"): Promise<RunSummary> => {
     mkdirSync(join(work, "tests"), { recursive: true });
     for (let i = 0; i < files; i++) writeFileSync(join(work, "tests", `f${i}.test.ts`), "a\n");
     const flow = parseFlow(`name: t\nworkspace: inplace\nsteps:\n  - { id: test_budget_1, type: shell, run: ${JSON.stringify(before + script)} }\n`);
     const s = await runFlow(flow, {
       task: "t", repo: work, runsDir: join(tmp, "engine-runs"), config: ConfigSchema.parse({ protected_branches: [] }),
-      vars: { github_repo: "acme/app", develop_branch: "develop", test_cmd: "vitest run", test_slots: "0", test_file_budget_sec: "20", propose_testing_doc: "no" },
+      vars: { github_repo: "acme/app", develop_branch: "develop", test_cmd: "vitest run", test_slots: "0", test_file_budget_sec: seconds, propose_testing_doc: "no" },
       signal: AbortSignal.timeout(20_000),
     });
     git("clean", "-qfd");

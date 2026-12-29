@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.13`):
+The public names are (plugin API `0.15`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.13"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.15"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -81,7 +81,9 @@ for sign-in at another site (see [Redirect sign-in](#redirect-sign-in)); the bui
 (`plugins/oidc`, #1706) uses it. Version `0.12` also added `api.directory(directory)`, a directory that checks
 a user name and password for sign-in and says which groups the person is in (see [Directory](#directory)).
 Version `0.13` added `api.connector(server)`, a read-only connector a
-plugin supplies (see [Connectors](#connectors)).
+plugin supplies (see [Connectors](#connectors)). Version `0.14` added `api.auditSink(sink)` (see
+[Audit sinks](#audit-sinks)). Version `0.15` added the optional `finish()` of an identity provider (see
+[Posted sign-in answer](#posted-sign-in-answer-finish)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -105,12 +107,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.13") throw new Error("needs plugin API 0.13");
+  if (api.version !== "0.15") throw new Error("needs plugin API 0.15");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.13"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.15"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -198,7 +200,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.13"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.15"` in this release.
 
 ## Usage events
 
@@ -290,6 +292,31 @@ export function register(api) {
 - A `list()` that throws, returns a promise or returns a list that is not valid puts every account in
   `default`. The reason is reported once, in the problem list.
 - A plugin that does not supply the list leaves `config.yaml` in charge.
+- **Team review rules.** A `review_rules` text in the list is read as the team's rules, as in `config.yaml`. `scf workspaces downgrade` does not change a plugin's list, and the side file it writes is not read for a plugin's list. Before you start a version from before team review rules (#1733), make the plugin's `list()` leave out `review_rules`; the steps are below.
+
+**Going back to an older version.** The version before #1733 refuses a list that has `review_rules`, and then every account lands in `default`. `api.version` cannot tell the two versions apart: #1733 did not change the plugin API version. So the plugin needs a switch you set in `config.yaml`:
+
+1. Keep the rule texts in the plugin's own source or store. The Foundry never saves them, and `scf workspaces downgrade` does not touch a plugin's list.
+2. Before you go back, set `options: { omit_review_rules: true }` on the plugin's entry in `config.yaml` and restart. The plugin's `list()` then leaves out `review_rules`. If the plugin declares `needs.settings`, add `omit_review_rules` to that list too, and keep its other options: the loader gives the plugin only the declared keys.
+3. While the switch is on, this version applies no team rules from the plugin either. Membership and limits stay as they are.
+4. After you upgrade, remove the option and restart. The rules come back.
+
+```js
+// The team rules live in the plugin's own store; the Foundry never saves them.
+const TEAMS = [
+  { id: "team-api", name: "API team", members: ["6f1c2a3e-0000-4000-8000-000000000001"], limits: {}, review_rules: "NO RAW SQL\n" },
+];
+
+export function register(api) {
+  // Set options: { omit_review_rules: true } before you go back; remove it after the upgrade.
+  const omit = api.options.omit_review_rules === true;
+  api.workspaces({
+    list: () => TEAMS.map(({ review_rules, ...team }) => (omit || review_rules === undefined ? team : { ...team, review_rules })),
+  });
+}
+```
+
+The switch is a convention: the command cannot check a plugin's list. It works for plugins that follow this example.
 
 ## Checks before a run or a step
 
@@ -420,6 +447,27 @@ api.identityProvider({
   that names no provider detail; nothing of your provider's text reaches responses, logs or problems.
 - **Sign-in.** After the callback, the browser's next `GET /api/session` calls `resolve` as usual, so the
   identity rules above (groups, roles, workspace, the mirror record) apply unchanged.
+
+#### Posted sign-in answer: `finish`
+
+A provider whose own site posts the sign-in answer as a form (SAML) can add an optional
+`finish(request, form, signal)` (#2055). `form` is a frozen object of the posted fields. It returns the same
+`{ location, cookies? }` as `redirect`, checked by the same code.
+
+- **Route.** `POST /api/identity/finish` needs no session. It answers 404 when there is no provider or the
+  provider has no `finish`, 415 for any content type other than `application/x-www-form-urlencoded`, and 413
+  for a body over 64 KiB or more than 20 fields. A field named twice gives 400. A good answer is a 303 to the
+  `location`, with the `scf_idp_*` cookies set as for `redirect`. A throw, a timeout, an invalid answer or 8
+  calls already waiting gives the same fixed 503 text. `finish` has 5 seconds and its own 8 places.
+- **Same site.** The `location` must be a path on this server (one `/`, not `//` or `/\`). An absolute address
+  is refused, so the route cannot be used as an open redirect.
+- **Other sites may post.** The route skips the Origin check, on this one path only. The host and https checks
+  stay. The provider must verify the posted answer itself (for SAML, the signature).
+- **Cookies and Lax.** A cross-site POST does not carry the `SameSite=Lax` cookies that `start` set. Set the
+  cookies you need in the `finish` answer and point the `location` at `GET /api/identity/callback`, where the
+  Lax flow cookie is sent again.
+- **Contract test.** The last case of `identityProviderContract` checks that `finish` is a function when given.
+  When the subject has `finish: { request, form }`, `finish` must answer a valid same-site redirect.
 
 ### Identity contract tests
 
@@ -576,7 +624,7 @@ The source has seven functions. Each may return a value or a promise.
 
 | Function | Arguments | Answer |
 |---|---|---|
-| `listOpen` | `status` (a status name), `limit` (1 to 1000), `signal` | an array of open items with that status; more than `limit` are cut to `limit` |
+| `listOpen` | `status` (a status name), `limit` (1 to 1000), `signal`, and optionally `after` (a cursor, see below) | an array of open items with that status; more than `limit` are cut to `limit`. With `after`, only the items after the cursor |
 | `read` | `id`, `signal` | `{ item, comments }`, or `null` when there is no such item |
 | `postComment` | `id`, `body`, `signal` | `{ id }`: the id of the new comment (a string) |
 | `editComment` | `id`, `commentId`, `body`, `signal` | anything; the answer is not read |
@@ -584,11 +632,17 @@ The source has seven functions. Each may return a value or a promise.
 | `removeStatus` | `id`, `status`, `signal` | anything; the answer is not read |
 | `isClosed` | `id`, `signal` | `true` or `false` |
 
+- **Cursor.** `after` is `{ createdAt, ids }`: the creation time of the last item the Foundry took, and the ids
+  (up to 1000 positive whole numbers) of the items already taken at exactly that time. An item is after the
+  cursor when its time is later, or equal with an id that is not in `ids`. A plugin that gets a cursor answers
+  only the items after it, oldest first. A malformed cursor is refused before the plugin is called. A plugin
+  may ignore `after` and answer the oldest items as before; the Jira watcher then logs that later tickets wait.
 - **Item.** `id` (a positive whole number, unique in the source), `title` (1 to 1000 characters),
   `body` (text, at most 100000 characters), `statuses` (up to 100 names), `state` (`"open"` or
   `"closed"`; `listOpen` only accepts `"open"`), and optional `createdAt` and `updatedAt` (dates).
 - **Comment.** `id` (a string, up to 100 characters), `author`, `body`, `createdAt` (a date) and
   `mine` (`true` for a comment the Foundry wrote through this source). A `read` answer has at most 5000 comments.
+  Optional `authorId` (#1947): the source's id of the author, such as a Jira account id. It is 1 to 128 letters, digits, `:`, `_` or `-`; a value outside that is an invalid answer. The Jira plugin fills it from `author.accountId` and leaves it out when the id does not fit.
 - **Ids are numbers.** A comment id is a string. Names are text up to 100 characters with no control
   characters.
 - **Limits.** Each call has 30 seconds. The `signal` is aborted at the deadline; stop your work when it
@@ -730,6 +784,13 @@ The platform has six functions. Each takes an `AbortSignal` last and may return 
   first one stays.
 - **Removal.** When the plugin is disposed, or the start fails after this plugin, its platform is removed,
   and any handle kept from before refuses every call.
+- **Hosts (#2006).** The platform's own host is not known to the plugin API. The admin lists it in
+  `config.yaml` under `code_platform_hosts`, with the platform name and the host (and an optional `ca_file`).
+  The Foundry then connects a repository by the platform name and the repository path, as
+  `https://<host>/<name>` (or `git@<host>:<name>`). The CA file is given to git for that host only, in the
+  connection test. The plugin does not read the list and gets no CA file; a plugin that talks to its host
+  itself keeps its own `ca_file` option, as in [The GitLab plugin](#the-gitlab-plugin). Runs on such a
+  repository are not supported yet (#1969).
 
 ### Code platform contract tests
 
@@ -778,6 +839,35 @@ describe("gitlab code platform", () => {
 
 The Foundry's own tests run the same ten cases against a test fake. The built-in `github` code platform
 is not built on this contract yet.
+
+### The GitLab plugin
+
+`plugins/gitlab/` supplies a work source and a code platform, both named `gitlab`. Its tests run both
+contract suites (`workSourceContract` and `codePlatformContract`) against its own fake,
+`tests/fixtures/fake-gitlab.ts`. Its mapping of GitLab to the Foundry's terms:
+
+| Foundry | GitLab |
+|---|---|
+| work item | issue (`iid`), its labels as statuses, its notes as comments; system notes are left out |
+| `repo` | project path, URL-encoded in the request |
+| change id | merge request `iid` |
+| `checks` | jobs of the newest pipeline of the ref |
+| `reviews` | approvals (`approved_by`), with state `approved` |
+| `comment` | merge request note |
+
+- **Merges.** `mergeChange` reads the merge request first and merges only when it is open and its head is
+  valid. It sends the head it read as `sha`, so a head that moved answers `merged: false`. A `rebase` merge is
+  refused before any request, since GitLab does the rebase in the background.
+- **Job states.** A failed job that is allowed to fail is `neutral`; a blocking `manual` job is `pending`; a
+  non-blocking `manual` job is `skipped`. An unknown job state is `pending`.
+- **Transport.** Requests use `node:https` only when the plugin has a `ca_file`, with that PEM added to the
+  system roots for its requests. Otherwise they use `fetch`. Redirects and `http:` URLs are refused, and
+  certificate checks are never turned off.
+- **Writes.** A write is sent once and never repeated. If its answer is lost, the caller sees only the
+  generic failure, so the write may have happened in GitLab.
+
+Its options, the start rules and the user steps are in the user guide under "GitLab work source and code
+platform".
 
 ## Secrets
 
@@ -1061,7 +1151,7 @@ export function register(api) {
 - A second call, a call after `register(api)` ended, or an invalid connector stops the start, with the
   plugin named in the message.
 - Two plugins that supply the same name: the first keeps it, and the second is listed as a plugin problem.
-- `api.version` is `"0.13"` in this release. A step that names the connector reaches `call()` through the
+- `api.version` is `"0.15"` in this release. A step that names the connector reaches `call()` through the
   run's broker and a per-run endpoint on 127.0.0.1 (#1942, see [Approved connectors](USER_GUIDE.md#approved-connectors)).
   A step whose plugin is not loaded, or which offers none of its read tools, is refused with `[connector-plugin]`.
   The health page lists a config entry whose plugin is missing, supplies another name, or does not offer its tool.
@@ -1086,6 +1176,53 @@ export function register(api) {
 Options: `site` (an `https` address of a public host, or plain `http` for `localhost`, `127.x.x.x` or `[::1]`; no
 user, query or fragment) and `token_secret` (the name of a stored token, sent as a bearer token). Its tools are
 `search` and `read_page` (both `read`). Read it as a model for a read-only connector.
+
+## Audit sinks
+
+`api.auditSink(sink)` supplies a sink that gets each line of the audit log (`audit.jsonl`) after it is
+written (#1713, part 12 of 12 of #1631). It is the way to send the audit log to a SIEM. The bundled
+`plugins/siem-https` plugin is an example; it posts NDJSON over HTTPS. Detect it with
+`typeof api.auditSink === "function"`.
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.auditSink({
+    name: "my-siem",
+    // lines are the exact JSON texts of the audit lines, in file order.
+    send(lines, signal) {
+      return postLines(lines, signal); // true when delivered
+    },
+  });
+}
+```
+
+- **Once, while `register(api)` runs.** A second call, or a call after `register(api)` has ended, is an
+  error. An invalid sink (no `name` or `send`, or a name that is not one to forty lower-case letters,
+  digits or dashes starting with a letter) stops the start with a message that names the plugin.
+- **The lines.** `send(lines, signal)` gets a batch of up to 100 lines or 256 KiB, as the JSON text of each
+  line. The order is the order of the file. A line longer than 256 KiB is never sent; it is counted as
+  dropped.
+- **The answer.** `send` answers `true` (delivered) or `false`, directly or as a promise. Anything else,
+  a throw, or a timeout counts as not delivered. The batch is then tried again after 1 second, and the
+  wait doubles up to 60 seconds. The place moves on only after `true`.
+- **Deadline.** Each send has 10 seconds. The `signal` is aborted at the deadline and when the plugin is
+  disposed, so pass it to your HTTP call.
+- **Never blocking.** The audit write does not wait for a sink, and a sink cannot fail a write. Only the
+  running server sends; a command that only loads the plugins sends nothing.
+- **At least once.** A line can arrive twice, for example after a restart or a crash before the place was
+  saved. Make the receiving side tolerate a repeat, for example with the line's `time` and `action`.
+- **Lines removed first.** When the audit clean-up (`audit.retention_days`) removes lines before the sink
+  sent them, they are not delivered. They are counted, and the problem list shows the count.
+- **Place.** Each sink keeps its place in `audit-sink-<name>.json` in the data folder. The file holds a
+  position and counts, never line text.
+- **Problems.** A problem is listed in fixed words (for example, a send that keeps failing, or lines
+  dropped). The text of your error is not passed on. The list is in `scf plugins` and `GET /api/plugins`.
+- **Names.** A name that another plugin already supplies is not used; the first one stays and the problem
+  list says which plugin holds it.
+- **Removal.** When the plugin is disposed, its sink stops and its pending sends are aborted.
+- **No contract tests yet.** Unlike work sources and notice channels, this point has no contract test
+  suite in the package. Test your sink against a fake receiver on this computer.
 
 ## Semantic versioning
 

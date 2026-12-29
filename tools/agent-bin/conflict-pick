@@ -1,0 +1,3 @@
+#!/bin/sh
+# Keeps one side or both sides of merge-conflict blocks without retyping them: conflict-pick list <file> (see tools/conflict-pick.mjs).
+exec node "${0%/*}/../conflict-pick.mjs" "$@"

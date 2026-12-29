@@ -146,6 +146,13 @@ describe("runClosedIssue", () => {
     expect(runClosedIssue(run({ flowDef: flowDef("gh issue close 12"), state: { next: "report", steps: {}, visits: {} } }))).toBe(true);
     expect(runClosedIssue(run({ flowDef: flowDef('if node "$FACTORY_TOOLS/story" close --reason completed >/dev/null 2>&1; then'), state: { next: "report", steps: {}, visits: {} } }))).toBe(true);
   });
+  it("counts the already-fixed close only with its closed line, or as the next step (#1974)", () => {
+    expect(runClosedIssue(run({ history: [step("already_fixed_close", true, "FIXED: closed #5")] }))).toBe(true);
+    expect(runClosedIssue(run({ history: [step("already_fixed_close", true, "FIXED: changed (the issue changed since the check)")] }))).toBe(false);
+    expect(runClosedIssue(run({ history: [step("already_fixed_close", false, "FIXED: closed #5")] }))).toBe(false);
+    expect(runClosedIssue(run({ state: { next: "already_fixed_close", steps: {}, visits: {} } }))).toBe(true);
+    expect(runClosedIssue(run({ state: { next: "already_fixed_close", steps: {}, visits: {} } }), true)).toBe(false);
+  });
   it("is false otherwise", () => {
     expect(runClosedIssue(run({ history: [step("report", true, "commented")] }))).toBe(false);
     expect(runClosedIssue(run({ history: [step("report", false, "closed #12")] }))).toBe(false);

@@ -142,7 +142,7 @@ export function githubNameOf(url: string): string | undefined {
 }
 
 /** An explicit non-default port in an https or ssh address: `p.url` drops a default port, so any port left is a different service. */
-const hasPort = (url: string) => /^(?:https|ssh):\/\/[^/]*:\d+\//.test(url);
+export const hasPort = (url: string) => /^(?:https|ssh):\/\/[^/]*:\d+\//.test(url);
 
 /**
  * The host and "owner/name" of an address on github.com or on one of the GitHub Enterprise Server `hosts` the admin listed
@@ -155,6 +155,25 @@ export function githubRepoOf(url: string, hosts: readonly string[]): { host: str
   if (!hosts.some((h) => h.toLowerCase() === p.host) || hasPort(p.url)) return undefined;
   const name = p.key.slice(p.host.length + 1);
   return validGithubName(name) ? { host: p.host, name } : undefined;
+}
+
+const MAX_PLATFORM_NAME = 300;
+
+/**
+ * The repository path of a plugin platform ("group/app", "group/sub/app", #2006): text of 1 to 300 characters, at least two
+ * parts, no empty part, ".", ".." or characters outside SEGMENT_RE (so no "%", "?", "#" or spaces). Not trimmed. Undefined otherwise.
+ */
+export function platformRepoOf(name: unknown): string | undefined {
+  if (typeof name !== "string" || !name || name.length > MAX_PLATFORM_NAME || CONTROL.test(name)) return undefined;
+  const parts = name.split("/");
+  if (parts.length < 2) return undefined;
+  if (parts.some((s) => !s || s === "." || s === ".." || !SEGMENT_RE.test(s))) return undefined;
+  return name;
+}
+
+/** The address of a repository on a plugin platform host: "git@host:name" for an ssh deploy key, else "https://host/name". */
+export function platformRepoAddress(host: string, name: string, method: unknown): string {
+  return method === "ssh-deploy-key" ? `git@${host}:${name}` : `https://${host}/${name}`;
 }
 
 /** The entry of `list` for the Enterprise host of an address (never github.com); undefined when there is none. */

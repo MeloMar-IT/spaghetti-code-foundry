@@ -194,9 +194,17 @@ function headModes(git: SyncGit): Map<string, string> {
   return parseModes(must(git, ["ls-tree", "-r", "-z", "HEAD"]));
 }
 
-/** Untracked entries under the paths, directories with a trailing slash. */
+/** True when the ignore rules ignore the folder (exit 0), false when not (exit 1); any other status throws. */
+function ignoredFolder(git: SyncGit, rel: string): boolean {
+  const r = git(["check-ignore", "--no-index", "-q", "--", `${rel}/`]);
+  if (r.status === 0) return true;
+  if (r.status === 1) return false;
+  throw new Error(`git check-ignore failed: ${(r.stderr.split("\n")[0] ?? "").slice(0, 200)}`);
+}
+
+/** Untracked entries under the paths, directories with a trailing slash; folders whose content is all ignored are left out. */
 function untracked(git: SyncGit, paths: readonly string[]): string[] {
-  const out = must(git, [LITERAL, "ls-files", "-o", "--exclude-standard", "--directory", "-z", "--", ...paths]);
+  const out = must(git, [LITERAL, "ls-files", "-o", "--exclude-standard", "--directory", "--no-empty-directory", "-z", "--", ...paths]);
   return out.split("\0").filter((s) => s !== "");
 }
 
@@ -463,7 +471,13 @@ function stageInto(git: SyncGit, cwd: string, scope: readonly string[], fs: Stag
   // 3. a nested repository that is not left out, also one without a commit (checked before `git add` can unpack it)
   const underLeftOut = (e: string): boolean => [...leftOut].some((f) => e === `${f}/` || e.startsWith(`${f}/`));
   const dirs = dirEntries.filter((e) => e.endsWith("/") && !underLeftOut(e));
-  for (const rel of fs.nestedRepos(cwd, dirs, leftOut)) refused.push({ path: rel, kind: "nested-repository" });
+  // A nested repository in an ignored folder is never added, so it does not stop the commit, unless HEAD or the index
+  // has paths there. A failing check-ignore throws here, before anything is staged.
+  const trackedAt = (rel: string): boolean => [...head.keys(), ...index.keys()].some((p) => p === rel || p.startsWith(`${rel}/`));
+  for (const rel of fs.nestedRepos(cwd, dirs, leftOut)) {
+    if (ignoredFolder(git, rel) && !trackedAt(rel)) continue;
+    refused.push({ path: rel, kind: "nested-repository" });
+  }
   if (refused.length > 0) return refuse(leftOut, refused);
 
   // 4. the left-out folders leave the index (an earlier `git add -N` may have put them there), then stage the rest

@@ -139,7 +139,7 @@ export function sizesOf(runs: DuReading, data: DuReading, runsName: string, arch
         runParts.workspaceBytes += e.bytes;
         runParts.workspaces += 1;
       } else if (kind === "workspace.removing") runParts.workspaceBytes += e.bytes;
-      else if (kind === "home") runParts.homeBytes += e.bytes;
+      else if (kind === "home" || kind === "home.removing") runParts.homeBytes += e.bytes;
       else if (kind === "tmp") runParts.tmpBytes += e.bytes;
     }
   }

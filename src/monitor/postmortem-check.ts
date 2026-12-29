@@ -14,6 +14,8 @@ import { failure, ownerRepo } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { IncidentSources } from "./incident-check.js";
 import { fileGaps } from "./gap-stories.js";
+import { causeSigns, noCommonCause } from "./common-cause.js";
+import { failuresByStep, gapFailureLines, MAX_GAP_FAILURES, type GapEvidence, type GapFailure } from "./gaps.js";
 import { markLost } from "../reliability/record.js";
 import { ownMarked, requiredLogin } from "./own-issues.js";
 import { incidentsFile, readIncidents, saveIncidents, type Incident, type PostmortemRef } from "./incidents.js";
@@ -32,6 +34,8 @@ const MAX_PAGES = 64;
 /** A search that reaches issues this much older than the file cannot miss its issue. */
 const SEARCH_MARGIN_MS = 600_000;
 const CALL_TIMEOUT_MS = 20_000;
+/** How long the gap stories wait for a missing run record, from when it was first missed. */
+const MISSING_RUN_WAIT_MS = 24 * 3_600_000;
 
 export const postmortemsDir = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "docs", "postmortems");
 
@@ -48,7 +52,7 @@ export interface PostmortemCheck {
   act: (msg: string) => void;
 }
 
-interface Context extends PostmortemCheck {
+export interface Context extends PostmortemCheck {
   dir: string;
   names: (target: string) => Names;
   save: () => void;
@@ -137,6 +141,62 @@ async function factsOf(c: Context, i: Incident): Promise<PostmortemFacts | undef
     repairs: repairs.map((r) => ({ at: r.at, what: get(r.what), done: r.done })),
     ...(pf ? { fault: faultFacts(i, pf, { id: get(fid), title: get(ftitle), frame: pf.frame ? get(fframe) : null, cause: pf.cause ? get(fcause) : null, tag: get(ftag) }) } : {}),
   };
+}
+
+/**
+ * What the runs of an incident say for its gap stories: whether they failed for different causes, and the failed steps. Throws, so the
+ * gaps stay pending, when a run record cannot be read, or when one is missing. A removed record never comes back, so after
+ * MISSING_RUN_WAIT_MS of looking for it, its step is listed with the error left out.
+ */
+export async function gapEvidence(c: Context, i: Incident): Promise<GapEvidence> {
+  const ref = i.postmortem;
+  const wanted = i.evidence.runs ?? [];
+  const runs = wanted.flatMap((dirName) => {
+    const run = c.load(dirName); // throws when the record cannot be read now
+    return run ? [{ dirName, run }] : [];
+  });
+  if (ref && runs.length === wanted.length && ref.runsMissingSince !== undefined) {
+    delete ref.runsMissingSince;
+    c.save();
+  }
+  if (ref && runs.length < wanted.length) {
+    // Counted from the first look without the record, not from the postmortem: an old one waits just as long.
+    if (ref.runsMissingSince === undefined) {
+      ref.runsMissingSince = c.now.toISOString();
+      c.save();
+    }
+    if (c.now.getTime() - Date.parse(ref.runsMissingSince) < MISSING_RUN_WAIT_MS) throw new Error("a run record of the incident is missing; it is looked for again");
+  }
+  const mixed = i.kind === "failed-runs" && noCommonCause(runs.map(({ run }) => causeSigns(run)));
+  return { mixed, failures: () => gapFailures(c, i, runs) };
+}
+
+/** The failed steps, cleaned like the postmortem. Throws when that cannot be done with certainty. */
+async function gapFailures(c: Context, i: Incident, runs: { run: RunSummary }[]): Promise<GapFailure[]> {
+  const seen = failuresByStep(runs.map(({ run }) => {
+    const f = failure(run);
+    return { at: run.finishedAt ?? run.startedAt ?? "", step: f.step, error: f.error };
+  }));
+  const known = new Set(seen.map((f) => f.step));
+  const missing = [...new Set((i.evidence.steps ?? []).map((s) => s.trim()))].filter((s) => s !== "" && !known.has(s));
+  const entries: { step: string; error?: string }[] = [...seen, ...missing.map((step) => ({ step }))].slice(0, MAX_GAP_FAILURES);
+  if (!entries.length) return [];
+  const names = namesFor(c, i, runs);
+  const values: string[] = [];
+  const slots = entries.map((e) => {
+    const step = values.push(e.step) - 1;
+    const error = e.error === undefined ? undefined : values.push(e.error) - 1;
+    return { step, error };
+  });
+  const cleaned = await cleanValues(values, names, c.sources.clean);
+  if (!cleaned) throw new Error("the failed steps could not be cleaned with certainty");
+  const blocked = blockedWords(names);
+  const out = slots.map((s): GapFailure => {
+    const error = s.error === undefined ? undefined : cleaned[s.error];
+    return { step: cleaned[s.step], error: error === undefined ? undefined : safeWords(error, blocked) };
+  });
+  if (!safePostmortem(gapFailureLines(out).join("\n"), redact(c))) throw new Error("the failed steps did not pass the last check");
+  return out;
 }
 
 /** The product fault part of the facts: the cleaned values, and the events up to the end of the incident. */
@@ -337,6 +397,7 @@ async function gaps(c: Context, incidents: Incident[]): Promise<void> {
   const run = () => fileGaps({
     now: c.now, dir: c.dir, target, ...(i.kind === "product-fault" ? {} : { epic: c.epic }), policy,
     timeoutMs: c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS, save: c.save, act: c.act, issueBody: (x, file) => issueBody(c, x, file, target),
+    evidence: (x) => gapEvidence(c, x),
   }, i);
   try {
     await runFor(c, i, run);

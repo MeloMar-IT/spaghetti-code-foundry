@@ -4,9 +4,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { createUser } from "../src/auth/users.js";
 import { addCredential, removeCredential } from "../src/credentials/store.js";
 import { loadPlugins, PluginLoadError, type PluginRegistry } from "../src/plugins/load.js";
-import { suppliedWorkSource } from "../src/work-sources/contract.js";
+import { suppliedWorkSource, WORK_AUTHOR_ID_RE } from "../src/work-sources/contract.js";
 import { createJiraSource, parseJiraOptions, register } from "../plugins/jira/jira-plugin.js";
-import { UNKNOWN_OUTCOME } from "../plugins/jira/jira-source.js";
+import { ACCOUNT_ID, MAX_SCAN_PAGES, UNKNOWN_OUTCOME } from "../plugins/jira/jira-source.js";
 import { fakeJira, type FakeIssue, type FakeJiraOptions } from "./fixtures/fake-jira.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
@@ -74,6 +74,169 @@ describe("options", () => {
   });
 });
 
+describe("listOpen with a cursor", () => {
+  const at = (n: number) => `2026-01-01T00:0${n}:00.000+0000`;
+  const four = () => [1, 2, 3, 4].map((n) => issue(n, { created: at(n) }));
+  const cursor = { createdAt: "2026-01-01T00:02:00.000Z", ids: [2] };
+  it("answers only the items after the cursor, and asks for the day before it", async () => {
+    const { src, fake } = setup({ issues: four() });
+    const items = await src.listOpen("factory", 10, signal(), cursor);
+    expect(items.map((i: { id: number }) => i.id)).toEqual([3, 4]);
+    expect((fake.requests[0]!.body as { jql: string }).jql).toContain('created >= "2025-12-31"');
+  });
+  it("leaves out the items at the same time that are in ids, and returns the others", async () => {
+    const tied = [1, 2, 3, 4].map((n) => issue(n, { created: at(2) }));
+    const { src } = setup({ issues: tied });
+    const items = await src.listOpen("factory", 10, signal(), { createdAt: "2026-01-01T00:02:00.000Z", ids: [2, 3] });
+    expect(items.map((i: { id: number }) => i.id)).toEqual([1, 4]);
+  });
+  it("does not use a cursor to change a call without one", async () => {
+    const { src, fake } = setup({ issues: four() });
+    expect(await src.listOpen("factory", 10, signal())).toHaveLength(4);
+    expect((fake.requests[0]!.body as { jql: string }).jql).not.toContain("created >=");
+  });
+  it("refuses a malformed cursor", async () => {
+    const { src, fake } = setup({ issues: four() });
+    for (const bad of [{ createdAt: "no", ids: [] }, { createdAt: cursor.createdAt, ids: [0] }, { createdAt: cursor.createdAt, ids: "1" }, 5]) {
+      expect((await reasonOf(src.listOpen("factory", 10, signal(), bad))).message).toBe("the cursor is not valid");
+    }
+    expect(fake.requests).toHaveLength(0);
+  });
+  it("goes on past a dense day: a call answers what it reached, and the next call with that place goes on from there", async () => {
+    // 1700 tickets on one day, 30 s apart; the cursor is ticket 800, so one call reads 10 pages (1000 tickets) and cannot finish
+    const t = (n: number) => new Date(Date.parse("2026-01-01T00:00:00.000Z") + (n - 1) * 30_000).toISOString();
+    const dense = Array.from({ length: 1700 }, (_, i) => issue(i + 1, { created: t(i + 1).replace("Z", "+0000") }));
+    const { src } = setup({ issues: dense });
+    const first = await src.listOpen("factory", 800, signal(), { createdAt: t(800), ids: [800] });
+    expect(first.map((i: { id: number }) => i.id)).toEqual(Array.from({ length: 200 }, (_, i) => 801 + i));
+    const second = await src.listOpen("factory", 800, signal(), { createdAt: t(1000), ids: [1000] });
+    expect(second.map((i: { id: number }) => i.id)).toEqual(Array.from({ length: 700 }, (_, i) => 1001 + i));
+    const third = await src.listOpen("factory", 800, signal(), { createdAt: t(1700), ids: [1700] });
+    expect(third).toEqual([]);
+  });
+  it("does not skip a ticket when the limit ends a page early: the next call with the last answered ticket goes on right after it", async () => {
+    const t = (n: number) => new Date(Date.parse("2026-01-01T00:00:00.000Z") + (n - 1) * 60_000).toISOString();
+    const many = Array.from({ length: 30 }, (_, i) => issue(i + 1, { created: t(i + 1).replace("Z", "+0000") }));
+    const { src } = setup({ issues: many });
+    const a = await src.listOpen("factory", 5, signal(), { createdAt: t(1), ids: [1] });
+    expect(a.map((i: { id: number }) => i.id)).toEqual([2, 3, 4, 5, 6]);
+    const b = await src.listOpen("factory", 5, signal(), { createdAt: t(6), ids: [6] });
+    expect(b.map((i: { id: number }) => i.id)).toEqual([7, 8, 9, 10, 11]);
+  });
+  describe("keeping the place (#2047)", () => {
+    const t = (n: number) => new Date(Date.parse("2026-01-01T12:00:00.000Z") + (n - 1) * 30_000).toISOString();
+    const dense = () => Array.from({ length: 1700 }, (_, i) => issue(i + 1, { created: t(i + 1).replace("Z", "+0000") }));
+    const cur = (n: number) => ({ createdAt: t(n), ids: [n] });
+    const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+    const ids = (items: { id: number }[]) => items.map((i) => i.id);
+    const searchBodies = (fake: ReturnType<typeof setup>["fake"], from: number) =>
+      fake.requests.slice(from).map((r) => r.body as { jql: string; nextPageToken?: string });
+    /** A source whose next search that carries a page token fails with this status. */
+    function failingResume(issues: FakeIssue[]) {
+      const { fake } = setup({ issues });
+      let armed = 0;
+      const wrapped = ((input: string | URL | Request, init?: RequestInit) => {
+        if (armed && typeof init?.body === "string" && init.body.includes("nextPageToken")) {
+          fake.failNext(armed);
+          armed = 0;
+        }
+        return fake.fetch(input, init);
+      }) as typeof fetch;
+      const src = createJiraSource(parseJiraOptions(OPTS), { token: () => TOKEN, fetch: wrapped });
+      return { fake, src, failResume: (status: number) => void (armed = status) };
+    }
+
+    it("keeps the place after a failed request: the retry goes on from it", async () => {
+      const { fake, src, failResume } = failingResume(dense());
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(800)))).toEqual(range(801, 1000));
+      failResume(503);
+      expect((await reasonOf(src.listOpen("factory", 800, signal(), cur(1000)))).message).toBe("Jira answered 503");
+      const before = fake.requests.length;
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(searchBodies(fake, before)[0]!.nextPageToken).toBeDefined();
+    });
+    it("answers the same again for the same cursor, and keeps an earlier place after a later call", async () => {
+      const { fake, src } = setup({ issues: dense() });
+      await src.listOpen("factory", 800, signal(), cur(800));
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(await src.listOpen("factory", 800, signal(), cur(1700))).toEqual([]);
+      const before = fake.requests.length;
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(searchBodies(fake, before)[0]!.nextPageToken).toBeDefined();
+    });
+    it("keeps two callers' places apart", async () => {
+      const { fake, src } = setup({ issues: dense() });
+      await src.listOpen("factory", 800, signal(), cur(800));
+      await src.listOpen("factory", 200, signal(), cur(1000)); // caller A stops at 1000 after this call
+      await src.listOpen("factory", 200, signal(), cur(1200)); // caller B
+      await src.listOpen("factory", 200, signal(), cur(1400));
+      const before = fake.requests.length;
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(searchBodies(fake, before)[0]!.nextPageToken).toBeDefined();
+    });
+    it("goes on through a dense day when the limit cuts pages, with the query that made the token", async () => {
+      // 800 → 1700 is 12 hours: the chain crosses midnight in the user's day count
+      const { fake, src } = setup({ issues: dense() });
+      const seen: number[] = [];
+      let at = cur(800);
+      for (let n = 0; n < 20; n++) {
+        const got = (await src.listOpen("factory", 150, signal(), at)) as { id: number; createdAt: string }[];
+        if (got.length === 0) break;
+        seen.push(...ids(got));
+        const last = got[got.length - 1]!;
+        at = { createdAt: last.createdAt, ids: [last.id] };
+      }
+      expect(seen).toEqual(range(801, 1700));
+      const jqls = new Set(searchBodies(fake, 0).map((b) => b.jql));
+      expect(jqls.size).toBe(1);
+      // the end of the list: a ticket created later is seen
+      fake.issues.push(issue(1701, { created: t(1701).replace("Z", "+0000") }));
+      expect(ids(await src.listOpen("factory", 150, signal(), cur(1700)))).toEqual([1701]);
+    });
+    it("uses the stored query when the cursor day differs from the day of the token", async () => {
+      const { fake, src } = setup({ issues: dense() });
+      await src.listOpen("factory", 800, signal(), cur(800));
+      const stored = searchBodies(fake, 0)[0]!.jql;
+      const before = fake.requests.length;
+      // a cursor one day later than the stored place, with the same time and id, would give another `since` if recomputed
+      const hit = await src.listOpen("factory", 800, signal(), cur(1000));
+      expect(hit).toHaveLength(700);
+      expect(searchBodies(fake, before)[0]!.jql).toBe(stored);
+    });
+    it("drops a place Jira refuses (400)", async () => {
+      const { fake, src, failResume } = failingResume(dense());
+      await src.listOpen("factory", 800, signal(), cur(800));
+      failResume(400);
+      expect((await reasonOf(src.listOpen("factory", 800, signal(), cur(1000)))).message).toBe("Jira answered 400");
+      // a scan from the start: its first request sends no token; the ten pages hold only tickets before the cursor, so it stops at the cap
+      // and keeps the place of its next unread page
+      const before = fake.requests.length;
+      expect((await reasonOf(src.listOpen("factory", 800, signal(), cur(1000)))).message).toMatch(/too many issues before the cursor/);
+      expect(searchBodies(fake, before)[0]!.nextPageToken).toBeUndefined();
+      // the next call goes on from that place and answers the rest of the day
+      const later = fake.requests.length;
+      expect(ids(await src.listOpen("factory", 800, signal(), cur(1000)))).toEqual(range(1001, 1700));
+      expect(searchBodies(fake, later)[0]!.nextPageToken).toBeDefined();
+    });
+    it("never uses the place of one status for another", async () => {
+      const many = Array.from({ length: 250 }, (_, i) => issue(i + 1, { labels: ["a", "b"], created: t(i + 1).replace("Z", "+0000") }));
+      const { fake, src } = setup({ issues: many });
+      expect(ids(await src.listOpen("a", 100, signal(), cur(50)))).toEqual(range(51, 150));
+      const before = fake.requests.length;
+      expect(ids(await src.listOpen("b", 100, signal(), cur(150)))).toEqual(range(151, 250));
+      expect(searchBodies(fake, before)[0]!.nextPageToken).toBeUndefined();
+    });
+  });
+  it("stops with a clear error when the tickets before the cursor fill more than MAX_SCAN_PAGES pages", async () => {
+    const dense = Array.from({ length: (MAX_SCAN_PAGES + 2) * 100 }, (_, i) => issue(i + 1, { created: "2026-01-01T00:00:00.000+0000" }));
+    const { src, fake } = setup({ issues: dense });
+    const e = await reasonOf(src.listOpen("factory", 5, signal(), { createdAt: "2026-01-01T00:00:00.000Z", ids: dense.map((x) => x.id).slice(0, 1000) }));
+    expect(e.message).toMatch(/too many issues before the cursor/);
+    expect(fake.requests).toHaveLength(MAX_SCAN_PAGES);
+  });
+});
+
 describe("listOpen", () => {
   it("asks for a label, a configured status and a jql base, and asks for the fields it needs", async () => {
     const { fake, src } = setup({ issues: [issue(1), issue(2, { labels: [], status: "In Progress" })] });
@@ -122,6 +285,18 @@ describe("read, comments and statuses", () => {
     expect(r.item).toMatchObject({ id: 1, body: "the text", state: "open" });
     expect(r.comments.map((c: { mine: boolean }) => c.mine)).toEqual([true, false]);
     expect(r.comments[0].createdAt).toBe("2026-01-02T10:00:00.000Z");
+    expect(r.comments.map((c: { authorId?: string }) => c.authorId)).toEqual(["acct-me", "acct-other"]);
+  });
+  it("leaves authorId out for a bad Jira account id, and keeps the same character rule as the contract (#1947)", async () => {
+    const comments = [
+      { id: "10", accountId: "bad id!", displayName: "A", body: "x", created: "2026-01-02T10:00:00.000+0000" },
+      { id: "11", accountId: "x".repeat(129), displayName: "B", body: "y", created: "2026-01-02T11:00:00.000+0000" },
+    ];
+    const { src } = setup({ issues: [issue(1, { comments })] });
+    const r = await src.read(1, signal());
+    expect(r.comments).toHaveLength(2);
+    for (const c of r.comments) expect(c).not.toHaveProperty("authorId");
+    expect(ACCOUNT_ID.source).toBe(WORK_AUTHOR_ID_RE.source);
   });
   it("answers null for a missing issue, closed for a done one, and cuts a long description", async () => {
     const { src } = setup({ issues: [issue(1, { category: "done", status: "Done", description: "x".repeat(200_000) })] });
@@ -433,7 +608,7 @@ describe("package and boundary", () => {
     expect(pkg).toMatchObject({ private: true, type: "module" });
     expect(pkg.dependencies).toBeUndefined();
     const root = JSON.parse(readFileSync("package.json", "utf8")) as { files: string[] };
-    expect(root.files.some((f) => (f.startsWith("plugins") && f !== "plugins/oidc" && f !== "plugins/docs-site" && f !== "plugins/github-issues") || f.includes("jira")) /* the built-in OIDC (#1706), docs-site (#1942) and github-issues (#1938) plugins ship with the core */).toBe(false);
+    expect(root.files.some((f) => (f.startsWith("plugins") && f !== "plugins/oidc" && f !== "plugins/saml" && f !== "plugins/docs-site" && f !== "plugins/github-issues") || f.includes("jira")) /* the built-in OIDC (#1706), docs-site (#1942) and github-issues (#1938) plugins ship with the core */).toBe(false);
     const ts = JSON.parse(readFileSync("tsconfig.build.json", "utf8")) as { include: string[] };
     expect(ts.include).toEqual(["src"]);
   });

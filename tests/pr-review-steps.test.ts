@@ -1141,7 +1141,7 @@ describe("with the fake gh", () => {
         expect(posts()).toBe(1);
         expect(resolves()).toEqual(["T1"]);
         expect(gh.prThreads().map((t) => t.isResolved)).toEqual([true, false]);
-        expect(resolvedFile()).toEqual({ head: HEAD, threads: ["T1"] });
+        expect(resolvedFile()).toEqual({ head: HEAD, threads: ["T1"], outcomes: [] }); // the comment has no kind marker: no outcome
         expect(r.output).toContain("Resolved 1 fixed comments");
       });
       it("does not resolve a claim that only the review made", async () => {

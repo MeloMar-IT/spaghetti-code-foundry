@@ -98,18 +98,25 @@ describe("gitflow: a red merge gives up develop", () => {
     expect(locks()).toBe("");
   }, 180_000); // two pipeline runs: about 35 s alone, over the 60 s default on a busy machine
 
-  it("gives up after 2 fix attempts that did not make it green: develop is not changed, the work stays on the feature branch", async () => {
+  it("gives up after 2 fix attempts and a wait that brought no new commit: develop is not changed, the work stays on the feature branch", async () => {
     process.env.FAKE_FIX_NOOP = "1";
-    issues(6);
-    await watcher().tick();
-    await scheduler.idle();
+    process.env.FACTORY_DEVELOP_MOVE_MAX_SEC = "0"; // no time to wait for a new commit on develop (#1972)
+    try {
+      issues(6);
+      await watcher().tick();
+      await scheduler.idle();
+    } finally {
+      delete process.env.FACTORY_DEVELOP_MOVE_MAX_SEC;
+    }
     const run = runOf("6")!;
     expect(run.status).toBe("failed");
-    const red = run.history.filter((h) => h.id === "red_develop");
-    expect(red.at(-1)!.ok).toBe(false);
-    expect(red.at(-1)!.output).toContain("after 2 fix attempts");
-    expect(red.at(-1)!.output).toContain("develop was not changed");
+    const last = run.history.at(-1)!;
+    expect(last.id).toBe("wait_develop_move");
+    expect(last.ok).toBe(false);
+    expect(last.output).toContain("after 2 fix attempts");
+    expect(last.output).toContain("develop was not changed");
     expect(run.history.filter((h) => h.id === "fix_develop")).toHaveLength(2);
+    expect(run.history.some((h) => h.id === "fix_develop_extra")).toBe(false);
     expect(gh.remoteGit("log", "--format=%s", "develop")).not.toContain("Merge #6");
     expect(gh.remoteGit("branch", "--list", "feature/*")).toContain("feature/6-add-a-feature");
     expect(locks()).not.toContain("@develop");

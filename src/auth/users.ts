@@ -1,9 +1,9 @@
 import { randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { removeCredentialsLocked } from "../credentials/store.js";
-import { appendAuditLocked, prepareAuditLocked, type AccountAuditEvent, type AuditEvent, type PreparedAudit } from "./audit.js";
+import { appendAuditLocked, prepareAuditBatchLocked, prepareAuditLocked, type AccountAuditEvent, type AuditEvent, type PreparedAudit } from "./audit.js";
 import { COMMON_PASSWORDS } from "./common-passwords.js";
 import { checkRefinements, removeRefinementsLocked } from "../refinement/store.js";
 import { checkHelp, removeHelpLocked } from "../help/store.js";
@@ -14,13 +14,15 @@ import { removeLimitsLocked } from "./limits.js";
 import { removeReposLocked, watchersRemovedDetail } from "./repos.js";
 import { addSessionLocked, removeSessionsLocked, sessionId } from "./sessions.js";
 import { WORKSPACE_ID_RE } from "../workspaces/list.js";
+import { WORK_AUTHOR_ID_RE } from "../work-sources/contract.js";
 import { settleRoleAuditsLocked } from "./role-pending.js";
 import { ViewSchema, viewsFor, type View } from "./views.js";
+import { markUndoneLocked, markedUndone } from "./users-downgrade-mark.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile, type StoreError } from "./store.js";
 import { RESET_MAIL_BOOT, ResetMailNotKept, addResetMailLocked, dropResetMail, holdResetMail, otherResetMailsLocked, readResetMails, releaseResetMail, storeResetMailToken } from "./reset-mails.js";
 import { passwordFingerprint, readResetLinks, writeResetLinks, type ResetLink } from "./reset-links.js";
 
-export type UserErrorCode = "bad-name" | "bad-email" | "bad-password" | "email-taken" | "admin-exists" | "not-found" | "last-admin" | "bad-role" | "has-password" | "wrong-password" | "no-password" | "bad-limits" | "provider-account" | "service-account" | "name-taken" | "bad-answer" | "blocked" | "break-glass" | "changed";
+export type UserErrorCode = "bad-name" | "bad-email" | "bad-password" | "email-taken" | "admin-exists" | "not-found" | "last-admin" | "bad-role" | "has-password" | "wrong-password" | "no-password" | "bad-limits" | "provider-account" | "service-account" | "name-taken" | "bad-answer" | "blocked" | "break-glass" | "changed" | "bad-jira-account" | "jira-account-taken";
 
 /** A problem with what the caller asked for (not with the file). The message is safe to show. */
 export class UserError extends Error {
@@ -181,6 +183,14 @@ const UserSchema = z
     owedAudit: z
       .array(z.object({ time: z.iso.datetime(), detail: z.string().min(1).max(2000), logFile: z.string().min(1).max(100), logAt: z.number().int().nonnegative() }).strict())
       .optional(),
+    /** Only a person: the Jira account id an admin mapped to it (#1947). Written only when set. */
+    jiraAccountId: z.string().regex(WORK_AUTHOR_ID_RE).optional(),
+    /**
+     * Only a provider account the company directory changed through SCIM (#1709). `change`: the id of its latest change, so a cut-off
+     * change is known to have reached this file or not. `blocked`: the directory made the block that stands now; every other change of
+     * the status removes it in the same write.
+     */
+    scim: z.object({ change: z.uuid(), blocked: z.literal(true).optional() }).strict().optional(),
   })
   .strict();
 
@@ -191,7 +201,7 @@ const UserSchema = z
 export function accountProblem(u: z.infer<typeof UserSchema>): string | undefined {
   if (u.kind === "service") {
     if (u.role !== "user") return "service with a role";
-    if (u.passwordHash !== undefined || u.passwordLink || u.source !== undefined || u.workspace !== undefined || u.breakGlass || u.view !== undefined || u.metricsSharing !== undefined || u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined) return "service with person fields";
+    if (u.passwordHash !== undefined || u.passwordLink || u.source !== undefined || u.workspace !== undefined || u.breakGlass || u.view !== undefined || u.metricsSharing !== undefined || u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.jiraAccountId !== undefined) return "service with person fields";
     if (u.scope === undefined) return "service without scope";
     if (u.email !== `${u.id}@${SERVICE_EMAIL_DOMAIN}`) return "service with a wrong e-mail";
     return undefined;
@@ -200,12 +210,18 @@ export function accountProblem(u: z.infer<typeof UserSchema>): string | undefine
 }
 
 const FileSchema = z
-  .object({ version: z.literal(1), users: z.array(UserSchema) })
+  .object({
+    version: z.literal(1),
+    users: z.array(UserSchema),
+    /** The audit line a Jira mapping change still owes (#1947; see setJiraAccount). Missing means none. */
+    pendingJiraAudit: z.object({ by: z.union([z.literal("cli"), z.uuid()]), time: z.iso.datetime(), userId: z.uuid() }).strict().optional(),
+  })
   .strict()
   .superRefine((f, ctx) => {
     const ids = new Set<string>();
     const emails = new Set<string>();
     const links = new Set<string>();
+    const jira = new Set<string>();
     let marks = 0;
     f.users.forEach((u, i) => {
       if (u.breakGlass && u.source === "provider") ctx.addIssue({ code: "custom", message: "break-glass on provider", path: ["users", i, "breakGlass"] });
@@ -214,10 +230,15 @@ const FileSchema = z
       if (u.source === "provider" && (u.passwordHash !== undefined || u.passwordLink)) ctx.addIssue({ code: "custom", message: "provider with password", path: ["users", i, "source"] });
       if (u.workspace !== undefined && u.source !== "provider") ctx.addIssue({ code: "custom", message: "workspace without provider", path: ["users", i, "workspace"] });
       if ((u.groupAccess !== undefined || u.handGrants !== undefined) && u.source !== "provider") ctx.addIssue({ code: "custom", message: "group access without provider", path: ["users", i, "groupAccess"] });
+      if (u.scim !== undefined && u.source !== "provider") ctx.addIssue({ code: "custom", message: "scim without provider", path: ["users", i, "scim"] });
       if (u.handGrants !== undefined && u.groupAccess === undefined) ctx.addIssue({ code: "custom", message: "hand grants without group access", path: ["users", i, "handGrants"] });
       if (u.passwordLink) {
         if (links.has(u.passwordLink.id)) ctx.addIssue({ code: "custom", message: "duplicate", path: ["users", i, "passwordLink", "id"] });
         links.add(u.passwordLink.id);
+      }
+      if (u.jiraAccountId !== undefined) {
+        if (jira.has(u.jiraAccountId)) ctx.addIssue({ code: "custom", message: "duplicate", path: ["users", i, "jiraAccountId"] });
+        jira.add(u.jiraAccountId);
       }
       const problem = accountProblem(u);
       if (problem) ctx.addIssue({ code: "custom", message: problem, path: ["users", i, "kind"] });
@@ -229,8 +250,8 @@ const FileSchema = z
   });
 
 export type User = z.infer<typeof UserSchema>;
-/** The account fields that only newer versions know (grants, group access, hand grants); see users-downgrade.ts. */
-export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true, owedAudit: true });
+/** The account fields that only newer versions know (grants, group access, hand grants, SCIM state, Jira account); see users-downgrade.ts. */
+export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true, owedAudit: true, scim: true, jiraAccountId: true });
 /** Every key of an account record. */
 export const ACCOUNT_FIELDS: readonly string[] = Object.keys(UserSchema.shape);
 /** Why `file` is not a valid users.json, or undefined. */
@@ -238,7 +259,7 @@ export function usersFileProblem(file: unknown): string | undefined {
   const r = FileSchema.safeParse(file);
   return r.success ? undefined : (r.error.issues[0]?.message ?? "not valid");
 }
-export type PublicUser = Omit<User, "passwordHash" | "passwordLink" | "token" | "owedAudit">;
+export type PublicUser = Omit<User, "passwordHash" | "passwordLink" | "token" | "owedAudit" | "scim">;
 export type UsersFile = z.infer<typeof FileSchema>;
 
 const read = (): UsersFile => readJsonFile(usersPath(), FileSchema, { version: 1, users: [] });
@@ -246,16 +267,76 @@ export const readUsersFile = read;
 /** The sidecar of `scf user downgrade` (users-downgrade.ts): present while users.json is prepared for an older version. */
 export const usersDowngradePath = (): string => join(dataHome(), "users-downgrade.json");
 
-/** True for an account that holds a field the older version does not know (grants, group access, hand grants). */
-export const holdsNewerFields = (u: User): boolean => u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.owedAudit !== undefined;
+/**
+ * True for an account that holds a newer field that gives or narrows access, or the SCIM state of the directory (not only a Jira
+ * account id, which changes no access).
+ */
+export const holdsAccessFields = (u: Pick<User, "grants" | "groupAccess" | "handGrants" | "owedAudit" | "scim">): boolean =>
+  u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.owedAudit !== undefined || u.scim !== undefined;
+
+/** True for an account that holds a field the older version does not know (grants, group access, hand grants, owed audit lines, SCIM state, Jira account). */
+export const holdsNewerFields = (u: User): boolean => holdsAccessFields(u) || u.jiraAccountId !== undefined;
+
+/** True when the file holds data the older version rejects: an account with a newer field, or a pending Jira audit line. */
+export const holdsNewerData = (file: Pick<UsersFile, "users" | "pendingJiraAudit">): boolean =>
+  file.users.some(holdsNewerFields) || file.pendingJiraAudit !== undefined;
 
 /**
- * Writes users.json. Only inside withAuthLock. While a downgrade is prepared, no account may hold a newer field: the older
- * version would then reject the whole file again. `downgradeUndo` is the one writer that restores them.
+ * The `committed` flag and the `prepared` time of the sidecar. An unreadable sidecar counts as not committed (the safe side:
+ * writes are refused); `prepared` is set only when it is a string.
  */
-export function writeUsersFileLocked(file: UsersFile, opts: { downgradeUndo?: boolean } = {}): void {
-  if (!opts.downgradeUndo && file.users.some(holdsNewerFields) && existsSync(usersDowngradePath())) {
-    throw new Error("users.json is prepared for an older version: grants and group access cannot be written until scf user downgrade-undo has run");
+function sidecarHead(): { committed: boolean; prepared?: string } {
+  try {
+    const raw = JSON.parse(readFileSync(usersDowngradePath(), "utf8")) as { committed?: unknown; prepared?: unknown };
+    return { committed: raw.committed === true, ...(typeof raw.prepared === "string" ? { prepared: raw.prepared } : {}) };
+  } catch {
+    return { committed: false };
+  }
+}
+
+/**
+ * True when an undo of the prepared downgrade has put fields back (#2060): its mark exists, or (a sidecar from before the mark)
+ * users.json holds newer data. Read-only. False without a committed sidecar.
+ */
+export function downgradeUndone(current?: UsersFile): boolean {
+  const head = sidecarHead();
+  if (!head.committed || !head.prepared) return false;
+  return markedUndone(head.prepared) || holdsNewerData(current ?? read());
+}
+
+/**
+ * The compatibility mode of a prepared downgrade (#1958). It is on while a sidecar exists and either it is not committed (an undo
+ * stopped before its committed save), or no undo has put fields back yet. That is recorded in users-downgrade-undone.json (#2060),
+ * so removing the last newer field later does not turn the mode on again. Only inside withAuthLock.
+ */
+export function downgradeCompatLocked(current?: UsersFile): boolean {
+  if (!existsSync(usersDowngradePath())) return false;
+  const head = sidecarHead();
+  if (!head.committed || !head.prepared) return true;
+  if (markedUndone(head.prepared)) return false;
+  if (!holdsNewerData(current ?? read())) return true;
+  // a sidecar from before #2060: newer data next to a committed sidecar can only come from an undo, so make that permanent now
+  markUndoneLocked(head.prepared);
+  return false;
+}
+
+/**
+ * Writes users.json. Only inside withAuthLock. While the compatibility mode is on, no account may hold a newer field: the older
+ * version would then reject the whole file. While an undo is unfinished, no other writer may change accounts that it restored
+ * (a retried undo would otherwise restore a grant removed in between). `downgradeUndo` is the undo writer; `downgradePrepare`
+ * is the prepare writer, which strips the fields and so may run while the file still holds them.
+ */
+export function writeUsersFileLocked(file: UsersFile, opts: { downgradeUndo?: boolean; downgradePrepare?: boolean } = {}): void {
+  if (!opts.downgradeUndo && existsSync(usersDowngradePath())) {
+    const current = read();
+    if (!opts.downgradePrepare && holdsNewerData(current) && !sidecarHead().committed) {
+      throw new Error("users.json has fields put back by an unfinished scf user downgrade-undo: run scf user downgrade-undo first");
+    }
+    // evaluated before the check of the new file, so a write that removes the last newer field still saves the mark first
+    const compat = downgradeCompatLocked(current);
+    if (holdsNewerData(file) && compat) {
+      throw new Error("users.json is prepared for an older version: grants and group access cannot be written until scf user downgrade-undo has run");
+    }
   }
   writeJsonFile(usersPath(), file);
 }
@@ -283,7 +364,7 @@ export const isBreakGlass = (u: User): boolean =>
   u.breakGlass === true && u.source !== "provider" && u.role === "admin" && u.status === "active" && u.passwordHash !== undefined;
 
 export function publicUser(u: User): PublicUser {
-  const { passwordHash: _hash, passwordLink: _link, token: _token, owedAudit: _owed, ...rest } = u;
+  const { passwordHash: _hash, passwordLink: _link, token: _token, owedAudit: _owed, scim: _scim, ...rest } = u;
   return rest;
 }
 
@@ -385,6 +466,95 @@ export function setView(id: string, view: View): User {
     if (!viewsFor(u.role).includes(view)) throw new UserError("bad-role", "this view is not open to your role");
     return u.view === view ? undefined : { next: { ...u, view } };
   });
+}
+
+// ---- Jira accounts (#1947) -------------------------------------------------------------------------
+
+/** `null` passes; a Jira account id is returned; anything else is a `bad-jira-account` error. */
+export function checkJiraAccountId(input: unknown): string | null {
+  if (input === null) return null;
+  if (typeof input === "string" && WORK_AUTHOR_ID_RE.test(input)) return input;
+  throw new UserError("bad-jira-account", "the Jira account id must be 1 to 128 letters, digits, colons, dashes or underscores");
+}
+
+/**
+ * Maps a Jira account id to a person account, or removes the mapping (`null`). One id belongs to one account. The same
+ * value writes nothing (`changed: false`). A real change is one `edit` line (with `by`); the line never holds the id.
+ *
+ * The owed line is saved in the same write as the mapping (`pendingJiraAudit`) and removed once it is in the log. A stop or
+ * a failed append in between leaves it there; the next call and the start of the server write it. A stop between the line
+ * and the removal writes the line twice (with the same time), never zero times.
+ */
+export function setJiraAccount(id: string, accountId: string | null, opts?: ChangeOptions): { user: User; changed: boolean } {
+  const wanted = checkJiraAccountId(accountId);
+  const by = opts?.by;
+  return withAuthLock(() => {
+    // An older version rejects this field and the owed mark: nothing is written while users.json is prepared for it.
+    if (downgradeCompatLocked()) throw new UserError("changed", "users.json is prepared for an older version: Jira accounts cannot be changed until scf user downgrade-undo has put the saved fields back");
+    const file = settleJiraAuditLocked();
+    const u = file.users.find((o) => o.id === id);
+    if (!u) throw new UserError("not-found", "no such account");
+    noService(u);
+    if (wanted !== null && file.users.some((o) => o.id !== id && o.jiraAccountId === wanted)) throw new UserError("jira-account-taken", "this Jira account is mapped to another account");
+    if (u.jiraAccountId === (wanted ?? undefined)) return { user: u, changed: false };
+    const { jiraAccountId: _old, ...rest } = u;
+    const user: User = wanted === null ? rest : { ...rest, jiraAccountId: wanted };
+    const next: UsersFile = { ...file, users: file.users.map((o) => (o.id === id ? user : o)) };
+    if (by === undefined) {
+      writeUsersFileLocked(next);
+      return { user, changed: true };
+    }
+    const time = new Date().toISOString();
+    const log = prepareAuditBatchLocked(by, [{ action: "edit", userId: id }], time); // a log that cannot be opened stops the change
+    try {
+      writeUsersFileLocked({ ...next, pendingJiraAudit: { by, time, userId: id } });
+      log.write();
+    } finally {
+      log.close();
+    }
+    try {
+      writeUsersFileLocked(next);
+    } catch {
+      // the change and its line are both written; the mark left here only writes the line again later
+    }
+    return { user, changed: true };
+  });
+}
+
+/** Writes the audit line an earlier mapping change still owes, and returns the file without it. Throws when it cannot. Only inside withAuthLock. */
+export function settleJiraAuditLocked(): UsersFile {
+  const { pendingJiraAudit: owed, ...file } = read();
+  if (!owed) return file;
+  const log = prepareAuditBatchLocked(owed.by, [{ action: "edit", userId: owed.userId }], owed.time);
+  try {
+    log.write();
+  } finally {
+    log.close();
+  }
+  writeUsersFileLocked(file);
+  return file;
+}
+
+/** Writes an owed audit line at the start of the server. Takes the lock itself, only when a line is owed. Never throws. */
+export function replayJiraAccountAudit(log?: (message: string) => void): void {
+  try {
+    if (read().pendingJiraAudit) withAuthLock(() => settleJiraAuditLocked());
+  } catch {
+    log?.("jira accounts: a pending audit line cannot be written");
+  }
+}
+
+/** The person account a Jira account id is mapped to; undefined for no mapping or a value that is not an id. */
+export function userByJiraAccount(accountId: string): User | undefined {
+  if (typeof accountId !== "string" || !WORK_AUTHOR_ID_RE.test(accountId)) return undefined;
+  return listUsers().find((u) => u.kind !== "service" && u.jiraAccountId === accountId);
+}
+
+/** The accounts that have a Jira account id, in file order. */
+export function listJiraAccounts(): { id: string; name: string; accountId: string }[] {
+  const out: { id: string; name: string; accountId: string }[] = [];
+  for (const u of listUsers()) if (u.jiraAccountId !== undefined) out.push({ id: u.id, name: u.name, accountId: u.jiraAccountId });
+  return out;
 }
 
 // ---- shared metrics (#887) -------------------------------------------------------------------------
@@ -727,10 +897,13 @@ export async function setStatus(id: string, status: "active" | "blocked", opts: 
   return change(
     id,
     (u, all) => {
-      if (u.status === status && !stopWork) return undefined;
+      // blocking an account the directory blocked is a change too: the block becomes the caller's (#1709)
+      if (u.status === status && !stopWork && !(status === "blocked" && u.scim?.blocked)) return undefined;
       if (status === "blocked" && isLastAdmin(all, u)) throw new UserError("last-admin", LAST_ADMIN);
-      const { stopWork: _old, ...rest } = u;
-      const next: User = stopWork ? { ...rest, status, stopWork: randomUUID() } : { ...rest, status };
+      const { stopWork: _old, scim, ...rest } = u;
+      // the block is no longer the directory's (#1709): it may not undo what is decided here
+      const kept = scim ? { ...rest, scim: { change: scim.change } } : rest;
+      const next: User = stopWork ? { ...kept, status, stopWork: randomUUID() } : { ...kept, status };
       return { next, event: status === "blocked" ? { action: "block", stopWork } : { action: "unblock" } };
     },
     { endSessions: status === "blocked", by: opts.by },
@@ -904,6 +1077,15 @@ export interface DeletedUser {
 
 export const AI_ASSIGNMENT_NOT_AUDITED = "the removal of its AI account assignment is not in the audit log";
 
+const beforeDelete: Array<() => void> = [];
+/**
+ * `settle` runs under the lock before an account is deleted, and may throw to stop the delete. SCIM (scim-store.ts) writes the audit
+ * lines it owes this way (#1709); it registers itself, so that users.ts does not import it (a cycle).
+ */
+export function onBeforeDeleteLocked(settle: () => void): void {
+  if (!beforeDelete.includes(settle)) beforeDelete.push(settle);
+}
+
 /**
  * Deletes an account. Order: limits override, repositories (with their watchers, one audit line each), refinement sessions and Ask Foundry conversations, sessions, then credentials (with a new key), then users.json, then the AI account assignment, so every partial state is
  * safe and a second run finishes the job. The last admin that is not blocked cannot be deleted.
@@ -918,6 +1100,8 @@ export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
     if (settleRoleAuditsLocked() > 0) {
       throw new UserError("changed", "a role or grant change still waits for its audit line; try again when the audit log can be written");
     }
+    // The account also shows that a change of the directory was made (#1709): its lines are written first too. A failure stops the delete.
+    for (const settle of beforeDelete) settle();
     return audited(opts.by, { action: "delete", userId: id }, () => {
       // A refinements.json that cannot be read stops the delete before anything changes; then the repository list
       // (a repos.json that cannot be read stops it too), then the refinement sessions.

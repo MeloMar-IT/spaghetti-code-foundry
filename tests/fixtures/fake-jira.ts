@@ -59,6 +59,7 @@ export function fakeJira(o: FakeJiraOptions) {
   const accountId = o.accountId ?? "acct-me";
   const failures: number[] = [];
   const decode = (s: string) => s.replace(/\\(.)/g, "$1");
+  const createdMs = (i: FakeIssue) => Date.parse((i.created ?? "2026-01-01T10:00:00.000+0000").replace(/([+-]\d\d)(\d\d)$/, "$1:$2"));
   const find = (id: string) => issues.find((i) => String(i.id) === id);
   const shape = (i: FakeIssue, fields: string[]) => {
     const all: Record<string, unknown> = {
@@ -105,13 +106,17 @@ export function fakeJira(o: FakeJiraOptions) {
       const b = body as { jql: string; fields?: string[]; maxResults: number; nextPageToken?: string };
       searches.push(b.jql);
       const m = /\b(labels|status|assignee) = "((?:[^"\\]|\\.)*)"/.exec(b.jql);
+      // created >= "YYYY-MM-DD": from the start of that day (UTC)
+      const day = /created >= "(\d{4}-\d{2}-\d{2})"/.exec(b.jql)?.[1];
+      const since = day ? Date.parse(`${day}T00:00:00.000Z`) : undefined;
       const hits = issues.filter((i) => {
         if ((i.category ?? "new") === "done") return false;
+        if (since !== undefined && createdMs(i) < since) return false;
         if (!m) return true;
         const v = decode(m[2]!);
         if (m[1] === "assignee") return i.assignee === v;
         return m[1] === "labels" ? i.labels.includes(v) : i.status === v;
-      });
+      }).sort((a, c) => createdMs(a) - createdMs(c)); // ORDER BY created ASC; a tie keeps the order of the list
       const from = b.nextPageToken ? Number.parseInt(b.nextPageToken, 10) : 0;
       const page = hits.slice(from, from + b.maxResults);
       const more = from + page.length < hits.length;

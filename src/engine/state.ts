@@ -1574,6 +1574,33 @@ export function isInRunsArchive(runsDir: string, runId: string): boolean {
   }
 }
 
+export type RunPlace = "runs" | "archive" | "absent" | "unknown";
+
+/** Where a run's run.json is. Never throws: `absent` only when every runs folder and the archive could be looked at and none holds it (#2051). */
+export function runPlace(runsDir: string, runId: string): RunPlace {
+  if (!RUN_ID_RE.test(runId)) return "unknown";
+  try {
+    const listing = listRunsDirs(runsDir);
+    for (const dir of listing.dirs) {
+      try {
+        statSync(runFile(join(dir, runId)));
+        return "runs";
+      } catch (e) {
+        if (!notThere(e)) return "unknown";
+      }
+    }
+    try {
+      statSync(runFile(join(runsArchiveDir(runsDir), runId)));
+      return "archive";
+    } catch (e) {
+      if (!notThere(e)) return "unknown";
+    }
+    return listing.complete ? "absent" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 /** A run read from runs-archive: runDir is the folder it was found in, the paths below the stored runDir follow it. In memory only. */
 function fromArchive(s: RunSummary, dir: string): RunSummary {
   const old = s.runDir;

@@ -1,8 +1,10 @@
 // test-budget: about 60 s alone, on purpose: it is the one end-to-end run of the pr-review watcher (real watcher, scheduler and flow, with
 // the fake gh and claude), and each case waits for the run to finish. The decisions are unit-tested in pr-review-watch.test.ts.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
+import { postResumesFile } from "../src/queue/pr-review-resumes.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { loadRun, saveRun } from "../src/engine/state.js";
@@ -10,7 +12,7 @@ import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { WatcherManager } from "../src/queue/watchers.js";
 import { reviewMarker } from "../src/review/pull-request.js";
-import { claudeBin, fakeGithub, fakeThread } from "./helpers/fake-github.js";
+import { claudeBin, fakeGit, fakeGithub, fakeThread } from "./helpers/fake-github.js";
 
 // The pr-review watcher end to end: the real watcher, scheduler and pr-review flow with the fake gh and the fake claude.
 // The decisions themselves are unit-tested in pr-review-watch.test.ts.
@@ -63,6 +65,7 @@ const makeScheduler = () =>
 
 beforeAll(() => {
   gh = fakeGithub();
+  fakeGit(gh); // the flow clones https://github.com/acme/app: the fake remote, not the network
   scheduler = makeScheduler();
   // refs/pull/7/head on the fake remote: main plus one new file
   work = mkdtempSync(join(gh.tmp, "w-"));
@@ -312,12 +315,100 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
       await scheduler.idle();
       expect(headRuns()).toHaveLength(1);
       expect(headRuns()[0]!.status).toBe("failed");
+      // the recovery is used up: two records of the posting step
+      expect((headRuns()[0]!.history ?? []).filter((h) => h.id === "post_review")).toHaveLength(2);
       await w.tick(); // held: no fresh run that would stop at ALREADY_REVIEWED
       await scheduler.idle();
       expect(headRuns()).toHaveLength(1);
       expect(gh.postedReviews().length - posted).toBe(1);
       expect(gh.resolvedThreads().length).toBe(resolved);
     } finally {
+      delete process.env.FAKE_GH_FAIL_API;
+      process.env.FAKE_PR_REVIEW = oldReview;
+      process.env.FAKE_PR_VERIFY = oldVerify;
+    }
+  });
+
+  it("resumes the same run again when its resume at the posting step could not start, also after the watcher is created anew", async () => {
+    git("commit", "-q", "--allow-empty", "-m", "a fourth head");
+    git("push", "-q", "-f", "origin", "HEAD:refs/pull/7/head");
+    const head4 = git("rev-parse", "HEAD").trim();
+    gh.setPrView({ number: 7, state: "OPEN", title: "A change", body: "Please review", baseRefName: "main", headRefOid: head4 });
+    listing(head4);
+    gh.setPrReviews([{ body: reviewMarker("r-0", head), commitId: head, login: "foundry-owner", id: 1 }]);
+    gh.setPrThreads([fakeThread("T1", { reviewId: 1 })]);
+    const oldReview = process.env.FAKE_PR_REVIEW;
+    const oldVerify = process.env.FAKE_PR_VERIFY;
+    const fixed = [{ comment: "C1", reason: "changed" }];
+    process.env.FAKE_PR_REVIEW = JSON.stringify({ findings: [], fixed });
+    process.env.FAKE_PR_VERIFY = JSON.stringify({ confirmed: [], dropped: [], fixed });
+    process.env.FAKE_GH_FAIL_API = "resolve";
+    let release = () => {};
+    let lock = "";
+    try {
+      const w = watcher({ id: "rs" });
+      const posted = gh.postedReviews().length;
+      const resolved = gh.resolvedThreads().length;
+      const headRuns = () => reviewRuns().filter((s) => s.vars?.pr_head === head4);
+      const posts = () => (headRuns()[0]!.history ?? []).filter((h) => h.id === "post_review").length;
+      await w.tick();
+      await scheduler.idle();
+      expect(headRuns()).toHaveLength(1);
+      expect(headRuns()[0]!.status).toBe("failed");
+      expect(posts()).toBe(1);
+      const runId = headRuns()[0]!.runId;
+      delete process.env.FAKE_GH_FAIL_API;
+
+      // the resume is queued, then another process takes the run's driver lock: it never reaches the posting step
+      const held = new Promise<void>((r) => (release = r));
+      scheduler.holdUntil(held);
+      await w.tick();
+      expect(w.status.lastActions.some((a) => a.includes("start 1 of 3"))).toBe(true);
+      lock = join(scheduler.get(runId)!.runDir, "driver.lock");
+      writeFileSync(lock, JSON.stringify({ version: 1, pid: process.ppid, host: hostname(), startedAt: new Date().toISOString(), token: "t" }));
+      release();
+      await scheduler.idle();
+      expect(headRuns()[0]!.status).toBe("failed");
+      expect(posts()).toBe(1);
+      expect(gh.postedReviews().length - posted).toBe(1);
+      rmSync(lock, { force: true });
+
+      // the count file cannot be read: no run is resumed, and a watcher created anew does not reset anything
+      const countFile = postResumesFile("rs");
+      writeFileSync(countFile, "{ broken");
+      const w2 = watcher({ id: "rs" });
+      await w2.tick();
+      await scheduler.idle();
+      expect(w2.status.lastActions.some((a) => a.includes("cannot be read"))).toBe(true);
+      expect(w2.status.lastActions.some((a) => a.includes("start 2 of 3"))).toBe(false);
+      expect(headRuns()[0]!.status).toBe("failed");
+      expect(readFileSync(countFile, "utf8")).toBe("{ broken");
+      const w3 = watcher({ id: "rs" });
+      await w3.tick();
+      await scheduler.idle();
+      expect(w3.status.lastActions.some((a) => a.includes("start 2 of 3"))).toBe(false);
+      expect(headRuns()).toHaveLength(1);
+      expect(headRuns()[0]!.status).toBe("failed");
+
+      // the owner removes the file: the same watcher reads it again at its next check and resumes the run, which succeeds
+      rmSync(countFile, { force: true });
+      const w4 = w3;
+      await w4.tick();
+      await scheduler.idle();
+      expect(w4.status.lastActions.some((a) => a.includes("start 1 of 3"))).toBe(true);
+      expect(headRuns()).toHaveLength(1);
+      expect(headRuns()[0]!.runId).toBe(runId);
+      expect(headRuns()[0]!.status).toBe("succeeded");
+      expect(posts()).toBe(2);
+      expect(gh.resolvedThreads().slice(resolved)).toEqual(["T1"]);
+      expect(gh.postedReviews().length - posted).toBe(1);
+
+      await w4.tick();
+      await scheduler.idle();
+      expect(headRuns()).toHaveLength(1);
+    } finally {
+      release();
+      if (lock) rmSync(lock, { force: true });
       delete process.env.FAKE_GH_FAIL_API;
       process.env.FAKE_PR_REVIEW = oldReview;
       process.env.FAKE_PR_VERIFY = oldVerify;

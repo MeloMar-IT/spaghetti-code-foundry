@@ -44,6 +44,7 @@ export const SETTING_EXCEPTIONS: Record<string, string> = {
   "connectors.*.tools": "Connectors reach company systems and can start programs: they are approved in config.yaml only, and `scf connectors` / `GET /api/connectors` show them read-only (#1738).",
   "connectors.*.credential": "Connectors reach company systems and can start programs: they are approved in config.yaml only, and `scf connectors` / `GET /api/connectors` show them read-only (#1738).",
   "github_enterprise": "GitHub Enterprise Server hosts and their CA certificate files are set in config.yaml only, and the API never shows them (#1729).",
+  "code_platform_hosts": "Hosts of self-hosted plugin code platforms and their CA certificate files are set in config.yaml only, and the API never shows them (#2006).",
   "plugins.*.module": "Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781).",
   "plugins.*.options": "Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781).",
   "services.*.name": "Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867).",

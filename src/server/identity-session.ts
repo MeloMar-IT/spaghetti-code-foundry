@@ -4,6 +4,7 @@ import { accessFromGroups, type GroupAccess, type GroupRole } from "../auth/grou
 import { REASON_GROUPS, REASON_TAKEN, reportIdentityProblem, resolveIdentity, type IdentityRequest, type Resolution } from "../auth/identity.js";
 import { refreshProviderSession, startProviderSession, type ProviderIdentity } from "../auth/provider-users.js";
 import { findOwnedRepo } from "../auth/repos.js";
+import { scimGroupsOf } from "../auth/scim-store.js";
 import { roleExists } from "../auth/roles.js";
 import { revokeSession, sessionId } from "../auth/sessions.js";
 import type { User } from "../auth/users.js";
@@ -43,7 +44,8 @@ function toIdentity(r: Extract<Resolution, { kind: "user" }>): ProviderIdentity 
 type Identified = { kind: "ok"; identity: ProviderIdentity } | { kind: "no-access" } | { kind: "error" };
 
 /**
- * The identity to store for an answer (#1705). The groups decide only when there are rows and the answer has a `groups` list:
+ * The identity to store for an answer (#1705). The groups decide only when there are rows and the answer has a `groups` list
+ * or the person is linked to the directory (SCIM, #1709; its groups are joined with the answer's):
  * then the role, grants and workspaces come from the matching rows, and no matching row (or nothing that counts) is no access.
  * Otherwise the answer's own role and workspace apply. A group name never leaves this function.
  */
@@ -58,8 +60,11 @@ function identityOf(r: Extract<Resolution, { kind: "user" }>, groupRoles: () => 
   let access: GroupAccess;
   try {
     const rows = groupRoles();
-    if (rows.length === 0 || r.groups === undefined) return o.strict ? { kind: "no-access" } : { kind: "ok", identity: base };
-    access = accessFromGroups(r.groups, rows, {
+    if (rows.length === 0) return o.strict ? { kind: "no-access" } : { kind: "ok", identity: base };
+    // the directory's (SCIM) groups of a linked person count too (#1709); undefined without a token or a link
+    const scim = scimGroupsOf(r.id);
+    if (r.groups === undefined && scim === undefined) return o.strict ? { kind: "no-access" } : { kind: "ok", identity: base };
+    access = accessFromGroups([...new Set([...(r.groups ?? []), ...(scim ?? [])])], rows, {
       knownWorkspace,
       knownRole: roleExists,
       ownRepo: (name) => {

@@ -7,7 +7,7 @@ import type { Finding } from "../monitor/findings.js";
 import type { Incident } from "../monitor/incidents.js";
 import type { OutcomeFacts } from "../outcome-facts.js";
 import { endOfRun, firstDeliveries, round4 } from "../outcomes.js";
-import { upMinutes, type ReleaseRecord, type UpRecord } from "./record.js";
+import { downBetween, upMinutes, type ReleaseRecord, type UpRecord } from "./record.js";
 
 export const TARGET_IDS = ["stories_unaided", "release_installed", "branches_green", "fault_found", "health_up"] as const;
 export type TargetId = (typeof TARGET_IDS)[number];
@@ -63,7 +63,7 @@ export const TARGET_DEFINITIONS: readonly TargetDefinition[] = [
   {
     id: "fault_found", label: "Fault found in time", counts: "faults", setting: "reliability.fault_found", owner: "admin",
     definition: "The share of faults that the monitor found within the limit (60 minutes by default) of when it could first be found: when its detector's limit was passed, the N-th event happened or the event that makes it a fault happened, else its newest evidence. The finding is the check that first saw it.",
-    exclusions: "Faults with no such time, among them faults found before this measure changed (#1989).",
+    exclusions: "Faults with no such time, among them faults found before this measure changed (#1989). Faults whose wait until they were found holds a minute in which the server, and so its monitor, was not running (#1916).",
   },
   {
     id: "health_up", label: "Server answers its health route", counts: "minutes", setting: "reliability.health_up", owner: "admin",
@@ -117,6 +117,8 @@ export interface ReliabilityInput {
   incidents: readonly Pick<Incident, "kind" | "start" | "end">[];
   findings: readonly Pick<Finding, "firstSeen" | "detectableAt">[];
   up: UpRecord;
+  /** The minutes the server, and so its monitor, ran, for fault_found of every repository (#1916). Missing: up. */
+  monitorUp?: UpRecord;
 }
 
 const stamp = (t: string | undefined): number => (typeof t === "string" ? Date.parse(t) : Number.NaN);
@@ -163,13 +165,18 @@ export function releaseEvents(releases: readonly ReleaseRecord[], now: Date, lim
 }
 
 /** The faults with a time from when they could first be found (#1989), good when found within the limit. */
-export function faultEvents(findings: ReliabilityInput["findings"], limitMs: number): Counted {
+export function faultEvents(findings: ReliabilityInput["findings"], limitMs: number, up?: UpRecord): Counted {
   const events: Event[] = [];
   let leftOut = 0;
   for (const f of findings) {
     const found = stamp(f.firstSeen);
     const detectable = stamp(f.detectableAt);
     if (!Number.isFinite(found) || !Number.isFinite(detectable)) {
+      leftOut++;
+      continue;
+    }
+    // the monitor cannot find a fault while the server is not running (#1916)
+    if (up && downBetween(up, detectable, found) === true) {
       leftOut++;
       continue;
     }
@@ -225,7 +232,7 @@ export function computeReliability(input: ReliabilityInput, settings: Reliabilit
   const sources: Record<TargetId, () => Counted | undefined> = {
     stories_unaided: () => storyEvents(input.runs, input.facts),
     release_installed: () => releaseEvents(input.releases, input.now, limits.release),
-    fault_found: () => faultEvents(input.findings, limits.found),
+    fault_found: () => faultEvents(input.findings, limits.found, input.monitorUp ?? input.up),
     branches_green: () => undefined,
     health_up: () => undefined,
   };

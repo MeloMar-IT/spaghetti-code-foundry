@@ -1,0 +1,15 @@
+{
+  "name": "@melomar-it/scf-plugin-saml",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "SAML 2.0 sign-in for the Spaghetti Code Foundry (plugin API 0.15 or later; uses the core's @node-saml/node-saml)",
+  "license": "FSL-1.1-MIT",
+  "exports": {
+    ".": "./saml-plugin.js",
+    "./saml-plugin.js": "./saml-plugin.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

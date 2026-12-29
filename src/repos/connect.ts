@@ -121,7 +121,7 @@ export function messageFor(code: Code, method: RepoMethod, check: CheckName = "c
     case "detached":
       return "No branch is checked out in this folder, so story changes cannot be committed. Check out a branch.";
     case "bad-cert":
-      return "The host's certificate could not be verified. Ask an admin to check the CA certificate file of this host (github_enterprise in config.yaml), then test again.";
+      return "The host's certificate could not be verified. Ask an admin to check the CA certificate file of this host (github_enterprise or code_platform_hosts in config.yaml), then test again.";
     case "host-not-listed":
       return "This host is not in the admin's GitHub Enterprise Server list (github_enterprise in config.yaml), so the GitHub API was not checked. Ask an admin to add it.";
   }
@@ -150,7 +150,7 @@ export function blockedResult(code: Code, method: RepoMethod): ConnectionResult 
 export function classifyGit(stage: "clone" | "push", text: string, opts: { method: RepoMethod; timedOut?: boolean }): Code {
   if (opts.timedOut) return "timeout";
   const t = text;
-  if (/SSL certificate problem|server certificate verification failed|error setting certificate|unable to get local issuer certificate/i.test(t)) return "bad-cert";
+  if (/SSL certificate problem|certificate verification failed|SSL peer certificate|error setting certificate|unable to get local issuer certificate/i.test(t)) return "bad-cert";
   const signIn = (): Code => (opts.method === "none" ? "no-sign-in" : opts.method === "ssh-deploy-key" ? "bad-key" : "bad-token");
   if (/Permission denied \(publickey/i.test(t)) return signIn();
   if (/REMOTE HOST IDENTIFICATION HAS CHANGED|host key .*has changed/i.test(t)) return "host-key-changed";
@@ -208,6 +208,8 @@ export interface ConnectOpts {
   knownHosts?: string;
   /** The GitHub Enterprise Server host of this repository, when the admin listed it, with its CA file (#1729). The path never leaves the server. */
   enterprise?: { host: string; caFile?: string };
+  /** The host of a self-hosted plugin code platform the admin listed (#2006), with its CA file. Only git gets it; the path never leaves the server. */
+  platformCa?: { host: string; caFile: string };
 }
 
 export interface GitAuth {
@@ -324,7 +326,7 @@ export function enterpriseGhEnv(host: string, method: RepoMethod, secret: string
   return env;
 }
 
-/** The git configuration that gives a host its CA file, for that host only (`GIT_CONFIG_*`; gitAuth drops the inherited ones). */
+/** The git configuration that gives a listed host (GitHub Enterprise Server or a plugin platform) its CA file, for that host only (`GIT_CONFIG_*`; gitAuth drops the inherited ones). */
 export function enterpriseGitEnv(host: string, caFile: string | undefined): Record<string, string> {
   if (!caFile) return {};
   return { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `http.https://${host}/.sslCAInfo`, GIT_CONFIG_VALUE_0: caFile };
@@ -494,6 +496,8 @@ export async function testConnection(input: ConnectInput, opts: ConnectOpts = {}
     const parsed = tryParseRepoUrl(input.url);
     const ent = opts.enterprise && parsed?.host === opts.enterprise.host ? opts.enterprise : undefined;
     if (ent) Object.assign(auth.env, enterpriseGitEnv(ent.host, ent.caFile));
+    const pca = !ent && opts.platformCa && parsed?.host === opts.platformCa.host ? opts.platformCa : undefined;
+    if (pca) Object.assign(auth.env, enterpriseGitEnv(pca.host, pca.caFile));
     let api: Promise<CheckResult | undefined>;
     if (parsed?.github) {
       api = apiCheck(parsed.github, input, dir, left);

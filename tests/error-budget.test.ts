@@ -8,6 +8,7 @@ import type { RunSummary } from "../src/engine/state.js";
 import { auditPath } from "../src/auth/audit.js";
 import { backText, budgetOf, burnPercent, burningTargets, burnText, daysLeft, edgeTargets, edgeText, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
 import { backLines, readBudgetFile, setOverride, settleBudget } from "../src/reliability/budget-record.js";
+import { markUp, type UpRecord } from "../src/reliability/record.js";
 import { DEFAULT_SETTINGS, computeReliability, type ReliabilityInput } from "../src/reliability/targets.js";
 import { reliabilityRoutes } from "../src/server/api-reliability.js";
 import { epicOf } from "../src/queue/issue-list.js";
@@ -22,6 +23,16 @@ const empty = (): ReliabilityInput => ({ now: NOW, runs: [], facts: new Map(), r
 /** A red branch incident of `repo` that started `since` ms ago (and ended `end` ms ago, or is open): its bad time starts one hour after it started. */
 const red = (repo: string | undefined, since: number, end?: number) => ({ kind: "red-branch" as const, start: ago(since), ...(end !== undefined ? { end: ago(end) } : {}), ...(repo ? { repo } : {}) });
 const withRed = (...incidents: ReturnType<typeof red>[]): ReliabilityInput => ({ ...empty(), incidents: incidents as never });
+
+/** An up record with every minute of [from, to) marked, except those of `gap`. */
+const upFor = (from: number, to: number, gap?: [number, number]): UpRecord => {
+  const rec: UpRecord = { version: 1, days: {} };
+  for (let m = from; m < to; m += 60_000) {
+    if (gap && m >= gap[0] && m < gap[1]) continue;
+    markUp(rec, new Date(m));
+  }
+  return rec;
+};
 
 const dirs: string[] = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "budget-")); dirs.push(d); return d; };
@@ -93,6 +104,26 @@ describe("when a target burns its budget fast", () => {
     expect(burns(withRed(red("o/a", 2 * HOUR)), 0.7)).toEqual([]);
   });
 
+  it("does not burn on faults first seen right after a server gap (#1916), and still burns without the gap", () => {
+    const t = NOW.getTime();
+    const gap: [number, number] = [t - 6 * HOUR, t - 3 * HOUR];
+    const good = Array.from({ length: 232 }, () => ({ firstSeen: ago(2 * DAY), detectableAt: ago(2 * DAY) }));
+    const old = Array.from({ length: 11 }, () => ({ firstSeen: ago(2 * DAY), detectableAt: ago(2 * DAY + 5 * HOUR) }));
+    const outage = Array.from({ length: 7 }, () => ({ firstSeen: ago(3 * HOUR - 30_000), detectableAt: ago(7 * HOUR) }));
+    const base = { ...empty(), findings: [...good, ...old, ...outage] };
+    const fault = (input: ReliabilityInput) => burns(input).find((x) => x.id === "fault_found");
+    // the gap filled: the 7 count, and burn the budget
+    const filled = fault({ ...base, up: upFor(t - 6 * DAY, t) });
+    expect(filled).toMatchObject({ used: 18, usedDay: 7, allowed: 25 });
+    // the gap in the record: the 7 are left out, 11 bad of 243 are not a fast burn
+    const gapped = { ...base, up: upFor(t - 6 * DAY, t, gap) };
+    expect(fault(gapped)).toBeUndefined();
+    const week = computeReliability(gapped, DEFAULT_SETTINGS).find((x) => x.id === "fault_found")!.windows[0]!;
+    expect(week).toMatchObject({ bad: 11, left_out: 7 });
+    // without any record, faults are judged as before
+    expect(fault(base)).toMatchObject({ used: 18 });
+  });
+
   it("does not judge releases", () => {
     const releases = [{ sha: "a", seenAt: ago(25 * HOUR) }, { sha: "b", seenAt: ago(25 * HOUR) }] as never;
     expect(burns({ ...empty(), releases }).filter((t) => t.id === "release_installed")).toEqual([]);
@@ -160,6 +191,20 @@ describe("per repository", () => {
     // A release not installed within 24 hours is bad for the own repository: 1 bad of 1 counted spends the 95% target.
     expect(spentFor(input, DEFAULT_SETTINGS, SELF, SELF).map((t) => t.id)).toEqual(expect.arrayContaining(["release_installed", "branches_green"]));
     expect(spentFor(input, DEFAULT_SETTINGS, "o/b", SELF)).toEqual([]);
+  });
+
+  it("judges the faults of every repository against the up record, health_up stays with the own one (#1916)", () => {
+    const up = upFor(NOW.getTime() - 3 * DAY, NOW.getTime(), [NOW.getTime() - 6 * HOUR, NOW.getTime() - 3 * HOUR]);
+    const finding = { repo: "o/b", firstSeen: ago(3 * HOUR - 30_000), detectableAt: ago(7 * HOUR) };
+    const input = { ...empty(), up, findings: [finding] } as ReliabilityInput;
+    const forB = inputForRepo(input, "o/b", SELF);
+    expect(forB.up.days).toEqual({});
+    expect(forB.monitorUp).toEqual(up);
+    const window = (i: ReliabilityInput) => computeReliability(inputForRepo(i, "o/b", SELF), DEFAULT_SETTINGS).find((t) => t.id === "fault_found")!.windows[0]!;
+    expect(window(input)).toMatchObject({ bad: 0, left_out: 1 });
+    expect(spentFor(input, DEFAULT_SETTINGS, "o/b", SELF)).toEqual([]);
+    const filled = { ...input, up: upFor(NOW.getTime() - 3 * DAY, NOW.getTime()) };
+    expect(window(filled)).toMatchObject({ bad: 1, left_out: 0 });
   });
 
   it("keeps only the runs of the repository", () => {

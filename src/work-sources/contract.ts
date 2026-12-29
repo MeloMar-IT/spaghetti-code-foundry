@@ -28,6 +28,14 @@ export interface WorkItem {
   createdAt?: string;
   updatedAt?: string;
 }
+/**
+ * A place in the list of open items, oldest first: the time of the last item taken and the ids already taken at exactly that
+ * time. An item is after it when its time is later, or equal with an id that is not in `ids`.
+ */
+export interface WorkCursor {
+  createdAt: string;
+  ids: number[];
+}
 /** One comment on a work item. */
 export interface WorkComment {
   id: string;
@@ -36,15 +44,21 @@ export interface WorkComment {
   createdAt: string;
   /** Written through this source by the Foundry. */
   mine: boolean;
+  /** The source's id of the author (e.g. a Jira account id), when it has one. */
+  authorId?: string;
 }
+/** The characters of an author id (1 to 128 letters, digits, `:`, `_` or `-`). */
+export const WORK_AUTHOR_ID_RE = /^[A-Za-z0-9:_-]{1,128}$/;
 /** What a plugin gives `api.workSource`. Every function may be synchronous or return a promise. */
 export interface WorkSource {
   readonly name: string;
   /**
-   * `offset` (optional, #1967) skips that many items of the same list, in a fixed order; it is only given above 0. A source that ignores it
-   * answers its first items again: the watcher sees that and reads only those.
+   * The fourth argument is optional and is one of two kinds:
+   * - a number, the `offset` (#1967): skip that many items of the same list, in a fixed order; it is only given above 0. A source that
+   *   ignores it answers its first items again: the watcher sees that and reads only those.
+   * - a cursor, `after`: answer only the items after that cursor. A source may ignore it (the Foundry then reads only the oldest items).
    */
-  listOpen(status: string, limit: number, signal: AbortSignal, offset?: number): Answer<WorkItem[]>;
+  listOpen(status: string, limit: number, signal: AbortSignal, from?: number | WorkCursor): Answer<WorkItem[]>;
   read(id: number, signal: AbortSignal): Answer<{ item: WorkItem; comments: WorkComment[] } | null>;
   postComment(id: number, body: string, signal: AbortSignal): Answer<{ id: string }>;
   editComment(id: number, commentId: string, body: string, signal: AbortSignal): Answer<unknown>;
@@ -57,7 +71,8 @@ export interface WorkSource {
 export interface WorkSourceHandle {
   readonly name: string;
   readonly plugin: string;
-  listOpen(status: string, limit: number, offset?: number): Promise<WorkItem[]>;
+  /** `from`: an offset (a number, 0 or more) or a cursor (only the items after it). */
+  listOpen(status: string, limit: number, from?: number | WorkCursor): Promise<WorkItem[]>;
   read(id: number): Promise<{ item: WorkItem; comments: WorkComment[] } | null>;
   /** Answers the id of the new comment. */
   postComment(id: number, body: string): Promise<string>;
@@ -141,6 +156,7 @@ const CommentSchema = z.object({
   body: text(MAX_TEXT),
   createdAt: date,
   mine: z.boolean(),
+  authorId: z.string().regex(WORK_AUTHOR_ID_RE).optional(),
 });
 const ReadSchema = z.object({ item: ItemSchema, comments: z.array(CommentSchema).max(MAX_COMMENTS) });
 const PostedSchema = z.object({ id: label(100) });
@@ -197,7 +213,32 @@ export function workCommentProblem(value: unknown): string | undefined {
   return firstProblem(CommentSchema, value);
 }
 
+/** The most ids a cursor holds. */
+export const MAX_CURSOR_IDS = 1000;
+
+/** True when `item` comes after the cursor; false when it has no usable time. */
+export function isAfterCursor(item: Pick<WorkItem, "createdAt" | "id">, c: WorkCursor): boolean {
+  if (item.createdAt === undefined) return false;
+  const t = Date.parse(item.createdAt);
+  const at = Date.parse(c.createdAt);
+  if (Number.isNaN(t) || Number.isNaN(at)) return false;
+  return t > at || (t === at && !c.ids.includes(item.id));
+}
+
 // ---- argument checks (TypeError, before the plugin is called) ----
+function checkCursor(v: unknown): WorkCursor {
+  const bad = () => new TypeError(`the cursor must have createdAt (a date) and ids (up to ${MAX_CURSOR_IDS} positive whole numbers)`);
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw bad();
+  const { createdAt, ids } = v as Record<string, unknown>;
+  if (typeof createdAt !== "string" || createdAt.length > 40 || Number.isNaN(Date.parse(createdAt))) throw bad();
+  if (!Array.isArray(ids) || ids.length > MAX_CURSOR_IDS) throw bad();
+  const copy: number[] = [];
+  for (const x of ids as unknown[]) {
+    if (typeof x !== "number" || !Number.isSafeInteger(x) || x < 1) throw bad();
+    copy.push(x);
+  }
+  return { createdAt, ids: copy };
+}
 function checkId(id: unknown): number {
   if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw new TypeError("the item id must be a positive whole number");
   return id;
@@ -338,11 +379,17 @@ export function suppliedWorkSource(name: string, o?: { timeoutMs?: number }): Wo
   return Object.freeze({
     name: reg.name,
     plugin: reg.plugin,
-    async listOpen(status: string, limit: number, offset = 0): Promise<WorkItem[]> {
+    async listOpen(status: string, limit: number, from?: number | WorkCursor): Promise<WorkItem[]> {
       const s = checkLabel(status, "the status");
       const n = checkLimit(limit);
-      const skip = checkOffset(offset);
-      return call(reg, "listOpen", t, (sig) => (skip > 0 ? f.listOpen(s, n, sig, skip) : f.listOpen(s, n, sig)), (v) => {
+      const skip = typeof from === "number" ? checkOffset(from) : 0;
+      const cur = from === undefined || typeof from === "number" ? undefined : checkCursor(from);
+      // without an offset above 0 or a cursor the plugin gets exactly the three arguments it always got
+      const invoke = (sig: AbortSignal) => {
+        if (cur !== undefined) return f.listOpen(s, n, sig, Object.freeze({ createdAt: cur.createdAt, ids: cur.ids }));
+        return skip > 0 ? f.listOpen(s, n, sig, skip) : f.listOpen(s, n, sig);
+      };
+      return call(reg, "listOpen", t, invoke, (v) => {
         if (!Array.isArray(v)) return undefined;
         const items: WorkItem[] = [];
         const seen = new Set<number>();

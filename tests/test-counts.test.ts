@@ -329,6 +329,17 @@ describe("the record of the test runs of a step", () => {
     expect(readTestRuns(d)).toEqual({ full: 1, below: 1, alone: 2 });
   });
 
+  it("counts `over` and treats a writer's own .missing marker as not known (#2015)", () => {
+    const d = folder();
+    writeFileSync(join(d, "test-runs"), "alone\nover\nalone\nover \nnew-word\n");
+    expect(readTestRuns(d)).toEqual({ alone: 2, over: 1 });
+    writeFileSync(join(d, "test-runs.over-123-456.missing"), "");
+    expect(isTestRunMarker("test-runs.over-123-456.missing")).toBe(true);
+    expect(readTestRuns(d)).toBeUndefined();
+    removeTestRuns(d);
+    expect(readdirSync(d)).toEqual([]);
+  });
+
   it("is not known (never zero) without a folder, for a link, a big file or a line that could not be written", () => {
     expect(readTestRuns(join(tmp, "gone"))).toBeUndefined();
     const linked = folder();

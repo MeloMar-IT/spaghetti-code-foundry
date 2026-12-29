@@ -75,7 +75,7 @@ describe("the command table", () => {
 
   it("leaves the words of the file commands alone", () => {
     // these file commands take sub-commands of their own; an API command with the same name would hide them
-    const taken: Record<string, string[]> = { monitor: ["on", "off", "status"], user: ["create", "list", "password", "role", "block", "unblock", "delete"], credential: ["rotate-key", "check"], skills: ["pin", "unpin"], service: ["install", "uninstall", "status"], watchers: ["downgrade", "downgrade-undo"] };
+    const taken: Record<string, string[]> = { monitor: ["on", "off", "status"], user: ["create", "list", "password", "role", "block", "unblock", "delete"], credential: ["rotate-key", "check"], skills: ["pin", "unpin"], service: ["install", "uninstall", "status"], watchers: ["downgrade", "downgrade-undo"], workspaces: ["downgrade", "downgrade-undo"] };
     const clash = ALL.filter((c) => taken[c.area]?.includes(c.action)).map((c) => `${c.area} ${c.action}`);
     expect(clash).toEqual([]);
     for (const helper of ["analyst", "governor", "flaky", "limits", "blockage", "digest", "run", "resume", "approve", "reject", "clean", "serve", "ui", "test-step"]) expect(ALL.some((c) => c.area === helper)).toBe(false);
