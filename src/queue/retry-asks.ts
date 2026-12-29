@@ -18,6 +18,87 @@ const FileSchema = z.object({
 });
 const VersionOnly = z.object({ version: z.number() });
 
+/** At most this many saved retries are read directly from GitHub at one check. */
+export const RETRY_SWEEP_PER_CHECK = 5;
+/** An "open and still triggered" answer is not read again for this long. */
+export const RETRY_SWEEP_RECHECK_MS = 10 * 60_000;
+
+export interface RetrySweep {
+  asks: RetryAsks;
+  /** The issues of this check's list: they are decided by the check itself. */
+  listed: ReadonlySet<number>;
+  trigger: string;
+  read: (issue: number) => Promise<unknown>;
+  /** Throws when the check was given up. */
+  alive: () => void;
+  /** Issue → time of an "open and triggered" answer. */
+  stillThere: Map<number, number>;
+  /** Issue → turn of the last read (also a failed one), so that later entries are not starved. */
+  tried: Map<number, number>;
+  now: number;
+  max?: number;
+  /** Called at once for each retry forgotten, so an interrupted sweep still reports it. */
+  onForget?: (issue: number, why: "closed" | "untriggered") => void;
+}
+
+/** The state and label names of a GitHub answer, or undefined when the answer is not of the expected shape. */
+function readView(v: unknown): { open: boolean; names: string[] } | undefined {
+  if (typeof v !== "object" || v === null) return undefined;
+  const { state, labels } = v as { state?: unknown; labels?: unknown };
+  if (typeof state !== "string" || !Array.isArray(labels)) return undefined;
+  const s = state.toUpperCase();
+  if (s !== "OPEN" && s !== "CLOSED") return undefined;
+  const names: string[] = [];
+  for (const l of labels as unknown[]) {
+    const name = typeof l === "object" && l !== null ? (l as { name?: unknown }).name : undefined;
+    if (typeof name !== "string") return undefined;
+    names.push(name);
+  }
+  return { open: s === "OPEN", names };
+}
+
+/**
+ * Saved retries of issues that are not in this check's list: each is read from GitHub directly (a bounded number per check,
+ * the least recently read first). It is forgotten only when the answer is well formed and says the issue is closed or has
+ * lost the trigger label. A failed, malformed or unknown answer keeps it.
+ */
+export async function sweepRetryAsks(o: RetrySweep): Promise<{ issue: number; why: "closed" | "untriggered" }[]> {
+  const done: { issue: number; why: "closed" | "untriggered" }[] = [];
+  if (o.asks.unavailable) return done;
+  const issues = o.asks.issues();
+  const have = new Set(issues);
+  for (const [n, at] of o.stillThere) if (!have.has(n) || o.now - at >= RETRY_SWEEP_RECHECK_MS) o.stillThere.delete(n);
+  for (const n of [...o.tried.keys()]) if (!have.has(n)) o.tried.delete(n);
+  let turn = 0;
+  for (const t of o.tried.values()) turn = Math.max(turn, t);
+  const todo = issues
+    .filter((n) => !o.listed.has(n) && !o.stillThere.has(n))
+    .sort((a, b) => (o.tried.get(a) ?? 0) - (o.tried.get(b) ?? 0) || a - b)
+    .slice(0, o.max ?? RETRY_SWEEP_PER_CHECK);
+  for (const n of todo) {
+    o.alive();
+    let raw: unknown;
+    try {
+      raw = await o.read(n);
+    } catch {
+      raw = undefined; // not read: kept, and tried again later (after the others)
+    }
+    o.alive();
+    o.tried.set(n, ++turn);
+    const view = readView(raw);
+    if (!view) continue;
+    const why = !view.open ? "closed" : view.names.includes(o.trigger) ? undefined : "untriggered";
+    if (!why) {
+      o.stillThere.set(n, o.now);
+      continue;
+    }
+    o.asks.forget(n);
+    done.push({ issue: n, why });
+    o.onForget?.(n, why);
+  }
+  return done;
+}
+
 /** The file of a watcher: next to the runs folder. */
 export const retryAsksFile = (runsDir: string, watcherId: string): string => join(dirname(runsDir), "retry-asks", `${encodeURIComponent(watcherId)}.json`);
 
@@ -63,7 +144,10 @@ export class RetryAsks {
     return this.commit(next);
   }
 
-  /** Forgets the retry of this issue. No write without an entry. A failed save is reported in `problem`; the memory still forgets. */
+  /**
+   * Forgets the retry of this issue. No write without an entry. A failed save is reported in `problem`; the memory still
+   * forgets, and the forgetting stays pending: `flush()` (or any later successful write) writes it.
+   */
   forget(issue: number): void {
     this.ensure();
     if (this.blocked || !this.asks.has(issue)) return;
@@ -71,6 +155,21 @@ export class RetryAsks {
     next.delete(issue);
     this.commit(next, true);
   }
+
+  /** Writes a forgetting whose write failed. True when nothing is pending or the write worked. Never throws; no write while unavailable. */
+  flush(): boolean {
+    this.ensure();
+    if (this.blocked || !this.unsaved) return true;
+    return this.commit(new Map(this.asks), true);
+  }
+
+  /** The issues with a saved retry, lowest first (none while the file is unavailable). */
+  issues(): number[] {
+    this.ensure();
+    return this.blocked ? [] : [...this.asks.keys()].sort((a, b) => a - b);
+  }
+
+  private unsaved = false;
 
   private commit(next: Map<number, { runId: string; at: string }>, takeAnyway = false): boolean {
     try {
@@ -90,10 +189,14 @@ export class RetryAsks {
       }
     } catch {
       this.problem = "the retries asked for cannot be written";
-      if (takeAnyway) this.asks = next;
+      if (takeAnyway) {
+        this.asks = next;
+        this.unsaved = true;
+      }
       return false;
     }
     this.problem = undefined;
+    this.unsaved = false;
     this.asks = next;
     return true;
   }

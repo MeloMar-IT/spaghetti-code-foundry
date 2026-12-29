@@ -71,7 +71,7 @@ import { suppliedWorkSource } from "../work-sources/contract.js";
 import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
 import { fixSource } from "../review/pr-fix.js";
 import { PostResumeStarts, postResumesFile } from "./pr-review-resumes.js";
-import { RetryAsks, retryAsksFile } from "./retry-asks.js";
+import { RetryAsks, retryAsksFile, sweepRetryAsks } from "./retry-asks.js";
 import { MAX_POST_RESUME_STARTS, POST_STEP, postResumeCountFate, pullsToLookUp, type CountedRun, type OpenHeads, budgetStoppedReview, failedRunsForHead, postAttempts, postRecovery, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
 import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
@@ -2525,6 +2525,8 @@ export class Watcher {
 
     const handMerged = await this.readHandMerges(issues, excluded, alive);
     alive();
+    // a forgetting of a retry whose write failed is written again (#2069)
+    if (!this.retryAsks().flush()) this.reportRetryProblem();
 
     // Bug stories first, the oldest issue first (its creation time; the number only breaks a tie or fills a gap).
     const age = (i: Issue) => { const t = Date.parse(i.createdAt ?? ""); return Number.isNaN(t) ? undefined : t; };
@@ -2572,7 +2574,11 @@ export class Watcher {
         // Started (a newer run or a job) → forgotten. Otherwise the list may lag: forgotten only when GitHub confirms the
         // retry was cancelled; when that cannot be read or the story still waits, nothing changes in this check.
         const started = run?.runId !== askedFor || !!job || queuedId !== undefined || run?.status === "running";
-        if (!started && (await this.retryCancelled(n)) !== true) continue;
+        if (!started) {
+          if ((await this.retryCancelled(n)) !== true) continue;
+          alive();
+          this.act(`#${n} is closed or has a status label again → its retry is taken back (remove the label to ask for it again)`);
+        }
         this.forgetRetry(n);
       }
       const retrying = kept && status === this.L.queued;
@@ -2927,7 +2933,7 @@ export class Watcher {
         } else if (this.cfg.one_at_a_time && (!status || answeredEarly || retrying)) {
           holds.push(this.held("one_at_a_time", issue, { blockingRun }));
           // the lock holds it: it waits for its turn, the label says so
-          if (status !== this.L.queued && await this.rememberRetry(n, run)) {
+          if (status !== this.L.queued && await this.rememberRetry(n, run, alive)) {
             await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
             this.act(`#${n} label → ${this.L.queued} (it waits for its turn)`);
             status = this.L.queued;
@@ -2950,7 +2956,7 @@ export class Watcher {
           // an answered question keeps its own rule (dropAnsweredLabels removes needs-info): only fresh issues get the label
           if (status === this.L.queued || answeredEarly) return;
           // a retry of a failed story is saved first: without it the waiting label would be corrected back to the failed one
-          if (!(await this.rememberRetry(n, run))) return;
+          if (!(await this.rememberRetry(n, run, alive))) return;
           await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           this.act(`#${n} label → ${this.L.queued} (it waits for its turn)`);
           status = this.L.queued;
@@ -3289,6 +3295,7 @@ export class Watcher {
     await this.checkIssueStates(issues, alive).catch((e: Error) => { statesError = e; });
     // After the states: an issue known to be closed is not asked about again.
     await this.parkUntracked(issues, everyIssue, alive);
+    await this.sweepRetries(issues, alive);
     // After parking: a run parked in this check does not list its issue as an extra.
     alive();
     await this.addExtras({ listed: new Set(issues.map((i) => i.number)), whole: wholeList, excluded, reads, holds, tracked, alive });
@@ -3572,6 +3579,24 @@ export class Watcher {
     }
   }
 
+  private retryStillThere = new Map<number, number>();
+  private retryTried = new Map<number, number>();
+  /** Saved retries of issues that are not in the list: read directly, forgotten only when GitHub says closed or untriggered (#2069). */
+  private async sweepRetries(issues: Issue[], alive: () => void): Promise<void> {
+    const done = await sweepRetryAsks({
+      asks: this.retryAsks(),
+      listed: new Set(issues.map((i) => i.number)),
+      trigger: this.cfg.label,
+      read: (n) => this.store.stateAndLabels(n, OVERRULE_GH_MS),
+      alive,
+      stillThere: this.retryStillThere,
+      tried: this.retryTried,
+      now: Date.now(),
+      onForget: (n, why) => this.act(why === "closed" ? `#${n} is closed → its retry is no longer asked for` : `#${n} has no ${this.cfg.label} label → its retry is no longer asked for`),
+    });
+    if (done.length > 0) this.reportRetryProblem();
+  }
+
   private retryAskFile?: RetryAsks;
   /** The retries of failed stories asked for by removing the failed label (#2063). */
   private retryAsks(): RetryAsks {
@@ -3589,9 +3614,11 @@ export class Watcher {
    * Before the waiting label goes on a failed story whose start is held, the retry is saved (and the story is read again:
    * the issue list can lag). False: the label must not go on, the story stays without a status label and the retry stays asked for.
    */
-  private async rememberRetry(n: number, run: RunSummary | undefined): Promise<boolean> {
+  private async rememberRetry(n: number, run: RunSummary | undefined, alive: () => void): Promise<boolean> {
     if (!run || labelFor(run, this.L) !== this.L.failed) return true;
-    if (!(await this.reallyStartable(n))) return false;
+    const startable = await this.reallyStartable(n);
+    alive(); // a check that was given up saves nothing
+    if (!startable) return false;
     const ok = this.retryAsks().remember(n, run.runId, new Date().toISOString());
     if (!ok) this.reportRetryProblem();
     return ok;
