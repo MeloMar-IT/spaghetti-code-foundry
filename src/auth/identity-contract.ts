@@ -7,6 +7,7 @@ import {
   frozenIdentityRequest,
   identityAnswerProblem,
   readIdentityAnswer,
+  readIdentityRedirect,
   type IdentityProvider,
   type IdentityRequest,
   type Resolution,
@@ -29,6 +30,8 @@ export interface IdentityProviderContractSubject {
   signedOut: IdentityRequest;
   /** The person `signedIn` belongs to. Only `id` is required; the rest is checked when given. */
   person: { id: string; name?: string; role?: "admin" | "user"; workspace?: string; groups?: string[] };
+  /** Optional (#2055): a request and the form the provider's site posts. When given, `finish()` must answer a same-site redirect. */
+  finish?: { request: IdentityRequest; form: Record<string, string> };
 }
 
 export interface IdentityProviderContractOptions {
@@ -42,6 +45,7 @@ export interface IdentityProviderContractOptions {
 const DEFAULT_TIMEOUT_MS = IDENTITY_TIMEOUT_MS;
 const MAX_TIMEOUT_MS = 30_000;
 const SHOWN_MAX = 60;
+const MAX_FORM_FIELDS = 20;
 // eslint-disable-next-line no-control-regex
 const CONTROL_ALL = /[\u0000-\u001f\u007f-\u009f]/g;
 
@@ -131,6 +135,17 @@ class Run {
     if (r.kind !== "user") throw this.fail(`${call} answered an answer that is not valid`);
     return r;
   }
+  /** "none" when the provider has no `finish`, "ok" for a function, "bad" for anything else. */
+  finishKind(): "none" | "ok" | "bad" {
+    const f = (this.provider as { finish?: unknown } | undefined)?.finish;
+    return f === undefined ? "none" : typeof f === "function" ? "ok" : "bad";
+  }
+  finish(request: IdentityRequest, form: Record<string, string>): Promise<unknown> {
+    const p = this.provider;
+    if (!p || typeof p.finish !== "function") throw new ContractFailure("the subject is not made yet");
+    const frozenForm = Object.freeze({ ...form });
+    return this.within("finish(posted form)", (sig) => p.finish?.(frozenIdentityRequest(request), frozenForm, sig), true);
+  }
   hasResolve(): boolean {
     const p = this.provider as { resolve?: unknown } | undefined;
     return typeof p?.resolve === "function";
@@ -163,6 +178,15 @@ function subjectProblem(raw: unknown): string | undefined {
   if (p.role !== undefined && p.role !== "admin" && p.role !== "user") return 'person.role must be "admin" or "user"';
   if (p.workspace !== undefined && (typeof p.workspace !== "string" || !WORKSPACE_ID_RE.test(p.workspace))) return "person.workspace must be a workspace id";
   if (p.groups !== undefined && (!Array.isArray(p.groups) || p.groups.some((g) => typeof g !== "string"))) return "person.groups must be a list of text";
+  const f = raw.finish;
+  if (f !== undefined) {
+    if (!isObject(f)) return "finish must be an object";
+    const fr = requestProblem("finish.request", f.request);
+    if (fr) return fr;
+    if (!isObject(f.form)) return "finish.form must be an object";
+    const entries = Object.entries(f.form);
+    if (entries.length > MAX_FORM_FIELDS || entries.some(([, v]) => typeof v !== "string")) return "finish.form must have text values and at most 20 fields";
+  }
   return undefined;
 }
 
@@ -231,13 +255,25 @@ const DEFS: readonly Def[] = [
       throw r.fail(`resolve(signed-out request) answered ${v === undefined ? "undefined" : "something"}, not null`);
     },
   },
+  {
+    name: "finish() is optional, and answers a same-site redirect (optional)",
+    run: async (r, s) => {
+      const kind = r.finishKind();
+      if (kind === "none") return;
+      if (kind === "bad") throw r.fail("the provider's finish must be a function");
+      if (s.finish === undefined) return;
+      const v = await r.finish(s.finish.request, s.finish.form);
+      if (readIdentityRedirect(v, { sameSite: true }) === undefined) throw r.fail("finish(posted form) answered a redirect that is not valid");
+    },
+  },
 ];
 
 /**
  * The contract cases for an identity provider. `make` builds a fresh subject for each case, when the case runs.
  * Give each case to your test runner, for example `for (const c of identityProviderContract(make)) it(c.name, () => c.run());`.
  * A broken rule rejects with ContractFailure. Throws TypeError at once for a bad argument.
- * Nothing is required of the provider beyond `resolve()`: `groups` and `workspace` are optional, as at sign-in.
+ * Nothing is required of the provider beyond `resolve()`: `groups` and `workspace` are optional, as at sign-in. `finish()` is
+ * optional too (#2055): when the provider has it, it must be a function, and with `subject.finish` it must answer a same-site redirect.
  */
 export function identityProviderContract(make: Make, options?: IdentityProviderContractOptions): ContractCase[] {
   if (typeof make !== "function") throw new TypeError("make must be a function");

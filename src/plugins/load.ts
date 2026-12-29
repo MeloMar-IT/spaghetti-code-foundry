@@ -25,7 +25,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.14";
+export const PLUGIN_API_VERSION = "0.15";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -65,6 +65,9 @@ export interface PluginApi {
    * An optional `redirect(step, request, signal)` (#1706) lets a provider that signs in at another site (OIDC) answer a redirect:
    * `step` is "start" (GET /api/identity/start), "callback" (GET /api/identity/callback) or "logout" (DELETE /api/session). It returns
    * `{ location, cookies? }`; the cookies are named `scf_idp_<name>`, and the core sets them HttpOnly, SameSite=Lax. A throw gives a fixed 503.
+   * An optional `finish(request, form, signal)` (#2055) takes the sign-in answer that the provider's site posts as a form to
+   * POST /api/identity/finish (no session; the provider must verify the answer itself). It returns `{ location, cookies? }` with a
+   * location that is a path on this server, and runs under the same limits as `redirect`.
    */
   readonly identityProvider: (provider: IdentityProvider) => void;
   /**
@@ -463,6 +466,9 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         if (provider.redirect !== undefined && typeof provider.redirect !== "function") {
           throw new TypeError(failStart(spec, "identityProvider(provider): redirect must be a function"));
+        }
+        if (provider.finish !== undefined && typeof provider.finish !== "function") {
+          throw new TypeError(failStart(spec, "identityProvider(provider): finish must be a function"));
         }
         if (suppliesIdentity) throw new Error(failStart(spec, "identityProvider(provider) can only be called once"));
         const r = supplyIdentity({

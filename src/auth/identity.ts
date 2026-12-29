@@ -38,6 +38,13 @@ export interface IdentityProvider {
    * with `maxAgeSeconds: 0`; a failure makes the sign-out answer 503, with the local session ended).
    */
   redirect?(step: RedirectStep, request: Readonly<IdentityRequest>, signal: AbortSignal): IdentityRedirect | PromiseLike<IdentityRedirect>;
+  /**
+   * Optional (#2055): takes the sign-in answer that the provider's own site posts as a form to POST /api/identity/finish (no session
+   * needed; the route is open to a POST from another site, so the provider must verify the answer itself). `form` is a frozen copy of
+   * the posted fields. The location must be a path on this server. A cross-site POST does not carry the `SameSite=Lax` cookies set at
+   * `start`, so the location is usually GET /api/identity/callback, where the Lax flow cookie is sent again.
+   */
+  finish?(request: Readonly<IdentityRequest>, form: Readonly<Record<string, string>>, signal: AbortSignal): IdentityRedirect | PromiseLike<IdentityRedirect>;
 }
 export type RedirectStep = "start" | "callback" | "logout";
 export interface IdentityCookie {
@@ -71,6 +78,14 @@ export const REASON_REDIRECT_TIMEOUT = "identityProvider redirect() did not answ
 export const REASON_REDIRECT_BAD = "identityProvider redirect() gave an answer that is not valid; nobody is signed in";
 export const REASON_REDIRECT_BUSY = "identityProvider redirect() has 8 calls waiting; nobody is signed in";
 
+export const REASON_FINISH_THREW = "identityProvider finish() failed; nobody is signed in";
+export const REASON_FINISH_TIMEOUT = "identityProvider finish() did not answer within 5 s; nobody is signed in";
+export const REASON_FINISH_BAD = "identityProvider finish() gave an answer that is not valid; nobody is signed in";
+export const REASON_FINISH_BUSY = "identityProvider finish() has 8 calls waiting; nobody is signed in";
+
+/** The result of asking the provider for a redirect. */
+export type RedirectOutcome = { kind: "ok"; redirect: IdentityRedirect } | { kind: "error" };
+
 interface Supplier {
   owner: string;
   plugin: string;
@@ -81,6 +96,7 @@ interface Slot extends Supplier {
   reported: Set<string>;
   pending: number;
   redirecting: number;
+  finishing: number;
 }
 let slot: Slot | undefined;
 
@@ -106,7 +122,7 @@ function rememberLogin(id: string, login: string | undefined): void {
 /** Takes the one supplier slot. */
 export function supplyIdentity(s: Supplier): "ok" | { taken: string } {
   if (slot) return { taken: slot.plugin };
-  slot = { ...s, reported: new Set(), pending: 0, redirecting: 0 };
+  slot = { ...s, reported: new Set(), pending: 0, redirecting: 0, finishing: 0 };
   return "ok";
 }
 
@@ -120,6 +136,9 @@ export function disposeIdentity(owner: string): void {
 export const hasIdentityProvider = (): boolean => slot !== undefined;
 /** True when the provider has a `redirect()` function (#1706). */
 export const hasIdentityRedirect = (): boolean => typeof slot?.provider.redirect === "function";
+
+/** True when the provider has a `finish()` function (#2055). */
+export const hasIdentityFinish = (): boolean => typeof slot?.provider.finish === "function";
 
 function problem(s: Slot, reason: string): void {
   if (s.reported.has(reason)) return;
@@ -250,7 +269,7 @@ type Deadline = { kind: "ok"; value: unknown } | { kind: "busy" } | { kind: "tim
  */
 async function callWithDeadline(
   s: Slot,
-  counter: "pending" | "redirecting",
+  counter: "pending" | "redirecting" | "finishing",
   max: number,
   fn: (signal: AbortSignal) => unknown,
   timeoutMs: number,
@@ -295,9 +314,11 @@ const MAX_COOKIES = 4;
 const MAX_COOKIE_AGE = 86_400;
 // eslint-disable-next-line no-control-regex
 const LOCATION_BAD = /[\s\u0000-\u001f\u007f-\u009f]/;
+// Only printable ASCII: Node refuses any other character in a Location header, which would turn a valid-looking answer into a 500.
+const LOCATION_NOT_ASCII = /[^\u0021-\u007e]/;
 
 function locationOk(v: unknown): v is string {
-  if (typeof v !== "string" || v.length === 0 || v.length > MAX_LOCATION || LOCATION_BAD.test(v)) return false;
+  if (typeof v !== "string" || v.length === 0 || v.length > MAX_LOCATION || LOCATION_BAD.test(v) || LOCATION_NOT_ASCII.test(v)) return false;
   if (v.startsWith("/")) return v[1] !== "/" && v[1] !== "\\";
   let u: URL;
   try {
@@ -329,12 +350,16 @@ const RedirectSchema = z
   })
   .strict();
 
-/** A valid redirect answer, or undefined. Never throws. */
-export function readIdentityRedirect(value: unknown): IdentityRedirect | undefined {
+/**
+ * A valid redirect answer, or undefined. Never throws. With `sameSite`, the location must be a path on this server (an absolute
+ * URL is refused): `finish` answers a route that other sites can post to, so it must not be an open redirect.
+ */
+export function readIdentityRedirect(value: unknown, o?: { sameSite?: boolean }): IdentityRedirect | undefined {
   try {
     const p = RedirectSchema.safeParse(value);
     if (!p.success) return undefined;
     const d = p.data;
+    if (o?.sameSite === true && !d.location.startsWith("/")) return undefined;
     return { location: d.location, ...(d.cookies !== undefined ? { cookies: d.cookies.map((c) => ({ name: c.name, value: c.value, maxAgeSeconds: c.maxAgeSeconds })) } : {}) };
   } catch {
     return undefined;
@@ -345,24 +370,65 @@ export function readIdentityRedirect(value: unknown): IdentityRedirect | undefin
  * Asks the provider for a redirect (#1706). Never throws or rejects. No provider, or one without `redirect`, gives an error.
  * Same deadline and counting rules as resolveIdentity, with its own counter.
  */
-export async function redirectIdentity(
-  step: RedirectStep,
-  request: IdentityRequest,
-  o: { timeoutMs?: number } = {},
-): Promise<{ kind: "ok"; redirect: IdentityRedirect } | { kind: "error" }> {
+export async function redirectIdentity(step: RedirectStep, request: IdentityRequest, o?: { timeoutMs?: number }): Promise<RedirectOutcome> {
   const s = slot;
   const redirect = s?.provider.redirect;
   if (!s || typeof redirect !== "function") return { kind: "error" };
   const copy = frozenIdentityRequest(request);
-  const done = await callWithDeadline(s, "redirecting", step === "logout" ? MAX_REDIRECTING + LOGOUT_RESERVE : MAX_REDIRECTING, (signal) => redirect.call(s.provider, step, copy, signal), o.timeoutMs ?? IDENTITY_TIMEOUT_MS);
-  if (done.kind === "busy") problem(s, REASON_REDIRECT_BUSY);
-  else if (done.kind === "timeout") problem(s, REASON_REDIRECT_TIMEOUT);
-  else if (done.kind === "threw") problem(s, REASON_REDIRECT_THREW);
+  return askRedirect(
+    s,
+    (signal) => redirect.call(s.provider, step, copy, signal),
+    {
+      counter: "redirecting",
+      max: step === "logout" ? MAX_REDIRECTING + LOGOUT_RESERVE : MAX_REDIRECTING,
+      reasons: { threw: REASON_REDIRECT_THREW, timeout: REASON_REDIRECT_TIMEOUT, bad: REASON_REDIRECT_BAD, busy: REASON_REDIRECT_BUSY },
+      sameSite: false,
+      timeoutMs: o?.timeoutMs ?? IDENTITY_TIMEOUT_MS,
+    },
+  );
+}
+
+interface AskHow {
+  counter: "redirecting" | "finishing";
+  max: number;
+  reasons: { threw: string; timeout: string; bad: string; busy: string };
+  sameSite: boolean;
+  timeoutMs: number;
+}
+
+/** One redirect-shaped provider call with the shared deadline, counting and checking; reports the fixed reasons once each. */
+async function askRedirect(s: Slot, fn: (signal: AbortSignal) => unknown, how: AskHow): Promise<RedirectOutcome> {
+  const done = await callWithDeadline(s, how.counter, how.max, fn, how.timeoutMs);
+  if (done.kind === "busy") problem(s, how.reasons.busy);
+  else if (done.kind === "timeout") problem(s, how.reasons.timeout);
+  else if (done.kind === "threw") problem(s, how.reasons.threw);
   if (done.kind !== "ok") return { kind: "error" };
-  const r = readIdentityRedirect(done.value);
+  const r = readIdentityRedirect(done.value, { sameSite: how.sameSite });
   if (!r) {
-    problem(s, REASON_REDIRECT_BAD);
+    problem(s, how.reasons.bad);
     return { kind: "error" };
   }
   return { kind: "ok", redirect: r };
+}
+
+/**
+ * Gives the provider the sign-in answer that its site posted (#2055). Never throws or rejects. No provider, or one without `finish`,
+ * gives an error. The form is copied into a frozen object without a prototype. Own counter, so other sites cannot use up the
+ * places of start and callback. The location of the answer must be a path on this server.
+ */
+export async function finishIdentity(request: IdentityRequest, form: Readonly<Record<string, string>>, o?: { timeoutMs?: number }): Promise<RedirectOutcome> {
+  const s = slot;
+  const finish = s?.provider.finish;
+  if (!s || typeof finish !== "function") return { kind: "error" };
+  const copy = frozenIdentityRequest(request);
+  const fields: Record<string, string> = Object.create(null) as Record<string, string>;
+  for (const [k, v] of Object.entries(form)) if (typeof v === "string") fields[k] = v;
+  const frozen = Object.freeze(fields);
+  return askRedirect(s, (signal) => finish.call(s.provider, copy, frozen, signal), {
+    counter: "finishing",
+    max: MAX_REDIRECTING,
+    reasons: { threw: REASON_FINISH_THREW, timeout: REASON_FINISH_TIMEOUT, bad: REASON_FINISH_BAD, busy: REASON_FINISH_BUSY },
+    sameSite: true,
+    timeoutMs: o?.timeoutMs ?? IDENTITY_TIMEOUT_MS,
+  });
 }

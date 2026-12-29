@@ -70,6 +70,14 @@ describe("api.identityProvider", () => {
     expect(hasIdentityProvider()).toBe(true);
     reg.dispose!();
   });
+  it("stops the start for a finish that is not a function, and loads a provider with a finish function (#2055)", async () => {
+    const err = await failure(load([(api) => attempt(() => api.identityProvider({ resolve: () => null, finish: "x" } as never))]));
+    expect(err.message).toMatch(/^plugin "\/abs\/p0\.mjs" .*finish must be a function/);
+    expect(hasIdentityProvider()).toBe(false);
+    const reg = await load([(api) => api.identityProvider({ resolve: () => null, finish: () => ({ location: "/" }) })]);
+    expect(hasIdentityProvider()).toBe(true);
+    reg.dispose!();
+  });
   it("stops the start for a call through a stored api, naming the plugin that owns it", async () => {
     let stored: any;
     const err = await failure(
