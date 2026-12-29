@@ -260,7 +260,6 @@ describe("the reply phase of a check", () => {
         return p;
       },
       mayAnswer: (_runId, userId) => st.owners === undefined || st.owners.has(userId),
-      noted: new Set<string>(),
       answer: (o) => {
         st.answers.push(o);
         st.onAnswer?.();
@@ -345,6 +344,62 @@ describe("the reply phase of a check", () => {
     await checkJira(w.deps());
     expect(w.st.logged).toHaveLength(1);
     expect(w.posts.keys("r1")).toContain("ignored:11");
+  });
+
+  it("writes one line when the record was not saved at the first check and the process restarted", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
+    const spy = vi.spyOn(w.posts, "replace").mockReturnValueOnce(false);
+    await checkJira(w.deps());
+    spy.mockRestore();
+    expect(w.st.logged).toEqual([]);
+    expect(w.posts.keys("r1")).not.toContain("ignored:11");
+    // a restart: the commenter is mapped now but may not answer, so the fixed line differs; the record decides
+    w.st.people.set("acct-stranger", ANN);
+    w.st.owners = new Set(["u-other"]);
+    const again = new JiraPostLog(join(dir, "posts.json"));
+    await checkJira(w.deps({ posts: again }));
+    expect(w.st.logged).toEqual([{ runId: "r1", line: JIRA_NOT_OWNER_LINE }]);
+    expect(again.keys("r1")).toContain("ignored:11");
+  });
+
+  it("a crash between the record and the line loses that one note and never writes it twice", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
+    // the line fails, and the take-back of the record fails too: the process is taken to be gone at that point
+    const real = w.posts.replace.bind(w.posts);
+    const spy = vi.spyOn(w.posts, "replace").mockImplementationOnce(real).mockReturnValueOnce(false);
+    w.st.failLog = true;
+    await checkJira(w.deps());
+    spy.mockRestore();
+    expect(w.st.logged).toEqual([]);
+    expect(w.posts.keys("r1")).toContain("ignored:11");
+    // a restart, the log works again: nothing is written for the comment
+    w.st.failLog = false;
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.logged).toEqual([]);
+  });
+
+  it("does not write a comment's note again after the live log has grown past any tail", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
+    await checkJira(w.deps());
+    expect(w.st.logged).toHaveLength(1);
+    // the live log grows a lot before the restart: the record in the post log still holds
+    for (let i = 0; i < 3000; i++) w.st.logged.push({ runId: "r1", line: `· other line ${i}` });
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.logged.filter((x) => x.line === JIRA_UNMAPPED_LINE)).toHaveLength(1);
+  });
+
+  it("keeps over 100 too-long replies as one record, reopens the log, and answers a later short reply alone", async () => {
+    const long = Array.from({ length: 150 }, (_, i) => reply(String(11 + i), "acct-ann", "x".repeat(20)));
+    const w = world([issue(1, [q("10"), ...long])]);
+    w.st.maxLength = 100;
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1").filter((k) => k.startsWith("rejected:"))).toEqual(["rejected:160"]);
+    const reopened = new JiraPostLog(join(dir, "posts.json"));
+    expect(reopened.problem).toBeUndefined();
+    expect(reopened.keys("r1")).toEqual(expect.arrayContaining(["started", "needs_info-0"]));
+    w.comments().push(reply("200", "acct-ann", "short"));
+    await checkJira(w.deps({ posts: reopened }));
+    expect(w.st.answers.at(-1)!.comments).toEqual([jiraCommentRef(1, "200")]);
   });
 
   it("keeps the ignored-comment key of a waiting run through the prune, and drops it for a finished one", async () => {
@@ -516,11 +571,11 @@ describe("the reply phase of a check", () => {
     expect(w.st.answers.at(-1)!.text).not.toContain("xxxx");
   });
 
-  it("does not write an ignored comment's line again after the watermark write failed in this process", async () => {
+  it("writes an ignored comment's line once, at the check after its record could not be saved", async () => {
     const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
     vi.spyOn(w.posts, "replace").mockReturnValueOnce(false);
     await checkJira(w.deps());
-    expect(w.st.logged).toHaveLength(1);
+    expect(w.st.logged).toEqual([]);
     expect(w.posts.keys("r1").some((k) => k.startsWith("ignored:"))).toBe(false);
     await checkJira(w.deps());
     expect(w.st.logged).toHaveLength(1);

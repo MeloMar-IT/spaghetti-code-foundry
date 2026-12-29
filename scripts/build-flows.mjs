@@ -3264,9 +3264,43 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
     on_success: "merge_back",
   };
-  // The unmerged-path check and the marker scan of finish_merge / finish_back (the text of both steps must not change).
+  // The unmerged-path check of the four steps that finish a merge with conflicts.
   const UNMERGED = 'left=$(git diff --name-only --diff-filter=U)';
-  const MARKER_SCAN = 'markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done';
+  // The marker count rule (#1923): a file may hold each marker line at most as often as both sides together, minus the base.
+  // The tool reads the index or commits, never working files; exit 0 clean, 3 markers left, anything else a failed scan.
+  const MERGE_MARKERS = 'node "$FACTORY_TOOLS/merge-markers.mjs"';
+  const FEATURE_REF = 'f=$(cat "$d/feature-branch" 2>/dev/null); m="refs/heads/$f"';
+  const MAIN_REF = 'm="origin/$FACTORY_VAR_MAIN_BRANCH"';
+  // finish_merge and finish_back: the same checks, then the notes, then the commit. `refuse(msg)` is the shell text that gives up.
+  // A restart after the commit (no merge pending) goes on only when HEAD is exactly this merge, and does not commit again.
+  const finishRun = (mergedRef, refuse) => [
+    'd="{{run.dir}}"; ' + mergedRef,
+    UNMERGED + ' || ' + refuse("cannot read the unmerged files"),
+    '[ -z "$left" ] || { echo "still unresolved:"; printf \'%s\\n\' "$left"; ' + refuse("the merge is not finished: resolve and stage every file") + '; }',
+    'git diff --quiet; unstaged=$?',
+    'if git rev-parse -q --verify MERGE_HEAD >/dev/null; then',
+    '  already=no; markers=$(' + MERGE_MARKERS + ' staged); mc=$?',
+    'else',
+    '  # a restart after the commit of an earlier try: HEAD must be exactly that merge',
+    '  already=yes; before=$(cat "$d/develop-before" 2>/dev/null)',
+    '  w1=$(git rev-parse -q --verify "$before^{commit}"); w2=$(git rev-parse -q --verify "$m^{commit}")',
+    '  p1=$(git rev-parse -q --verify "HEAD^1"); p2=$(git rev-parse -q --verify "HEAD^2")',
+    '  { [ -n "$w1" ] && [ -n "$w2" ] && [ "$p1" = "$w1" ] && [ "$p2" = "$w2" ]; } || ' + refuse("no merge is pending, and HEAD is not the merge this step finishes"),
+    '  markers=$(' + MERGE_MARKERS + ' committed "$before" "$m"); mc=$?',
+    'fi',
+    '[ "$mc" -eq 0 ] || [ "$mc" -eq 3 ] || { printf \'%s\\n\' "$markers"; ' + refuse("cannot scan the merge result for conflict markers") + '; }',
+    'if [ "$mc" -eq 3 ] || [ "$unstaged" -ne 0 ]; then',
+    '  [ "$mc" -ne 3 ] || { echo "conflict markers left in:"; printf \'%s\\n\' "$markers"; }',
+    '  [ "$unstaged" -eq 0 ] || { echo "changed but not staged:"; git diff --name-only | head -20; }',
+    '  ' + refuse("the merge is not finished: stage every resolved file, and leave no conflict marker that git added"),
+    'fi',
+    // The agent's resolution is code the reliability approval did not see: note it before the commit (a cut-off here is repeated).
+    RISKY_STALE("conflicts", refuse("cannot note the repair for the reliability check")),
+    SET_STATIC_DUE + ' || ' + refuse("cannot note that the static checks are due"),
+    'if [ "$already" = yes ]; then echo "merge already committed after resolving conflicts (an earlier try)"; exit 0; fi',
+    'git commit -q --no-edit || ' + refuse("the merge could not be committed"),
+    'echo "merge committed after resolving conflicts"',
+  ];
   const finishBack = {
     id: "finish_back",
     type: "shell",
@@ -3283,11 +3317,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '  u=$(git diff --name-only --diff-filter=U 2>/dev/null) || stuck "the unmerged files cannot be listed"; [ -z "$u" ] || stuck "unmerged files remain"',
       '  echo "the conflicts could not be resolved" > "{{run.dir}}/develop-behind.tmp" && mv -f "{{run.dir}}/develop-behind.tmp" "{{run.dir}}/develop-behind" || stuck "the result could not be recorded"',
       '  echo "DEVELOP_BEHIND: the conflicts could not be resolved"; exit 0; }',
-      UNMERGED + '; [ -z "$left" ] || fail "still unresolved: $left"',
-      MARKER_SCAN,
-      '[ -z "$markers" ] || fail "conflict markers left in:$markers"',
-      RISKY_STALE("conflicts", 'fail "cannot note the repair for the reliability check"'),
-      'if git commit -q --no-edit; then ' + SET_STATIC_DUE + '; echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi',
+      ...finishRun(MAIN_REF, (msg) => `fail "${msg}"`),
     ].join("\n"),
     // MERGE_NOT_ABORTED stops the run (a plain exit 1 would go back to resolve_back); the merge is left for a person.
     routes: [{ if: "^MERGE_NOT_ABORTED\\s*$", goto: "fail" }, { if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
@@ -3708,6 +3738,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       SONAR_RULES_FOLLOW,
       "Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run",
       "git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).",
+      "The merge check reads what is staged (the index), not the working files: stage every file you changed, and leave no tracked file changed but not staged. Remove every conflict marker git added; a marker line that was already in the file before the merge may stay.",
       "A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.",
       "Change files with the Edit and Write tools, not with a script or sed; the one exception is `conflict-pick` above. To run one test file, use `npm test -- <file>`.",
       "Finish with one line per file saying how you resolved it.",
@@ -3724,19 +3755,15 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     sign: true,
     jump_only: true,
     run: [
-      UNMERGED + '; [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; exit 1; }',
-      MARKER_SCAN,
-      '[ -z "$markers" ] || { echo "conflict markers left in:$markers"; exit 1; }',
-      // The agent's resolution is code the reliability approval did not see: note it before the commit (a cut-off here is repeated).
-      RISKY_STALE("conflicts", '{ echo "cannot note the repair for the reliability check"; exit 1; }'),
-      'git commit -q --no-edit && echo "merge committed after resolving conflicts" && ' + SET_STATIC_DUE,
+      ...finishRun(FEATURE_REF, (msg) => `{ echo "${msg}"; exit 1; }`),
     ].join("\n"),
     on_success: "merged_scan_gate",
     on_failure: "resolve_conflicts",
   };
   // The conflict agent ended without a result (no result event, or out of time; on_no_result): look at the work tree itself.
   // It passes only when nothing is unmerged, nothing is changed but not staged, the merge result (what is committed: the index
-  // of a pending merge, or the commits since develop-before) holds no conflict marker, and the merge is committed (a pending
+  // of a pending merge, or the commits since develop-before) holds no conflict marker line more often than both sides together
+  // minus the base (tools/merge-markers.mjs: a marker line that was already there may stay), and the merge is committed (a pending
   // merge is committed here). Files are read from git's own output, never split by spaces. The merge is never aborted.
   const checkTree = (id, mergedRef, next, description) => ({
     id,
@@ -3762,19 +3789,14 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '  before=$(cat "$d/develop-before" 2>/dev/null)',
       '  { [ -n "$before" ] && git rev-parse -q --verify "$before^{commit}" >/dev/null; } || stop "no merge is pending, and the commit before the merge is not recorded" "no merge to check"',
       'fi',
-      '# git grep reads the blobs themselves (the index, or the commits), so no diff rendering can hide a marker: textconv,',
-      '# an external driver and the -diff attribute do not apply. -a: text even where .gitattributes says binary.',
-      '# Only a file that gains a marker counts: a marker already in the base is not this merge.',
-      'pat="^(<<<<<<< |>>>>>>> )"',
-      'if [ "$pending" = yes ]; then now=$(git grep -a -l -E --cached "$pat" 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); o=$?',
-      // A tree search prints "<tree>:<path>": the tree name has no colon, so the first one ends it.
-      'else now=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" "$before" 2>/dev/null); o=$?; now=$(printf \'%s\\n\' "$now" | sed \'s/^[^:]*://\'); fi',
-      'old=$(printf \'%s\\n\' "$old" | sed \'s/^[^:]*://\')',
-      '[ "$s" -le 1 ] && [ "$o" -le 1 ] || stop "cannot scan the merge result for conflict markers" "scan failed"',
-      'markers=$(printf "%s\\n" "$now" | while IFS= read -r f; do [ -n "$f" ] && ! printf "%s\\n" "$old" | grep -qxF -- "$f" && echo "$f"; done)',
+      '# merge-markers counts the marker lines of the merge result (the index, or the commits) from git, never from working files:',
+      '# a file may hold each marker line at most as often as both sides together, minus the base (#1923). 0 clean, 3 markers left.',
+      'if [ "$pending" = yes ]; then markers=$(' + MERGE_MARKERS + ' staged); mc=$?; else markers=$(' + MERGE_MARKERS + ' committed "$before" "$m"); mc=$?; fi',
+      '[ "$mc" -eq 0 ] || [ "$mc" -eq 3 ] || { printf "%s\\n" "$markers"; stop "cannot scan the merge result for conflict markers" "scan failed"; }',
+      '[ "$mc" -eq 3 ] || markers=""',
       'if [ -n "$left" ] || [ -n "$markers" ] || [ "$unstaged" -ne 0 ]; then',
-      '  [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; }',
-      '  [ -z "$markers" ] || { echo "conflict markers left in:"; echo "$markers"; }',
+      '  [ -z "$left" ] || { echo "still unresolved:"; printf "%s\\n" "$left"; }',
+      '  [ -z "$markers" ] || { echo "conflict markers left in:"; printf "%s\\n" "$markers"; }',
       '  [ "$unstaged" -eq 0 ] || { echo "changed but not staged:"; git diff --name-only | head -20; }',
       '  stop "the merge is not finished" "files with conflicts or markers"',
       'fi',
@@ -3792,13 +3814,13 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   });
   const checkMerge = checkTree(
     "check_merge",
-    'f=$(cat "$d/feature-branch" 2>/dev/null); m="refs/heads/$f"',
+    FEATURE_REF,
     "merged_scan_gate",
     "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
   );
   const checkMergeBack = checkTree(
     "check_merge_back",
-    'm="origin/$FACTORY_VAR_MAIN_BRANCH"',
+    MAIN_REF,
     "merged_back_scan_gate",
     "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
   );

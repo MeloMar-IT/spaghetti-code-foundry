@@ -69,7 +69,7 @@ const isoOf = (ms: number): string => new Date(ms).toISOString();
 const byTime = (a: number, b: number): number => a - b;
 
 /** Runs `fn` for the items, at most `limit` at a time; a failure of one does not stop the others. */
-async function pool<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+export async function pool<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
   const worker = async (): Promise<void> => {
     while (next < items.length) {

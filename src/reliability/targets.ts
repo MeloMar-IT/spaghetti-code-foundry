@@ -149,6 +149,52 @@ export function storyEvents(runsIn: readonly RunSummary[], facts: ReadonlyMap<st
   return { events, leftOut };
 }
 
+/** The stories that are still running but already needed help (#2036). `failed` is true when this could not be worked out. */
+export interface PendingStories { count: number; issues: number[]; failed?: true }
+/** The pending stories, and the work keys of every undelivered story with a run that has not ended: their delivery decides it (#2036). */
+export interface PendingAnalysis extends PendingStories { openKeys: string[] }
+
+/**
+ * Undelivered stories that already needed help and still have a run that has not ended (#2036): the stories `storyEvents`
+ * leaves out for now, but that would count as bad if they end badly. Pure, never throws: on an error `failed` is set, so
+ * the caller does not take it for "nothing pending".
+ */
+export function pendingAnalysis(runsIn: readonly RunSummary[], facts: ReadonlyMap<string, OutcomeFacts>): PendingAnalysis {
+  try {
+    const runs = runsIn.filter((r) => !!r && typeof r === "object" && !isRefinementRun(r.source));
+    const fx = (r: RunSummary) => facts.get(r.runId);
+    const { byKey, first } = firstDeliveries(runs, fx);
+    let count = 0;
+    const issues: number[] = [];
+    const openKeys: string[] = [];
+    for (const [key, list] of byKey) {
+      const at = key.indexOf("#issue:");
+      if (at < 0 || first.has(key)) continue;
+      const ended = (r: RunSummary) => Number.isFinite(endOfRun(r));
+      if (list.every(ended)) continue;
+      openKeys.push(key);
+      const helped = list.some((r) => ended(r) && r.status !== "succeeded")
+        || list.some((r) => (fx(r)?.resumes ?? (typeof r.resumes === "number" ? r.resumes : 0)) > 0)
+        || list.some((r) => ended(r) && (fx(r)?.approvals.decided ?? 0) > 0);
+      if (!helped) continue;
+      count++;
+      const suffix = key.slice(at + 7);
+      const n = /^\d+$/.test(suffix) ? Number.parseInt(suffix, 10) : Number.NaN;
+      if (Number.isSafeInteger(n) && n > 0) issues.push(n);
+    }
+    issues.sort((a, b) => a - b);
+    return { count, issues, openKeys };
+  } catch {
+    return { count: 0, issues: [], openKeys: [], failed: true };
+  }
+}
+
+/** The pending stories only (see pendingAnalysis). */
+export function pendingBadStories(runs: readonly RunSummary[], facts: ReadonlyMap<string, OutcomeFacts>): PendingStories {
+  const a = pendingAnalysis(runs, facts);
+  return a.failed ? { count: a.count, issues: a.issues, failed: true } : { count: a.count, issues: a.issues };
+}
+
 /** The releases that count: installed (late or in time), or not installed and past the limit. */
 export function releaseEvents(releases: readonly ReleaseRecord[], now: Date, limitMs: number): Counted {
   const events: Event[] = [];

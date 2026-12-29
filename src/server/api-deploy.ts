@@ -2,6 +2,7 @@ import { getRepo, type RepoRecord } from "../auth/repos.js";
 import { githubNameOf } from "../auth/repo-url.js";
 import { environmentsOf } from "../environments/config.js";
 import { deployBody, DeployRefused, DeployService } from "../environments/deploy.js";
+import { queueDeployCheckLocked } from "../environments/smoke-store.js";
 import { guardedRepos } from "./api-repos.js";
 import { HttpError, readJson, send } from "./http.js";
 import type { ApiContext, Route } from "./server.js";
@@ -13,7 +14,7 @@ const ENV_NAME = /^[A-Za-z0-9][\w.-]{0,39}$/;
 export function deploysOf(ctx: ApiContext, off?: () => boolean): DeployService {
   let s = services.get(ctx);
   if (!s) {
-    s = new DeployService({ log: ctx.diagLog, ...(off ? { off } : {}) });
+    s = new DeployService({ log: ctx.diagLog, onSucceeded: queueDeployCheckLocked, ...(off ? { off } : {}) });
     services.set(ctx, s);
   }
   return s;

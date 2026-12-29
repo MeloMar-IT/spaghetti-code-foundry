@@ -6,7 +6,7 @@ import { errorLine } from "../errors.js";
 import { MAX_COMMENTS, isAfterCursor, type WorkComment, type WorkCursor, type WorkItem, type WorkSourceHandle } from "../work-sources/contract.js";
 import { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile } from "./jira-post-log.js";
 import {
-  JIRA_NOT_OWNER_LINE, JIRA_UNMAPPED_LINE, ignoredKey, ignoredSince, ignoredWatermark, jiraAnswerBy, jiraAnswerText, jiraCommentRef, pendingRef, questionRound, rejectedIds, rejectedKey,
+  JIRA_NOT_OWNER_LINE, JIRA_UNMAPPED_LINE, ignoredKey, ignoredSince, ignoredWatermark, jiraAnswerBy, jiraAnswerText, jiraCommentRef, pendingRef, questionRound, rejectedOf, withRejected,
   repliesAfter, savedRefs, withoutIgnored, type JiraPerson,
 } from "./jira-replies.js";
 import type { Scheduler } from "./scheduler.js";
@@ -399,33 +399,31 @@ export interface JiraReplyDeps {
   mayAnswer(runId: string, userId: string): boolean;
   /** Writes one line to the run's live log. Throws when the line was not written. */
   liveLog(runId: string, line: string): void;
-  /** The ignored comments whose line was written in this process ("runId:commentId"): a failed watermark write does not write them again. */
-  noted: Set<string>;
   /** Where the next check goes on (an index into the waiting runs, by run id). */
   cursor: { value: number };
 }
 
 /**
- * Says once per comment, in the run's live log, that a comment by someone who is not mapped was ignored. The line is written first,
- * the watermark (the largest noted id, one key in the post log) after it: a failed write is not recorded and is tried again.
- * False when a note failed.
+ * Says once per comment, in the run's live log, that a comment by someone who is not mapped was ignored. The record comes first: the
+ * watermark (the largest noted id, a key in the post log) is written before the line, so a restart finds it in the post log, whatever
+ * the live log holds since. A crash between the two writes loses that one note (at most once: never twice). If the line cannot be
+ * written, the watermark is taken back, and the note is tried again at a later check. False when a note failed.
  */
 function noteIgnored(d: JiraCheckDeps, r: JiraReplyDeps, runId: string, ignored: { comment: WorkComment; line: string }[]): boolean {
   const lineOf = new Map(ignored.map((x) => [x.comment.id, x.line]));
   const todo = ignoredSince(ignored.map((x) => x.comment), ignoredWatermark(d.posts.keys(runId)));
   for (const c of todo) {
-    const line = lineOf.get(c.id)!;
-    if (!r.noted.has(`${runId}:${c.id}`)) {
-      try {
-        r.liveLog(runId, line);
-      } catch (e) {
-        d.actOnce(`Jira: a note for run ${runId} could not be written to its log: ${failure(e)}`);
-        return false;
-      }
-      r.noted.add(`${runId}:${c.id}`);
-    }
-    if (!d.posts.replace(runId, [...withoutIgnored(d.posts.keys(runId)), ignoredKey(c.id)])) {
+    const before = d.posts.keys(runId);
+    if (!d.posts.replace(runId, [...withoutIgnored(before), ignoredKey(c.id)])) {
       d.actOnce(`Jira: ${d.posts.problem ?? "the Jira post log cannot be written"}; ignored comments of run ${runId} are noted again at the next check`);
+      return false;
+    }
+    try {
+      r.liveLog(runId, lineOf.get(c.id)!);
+    } catch (e) {
+      // the line is not there: the record is taken back, so the next check writes the note
+      if (!d.posts.replace(runId, before)) d.actOnce(`Jira: the note of comment ${c.id} of run ${runId} may be missing from its log`);
+      d.actOnce(`Jira: a note for run ${runId} could not be written to its log: ${failure(e)}`);
       return false;
     }
   }
@@ -474,9 +472,9 @@ async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps): Promise<void> {
       if (!key) throw new Error("the ticket has no key in its title");
       if (got.comments.length >= MAX_COMMENTS) throw new Error("the ticket has too many comments to read the replies safely");
       const saved = savedRefs(run);
-      const rejected = rejectedIds(d.posts.keys(ref.runId));
+      const rejected = rejectedOf(d.posts.keys(ref.runId));
       const fresh = repliesAfter(got.comments, jiraMarker(ref.runId, key, `needs_info-${round}`))
-        .filter((c) => !saved.has(jiraCommentRef(ref.ticketId, c.id)) && !rejected.has(c.id));
+        .filter((c) => !saved.has(jiraCommentRef(ref.ticketId, c.id)) && !rejected(c.id));
       const used: { comment: WorkComment; person: JiraPerson }[] = [];
       const ignored: { comment: WorkComment; line: string }[] = [];
       for (const c of fresh) {
@@ -510,7 +508,7 @@ async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps): Promise<void> {
         d.act(`Jira ${key}: answer of ${used.length} comment${used.length === 1 ? "" : "s"} → run ${ref.runId} resumes`);
       } else if (result === "too long") {
         // these replies are superseded: a shorter reply is then answered alone, and they are not counted again
-        if (d.posts.replace(ref.runId, [...d.posts.keys(ref.runId), ...used.map((u) => rejectedKey(u.comment.id))])) {
+        if (d.posts.replace(ref.runId, withRejected(d.posts.keys(ref.runId), used.map((u) => u.comment.id)))) {
           d.actOnce(`Jira ${key}: the answer is too long for run ${ref.runId}; the comments are not used, a shorter reply is`);
         } else {
           d.actOnce(`Jira ${key}: ${d.posts.problem ?? "the Jira post log cannot be written"}; the answer for run ${ref.runId} waits`);
