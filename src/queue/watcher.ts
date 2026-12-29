@@ -5,7 +5,7 @@ import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
-import { OVERRULED_REASON, appendLiveLog, isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
+import { OVERRULED_REASON, appendLiveLog, isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, runPlace, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.js";
 import { activeRefusals, refusalFor, refusalLifted, refusalOf, type ActiveRefusal, type RefusalCheck } from "../governance/refusals.js";
 import { signInRetry } from "../auth/ai-sign-in.js";
@@ -70,7 +70,7 @@ import { suppliedWorkSource } from "../work-sources/contract.js";
 import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
 import { fixSource } from "../review/pr-fix.js";
 import { PostResumeStarts, postResumesFile } from "./pr-review-resumes.js";
-import { MAX_POST_RESUME_STARTS, POST_STEP, budgetStoppedReview, failedRunsForHead, postAttempts, postRecovery, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
+import { MAX_POST_RESUME_STARTS, POST_STEP, postResumeCountFate, pullsToLookUp, type CountedRun, type OpenHeads, budgetStoppedReview, failedRunsForHead, postAttempts, postRecovery, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
 import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
@@ -3663,6 +3663,8 @@ export class Watcher {
   // (The list is read in pages of 100, at most REVIEW_PAGES of them, every check: a check costs that many calls at most.
   // A longer list is read in windows: the next check starts where this one stopped, and after the end at page 1.)
   private reviewPage = 1;
+  // the last pull request number a check looked up alone; the next check goes on after it. Kept in memory: 0 after a restart.
+  private lookupAfter = 0;
   private resumedBudgetStops = new Set<string>();
 
   /** The reviews of this watcher that a global or owner daily budget stopped, oldest first, for pull requests in `listed`. */
@@ -3683,6 +3685,26 @@ export class Watcher {
       }
     }
     return out;
+  }
+
+  /**
+   * Looks up, a few at a time, the counted pull requests that an incomplete list does not settle: an open one gets its head,
+   * a closed or merged one is marked closed. A failed look settles nothing, so its count stays (#2051).
+   */
+  private async lookUpPulls(open: OpenHeads, sources: (string | undefined)[]): Promise<void> {
+    const look = this.store.changeForFix;
+    if (!look) return;
+    const picked = pullsToLookUp(sources, this.cfg.id, open, this.lookupAfter);
+    this.lookupAfter = picked.at(-1) ?? 0; // moves on whether the lookups succeed or fail (#2052)
+    await Promise.all(picked.map(async (pr) => {
+      try {
+        const v = await look.call(this.store, pr, 30_000);
+        if (v.state === "OPEN") open.heads.set(pr, v.headRefOid);
+        else if (v.state === "CLOSED" || v.state === "MERGED") open.closed.add(pr);
+      } catch (e) {
+        this.d.log(`[${this.cfg.id}] ! could not look up pull request #${pr}: ${errorLine((e as Error).message)}`);
+      }
+    }));
   }
 
   private async tickPrReviews(token: number) {
@@ -3715,10 +3737,23 @@ export class Watcher {
     }
     const history = this.runHistory(`watcher ${this.cfg.id} pr #`);
     const today = reviewsToday(history, this.cfg.id);
-    // a count is kept while its run is failed (still a recovery target) or still queued or running; a finished run's count goes
+    // a count goes only when its run is confirmed no longer a recovery target (see postResumeCountFate); a count whose pull request may come back is parked, an unknown run keeps it
     const sch = this.d.scheduler;
-    const statusOf = new Map(sch.briefs().map((b) => [b.runId, b.status as string]));
-    this.postResumeStore().retain((id) => statusOf.get(id) === "failed" || sch.isActive(id) || sch.isQueued(id));
+    if (this.postResumes?.memoryOnly) this.postResumes = undefined; // read again: the file may be repaired or removed (#2051)
+    const counts = this.postResumeStore();
+    const open: OpenHeads = {
+      heads: new Map(prs.map((p) => [p.number, p.headRefOid])),
+      closed: new Set(),
+      complete: reviewListComplete(first, listed.more) && prs.length === listed.entries.length,
+    };
+    const briefOf = new Map(sch.briefs().map((b) => [b.runId, b]));
+    await this.lookUpPulls(open, counts.runIds().filter((id) => !sch.isActive(id) && !sch.isQueued(id)).map((id) => briefOf.get(id)?.source));
+    if (token !== this.tickToken || this.retired) throw new Error("this check was given up");
+    counts.retain((id) => {
+      const b = briefOf.get(id);
+      const run: CountedRun = { busy: sch.isActive(id) || sch.isQueued(id), ...(b ? { brief: b } : { place: runPlace(this.d.runsDir, id) }) };
+      return postResumeCountFate(run, { watcherId: this.cfg.id, repo: this.repo, open });
+    });
     let started = 0; // all runs and resumes queued by this check (max_per_tick)
     let fresh = 0; // new reviews only (max_reviews_per_day); a resume is not a new review
     let freshStopped = false;

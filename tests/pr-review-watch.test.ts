@@ -4,7 +4,7 @@ import { localWatcherProblem } from "../src/repos/watchers.js";
 import { DEFAULT_FLOWS, loadWatcherFlow } from "../src/queue/watcher.js";
 import { PROJECT_BUDGET_REASON, USER_BUDGET_REASON, isDailyBudgetStop } from "../src/engine/state.js";
 import {
-  MAX_POST_RESUME_STARTS, MAX_REVIEW_PAGE, postRecovery, budgetStoppedReview, failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, nextReviewPage, parseReviewSource, resumeKey, reviewCandidate, reviewLimitReason,
+  MAX_POST_RESUME_STARTS, MAX_REVIEW_PAGE, postResumeCountFate, pullsToLookUp, postRecovery, budgetStoppedReview, failedRunsForHead, postAttempts, resumeAtPost, headNeedsRun, nextReviewPage, parseReviewSource, resumeKey, reviewCandidate, reviewLimitReason,
   reviewListComplete, reviewSource, reviewsToResume, reviewsToday, shouldReview,
   type ReviewCandidate, type ReviewHistoryEntry, type StoppedReview, type StoppedRunFacts,
 } from "../src/queue/pr-review-watch.js";
@@ -311,5 +311,78 @@ describe("pr-review in the settings", () => {
     expect(DEFAULT_FLOWS["pr-review"]).toBe("pr-review");
     expect(loadWatcherFlow({ flow: "default", source: "pr-review" }, ".").name).toBe("pr-review");
     expect(localWatcherProblem({ source: "pr-review" })).toMatch(/^source: .*pull requests/);
+  });
+});
+
+describe("postResumeCountFate", () => {
+  const src = reviewSource("w", 8, HEAD);
+  const open = (heads: [number, string][], complete = true, closed: number[] = []) => ({ heads: new Map(heads), closed: new Set(closed), complete });
+  const at = open([[8, HEAD]]);
+  const keep = (run: Parameters<typeof postResumeCountFate>[0], o = at) => postResumeCountFate(run, { watcherId: "w", repo: "acme/app", open: o });
+  const brief = (over: Record<string, unknown> = {}) => ({ status: "failed", source: src, githubRepo: "acme/app", ...over });
+
+  it("keeps the count of a busy run and of a run that is unknown", () => {
+    expect(keep({ busy: true, brief: brief({ status: "succeeded" }) })).toBe("keep");
+    expect(keep({ busy: false, place: "runs" })).toBe("keep");
+    expect(keep({ busy: false, place: "unknown" })).toBe("keep");
+    expect(keep({ busy: false })).toBe("keep");
+  });
+  it("drops the count of a run that is archived or gone", () => {
+    expect(keep({ busy: false, place: "archive" })).toBe("drop");
+    expect(keep({ busy: false, place: "absent" })).toBe("drop");
+    expect(keep({ busy: false, brief: brief({ archived: true }) })).toBe("drop");
+  });
+  it("drops a finished run and keeps every run that can still be resumed", () => {
+    expect(keep({ busy: false, brief: brief({ status: "succeeded" }) })).toBe("drop");
+    expect(keep({ busy: false, brief: brief({ status: "cancelled" }) })).toBe("drop");
+    for (const status of ["failed", "stopped", "waiting", "running"]) expect(keep({ busy: false, brief: brief({ status }) })).toBe("keep");
+  });
+  it("follows the pull request: another head or a missing one in a complete list parks it", () => {
+    expect(keep({ busy: false, brief: brief() }, open([[8, OTHER]]))).toBe("park");
+    expect(keep({ busy: false, brief: brief() }, open([]))).toBe("park");
+    expect(keep({ busy: false, brief: brief() }, open([], false))).toBe("keep");
+  });
+  it("parks the count of a pull request that a look found closed, even in an incomplete list", () => {
+    expect(keep({ busy: false, brief: brief() }, open([], false, [8]))).toBe("park");
+    expect(keep({ busy: false, brief: brief() }, open([[8, HEAD]], false, [8]))).toBe("keep");
+  });
+  it("looks up only the counted pull requests the list does not settle, at most the cap, and none when complete", () => {
+    const src = (pr: number, head = HEAD) => reviewSource("w", pr, head);
+    const list = (heads: [number, string][], complete: boolean, closed: number[] = []) => ({ heads: new Map(heads), closed: new Set(closed), complete });
+    // an incomplete list settles 1 (open, with its head) and 2 (closed): 3, 4, 3 again and an unknown source are looked up, once each
+    const sources = [src(1), src(2), src(3), src(4), src(3), undefined, "not a review source"];
+    expect(pullsToLookUp(sources, "w", list([[1, HEAD]], false, [2]), 0)).toEqual([3, 4]);
+    expect(pullsToLookUp(sources, "w", list([[1, HEAD]], true, [2]), 0)).toEqual([]);
+    const many = Array.from({ length: 25 }, (_, i) => src(100 + i));
+    expect(pullsToLookUp(many, "w", list([], false), 0)).toHaveLength(10);
+    expect(pullsToLookUp(many, "w", list([], false), 0)[0]).toBe(100);
+    expect(pullsToLookUp(many, "w", list([], true), 110)).toEqual([]);
+  });
+  it("rotates the lookups: every counted pull request is picked within a few checks, also when lookups fail", () => {
+    const src = (pr: number) => reviewSource("w", pr, HEAD);
+    const none = { heads: new Map<number, string>(), closed: new Set<number>(), complete: false };
+    const many = Array.from({ length: 25 }, (_, i) => src(100 + i));
+    const seen = new Set<number>();
+    let after = 0;
+    for (let check = 0; check < 3; check++) {
+      const picked = pullsToLookUp(many, "w", none, after);
+      for (const n of picked) seen.add(n);
+      after = picked.at(-1) ?? 0;
+    }
+    expect(seen.size).toBe(25);
+    // the eleventh pull request is not starved by ten that always fail
+    const eleven = Array.from({ length: 11 }, (_, i) => src(i + 1));
+    const first = pullsToLookUp(eleven, "w", none, 0);
+    expect(first).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const second = pullsToLookUp(eleven, "w", none, first.at(-1) ?? 0);
+    expect(second[0]).toBe(11);
+    const closed = { ...none, closed: new Set([11]) };
+    expect(postResumeCountFate({ busy: false, brief: { status: "failed", source: src(11), githubRepo: "acme/app" } }, { watcherId: "w", repo: "acme/app", open: closed })).toBe("park");
+  });
+  it("drops a run of another repository or watcher, and keeps one with missing metadata", () => {
+    expect(keep({ busy: false, brief: brief({ githubRepo: "other/app" }) })).toBe("drop");
+    expect(keep({ busy: false, brief: brief({ source: reviewSource("x", 8, HEAD) }) })).toBe("drop");
+    expect(keep({ busy: false, brief: { status: "failed", githubRepo: "acme/app" } })).toBe("keep");
+    expect(keep({ busy: false, brief: { status: "failed", source: src } })).toBe("keep");
   });
 });
