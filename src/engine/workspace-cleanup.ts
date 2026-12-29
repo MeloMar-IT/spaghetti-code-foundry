@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import { lstatSync, renameSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { cleanEnv } from "./diff.js";
+import { cleanArchivedHomes, HOME_REMOVING_DIR, homeExtras, isRealRunFolder, isThere, moveHomeExtras } from "./home-cleanup.js";
 import { RunHeldError, RunStateBusyError, takeRunDriver, type RunDriver } from "./run-driver.js";
-import { loadRun, loadRunAsync, rewriteRunMark, runDirOf, runFile, type RunBrief, type RunSummary } from "./state.js";
+import { listRunIds, loadRun, loadRunAsync, RUN_ID_RE, rewriteRunMark, runDirOf, runFile, runsArchiveIn, type RunBrief, type RunSummary } from "./state.js";
 
 /** Runs that ended are kept with their workspace this many days by default. */
 export const WORKSPACE_KEEP_DAYS = 3;
@@ -70,8 +71,13 @@ export interface WorkspaceCleanupResult {
   kept: { runId: string; why: string }[];
   /** Runs with a `workspace.removing` folder that could not be deleted. */
   leftovers: string[];
+  /** Runs in `runs/` whose home caches were removed (also those whose workspace was gone or not their own). */
+  homes: string[];
+  /** Archived runs (`runs-archive/`) whose home caches were removed. */
+  archivedHomes: string[];
 }
 
+const HOME_WHAT = "the caches in home/";
 const defaultYield = (): Promise<void> => new Promise((r) => setImmediate(r));
 const reason = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -105,17 +111,6 @@ function ownWorkspace(runDir: string): string | undefined {
     return lstatSync(dir).isDirectory() ? dir : undefined;
   } catch {
     return undefined;
-  }
-}
-
-/** True unless the path certainly does not exist. */
-function isThere(path: string): boolean {
-  try {
-    lstatSync(path);
-    return true;
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    return code !== "ENOENT" && code !== "ENOTDIR";
   }
 }
 
@@ -158,10 +153,10 @@ async function pruneWorktrees(o: WorkspaceCleanupOptions, runName: string, repo:
   if (await withDeadline(stopped, ms + KILL_GRACE_MS, true)) o.log?.(`✘ git worktree prune for run ${runName} took too long and was stopped`);
 }
 
-const notDeleted = (runName: string, why: string): string => `✘ the old workspace of run ${runName} could not be deleted: ${why}; the next clean-up tries again`;
+const notDeleted = (runName: string, why: string, what = "the old workspace"): string => `✘ ${what} of run ${runName} could not be deleted: ${why}; the next clean-up tries again`;
 
-/** Deletes a moved workspace, with a time limit. False when it is still there: the failure is logged. Never throws. */
-async function deleteMoved(o: WorkspaceCleanupOptions, runName: string, dir: string): Promise<boolean> {
+/** Deletes a moved workspace or home folder, with a time limit. False when it is still there: the failure is logged. Never throws. */
+async function deleteMoved(o: WorkspaceCleanupOptions, runName: string, dir: string, what = "the old workspace"): Promise<boolean> {
   const ms = o.removeTimeoutMs ?? REMOVE_TIMEOUT_MS;
   const remove = async (): Promise<string | undefined> => {
     try {
@@ -173,8 +168,21 @@ async function deleteMoved(o: WorkspaceCleanupOptions, runName: string, dir: str
   };
   const why = await withDeadline<string | undefined>(remove(), ms + KILL_GRACE_MS, TOOK_TOO_LONG);
   if (why === undefined) return true;
-  o.log?.(notDeleted(runName, why));
+  o.log?.(notDeleted(runName, why, what));
   return false;
+}
+
+/** Deletes the `workspace.removing` and `home.removing` of a run, when there. `present` is false when there was neither. */
+async function clearLeftovers(o: WorkspaceCleanupOptions, runName: string, runDir: string): Promise<{ present: boolean; ok: boolean }> {
+  let present = false;
+  let ok = true;
+  for (const [name, what] of [[WORKSPACE_REMOVING_DIR, undefined], [HOME_REMOVING_DIR, HOME_WHAT]] as const) {
+    const dir = join(runDir, name);
+    if (!isThere(dir)) continue;
+    present = true;
+    if (!(await deleteMoved(o, runName, dir, what))) ok = false;
+  }
+  return { present, ok };
 }
 
 /** When a run ended: `finishedAt`, else the time run.json was last written (the `updatedAt` of the run index). */
@@ -182,14 +190,14 @@ function endedAt(runDir: string, s: RunSummary): number {
   return s.finishedAt ? Date.parse(s.finishedAt) : statSync(runFile(runDir)).mtimeMs;
 }
 
-type Moved = { trash: string } | { why: string };
+type Moved = { trash?: string; homeTrash?: string; why?: string };
 
 /**
  * Takes the run's driver lock (the one a resume takes), checks the run again and renames its workspace aside, without
  * waiting in between: a resume sees the workspace either whole or gone, and a held lock keeps the workspace. The lock
  * stays held while git prunes the worktree (the server goes on meanwhile) and until the record is updated.
  */
-async function moveAside(o: WorkspaceCleanupOptions, runDir: string, b: RunBrief, cutoff: number, questionCutoff: number): Promise<Moved> {
+async function moveAside(o: WorkspaceCleanupOptions, runDir: string, b: RunBrief, cutoff: number, questionCutoff: number, want: { workspace: boolean; home: boolean }): Promise<Moved> {
   let driver: RunDriver;
   try {
     driver = takeRunDriver(runDir, 0);
@@ -206,22 +214,40 @@ async function moveAside(o: WorkspaceCleanupOptions, runDir: string, b: RunBrief
     const ended = endedAt(runDir, s);
     if (!(ended <= cutoff)) return { why: "ended again since it was listed" };
     if (waitsForReliabilityAnswer(s) && !(ended <= questionCutoff)) return { why: WAITS_FOR_ANSWER };
-    const ws = ownWorkspace(runDir);
-    // The run works in its own folder only: a run in place, or a workdir somewhere else, is somebody's own folder.
-    if (!ws || !s.workdir || resolve(s.workdir) !== resolve(ws)) return { why: "the workspace is not the run's own folder" };
-    const trash = join(runDir, WORKSPACE_REMOVING_DIR);
-    renameSync(ws, trash);
-    // The branch stays: the worktree's folder is gone now, so prune only unregisters it.
-    if (s.branch && s.repo) await pruneWorktrees(o, b.dirName, s.repo);
-    const at = new Date((o.now ?? Date.now)()).toISOString();
-    // The time of run.json is kept, so the run does not move in the list; a failed write only loses the note.
-    if (!rewriteRunMark(runDir, (r) => (typeof r.workspaceRemovedAt === "string" ? undefined : { ...r, workspaceRemovedAt: at }))) {
-      o.log?.(`the workspace of run ${b.dirName} was removed, but its record could not say so`);
+    const out: Moved = {};
+    if (want.workspace) {
+      const ws = ownWorkspace(runDir);
+      // The run works in its own folder only: a run in place, or a workdir somewhere else, is somebody's own folder.
+      if (!ws || !s.workdir || resolve(s.workdir) !== resolve(ws)) {
+        out.why = "the workspace is not the run's own folder";
+      } else {
+        const trash = join(runDir, WORKSPACE_REMOVING_DIR);
+        renameSync(ws, trash);
+        out.trash = trash;
+        // The branch stays: the worktree's folder is gone now, so prune only unregisters it.
+        if (s.branch && s.repo) await pruneWorktrees(o, b.dirName, s.repo);
+        const at = new Date((o.now ?? Date.now)()).toISOString();
+        // The time of run.json is kept, so the run does not move in the list; a failed write only loses the note.
+        if (!rewriteRunMark(runDir, (r) => (typeof r.workspaceRemovedAt === "string" ? undefined : { ...r, workspaceRemovedAt: at }))) {
+          o.log?.(`the workspace of run ${b.dirName} was removed, but its record could not say so`);
+        }
+      }
     }
-    return { trash };
+    if (want.home) {
+      const h = moveHomeExtras(runDir);
+      if (h.why) o.log?.(`✘ some files in home/ of run ${b.dirName} could not be moved aside: ${h.why}; the next clean-up tries again`);
+      if (h.trash) out.homeTrash = h.trash;
+    }
+    return out;
   } finally {
     driver.release(0);
   }
+}
+
+/** The ids in `runs-archive/`, found on their own so that a leftover there is deleted after a restart. */
+function archivedNames(o: WorkspaceCleanupOptions): string[] {
+  const archive = runsArchiveIn(o.runsDir);
+  return archive ? listRunIds(archive).filter((id) => RUN_ID_RE.test(id)) : [];
 }
 
 export interface LeftoverResult {
@@ -239,7 +265,7 @@ export async function removeLeftoverWorkspaces(o: WorkspaceCleanupOptions, only?
   const result: LeftoverResult = { listed: false, removed: [], failed: [] };
   let names: readonly string[];
   try {
-    names = only ?? o.candidates(() => true).map((b) => b.dirName);
+    names = only ?? [...new Set([...o.candidates(() => true).map((b) => b.dirName), ...archivedNames(o)])];
   } catch (e) {
     o.log?.(`✘ the workspace clean-up could not list the runs: ${(e as Error).message}`);
     return result;
@@ -251,11 +277,12 @@ export async function removeLeftoverWorkspaces(o: WorkspaceCleanupOptions, only?
     let worked = false;
     try {
       const runDir = runDirOf(o.runsDir, name);
-      const dir = runDir ? join(runDir, WORKSPACE_REMOVING_DIR) : undefined;
-      if (dir && isThere(dir)) {
-        worked = true;
-        const gone = await deleteMoved(o, name, dir);
-        (gone ? result.removed : result.failed).push(name);
+      if (runDir && isRealRunFolder(runDir, dirname(o.runsDir))) {
+        const r = await clearLeftovers(o, name, runDir);
+        if (r.present) {
+          worked = true;
+          (r.ok ? result.removed : result.failed).push(name);
+        }
       }
     } catch (e) {
       o.log?.(notDeleted(name, (e as Error).message));
@@ -269,7 +296,9 @@ export async function removeLeftoverWorkspaces(o: WorkspaceCleanupOptions, only?
 
 /**
  * Removes the `workspace/` folder of runs that ended more than `days` days ago (at most `LOW_DISK_KEEP_DAYS` while the
- * disk is nearly full). The record, logs and evidence stay, and run.json says when the workspace was removed. Runs past
+ * disk is nearly full). The same runs, and the archived ones past the same time, also lose what tools left in `home/`
+ * (caches, downloads), except the agents' folders and credential files (`KEPT_IN_HOME`), even when the workspace is
+ * gone or not the run's own. The record, logs and evidence stay, and run.json says when the workspace was removed. Runs past
  * the configured days go first; then, while the disk stays low, the younger ones, oldest first. Never touched: a run
  * that waits for an answer to a reliability question is kept `QUESTION_KEEP_DAYS` days (or `days` if longer), also while
  * the disk is nearly full. Never touched: a run that is running, queued, waiting, driven by a process or holds a code area; a run whose workspace is not its own
@@ -277,7 +306,7 @@ export async function removeLeftoverWorkspaces(o: WorkspaceCleanupOptions, only?
  * cannot be handled is skipped.
  */
 export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<WorkspaceCleanupResult> {
-  const result: WorkspaceCleanupResult = { removed: [], kept: [], leftovers: [] };
+  const result: WorkspaceCleanupResult = { removed: [], kept: [], leftovers: [], homes: [], archivedHomes: [] };
   const configured = o.days();
   if (!(configured > 0)) return result;
   const days = keepDays(configured, readDiskLow(o));
@@ -304,12 +333,20 @@ export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<Works
     try {
       const runDir = runDirOf(o.runsDir, b.dirName);
       if (!runDir) continue;
-      const leftover = join(runDir, WORKSPACE_REMOVING_DIR);
+      // A linked run folder is never touched, not even its leftovers: checked before anything is deleted or moved.
+      if (!isRealRunFolder(runDir, dirname(o.runsDir))) {
+        o.log?.(`✘ run ${b.dirName} is not a real folder inside the data folder; it is not touched`);
+        continue;
+      }
       // before the look for a workspace: after a failed delete there is none
-      const cleared = !isThere(leftover) || (await deleteMoved(o, b.dirName, leftover));
+      const cleared = (await clearLeftovers(o, b.dirName, runDir)).ok;
       if (!cleared) result.leftovers.push(b.dirName);
       const ws = ownWorkspace(runDir);
-      if (!ws) continue; // nothing to remove: the usual case for old runs
+      const extras = homeExtras(runDir);
+      // An unreadable home/ only leaves home/ out: the workspace is still judged on its own.
+      if (extras.error) o.log?.(`✘ could not read home/ of run ${b.dirName}: ${extras.error}; only its workspace is cleaned`);
+      const homeNames = extras.error ? [] : extras.names;
+      if (!ws && !homeNames.length) continue; // nothing to remove: the usual case for old runs
       if (isEarly && !readDiskLow(o)) {
         o.log?.(`the disk has room again: the other workspaces are kept until they are ${configured} days old`);
         break;
@@ -333,24 +370,22 @@ export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<Works
         keep("not ended");
         continue;
       }
-      if (!s.workdir || resolve(s.workdir) !== resolve(ws)) {
-        keep("the workspace is not the run's own folder");
-        continue;
-      }
+      const ownWs = !!ws && !!s.workdir && resolve(s.workdir) === resolve(ws);
+      if (ws && !ownWs) keep("the workspace is not the run's own folder");
+      if (!ownWs && !homeNames.length) continue;
       if (waitsForReliabilityAnswer(s) && !(endedAt(runDir, s) <= questionCutoff)) {
         keep(WAITS_FOR_ANSWER);
         continue;
       }
       if (o.isBusy(b.runId) || o.isBusy(b.dirName)) continue; // a resume was queued while we read
-      const moved = await moveAside(o, runDir, b, isEarly ? cutoff : dueCutoff, questionCutoff);
-      if ("why" in moved) {
-        keep(moved.why);
-        continue;
-      }
-      result.removed.push(b.dirName);
-      removedEarly ||= isEarly;
+      const moved = await moveAside(o, runDir, b, isEarly ? cutoff : dueCutoff, questionCutoff, { workspace: ownWs, home: homeNames.length > 0 });
+      if (moved.why) keep(moved.why);
+      if (moved.trash) result.removed.push(b.dirName);
+      if (moved.homeTrash) result.homes.push(b.dirName);
+      if (moved.trash || moved.homeTrash) removedEarly ||= isEarly;
       // The slow part, without the lock: a resume meanwhile makes a fresh `workspace/`.
-      if (!(await deleteMoved(o, b.dirName, moved.trash))) result.leftovers.push(b.dirName);
+      if (moved.trash && !(await deleteMoved(o, b.dirName, moved.trash))) result.leftovers.push(b.dirName);
+      if (moved.homeTrash && !(await deleteMoved(o, b.dirName, moved.homeTrash, HOME_WHAT))) result.leftovers.push(b.dirName);
     } catch (e) {
       o.log?.(`✘ the workspace of run ${b.dirName} could not be removed: ${(e as Error).message}`);
     }
@@ -361,6 +396,34 @@ export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<Works
     const why = removedEarly ? " (the disk is nearly full)" : "";
     o.log?.(`removed the workspace of ${result.removed.length} run${result.removed.length === 1 ? "" : "s"} that ended more than ${limit} day${limit === 1 ? "" : "s"} ago${why}`);
   }
+  if (result.homes.length) {
+    const limit = removedEarly ? days : configured;
+    const why = removedEarly ? " (the disk is nearly full)" : "";
+    o.log?.(`removed what tools left in home/ of ${result.homes.length} run${result.homes.length === 1 ? "" : "s"} that ended more than ${limit} day${limit === 1 ? "" : "s"} ago${why}`);
+  }
+  const a = await cleanArchivedHomes({
+    runsDir: o.runsDir,
+    due: (name, runDir) => {
+      try {
+        const holders = o.holders();
+        if (o.isBusy(name) || holders.has(name) || holders.has(resolve(runDir))) return false;
+        const s = loadRun(o.runsDir, name);
+        if (!s || !ENDED.has(s.status)) return false;
+        // The disk is read again for each run: a disk that got room in this pass keeps the younger homes.
+        const cut = now - keepDays(configured, readDiskLow(o)) * DAY_MS;
+        const ended = endedAt(runDir, s);
+        return ended <= cut && !(waitsForReliabilityAnswer(s) && !(ended <= questionCutoff));
+      } catch {
+        return false;
+      }
+    },
+    deleteDir: (n, d) => deleteMoved(o, n, d, HOME_WHAT),
+    yieldTurn,
+    log: o.log,
+  });
+  result.archivedHomes.push(...a.cleaned);
+  result.leftovers.push(...a.leftovers);
+  if (a.cleaned.length) o.log?.(`removed what tools left in home/ of ${a.cleaned.length} archived run${a.cleaned.length === 1 ? "" : "s"}`);
   return result;
 }
 

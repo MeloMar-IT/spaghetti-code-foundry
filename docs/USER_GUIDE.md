@@ -7425,6 +7425,16 @@ removes). While the disk of the data folder is under `monitor.disk_low.percent` 
 is 1 day instead, so the folder goes sooner; the log of the clean-up says so. A failed or stopped run that ended within
 that time keeps its workspace, so it can be resumed as before. A `git worktree` command that does not answer within
 30 s is stopped, and the folder is removed anyway.
+
+**Home caches are removed too.** A run's `home/` folder is where its tools write (the `HOME` of a sandboxed step), and
+it often holds more than the workspace. The same clean-up, on the same keep time, removes what is in `home/` of an
+ended run, including a run whose `workspace/` is already gone and an archived run in `runs-archive/` (its keep time
+counts from the end time in `run.json`). Only the names that stay are kept: `.claude`, `.claude.json`, `.codex`,
+`.config`, `.ssh`, `.gnupg`, `.gitconfig`, `.netrc` and `.git-credentials`, so the agents' sessions and your sign-in
+and credential files are not touched. The run record, logs and evidence stay. Each entry is first renamed into
+`home.removing/` of the run, under the run's lock, and then deleted; a removal that did not finish is deleted by the
+next clean-up or at start-up. A `home/` or run folder that is a link is skipped and the log says so. A tool that keeps
+its data under another name in `home/` loses it after the keep time.
 Never touched: a run that is running, queued, waiting for a decision, driven by another process, interrupted by a
 restart (it can be resumed; `scf clean --include-paused` removes it anyway), or holding a code area, and a run whose work folder is not its own `workspace/` folder (a run in place works in the folder of a
 project, also a local project's own folder). The clean-up reads the run list from the run index and opens a
@@ -11705,6 +11715,77 @@ you repeat the step. An answer larger than 10 MB, or one of the wrong shape, is 
 **Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
 `work source "jira": read() failed`. Nothing from Jira's answer or from the token is shown.
 
+#### GitLab work source and code platform
+
+The GitLab plugin lets the Foundry use a GitLab project as a source of work items and as the code platform
+for its merge requests. It is in the repository at `plugins/gitlab/`, with no dependencies, so you load it
+by its path. It works with gitlab.com and with a self-hosted GitLab that uses https.
+
+**What it does in this release.** It checks its settings, signs in with an access token, and supplies a work
+source and a code platform, both named `gitlab`. A repository that names `gitlab` under
+`code_platform.repositories` gets its merge requests opened and merged through it (`story pr-open` and
+`story pr-merge`). **No watcher reads GitLab issues yet, and flows cannot run their checks or CI commands on
+GitLab, so a story cannot yet run end to end on GitLab.** Those parts follow in later releases.
+
+1. **Create an access token** in GitLab with the `api` scope, for an account that may read and write the
+   project.
+2. **Store the token** as an admin, as a `token` credential, with the credentials API. Choose a name, such
+   as `gitlab-token`:
+
+   ```
+   POST /api/credentials
+   {"type": "token", "name": "gitlab-token", "secret": "<your token>"}
+   ```
+
+   The token is not written to `config.yaml`, logs or responses. If no token is stored under the name, the
+   plugin warns at start and its calls fail until one is.
+3. **Put the plugin folder outside the runs folders and the repositories the Foundry works on.** A plugin
+   inside one of those folders is refused. Copy `plugins/gitlab/` to another folder.
+4. **List it in `config.yaml`** with the absolute path of `gitlab-plugin.js`:
+
+   ```yaml
+   plugins:
+     - module: /opt/scf/plugins/gitlab/gitlab-plugin.js
+       options:
+         base_url: https://gitlab.example.com        # https, a host name in lower case, no port or path
+         token_secret: gitlab-token                  # the name from step 2, not the token
+         project: group/app                          # the project path, such as group/sub/app
+         ca_file: /etc/scf/gitlab-ca.pem             # optional: a PEM certificate of a private CA
+   ```
+
+   - `base_url` must be `https://` with a host name in lower case. It may not have a port, a path, a user or
+     a query, and an IP address or `localhost` is refused.
+   - `ca_file` is for a self-hosted GitLab whose certificate comes from a private CA. It must be an absolute
+     path to a PEM certificate file of at most 1 MB. It is read once, when the plugin starts, and it is added
+     to the trusted certificates for this plugin's requests only. Certificate checks are never turned off.
+   - An option that would hold a token, a password or a key is refused: the token is only ever named by
+     `token_secret`.
+   - A wrong option stops the start. The message names the option, never its value.
+5. **Restart the server**, because a change to `plugins` is read at start. Then run `scf plugins`: the GitLab
+   plugin is listed with its version and with the work source and code platform `gitlab`.
+6. **Choose it for a repository** in `code_platform.repositories`, for example
+   `"group/app": gitlab`. The repository name is the project path.
+
+**What it sends to GitLab.** Requests go to the GitLab REST v4 API of your `base_url` only, and no redirect is
+followed. Each call has a 30-second limit. A read that fails on the network is tried once more; a write is
+never tried again. Lists are read 100 at a time. An answer larger than 10 MB, or one of the wrong shape, is a
+failure. A merge request is merged only when its state is open; a merge that GitLab refuses (for example
+because the head moved) answers "not merged", and the Foundry does not try again.
+
+**After a failed write.** The generic failure does not say whether GitLab acted. A lost answer to a write
+(a comment, a merge request, a merge or a label change) may still have happened. Before you repeat the step,
+check the issue, the merge request or its notes in GitLab. Comments and merge requests are not safe to repeat.
+A merge can be repeated only after you have checked that the merge request is still open.
+
+**How GitLab's states are shown.** A CI job that is `failed` and allowed to fail is `neutral`; a `manual` job
+that blocks the pipeline is `pending`, and one that does not block it is `skipped`. A job state the plugin does
+not know is `pending`, never a success. Rebase merges are refused, because GitLab does the rebase in the
+background and the result cannot be checked.
+
+**Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
+`code platform "gitlab": mergeChange() failed`. Nothing from GitLab's answer or from the token is shown. A
+malformed answer is reported as `GitLab gave an answer that is not valid`.
+
 ### Directory sign-in (LDAP and Active Directory)
 
 The LDAP plugin (`plugins/ldap/`, #1708) checks passwords against an LDAP or Active Directory server and
@@ -15160,7 +15241,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | --- | --- | --- | --- | --- | --- |
 | `limits.issue_cost_usd` | **Spending limit per issue ($):** The most one issue may cost, with its split parts and retries, after which the run stops and waits for a person; empty means no limit. | not set | number, more than 0 | when a run starts or resumes | Settings |
 | `limits.monthly_budget_usd` | **Monthly budget ($):** When this month's spending (UTC) of all runs reaches this, new runs wait until next month; empty means no limit. | not set | number, more than 0 | at once | Settings |
-| `limits.workspace_keep_days` | **Keep a run's workspace (days):** A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space (while the disk is nearly full, under monitor.disk\_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it. | `3` | whole number from 0 to 3650 | at once | Settings |
+| `limits.workspace_keep_days` | **Keep a run's workspace (days):** A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space, and so are the caches and downloads in the run's home folder (the agents' sessions, the Codex login and credential files stay) (while the disk is nearly full, under monitor.disk\_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it. | `3` | whole number from 0 to 3650 | at once | Settings |
 | `limits.min_free_gb` | **Least free disk space (GB):** No new run starts while less than this much disk space is free on the disk of the data folder; runs that work go on; 0 turns the check off. | `3` | number from 0 to 100000 | at once | Settings |
 
 ### Settings: approvals

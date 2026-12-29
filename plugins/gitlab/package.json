@@ -1,0 +1,12 @@
+{
+  "name": "@melomar-it/scf-plugin-gitlab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "GitLab work source and code platform for the Spaghetti Code Foundry (plugin API 0.9 or later)",
+  "license": "FSL-1.1-MIT",
+  "exports": "./gitlab-plugin.js",
+  "engines": {
+    "node": ">=20"
+  }
+}
