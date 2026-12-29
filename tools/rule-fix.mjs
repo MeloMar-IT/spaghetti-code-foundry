@@ -10,7 +10,7 @@
 // alone decides the route. Exit 0; 2 for a usage error; 1 when the repository state could not be restored or verified.
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { clean, readSnapshot, roundCause, writeSnapshot } from "./findings-list.mjs";
@@ -24,6 +24,9 @@ const PATH_OK = /^[A-Za-z0-9_@./-]+$/;
 const FORMAT_MS = 600000;
 const STATIC_MS = 1200000;
 const TEST_MS = 900000;
+const DETECT_MS = 30000;
+/** The commands one run can chain: formatter, static check twice, tests, and up to five detect calls. The flow's limit must exceed it. */
+export const RULE_FIX_BUDGET_MS = FORMAT_MS + 2 * STATIC_MS + TEST_MS + 5 * DETECT_MS;
 const BATCH = 200;
 const ZEROS = "0".repeat(40);
 const ENV_KEEP = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "CI", "FACTORY_TOOLS"];
@@ -219,7 +222,7 @@ export function runCommand(cmd, { timeoutMs, env, cwd, logFile }, deps = {}) {
 
 const detectIn = (cwd, env) => (kind) => {
   try {
-    return execFileSync("sh", [join(dirname(fileURLToPath(import.meta.url)), "detect-commands"), kind], { cwd, env: safeEnv(env), encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    return execFileSync("sh", [join(dirname(fileURLToPath(import.meta.url)), "detect-commands"), kind], { cwd, env: safeEnv(env), encoding: "utf8", timeout: DETECT_MS, stdio: ["ignore", "pipe", "ignore"] }).trim();
   } catch {
     return "";
   }
@@ -424,6 +427,31 @@ function restoreOthers(cwd, runRel, before) {
   }
 }
 
+/**
+ * The text and mode of the regular file at `abs`, read only when its folder is still where the checkout puts it. The file is opened
+ * without following a link and without blocking (a FIFO is refused by its type, never read). Undefined for anything else.
+ */
+function regularFile(cwd, abs) {
+  if (!folderInside(cwd, abs)) return undefined;
+  let fd;
+  try {
+    fd = openSync(abs, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile()) return undefined;
+    return { text: readFileSync(fd, "utf8"), mode: st.mode & 0o777 };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Whether the file at `abs` is a regular file, in a folder that is still inside the checkout, with exactly the content and mode of `v`. */
+function sameFile(cwd, abs, v) {
+  const now = regularFile(cwd, abs);
+  return now !== undefined && now.mode === v.mode && now.text === v.content;
+}
+
 /** Puts one file back as it was; a failure is a RestoreError (the run stops: the state is not what it was). */
 function restoreFile(cwd, abs, v) {
   try {
@@ -493,6 +521,12 @@ export async function ruleFix(env, runDir, cwd, deps = {}) {
     say("no list to work on (findings.json has no collect list) — the whole list goes to the fix step");
     return result("fix", []);
   }
+  if (list.length === 0) {
+    // a repeat after a success: nothing to do, nothing is run or written
+    say("the list is empty — nothing to fix");
+    out.push("RULE_FIX: left for the fix step: none", "FINDINGS_LEFT: 0 (0 block)");
+    return result("none", [], true);
+  }
   if (Number.parseInt(env.FACTORY_RAN_RISKY_COLLECT ?? "0", 10) > 0) {
     say("skipped (risky collect ran; approval is not repeated for rule edits)");
     return result("fix", list);
@@ -545,6 +579,7 @@ export async function ruleFix(env, runDir, cwd, deps = {}) {
 
   // 2. the version bumps: each file's original content is kept once, so every bump of a file can be undone in one step
   const originals = new Map();
+  const present = new Map(); // manifests that already had the asked version: never written unless a command changed them
   const bumps = [];
   const asks = [];
   for (const f of list.filter((x) => isReview(x) && !x.appliedByRule)) {
@@ -564,9 +599,17 @@ export async function ruleFix(env, runDir, cwd, deps = {}) {
     }
     const current = { exists: true, content: readFileSync(abs, "utf8"), mode: lstatSync(abs).mode & 0o777 };
     // a second finding for the same version of the same file: the bump of this run already satisfies it
-    const first = originals.has(abs) ? bumps.find((x) => x.abs === abs) : undefined;
+    const first = bumps.find((x) => x.abs === abs);
     if (first && hasVersion(b.file, current.content, b.version)) {
-      bumps.push({ f, abs, file: b.file, from: first.from, to: b.version });
+      bumps.push({ f, abs, file: b.file, from: first.from, to: b.version, already: first.already });
+      continue;
+    }
+    // The manifest has the version already (a restart after the write, before the list was saved): nothing is written; the test
+    // command checks it again. The state at the start is kept only to put back what a command changed, never rewritten when equal.
+    if (hasVersion(b.file, current.content, b.version)) {
+      present.set(abs, current);
+      bumps.push({ f, abs, file: b.file, from: b.version, to: b.version, already: true });
+      say(`${f.id}: ${b.file} already has ${b.version} — checked again by the tests`);
       continue;
     }
     const r = setVersion(b.file, current.content, b.version);
@@ -587,6 +630,7 @@ export async function ruleFix(env, runDir, cwd, deps = {}) {
   }
   const undoBumps = () => {
     for (const [abs, old] of originals) restoreFile(cwd, abs, old);
+    for (const [abs, old] of present) if (!sameFile(cwd, abs, old)) restoreFile(cwd, abs, old);
   };
 
   // 3. the bumps are kept only when the repository's test command passes with them (it is not run again for the review itself)
@@ -601,6 +645,7 @@ export async function ruleFix(env, runDir, cwd, deps = {}) {
       say(!cmd
         ? "no test command is set (test_cmd) — the version bumps are not applied; the review points stay"
         : `the tests ${t.timedOut ? "timed out" : `did not pass (exit ${t.status})`} with the version bumps — the bumps are undone; the review points stay`);
+      for (const b of bumps) if (b.already) say(`${b.f.id}: ${b.file} had ${b.to} before this step — left as it is; the review point stays`);
       if (t) out.push(...tail(logFile, 20));
     }
   }
@@ -620,16 +665,12 @@ export async function ruleFix(env, runDir, cwd, deps = {}) {
   if (kept.length) {
     const changed = new Set();
     for (const b of kept) {
-      let ok = false;
-      try {
-        ok = hasVersion(b.file, readFileSync(b.abs, "utf8"), b.to);
-      } catch {
-        ok = false;
-      }
+      const now = regularFile(cwd, b.abs);
+      const ok = now !== undefined && hasVersion(b.file, now.text, b.to);
       if (!ok) changed.add(b.abs);
     }
     for (const abs of changed) {
-      restoreFile(cwd, abs, originals.get(abs));
+      restoreFile(cwd, abs, originals.get(abs) ?? present.get(abs));
       say(`${relative(resolve(cwd), abs)} does not have the bumped version after the checks — it is put back, the review points stay`);
     }
     kept = kept.filter((b) => !changed.has(b.abs));
@@ -641,7 +682,11 @@ export async function ruleFix(env, runDir, cwd, deps = {}) {
   const fixed = staticFixed ? statics.map((f) => ({ f, by: "formatter" })) : [];
   for (const x of fixed) out.push(`RULE_FIX: ${x.f.id} fixed by the formatter (the static check passes)`);
   const appliedIds = new Set(kept.map((b) => b.f.id));
-  for (const b of kept) out.push(`RULE_FIX: ${b.f.id} applied by the version bump (${b.file} ${b.from} → ${b.to}); it stays on the list until the review confirms it`);
+  for (const b of kept) {
+    out.push(b.already
+      ? `RULE_FIX: ${b.f.id} already satisfied (${b.file} has ${b.to}, the tests pass); it stays on the list until the review confirms it`
+      : `RULE_FIX: ${b.f.id} applied by the version bump (${b.file} ${b.from} → ${b.to}); it stays on the list until the review confirms it`);
+  }
   const fixedIds = new Set(fixed.map((x) => x.f.id));
   const left = list.filter((f) => !fixedIds.has(f.id)).map((f) => (appliedIds.has(f.id) ? { ...f, appliedByRule: "version" } : f));
   const fixedList = fixed.map((x) => ({ id: x.f.id, sources: x.f.sources, text: clean(x.f.text, 300), by: x.by }));
