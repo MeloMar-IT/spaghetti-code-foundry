@@ -51,7 +51,7 @@ describe("identityProviderContract: the fake", () => {
     });
   }
 
-  it("lists 6 cases with unique names, in order, and makes the subject only when a case runs", async () => {
+  it("lists 7 cases with unique names, in order, and makes the subject only when a case runs", async () => {
     const make = vi.fn(() => subjectOf(fakeProvider()));
     const cases = identityProviderContract(make);
     expect(cases.map((c) => c.name)).toEqual([
@@ -61,6 +61,7 @@ describe("identityProviderContract: the fake", () => {
       "answers the expected groups (optional)",
       "answers the same person on the next request",
       "answers null when nobody is signed in",
+      "finish() is optional, and answers a same-site redirect (optional)",
     ]);
     expect(make).not.toHaveBeenCalled();
     await cases[1]!.run();
@@ -247,6 +248,60 @@ describe("identityProviderContract: deadlines", () => {
     const run = identityProviderContract(() => new Promise<IdentityProviderContractSubject>(() => undefined), { timeoutMs: 20 })[1]!.run().catch((x: unknown) => x);
     await vi.advanceTimersByTimeAsync(20);
     expect(((await run) as Error).message).toBe("the subject could not be made: did not answer within 20 ms");
+  });
+});
+
+describe("identityProviderContract: finish (#2055)", () => {
+  const FINISH_CASE = 6;
+  const postRequest: IdentityRequest = { method: "POST", url: "/api/identity/finish", headers: {}, remoteAddress: "127.0.0.1" };
+  const withFinish = (finish: unknown, form: unknown = { a: "b" }): IdentityProviderContractSubject =>
+    ({ ...subjectOf({ ...fakeProvider(), finish }), finish: { request: postRequest, form } }) as IdentityProviderContractSubject;
+  const runCase = (subject: IdentityProviderContractSubject) => identityProviderContract(() => subject)[FINISH_CASE]!.run();
+  const failureMessage = async (subject: IdentityProviderContractSubject): Promise<string> => {
+    const e = await runCase(subject).then(
+      () => undefined,
+      (x: unknown) => x,
+    );
+    expect(e).toBeInstanceOf(ContractFailure);
+    return (e as Error).message;
+  };
+
+  it("passes for a provider without finish, and for one with a good finish", async () => {
+    await expect(runCase(subjectOf(fakeProvider()))).resolves.toBeUndefined();
+    const seen: unknown[] = [];
+    const good = (_r: unknown, form: unknown) => (seen.push(form), { location: "/api/identity/callback?x=1" });
+    await expect(runCase(withFinish(good))).resolves.toBeUndefined();
+    expect(Object.isFrozen(seen[0])).toBe(true);
+    expect(seen[0]).toEqual({ a: "b" });
+  });
+
+  it("passes for a good finish when the subject gives no form", async () => {
+    const subject = { ...subjectOf({ ...fakeProvider(), finish: () => 5 }) } as IdentityProviderContractSubject;
+    await expect(runCase(subject)).resolves.toBeUndefined();
+  });
+
+  it("fails for a finish that is not a function, without showing the value", async () => {
+    const m = await failureMessage(withFinish("SECRET-VALUE"));
+    expect(m).toBe("identity provider: the provider's finish must be a function");
+    expect(m).not.toContain("SECRET-VALUE");
+  });
+
+  it("fails for a finish that answers an absolute URL, or throws, without showing a value", async () => {
+    const abs = await failureMessage(withFinish(() => ({ location: "https://idp.example.invalid/a" })));
+    expect(abs).toBe("identity provider: finish(posted form) answered a redirect that is not valid");
+    expect(abs).not.toContain("idp.example.invalid");
+    const threw = await failureMessage(
+      withFinish(() => {
+        throw new Error("SECRET-TEXT");
+      }),
+    );
+    expect(threw).toContain("threw an error (its text is not shown)");
+    expect(threw).not.toContain("SECRET-TEXT");
+  });
+
+  it("refuses a subject finish form with a value that is not text", async () => {
+    const m = await failureMessage(withFinish(() => ({ location: "/" }), { a: 1 }));
+    expect(m).toMatch(/^the subject is not valid: finish\.form /);
   });
 });
 
