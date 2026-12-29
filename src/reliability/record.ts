@@ -71,6 +71,44 @@ export function wasUp(rec: UpRecord, minuteMs: number): boolean {
   return ((bytes[i >> 3] ?? 0) & (1 << (i & 7))) !== 0;
 }
 
+/**
+ * The first minute the record still keeps (#1916). markUp drops the days before the latest day less KEEP_DAYS, so a day
+ * that is missing before this minute was pruned: it is unknown, not a down minute. Undefined when no day is kept.
+ */
+function keptFrom(rec: UpRecord): number | undefined {
+  let latest: string | undefined;
+  for (const k of Object.keys(rec.days)) if (latest === undefined || k > latest) latest = k;
+  if (latest === undefined) return undefined;
+  const ms = Date.parse(`${latest}T00:00:00.000Z`) - KEEP_DAYS * DAY;
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/**
+ * Whether the server, and so its monitor, was not running in some complete minute of [fromMs, toMs) (#1916):
+ * a minute with no mark, or a minute before the first record. Minutes of days that were pruned are unknown, not down.
+ * Undefined when the record has no first minute (nothing is known). Reads each day once; stops at the first such minute.
+ */
+export function downBetween(rec: UpRecord, fromMs: number, toMs: number): boolean | undefined {
+  if (rec.first === undefined || !Number.isFinite(fromMs) || !Number.isFinite(toMs)) return undefined;
+  const kept = keptFrom(rec);
+  const start = Math.max(Math.ceil(fromMs / MIN) * MIN, kept ?? Number.NEGATIVE_INFINITY);
+  const end = Math.floor(toMs / MIN) * MIN;
+  if (start >= end) return false;
+  if (start < rec.first) return true;
+  const days = new Map<string, Buffer>();
+  for (let m = start; m < end; m += MIN) {
+    const key = dayKey(m);
+    let bytes = days.get(key);
+    if (!bytes) {
+      bytes = Buffer.from(rec.days[key] ?? "", "base64");
+      days.set(key, bytes);
+    }
+    const i = Math.floor((((m % DAY) + DAY) % DAY) / MIN);
+    if (((bytes[Math.floor(i / 8)] ?? 0) & (1 << (i % 8))) === 0) return true;
+  }
+  return false;
+}
+
 /** Marks the minute of `now` in `rec`; false when it was marked already. Drops the days older than KEEP_DAYS. */
 export function markUp(rec: UpRecord, now: Date): boolean {
   const minuteMs = Math.floor(now.getTime() / MIN) * MIN;

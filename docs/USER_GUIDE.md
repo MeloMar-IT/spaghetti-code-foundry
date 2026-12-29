@@ -12117,6 +12117,10 @@ makes an incident for a red branch only after an hour.
   are not counted, and the current minute is not counted. A restart that takes longer than a minute counts as down.
 - **What is left out.** Each target says in its definition what it does not count (stories still in progress, a commit still
   within its limit, a fault with no time it could first be found). The Table view has the definition of each target.
+  For fault found in time, a fault is also left out when the server was not running in any complete minute between its
+  first possible time and the moment the monitor first saw it (a restart or an outage), so the monitor is not charged for
+  time it could not work. If the up-minutes record is damaged, or was lost less than 7 days ago, the target shows unknown
+  instead of using up its budget.
 - **When a fault could first be found** is the time its detector says the fault became one: when its condition passed the
   detector's limit, when the N-th event happened, or when the later event that makes it a fault happened. A detector that gives
   no such time uses the earliest time of its evidence that is not in the future. The monitor works this out when it first sees
