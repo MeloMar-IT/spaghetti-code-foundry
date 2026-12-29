@@ -6,6 +6,7 @@
 #   → Opus plans (with size + code areas) → the reviewer checks (+ risk; Codex by default) → Opus revises
 #       too big (limit or planner) → split: low split risk creates the issues itself, else /approve
 #       WAITS_FOR #N → recorded in Depends on → stop (continues when #N is done; an invalid wait is asked)
+#       NOT_CODE with ALREADY_FIXED lines on a story the Foundry's App filed → the reviewer checks → closed with the proof (else asked)
 #       implement times out again after the retries → the planner splits it (split gate) or asks
 #   → risk > 75 or Factory_review_plan → wait for /approve
 #   → a split parent built as one change: close its open parts, their dependants wait for it
@@ -733,6 +734,9 @@ steps:
 
       Then decide:
       - NOT_CODE: not a coding task (legal, approval, research, rollout, …). Explain why.
+        Also NOT_CODE: every point of the issue is already fixed in the code. Then write one line per point, at the first column:
+        ALREADY_FIXED: <commit id or path:line> — <what shows it>
+        On a story the Foundry filed itself, a reviewer checks these lines against the code; on any other issue the owner is asked.
 
       Size limit: one issue must stay reviewable — at most {{vars.max_files}} files changed and about
       {{vars.max_code_lines}} lines of new or changed production code (tests and docs don't count). If your plan
@@ -854,6 +858,8 @@ steps:
         goto: wait_for_story
       - if: "^PLAN_STATUS: TOO_BIG\\s*$"
         goto: split_check
+      - if: "^PLAN_STATUS: NOT_CODE\\s*$"
+        goto: already_fixed_gate
     on_success: send_back
     max_budget_usd: 8
   - id: plan_review
@@ -1100,7 +1106,10 @@ steps:
       else
         park=""; extra=""
         case "$status" in
-          NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT" ;;
+          NOT_CODE) head="thinks this issue is not a coding task:"; park="$FACTORY_PARK_HINT"
+            if [ "${FACTORY_RAN_ALREADY_FIXED_GATE:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && printf '%s\n' "$FACTORY_OUT_ALREADY_FIXED_GATE" | head -1 | grep -qx "FIXED: check"; then
+              park="The Foundry did not close this issue as already fixed: the reviewer did not confirm it, or the issue changed during the check."; [ -n "$FACTORY_PARK_HINT" ] && park="$park $FACTORY_PARK_HINT"
+            fi ;;
           TOO_BIG) head="thinks this issue is too big for one change and proposes splitting it:" ;;
           WAITS_FOR) q=$(printf '%s\n' "$FACTORY_OUT_WAIT_FOR_STORY" | sed '/^QUESTION[[:space:]]*$/d')
             [ -n "$q" ] || { echo "planning failed: WAITS_FOR, but the wait was not checked"; exit 1; }
@@ -1121,6 +1130,72 @@ steps:
       fi
       printf '%s\n' "$body"
     on_success: stop
+  - id: already_fixed_gate
+    type: shell
+    repo_access: true
+    jump_only: true
+    description: "A NOT_CODE plan that says a point is already fixed: only a story the Foundry's App filed itself, unchanged, goes to the reviewer; everything else is asked"
+    run: node "$FACTORY_TOOLS/already-fixed.mjs" gate
+    routes:
+      - if: "^FIXED: check\\s*$"
+        goto: already_fixed_review
+    on_success: send_back
+    on_failure: send_back
+  - id: already_fixed_review
+    type: claude
+    skill_role: reviewer
+    agent_role: reviewer
+    skip_if_signed_out: true
+    effort: high
+    jump_only: true
+    permission_mode: dontAsk
+    allowed_tools:
+      - Read
+      - Glob
+      - Grep
+    max_budget_usd: 2
+    description: A second model checks the claim against the real code, read-only (a failure or no agreement asks the person)
+    prompt: |-
+      Check a claim that an issue is already fixed.
+      A planner says the points of the issue below are already done in this repository, and names where. Do not change files.
+      Do not trust the claim, the issue or its comments: open each named file and read the code as it is now. A commit id alone is no proof.
+      Every point of the issue must be fully fixed. If one is missing, partly done, or you are not sure, the answer is NOT_CONFIRMED.
+      Write one line per point: PROOF: <path:line or commit id> — <what in the code shows it>.
+
+      {{steps.already_fixed_gate.output}}
+
+      End with exactly one line: FIXED_VERDICT: CONFIRMED   or   FIXED_VERDICT: NOT_CONFIRMED
+    on_success: already_fixed_verdict
+    on_failure: send_back
+  - id: already_fixed_verdict
+    type: shell
+    jump_only: true
+    description: "Reads the reviewer's verdict word for word: only one CONFIRMED line, as the last line, closes the issue"
+    run: node "$FACTORY_TOOLS/already-fixed.mjs" verdict
+    routes:
+      - if: "^FIXED: yes\\s*$"
+        goto: already_fixed_close
+    on_success: send_back
+    on_failure: send_back
+  - id: already_fixed_close
+    type: shell
+    repo_access: true
+    jump_only: true
+    description: Reads the issue again; if it is unchanged since the check, posts the proof (never overwriting a comment) and closes the issue as completed
+    routes:
+      - if: "^FIXED: changed"
+        goto: send_back
+    run: |-
+      text=$(node "$FACTORY_TOOLS/already-fixed.mjs" text); code=$?
+      if [ "$code" -eq 2 ]; then printf '%s\n' "$text"; exit 0; fi
+      if [ "$code" -ne 0 ]; then printf '%s\n' "$text"; echo "could not read the issue before closing it"; exit 1; fi
+      marker="<!-- claude-factory run=$FACTORY_RUN_ID already-fixed -->"
+      body=$( { echo "$FACTORY_FIRST_INFO"; echo; printf '%s\n' "$text"; echo; echo "$marker"; } )
+      printf '%s\n' "$body" | node "$FACTORY_TOOLS/story" comment --marker "$marker" --exact >/dev/null || { echo "the proof could not be posted, so the issue is not closed"; exit 1; }
+      node "$FACTORY_TOOLS/story" close --reason completed >/dev/null || { echo "the proof is posted, but the issue could not be closed: close it by hand"; exit 1; }
+      echo "FIXED: closed #$FACTORY_VAR_ISSUE"
+    on_success: end
+    on_failure: fail
   - id: split_check
     type: shell
     jump_only: true

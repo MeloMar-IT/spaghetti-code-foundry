@@ -275,6 +275,9 @@ if (prompt.includes("SonarQube skill check:") && process.env.FAKE_CODEX_SKILL) {
   }
   answer = say.replaceAll("\\n", "\n");
 }
+// FAKE_CODEX_FIXED_VERDICT: the answer to the already-fixed check of issue-gitflow (a prompt with "Check a claim that an issue is already fixed";
+// a backslash and n is a new line). Default: not confirmed.
+if (prompt.includes("Check a claim that an issue is already fixed")) answer = (process.env.FAKE_CODEX_FIXED_VERDICT ?? "Could not tell.\nFIXED_VERDICT: NOT_CONFIRMED").replaceAll("\\n", "\n");
 // Separate answers for checking a plan and for reviewing code, when a test needs them to differ.
 if (prompt.includes("Review this implementation plan") && process.env.FAKE_CODEX_PLAN_VERDICT) answer = process.env.FAKE_CODEX_PLAN_VERDICT;
 // (the code reviews of issue-gitflow start "Code review, first pass" and "Code review, confirm pass"; the other flows "Code review, round")

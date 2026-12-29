@@ -1375,10 +1375,10 @@ export function splitMade(run: RunSummary): "all" | "some" | undefined {
  */
 export function runClosedIssue(run: RunSummary | undefined, finishedOnly = false): boolean {
   if (!run) return false;
-  if ((run.history ?? []).some((x) => x.ok && (stepIs(x.id, ["merge", "create_split"]) || (stepIs(x.id, ["report"]) && /closed #\d+/.test(x.output ?? "")) || (stepIs(x.id, ["push_main"]) && /^PUSHED:/m.test(x.output ?? ""))))) return true;
+  if ((run.history ?? []).some((x) => x.ok && (stepIs(x.id, ["merge", "create_split"]) || (stepIs(x.id, ["report"]) && /closed #\d+/.test(x.output ?? "")) || (stepIs(x.id, ["push_main"]) && /^PUSHED:/m.test(x.output ?? "")) || (stepIs(x.id, ["already_fixed_close"]) && /^FIXED: closed #\d+/m.test(x.output ?? ""))))) return true;
   if (finishedOnly) return false;
   const next = run.state?.next;
-  if (stepIs(next, ["merge", "create_split"])) return true;
+  if (stepIs(next, ["merge", "create_split", "already_fixed_close"])) return true;
   if (stepIs(next, ["report"])) {
     const step = (run.flowDef?.steps ?? []).find((x) => x.id === next) as { run?: string } | undefined;
     return /gh issue close|(?:FACTORY|SCF)_TOOLS\}?\/story"? close\b/.test(step?.run ?? "");
