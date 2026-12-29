@@ -3888,8 +3888,6 @@ export class Watcher {
   private jiraDiscovery: JiraDiscovery = {};
   /** Where the reply phase goes on at the next check (lost at a restart). */
   private jiraReplyCursor = { value: 0 };
-  /** The ignored comments whose live-log line was written in this process (lost at a restart, which may write one again). */
-  private jiraNoted = new Set<string>();
 
   /** One check of a Jira watcher (#1745): the posts that are due, then new `jira-story` runs for the tickets with the label or assignee. */
   private async tickJira(token: number, checkStartedAt: number) {
@@ -3929,7 +3927,6 @@ export class Watcher {
         replies: {
           person,
           cursor: this.jiraReplyCursor,
-          noted: this.jiraNoted,
           // the same rule as the run page: a person answers the runs they started (scheduler.ownerOf, permissions.ts "own")
           mayAnswer: (runId, userId) => sch.ownerOf(runId) === userId,
           answer: ({ runId, ticketId, text, by, comments, waitKey }) => {

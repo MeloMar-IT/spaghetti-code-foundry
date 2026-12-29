@@ -4712,6 +4712,8 @@ watchers:
   of the plan are still taken as answers. A reply counts only for the round of questions it follows: an answer
   for an earlier round is refused, and a run that moved on while the read was pending gets nothing. Each
   comment is used once, also after a restart. A reply too long for an answer is not used; a shorter reply is.
+  The ignored-comment line is written once per comment. If the Foundry stops in the moment between recording
+  the comment and writing its line, that one line may be missing from the run log; it is never written twice.
   A check reads the replies of at most 20 waiting tickets. The place rotates from check to check, so a run
   that is 21st in line is reached at a later check.
 - **Status changes.** With `jira_transitions`, the ticket moves to `started` after the started comment, and
@@ -6396,12 +6398,23 @@ flowchart LR
   unchanged, on a malformed marker, a stale revision, a symlink, a path outside the workspace or a file
   over 20 MB. Bytes outside the picked blocks, a byte order mark included, stay as they were. The agent
   uses Edit for parts that need lines from both sides.
+- **The conflict agent finishes.** When the conflict agent (`resolve_conflicts`, or `resolve_back` in a
+  hotfix) has resolved its files, a finish step commits the merge (`finish_merge`, or `finish_back` in a
+  hotfix). It commits only when all of these hold: no file is still unmerged; no tracked file is changed
+  but not staged; and no new conflict marker is staged. A marker counts as new only when the merge result
+  holds that marker line more often than both sides of the merge together, minus their common base. A
+  marker that was already there stays allowed, and so does a marker block that was moved, or an unchanged
+  example with an edit next to it: the rule counts lines, not places. If a condition fails, the run lists
+  the files (`conflict markers left in:`, or `changed but not staged:`) and the agent tries again, up to 3
+  times in all. If the scan itself fails (a git timeout, too much output, more than 500 files with
+  markers, a file over 32 MiB, or a file name that is not UTF-8), the merge is refused and nothing is
+  committed.
 - **The conflict agent ends without a result.** The agent that resolves a merge conflict
   (`resolve_conflicts`, or `resolve_back` in a hotfix) may finish its files and still end with no
   result event, or run out of time. The run then does not stop at once: a check step looks at the
   work tree (`check_merge`, or `check_merge_back` in a hotfix). It goes on only when all of these
-  hold: no file is still unmerged; no file holds a conflict marker in the merge result (a marker that
-  was already in the base does not count); no tracked file is changed but not staged; and the merge is
+  hold: no file is still unmerged; no file gets a new conflict marker from the merge (see "The conflict
+  agent finishes" above; a marker that was already there does not count); no tracked file is changed but not staged; and the merge is
   committed (a pending merge is committed by the check). The merge is never aborted. Then the run goes
   to the tests (`test_develop`, or `test_back`), and the tests must pass before anything is pushed. The
   digest gets one line, `conflict-tree-clean` (fixes alone). If a condition fails, the run stops, lists
@@ -12253,7 +12266,7 @@ features do not pile on top of an unstable base. This applies to each repository
   day, the minor `error-budget-burn` detector shows it sooner, while the target is not yet low; the finding names the days
   left at that pace. When one more bad story, release or fault would use up the budget of a target that is not yet low or
   burning, and less than 75% of it is used, the minor `error-budget-edge` detector shows it too; the finding names the bad
-  events left before the budget is used up. Records that cannot be read never end such a finding: when a record
+  events left before the budget is used up. When stories that already needed help (a failed, cancelled or resumed run, or a decided approval) are still running, and counting them as bad would use up the 7-day budget of Stories done without help, the minor `error-budget-pending` detector names them; it is shown before they end, and it stays open while the budget is used up. Records that cannot be read never end such a finding: when a record
   of a target is damaged or not readable, lost history in the last 7 days (a damaged file that was replaced; the data
   folder then has an empty `<name>.lost` or a `<name>.broken` file beside it), or a finished run has no readable evidence,
   that target keeps its open finding. The other targets are judged as usual.
@@ -12652,7 +12665,9 @@ cases:
   more output tokens than `max_tokens`. Without `max_tokens` the limit is the monitor's
   `abnormal_output.min_tokens` (20000). The case also fails when the step did not run, or a visit has no
   output count. The failure lowers `passed` only, not `quality`, and the log line shows `output ✘`. The
-  suite `evals/reliability-repair/suite.yaml` uses it; it calls a real model, so run it by hand.
+  suite `evals/reliability-repair/suite.yaml` uses it; it calls a real model, so run it by hand. The live
+  suite `evals/merge-conflict/suite.yaml` (the gitflow conflict agent and merge check, #1923) also calls a
+  real model and runs the agent's code on your machine, so run it by hand and only where that is fine.
 
 Run every safety suite with one command:
 
@@ -13876,6 +13891,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `error-budget-low` | fixes alone | a reliability target of a watched repository used at least 75% of its 7-day error budget (minor), or all of it (major); it names the target, its bad events and what is allowed. The finding ends only when the target was read again, in full, and is below 75% (see "The error budget changes what is built first") |
 | `error-budget-burn` | fixes alone | a reliability target of a watched repository used at least 25% of its 7-day error budget within the last 24 hours (and at least 2 bad events or minutes), while it is still below 75% (minor). It names the target, the bad events of the last day, the share of the budget used in one day and the days left at that pace. It ends when the target is no longer burning, and stays open while the target is low |
 | `error-budget-edge` | fixes alone | a reliability target of a watched repository has at least one bad event in the last 7 days, and one more bad story, release or fault would use up its 7-day error budget, while less than 75% of the budget is used (minor). Targets counted in minutes are not judged. It names the target, its bad events, what is allowed and what is left. It ends when the target is no longer at the edge, burning or low |
+| `error-budget-pending` | fixes alone | a reliability target of a watched repository is not yet used up, but stories that already needed help and are still running (a failed, cancelled or resumed run, or a decided approval) would use up its 7-day error budget if they ended as bad (minor). Only Stories done without help is judged. It names the target, the pending stories and their issue numbers. It ends only on a fresh reading without the target, and stays open while the budget is used up |
 | `self-update` | asks you first | an update failed; the checkout may need repairing by hand (major or critical). After the third failed try of one commit, when the last try failed in the tests, the self-update files its own bug story for that commit, naming the failing tests. The monitor's finding asks you first: while it has no story, **Approve** in Your turn makes it |
 | `memory-growth` | fixes alone | the server's memory stayed above `server.memory_limit_mb`; it restarts at the next safe moment (major) |
 | `disk-low` | fixes alone | less than `monitor.disk_low.percent` (10) of the disk of the data folder is free; the finding names the free space, the sizes of the data folder, `runs/` (its workspace, home and temp folders) and `runs-archive/`, and the biggest folders. The server removes old workspaces by itself (see Housekeeping) (major) |

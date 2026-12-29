@@ -1,5 +1,5 @@
 // #1274: the error-budget readings, from the budget service through the manager to the monitor's finding.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -601,6 +601,103 @@ describe("a target one bad event from a used-up budget (#1527)", () => {
       breakRun();
       await tick();
       expect(open()).toMatchObject([{ gone: false, count: 1 }]);
+    } finally {
+      mon.stop();
+      await mon.busy();
+      await stop();
+      scheduler.close();
+    }
+  });
+
+  it("finds stories that already needed help and are still running, from stored runs to one open finding (#2036)", async () => {
+    const now = { t: T0 };
+    const ended = new Date(T0.getTime() - HOUR).toISOString();
+    const decision = { policy: { id: "baseline", version: "1" }, boundary: "push", mode: "enforce", outcome: "allow", reasonCode: "policy.no-rule-matched", version: 1, packSha256: "a".repeat(64), inputSha256: "b".repeat(64), evaluatedAt: ended };
+    const store = (id: string, issue: number, status: string, finished: boolean, evidence: boolean) => {
+      const runDir = join(runsDir, id);
+      mkdirSync(runDir, { recursive: true });
+      saveRun({ runId: id, flow: "f", task: "t", repo: tmp, runDir, workspace: join(runDir, "workspace"), vars: { github_repo: "acme/app", issue: String(issue) }, status, startedAt: ended, ...(finished ? { finishedAt: ended } : {}), history: [], visits: {} } as unknown as RunSummary);
+      if (!evidence) return;
+      const { lines } = fixtureChain([{ type: "policy.decided", time: ended, decision, step: { id: "push", visit: 1, type: "shell" } }], id);
+      writeFileSync(join(runDir, "evidence.jsonl"), lines.map((l) => `${l}\n`).join(""));
+    };
+    // 9 delivered stories; issue 10 has a waiting run (the scheduler would turn a stored "running" one into failed)
+    for (let i = 1; i <= 9; i++) store(`story-${i}`, i, "succeeded", true, true);
+    store("ten-waiting", 10, "waiting", false, false);
+    const scheduler = new Scheduler({ runsDir, config: () => ownConfig });
+    const real = budgetService(ctxOf(scheduler), () => now.t);
+    const { deps, stop } = await manager(real, ownConfig);
+    const mon = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+      scheduler, watchers: () => [], budgetRepos: () => new Set(["acme/app"]), thresholds: () => ownConfig.monitor, log: () => {},
+      file: findingsFile(), detectors: SLO_DETECTORS.filter((d) => d.name === "error-budget-pending"), now: () => now.t, errorBudgets: () => deps.errorBudgets(),
+    });
+    const open = () => loadFindings(findingsFile()).findings;
+    const tick = async () => { now.t = new Date(now.t.getTime() + 6 * 60_000); await mon.tick(true); };
+    try {
+      // control: the story did not need help yet
+      await tick();
+      expect((await deps.errorBudgets())[0]!.pending).toBeUndefined();
+      expect(open()).toEqual([]);
+
+      // an earlier run of the story failed
+      store("ten-failed", 10, "failed", true, false);
+      await tick();
+      expect((await deps.errorBudgets())[0]!.pending).toMatchObject([{ id: "stories_unaided", pending: 1, issues: [10] }]);
+      expect(open()).toMatchObject([{ fingerprint: "error-budget-pending|acme/app|stories_unaided", gone: false }]);
+    } finally {
+      mon.stop();
+      await mon.busy();
+      await stop();
+      scheduler.close();
+    }
+  });
+
+  it("keeps an open pending finding while a corrupt run stays unreadable, however old it is, and clears once it is readable (#2036)", async () => {
+    const now = { t: T0 };
+    const ended = new Date(T0.getTime() - HOUR).toISOString();
+    const decision = { policy: { id: "baseline", version: "1" }, boundary: "push", mode: "enforce", outcome: "allow", reasonCode: "policy.no-rule-matched", version: 1, packSha256: "a".repeat(64), inputSha256: "b".repeat(64), evaluatedAt: ended };
+    const store = (id: string, issue: number, status: string, finished: boolean) => {
+      const runDir = join(runsDir, id);
+      mkdirSync(runDir, { recursive: true });
+      saveRun({ runId: id, flow: "f", task: "t", repo: tmp, runDir, workspace: join(runDir, "workspace"), vars: { github_repo: "acme/app", issue: String(issue) }, status, startedAt: ended, ...(finished ? { finishedAt: ended } : {}), history: [], visits: {} } as unknown as RunSummary);
+      // a finished run needs readable evidence, or it is uncertain (storiesUncertain)
+      if (!finished) return;
+      const { lines } = fixtureChain([{ type: "policy.decided", time: ended, decision, step: { id: "push", visit: 1, type: "shell" } }], id);
+      writeFileSync(join(runDir, "evidence.jsonl"), lines.map((l) => `${l}\n`).join(""));
+    };
+    // 9 delivered stories, issue 10 failed and then waiting again: pending
+    for (let i = 1; i <= 9; i++) store(`story-${i}`, i, "succeeded", true);
+    store("ten-failed", 10, "failed", true);
+    store("ten-waiting", 10, "waiting", false);
+    const scheduler = new Scheduler({ runsDir, config: () => ownConfig });
+    const real = budgetService(ctxOf(scheduler), () => now.t);
+    const { deps, stop } = await manager(real, ownConfig);
+    const mon = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+      scheduler, watchers: () => [], budgetRepos: () => new Set(["acme/app"]), thresholds: () => ownConfig.monitor, log: () => {},
+      file: findingsFile(), detectors: SLO_DETECTORS.filter((d) => d.name === "error-budget-pending"), now: () => now.t, errorBudgets: () => deps.errorBudgets(),
+    });
+    const open = () => loadFindings(findingsFile()).findings;
+    const tick = async () => { now.t = new Date(now.t.getTime() + 6 * 60_000); await mon.tick(true); };
+    try {
+      await tick();
+      expect(open()).toMatchObject([{ fingerprint: "error-budget-pending|acme/app|stories_unaided", gone: false }]);
+
+      // a run file that cannot be read, last written 20 days before the clock moves on: it may hide a pending story
+      const broken = join(runsDir, "broken-pending");
+      mkdirSync(broken, { recursive: true });
+      writeFileSync(join(broken, "run.json"), "{");
+      const old = (T0.getTime() - 20 * DAY) / 1000;
+      utimesSync(join(broken, "run.json"), old, old);
+      now.t = new Date(T0.getTime() + 8 * DAY);
+      await tick();
+      expect((await deps.errorBudgets())[0]!.pendingUnsure).toBe(true);
+      expect(open()).toMatchObject([{ fingerprint: "error-budget-pending|acme/app|stories_unaided", gone: false }]);
+
+      // the run is repaired: the reading is sure again, and the pending story is still pending
+      saveRun({ runId: "broken-pending", flow: "f", task: "t", repo: tmp, runDir: broken, workspace: join(broken, "workspace"), vars: { github_repo: "other/repo", issue: "99" }, status: "succeeded", startedAt: ended, finishedAt: ended, history: [], visits: {} } as unknown as RunSummary);
+      await tick();
+      expect((await deps.errorBudgets())[0]!.pendingUnsure).toBeUndefined();
+      expect(open()).toMatchObject([{ fingerprint: "error-budget-pending|acme/app|stories_unaided", gone: false }]);
     } finally {
       mon.stop();
       await mon.busy();
