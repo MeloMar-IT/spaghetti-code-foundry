@@ -4,6 +4,12 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2067): a hotfix merge of `main` into `develop` that cannot be undone no longer reports `DEVELOP_BEHIND`. In `finish_back` of `issue-gitflow` (the second failed attempt), the merge is aborted only when `MERGE_HEAD` exists, and the abort counts only when `MERGE_HEAD` is gone and no file is still unmerged. Before, a failed `git merge --abort` (an index lock, or an unstaged edit to a staged resolution) still reported that develop was given up while the merge was pending.
+  - **The run stops.** When the merge cannot be ended, or the state of the merge cannot be read, the run prints `MERGE_NOT_ABORTED` and goes to `fail`. The message tells you to finish or abort the merge by hand, then run `scf resume $FACTORY_RUN_ID --from finish_back`. The first failure still goes back to `resolve_back`.
+  - **Records.** `back-unresolved` and `develop-behind` are written to a temporary file and renamed. If a write fails, the run stops with `MERGE_NOT_ABORTED` instead of recording a result that is not true.
+  - Code: `scripts/build-flows.mjs` (`mergeGateStep`, the `finish_back` step; `flows/issue-gitflow.yaml` regenerated).
+  - Tests: `tests/hotfix-finish-back.test.ts` (new): a lock that stops the abort, an abort that exits 0 with the merge still pending, a working abort, no merge pending, both write failures, the first failure, and the route order.
+  - **Not checked here:** the merge state that cannot be read has no test. The full `npm run build && npm test` and `npm run website` were not run in this step; the git wrapper of the step's sandbox refused `git diff` outside the workspace, so 3 of the 8 new cases failed there. The gate run has to confirm the new file and the gitflow tests that use real git.
 - Fixed (#1909): the follow-up findings of the reliability review of #1757, in the fixes by rule of `issue-gitflow` (`rule_fix`).
   - **Time limit.** `rule_fix` runs up to the formatter (10 min), the static check twice (20 min each), the tests (15 min) and five detect calls (30 s each) in one step. Its limit is 4800 s (80 min), up from 3600 s, so a healthy run is not cut off. The total is `RULE_FIX_BUDGET_MS` in `tools/rule-fix.mjs`.
   - **Empty list.** A repeat of a successful fix with no findings left returns `NEXT: none`: nothing is run or written and no fix agent runs. Before, it sent the story to `fix`.
