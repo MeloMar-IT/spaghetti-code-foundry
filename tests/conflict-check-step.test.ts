@@ -289,6 +289,55 @@ describe("check_merge: the marker count rule", () => {
     expect(r.output).toContain("conflict markers left in:\ndoc.md");
     expect(run(c.work, "git", "rev-parse", "-q", "--verify", "MERGE_HEAD").status).toBe(0);
   });
+
+  /** The merge of `pending()` resolved and committed; `doc` is the text of doc.md. */
+  const committed = (doc: string) => {
+    const c = pending();
+    writeFileSync(join(c.work, "a.txt"), "develop\nfeature\n");
+    writeFileSync(join(c.work, "doc.md"), doc);
+    run(c.work, "git", "add", "a.txt", "doc.md");
+    run(c.work, "git", "commit", "-q", "--no-edit");
+    return { ...c, runDir: join(c.work, "..", "run") };
+  };
+  const MOVED = `intro\nABOVE\nbelow\nBELOW\ntail\n${BLOCK}`;
+
+  it("refuses a new marker in a file that already had one, in a committed merge", async () => {
+    const c = committed(`${MOVED}<<<<<<< HEAD\n`);
+    const head = c.head();
+    const r = await c.check();
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("conflict markers left in:\ndoc.md");
+    expect(c.head()).toBe(head);
+  });
+
+  it("passes a moved example block in a committed merge with nothing staged, and makes no new commit", async () => {
+    const c = committed(MOVED);
+    const head = c.head();
+    const r = await c.check();
+    expect([r.exitCode, r.output]).toEqual([0, expect.stringMatching(/^MERGE_CHECKED:/m)]);
+    expect(c.head()).toBe(head);
+  });
+
+  it("refuses a committed merge when more is staged than committed, and commits nothing", async () => {
+    const c = committed(MOVED);
+    const head = c.head();
+    writeFileSync(join(c.work, "b.txt"), "changed\n");
+    run(c.work, "git", "add", "b.txt");
+    const r = await c.check();
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("staged but not committed:\nb.txt");
+    expect(r.output).toMatch(/^MERGE_LEFT:/m);
+    expect(r.output).not.toMatch(/^MERGE_CHECKED:/m);
+    expect(c.head()).toBe(head);
+    expect(existsSync(join(c.runDir, "static-due"))).toBe(false);
+  });
+});
+
+describe("check_merge_back: the index", () => {
+  it("looks at the index of a committed merge, like check_merge", () => {
+    expect(script("check_merge_back")).toContain("git diff --cached --quiet");
+    expect(script("check_merge")).toContain("git diff --cached --quiet");
+  });
 });
 
 describe("the conflict prompts", () => {
