@@ -14079,6 +14079,11 @@ What "off" stops:
   remove the label and build the story as a feature.
 - **`develop` is behind after a hotfix.** The fix is on `main`, but `develop` could not take it.
   Merge `main` into `develop` by hand and resolve the conflicts.
+- **The run stops with `MERGE_NOT_ABORTED`.** A hotfix's merge of `main` into `develop` could not
+  be aborted (for example, an index lock or an unstaged edit to a resolved file), so the merge is
+  still pending. The run does not report `develop` as behind while the merge is open. Finish the merge
+  (resolve, `git add`, no commit) or abort it with `git merge --abort` in the repository, then resume
+  the run from `finish_back` with `scf resume <run id> --from finish_back`.
 - **`develop` kept moving.** A gitflow run's work is kept on its feature branch (`feature/<issue>-…`),
   not lost. Check that `develop` is quiet, then resume the run: it waits for a quiet moment and tries
   once more. The item is marked done when the work lands.

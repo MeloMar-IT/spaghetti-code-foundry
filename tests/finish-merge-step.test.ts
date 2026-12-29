@@ -319,8 +319,10 @@ describe("finish_back gives up on the second refusal", () => {
     // a lock file of the index: git cannot abort, so the merge is still pending
     writeFileSync(join(c.dir, ".git", "index.lock"), "");
     const r = await step("finish_back", c);
-    expect(r.exitCode).toBe(1);
-    expect(r.output).toContain("cannot abort the merge");
+    // #2067: the step prints a marker and exits 0, and the flow routes MERGE_NOT_ABORTED to fail (an exit 1 would go back to the agent)
+    expect(r.exitCode).toBe(0);
+    expect(r.output).toMatch(/^MERGE_NOT_ABORTED$/m);
+    expect(r.output).toContain("--from finish_back");
     expect(r.output).not.toMatch(/^DEVELOP_BEHIND:/m);
     expect(c.pending()).toBe(true);
     rmSync(join(c.dir, ".git", "index.lock"));

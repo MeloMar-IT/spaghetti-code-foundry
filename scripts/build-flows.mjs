@@ -3308,12 +3308,19 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     jump_only: true,
     run: [
       // The first failure goes back to the agent; the second gives up: develop stays without the fix.
-      'fail() { echo "$1"; n=$(($(cat "{{run.dir}}/back-unresolved" 2>/dev/null || echo 0) + 1)); echo "$n" > "{{run.dir}}/back-unresolved"; [ "$n" -le 1 ] && exit 1',
-      '  git merge --abort >/dev/null 2>&1; if git rev-parse -q --verify MERGE_HEAD >/dev/null; then echo "cannot abort the merge: MERGE_HEAD is still there, the conflicts stay for a person"; exit 1; fi',
-      '  echo "the conflicts could not be resolved" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: the conflicts could not be resolved"; exit 0; }',
+      // Develop is only given up when the merge really ended (#2067): a lock or an unstaged edit can stop the abort. Otherwise the run stops.
+      'stuck() { echo "$1: the merge of $FACTORY_VAR_MAIN_BRANCH into $FACTORY_VAR_DEVELOP_BRANCH could not be ended, so the run stops here. To finish it, resolve the conflicts and run git add on the files, without committing (the resume commits the merge); or abort it with git merge --abort. Then resume: scf resume $FACTORY_RUN_ID --from finish_back"; echo "MERGE_NOT_ABORTED"; exit 0; }',
+      'fail() { echo "$1"; n=$(($(cat "{{run.dir}}/back-unresolved" 2>/dev/null || echo 0) + 1)); echo "$n" > "{{run.dir}}/back-unresolved.tmp" && mv -f "{{run.dir}}/back-unresolved.tmp" "{{run.dir}}/back-unresolved" || stuck "the failure count could not be written"; [ "$n" -le 1 ] && exit 1',
+      '  gp=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null) && [ -n "$gp" ] || stuck "the state of the merge cannot be read"',
+      '  if [ -e "$gp" ]; then git merge --abort >/dev/null 2>&1 || stuck "git merge --abort failed"; fi',
+      '  [ ! -e "$gp" ] || stuck "the merge is still in progress"',
+      '  u=$(git diff --name-only --diff-filter=U 2>/dev/null) || stuck "the unmerged files cannot be listed"; [ -z "$u" ] || stuck "unmerged files remain"',
+      '  echo "the conflicts could not be resolved" > "{{run.dir}}/develop-behind.tmp" && mv -f "{{run.dir}}/develop-behind.tmp" "{{run.dir}}/develop-behind" || stuck "the result could not be recorded"',
+      '  echo "DEVELOP_BEHIND: the conflicts could not be resolved"; exit 0; }',
       ...finishRun(MAIN_REF, (msg) => `fail "${msg}"`),
     ].join("\n"),
-    routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
+    // MERGE_NOT_ABORTED stops the run (a plain exit 1 would go back to resolve_back); the merge is left for a person.
+    routes: [{ if: "^MERGE_NOT_ABORTED\\s*$", goto: "fail" }, { if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
     on_success: "merged_back_scan_gate",
     on_failure: "resolve_back",
   };
