@@ -123,6 +123,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the Reliability card (or `GET /api/reliability`) as an admin.", "Look at the 7-day error budget and the bad events of the target named in the evidence."],
     where: ["`src/reliability/targets.ts` (how the targets and their budgets are counted)", "the code behind the bad events of the target named in the evidence"],
   },
+  "error-budget-pending": {
+    title: "Stories that needed help may use up a reliability target's error budget",
+    happened: "Stories of a repository that already needed help are still running. If they end as bad, they use up the 7-day error budget of Stories done without help.",
+    effect: "When the budget is used up, the repository builds reliability work first and no new feature story starts while it waits.",
+    expected: "Each reliability target keeps room for the stories that are still running.",
+    reproduce: ["Open the Reliability card (or `GET /api/reliability`) as an admin.", "Look at the 7-day error budget of the target named in the evidence.", "Open the stories named in the evidence line and look at the run that failed or needed help."],
+    where: ["`pendingBadStories` in `src/reliability/targets.ts` (which running stories already needed help)", "the code behind the failed or helped runs of the stories named in the evidence"],
+  },
   "restart-loop": {
     title: "Runs that step aside are restarted in a loop",
     happened: "The same run was resumed again and again within a few minutes. It steps aside (it waits or stops) and is started again at once, and again.",

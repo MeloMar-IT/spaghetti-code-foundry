@@ -137,6 +137,40 @@ export function edgeTargets(results: readonly TargetResult[]): EdgeTarget[] {
   return out;
 }
 
+/** A target that stories still running, which already needed help, would use up if they end as bad (#2036). */
+export interface PendingTarget {
+  id: TargetId;
+  label: string;
+  counts: TargetResult["counts"];
+  used: number;
+  allowed: number;
+  left: number;
+  /** How many such stories are still running. */
+  pending: number;
+  /** Their issue numbers (at most `PENDING_ISSUES_SHOWN`, ascending). */
+  issues: number[];
+}
+export const PENDING_ISSUES_SHOWN = 5;
+
+/**
+ * The targets that running stories, which already needed help, would use up if they end as bad (#2036). Only the stories target
+ * is judged: the others have no event that is bad before it is counted. A budget that is used up now is left to `spentTargets`.
+ */
+export function pendingTargets(results: readonly TargetResult[], pending: { count: number; issues: readonly number[] }): PendingTarget[] {
+  const n = pending.count;
+  if (!(n >= 1)) return [];
+  const out: PendingTarget[] = [];
+  for (const t of results) {
+    if (t.id !== "stories_unaided") continue;
+    const w = t.windows.find((x) => x.days === BUDGET_DAYS);
+    if (!w) continue;
+    if (w.counted > 0 && w.bad > 0 && w.budget.left <= 0) continue;
+    if (targetBudget(t.objective, w.bad + n, w.counted + n).left > 0) continue;
+    out.push({ id: t.id, label: t.label, counts: t.counts, used: w.budget.used, allowed: w.budget.allowed, left: w.budget.left, pending: n, issues: pending.issues.slice(0, PENDING_ISSUES_SHOWN) });
+  }
+  return out;
+}
+
 /** Waits for `p`, but rejects as soon as `signal` is aborted, so a request that never answers does not hold its caller (#1274). */
 export function untilAborted<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return p;
@@ -203,6 +237,12 @@ export function edgeText(t: EdgeTarget): string {
   return `${t.label}: ${num(t.used)} bad ${countWord(t)} in 7 days, ${num(t.allowed)} allowed, ${num(t.left)} left; one more bad one uses up the budget`;
 }
 
+/** One pending target in words. */
+export function pendingText(t: PendingTarget): string {
+  const list = t.issues.length ? ` (${t.issues.map((i) => `#${i}`).join(", ")})` : "";
+  return `${t.label}: ${num(t.used)} bad ${countWord(t)} in 7 days, ${num(t.allowed)} allowed, ${t.pending} more already needed help and are still running${list}; if they end as bad, the budget is used up`;
+}
+
 /** The notice for the owner: which target, by how much, and what is built first now. */
 export function noticeText(repo: string, targets: readonly SpentTarget[]): string {
   return `${repo} has used the error budget of ${targets.map(spentText).join("; ")}. Bug stories and stories of a reliability epic go first now, and no new feature story starts while they wait.`;
@@ -257,6 +297,10 @@ export interface RepoBudget {
   burning?: BurningTarget[];
   /** Targets one bad event from a used-up budget, not yet low (#1527). */
   edge?: EdgeTarget[];
+  /** Targets that running stories which already needed help would use up if they end as bad (#2036). */
+  pending?: PendingTarget[];
+  /** Pending stories cannot be judged now (an unreadable or unloaded run, missing evidence of an open story): no pending finding opens or closes (#2036). */
+  pendingUnsure?: boolean;
   /** Targets whose records could not be read in full: that such a target is not in `low` says nothing (#1274). */
   unknown?: TargetId[];
   /** When the records were read (ISO); a later answer is newer (#1274). */

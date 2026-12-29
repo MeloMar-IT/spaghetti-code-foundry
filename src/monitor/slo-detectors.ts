@@ -1,6 +1,6 @@
 import { cleanLine } from "../errors.js";
 import { HOUR, latest, nthOldest, plural, reportable, type Detector, type DetectorInput, type ErrorBudgetReading } from "./detectors.js";
-import { BUDGET_DAYS, BURN_MIN_BAD, BURN_SHARE, burnPercent, burnText, daysLeft, edgeText, LOW_SHARE, lowText, usedPercent } from "../reliability/budget.js";
+import { BUDGET_DAYS, BURN_MIN_BAD, BURN_SHARE, burnPercent, burnText, daysLeft, edgeText, LOW_SHARE, lowText, pendingText, usedPercent } from "../reliability/budget.js";
 import type { Finding, FindingInput } from "./findings.js";
 import { SETTLE_MS, type StepVisit } from "./slo-input.js";
 import { compareCodeUnits } from "../code-unit-order.js";
@@ -279,6 +279,7 @@ const round1 = (n: number) => Math.round(n * 10) / 10;
 const budgetFingerprint = (repo: string, id: string) => `error-budget-low|${repo.toLowerCase()}|${id}`;
 const burnFingerprint = (repo: string, id: string) => `error-budget-burn|${repo.toLowerCase()}|${id}`;
 const edgeFingerprint = (repo: string, id: string) => `error-budget-edge|${repo.toLowerCase()}|${id}`;
+const pendingFingerprint = (repo: string, id: string) => `error-budget-pending|${repo.toLowerCase()}|${id}`;
 const freshReading =(b: { at: string }, now: Date) => {
   const t0 = Date.parse(b.at);
   return Number.isFinite(t0) && now.getTime() - t0 <= BUDGET_READING_MS;
@@ -295,9 +296,9 @@ export function keptSeverity(found: FindingInput[], stored: readonly Finding[], 
 }
 
 /**
- * The open `error-budget-low`, `error-budget-burn` and `error-budget-edge` findings that are over: a fresh reading of their
- * repository no longer shows the target (a burn finding stays open while its target is burning or low, an edge finding while
- * it is edge, burning or low), or the repository is not watched any more. A missing or stale reading, or a target whose
+ * The open `error-budget-low`, `error-budget-burn`, `error-budget-edge` and `error-budget-pending` findings that are over: a
+ * fresh reading of their repository no longer shows the target (a burn finding stays open while its target is burning or low,
+ * an edge finding while it is edge, burning or low, a pending finding while it is pending or spent), or the repository is not watched any more. A missing or stale reading, or a target whose
  * records are not complete, is no recovery, so the finding stays open (see mergeFindings).
  */
 export function errorBudgetResolved(stored: readonly Finding[], readings: readonly ErrorBudgetReading[] | undefined, watched: ReadonlySet<string>, now: Date): string[] {
@@ -305,7 +306,8 @@ export function errorBudgetResolved(stored: readonly Finding[], readings: readon
   for (const f of stored) {
     const burn = f.detector === "error-budget-burn";
     const edge = f.detector === "error-budget-edge";
-    if (!burn && !edge && f.detector !== "error-budget-low") continue;
+    const pending = f.detector === "error-budget-pending";
+    if (!burn && !edge && !pending && f.detector !== "error-budget-low") continue;
     if (f.gone || !f.repo) continue;
     const repo = f.repo.toLowerCase();
     if (!watched.has(repo)) { out.push(f.fingerprint); continue; }
@@ -317,6 +319,12 @@ export function errorBudgetResolved(stored: readonly Finding[], readings: readon
     let fingerprintOf = budgetFingerprint;
     if (burn) { shown = burnOrLow; fingerprintOf = burnFingerprint; }
     if (edge) { shown = [...(reading.edge ?? []), ...burnOrLow]; fingerprintOf = edgeFingerprint; }
+    // A pending finding stays open while its target is pending, or spent (the stories ended as bad: the fault got worse).
+    if (pending) {
+      // Unsure pending stories: no judgement either way, so the finding stays open.
+      if (reading.pendingUnsure) continue;
+      shown = [...(reading.pending ?? []), ...reading.low.filter((t) => t.spent)]; fingerprintOf = pendingFingerprint;
+    }
     const still = [...shown.map((t) => t.id), ...(reading.unknown ?? [])];
     if (!still.some((id) => fingerprintOf(reading.repo, id) === f.fingerprint)) out.push(f.fingerprint);
   }
@@ -421,4 +429,37 @@ const errorBudgetEdge: Detector = {
   },
 };
 
-export const SLO_DETECTORS: Detector[] = [policyServiceFailure, evidenceFinalization, stepLatencyP95, repeatedToolDenial, abnormalOutput, errorBudgetLow, errorBudgetBurn, errorBudgetEdge];
+const errorBudgetPending: Detector = {
+  name: "error-budget-pending",
+  repair: "auto",
+  description: "Stories that already needed help are still running. If they end as bad, they use up a repository's 7-day error budget for stories done without help, before any other budget warning shows it.",
+  slo: {
+    owner: "admin",
+    threshold: () => `at least 1 story that already needed help (a failed, cancelled or resumed run, or a decided approval) is still running, and counting it as bad would use up the ${BUDGET_DAYS}-day error budget of Stories done without help, which is not used up yet`,
+    window: () => `last ${BUDGET_DAYS} days`,
+    action: "Open the stories named in the finding, find why their runs failed or needed help, and fix that cause before they end.",
+  },
+  run({ now, errorBudgets }) {
+    const out: FindingInput[] = [];
+    for (const b of errorBudgets ?? []) {
+      if (!freshReading(b, now) || b.pendingUnsure) continue;
+      // A target with records missing may only look pending: it is not judged, and an open finding stays (see errorBudgetResolved).
+      const skip = new Set([...(b.unknown ?? []), ...b.low.filter((t) => t.spent).map((t) => t.id)]);
+      for (const t of b.pending ?? []) {
+        if (skip.has(t.id)) continue;
+        out.push({
+          detector: "error-budget-pending",
+          fingerprint: pendingFingerprint(b.repo, t.id),
+          severity: "minor",
+          summary: `${t.label} of ${b.repo} has ${round1(t.used)} bad stories in the last ${BUDGET_DAYS} days and ${t.pending} more ${t.pending === 1 ? "story" : "stories"} that already needed help and are still running; if they end as bad, its error budget is used up.`,
+          evidence: { counts: { bad: round1(t.used), allowed: round1(t.allowed), left: round1(t.left), pending: t.pending }, times: [b.at], repos: [b.repo], lines: [pendingText(t)] },
+          about: "foundry",
+          repo: b.repo,
+        });
+      }
+    }
+    return out;
+  },
+};
+
+export const SLO_DETECTORS: Detector[] = [policyServiceFailure, evidenceFinalization, stepLatencyP95, repeatedToolDenial, abnormalOutput, errorBudgetLow, errorBudgetBurn, errorBudgetEdge, errorBudgetPending];
