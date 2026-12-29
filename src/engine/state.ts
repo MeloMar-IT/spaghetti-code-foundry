@@ -360,6 +360,8 @@ export interface RunAnswer {
   by: string;
   /** The comments a work-source watcher took the answer from (workCommentRef), so a restart does not save them again (#1967). Absent otherwise. */
   comments?: string[];
+  /** The question round the answer was saved for (answerWaitKey of the stop). Absent for answers saved without a round. Older versions ignore it. */
+  round?: string;
 }
 
 export const ANSWER_MAX_CHARS = 4000;
@@ -797,7 +799,7 @@ export function saveRun(s: RunSummary) {
 }
 
 /** Writes beside run.json and renames over it: a full disk or a kill leaves the old file whole (#1337). Keeps the old mode. */
-function replaceRunFile(file: string, text: string): void {
+export function replaceRunFile(file: string, text: string): void {
   let mode: number | undefined;
   try {
     mode = statSync(file).mode & 0o777;
@@ -978,6 +980,11 @@ export function appendLiveLog(runDir: string, line: string) {
   } catch {
     // run dir removed (e.g. by clean) — logging must never break a run
   }
+}
+
+/** Like appendLiveLog, but a failed write throws: the caller must know that the line is not there. */
+export function appendLiveLogChecked(runDir: string, line: string): void {
+  appendFileSync(liveLogFile(runDir), line + "\n");
 }
 
 export function readLiveLog(runDir: string): string[] {

@@ -4679,7 +4679,7 @@ watchers:
 - **What goes back to the ticket.** Each message is a comment, posted once:
   - **started**, when the run starts, with a link to the run;
   - **the plan**, once per planning round (its `PLAN_STATUS` and `ROUTE` lines are left out);
-  - **needs more information**, with the questions. Answer them on the run page, then resume the run;
+  - **needs more information**, with the questions. Answer them in a comment on the ticket, or on the run page;
   - **finished**, with the pull request link and the summary of the work;
   - **could not finish**, with the reason of the failure.
 
@@ -4687,6 +4687,18 @@ watchers:
   Before it posts, the watcher looks for that marker in the ticket's comments, so a repeat after a restart
   posts nothing twice. A comment that fails is tried again at a later check, with a longer wait each time,
   up to an hour.
+- **Answering on the ticket (#1948).** When a run needs more information, the questions comment asks for an
+  answer on the ticket. A comment after that questions comment is the run's answer when its author's Jira
+  account is mapped to a Foundry account (an admin maps it with `PUT /api/users/:id/jira-account`), and the
+  run resumes at the next check. Only the run's owner counts; an unmapped comment, or one by another person,
+  changes nothing. The run log gets the line `· Jira: a comment by a person who is not mapped to a Foundry account was ignored`
+  once for each such comment, without its text. Comments by the Foundry, comments with a Foundry marker and
+  `/overrule` are never answers. `/defaults` is passed on as the answer, and "Decided by the Foundry" decisions
+  of the plan are still taken as answers. A reply counts only for the round of questions it follows: an answer
+  for an earlier round is refused, and a run that moved on while the read was pending gets nothing. Each
+  comment is used once, also after a restart. A reply too long for an answer is not used; a shorter reply is.
+  A check reads the replies of at most 20 waiting tickets. The place rotates from check to check, so a run
+  that is 21st in line is reached at a later check.
 - **Status changes.** With `jira_transitions`, the ticket moves to `started` after the started comment, and
   to `done` after the finished comment. The names are the status names of your Jira workflow. If Jira has no
   such status, the ticket does not move: the watcher says so in the log and tries again at later checks.

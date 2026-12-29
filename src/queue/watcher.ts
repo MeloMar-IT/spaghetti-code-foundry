@@ -5,7 +5,7 @@ import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
-import { OVERRULED_REASON, appendLiveLog, isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, runPlace, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
+import { OVERRULED_REASON, appendLiveLog, appendLiveLogChecked,isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, runPlace, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.js";
 import { activeRefusals, refusalFor, refusalLifted, refusalOf, type ActiveRefusal, type RefusalCheck } from "../governance/refusals.js";
 import { signInRetry } from "../auth/ai-sign-in.js";
@@ -65,6 +65,7 @@ import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { checkFixCommands } from "./pr-fix-watch.js";
 import { FixBacklogFile, prFixBacklogFile, type FixBacklog } from "./pr-fix-backlog.js";
+import type { JiraPerson } from "./jira-replies.js";
 import { JIRA_SOURCE_NAME, JiraPostLog, type JiraDiscovery, checkJira, jiraLockKey, jiraPostsFile, jiraRunSource, jiraRuns, jiraTrigger } from "./jira-watch.js";
 import { suppliedWorkSource } from "../work-sources/contract.js";
 import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
@@ -152,6 +153,8 @@ export const MAX_PENDING_TICKETS = 20;
 type LatestRuns = Pick<Map<string, RunSummary>, "get" | "has">;
 
 export interface WatcherDeps {
+  /** The Foundry account a Jira account id is mapped to (#1948). Without it a Jira watcher takes no replies as answers. */
+  jiraPerson?: (accountId: string) => JiraPerson | undefined;
   /** The config, read at use (a policy refusal is checked against it). Default: the config file. */
   config?: () => Config;
   /** Is the hotfix path switched on (hotfix_to_main)? Stories with a hotfix label are then not held by a red base branch. */
@@ -3883,6 +3886,10 @@ export class Watcher {
   /** Tickets whose read failed (a wait that lasts across checks) and the place where discovery goes on; both are lost at a restart. */
   private jiraReadRetry = new Map<number, { n: number; until: number }>();
   private jiraDiscovery: JiraDiscovery = {};
+  /** Where the reply phase goes on at the next check (lost at a restart). */
+  private jiraReplyCursor = { value: 0 };
+  /** The ignored comments whose live-log line was written in this process (lost at a restart, which may write one again). */
+  private jiraNoted = new Set<string>();
 
   /** One check of a Jira watcher (#1745): the posts that are due, then new `jira-story` runs for the tickets with the label or assignee. */
   private async tickJira(token: number, checkStartedAt: number) {
@@ -3890,6 +3897,7 @@ export class Watcher {
     if (!source) throw new Error(`no plugin supplies the work source "${JIRA_SOURCE_NAME}": load the Jira plugin (see the user guide, "Jira watcher")`);
     const posts = (this.jiraPosts ??= new JiraPostLog(jiraPostsFile(this.cfg.id)));
     const sch = this.d.scheduler;
+    const person = this.d.jiraPerson;
     const once = (msg: string) => {
       if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
     };
@@ -3917,6 +3925,34 @@ export class Watcher {
       runLink: (id) => appLink(this.d.publicUrl?.(), `#/runs/${id}`),
       alive: () => token === this.tickToken && !this.retired,
       now: () => Date.now(),
+      ...(person ? {
+        replies: {
+          person,
+          cursor: this.jiraReplyCursor,
+          noted: this.jiraNoted,
+          // the same rule as the run page: a person answers the runs they started (scheduler.ownerOf, permissions.ts "own")
+          mayAnswer: (runId, userId) => sch.ownerOf(runId) === userId,
+          answer: ({ runId, ticketId, text, by, comments, waitKey }) => {
+            if (this.retired) throw new Error("this watcher was stopped");
+            try {
+              sch.answer(runId, text, by, { lockKey: jiraLockKey(this.repo, ticketId), source: jiraRunSource(this.cfg.id, ticketId) }, comments, waitKey);
+            } catch (e) {
+              if (e instanceof AnswerRefused) return e.kind === "size" ? "too long" : { refused: e.message };
+              throw e;
+            }
+            return "saved";
+          },
+          replay: ({ runId, ticketId, waitKey, ref }) => {
+            if (this.retired) throw new Error("this watcher was stopped");
+            return sch.resumeAnswered(runId, waitKey, ref, { lockKey: jiraLockKey(this.repo, ticketId), source: jiraRunSource(this.cfg.id, ticketId) });
+          },
+          liveLog: (runId, line) => {
+            const run = sch.get(runId);
+            if (!run) throw new Error(`run ${runId} cannot be read`);
+            appendLiveLogChecked(run.runDir, line);
+          },
+        },
+      } : {}),
     });
   }
 

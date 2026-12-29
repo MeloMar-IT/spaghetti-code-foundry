@@ -407,7 +407,7 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
       scheduler.answer(id, text, user.id, jobMetaFor(ctx, user, s, "ui answer"));
     } catch (e) {
       if (e instanceof RunHeldError) throw new HttpError(409, e.message);
-      if (e instanceof AnswerRefused) throw new HttpError(e.kind === "state" ? 409 : e.kind === "size" ? 400 : 500, e.message);
+      if (e instanceof AnswerRefused) throw new HttpError(e.kind === "state" ? 409 : e.kind === "secrets" ? 500 : 400, e.message);
       throw e;
     }
     auditAction(ctx.diagLog, user.id, "run-answer", id);

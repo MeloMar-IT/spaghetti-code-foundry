@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, delimiter, dirname, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
 import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryLine, stepRetryAction } from "./transient-retry.js";
@@ -86,7 +86,7 @@ import { lockRoot, markRunning, recoverRunBeforeRead, restartInterrupted, runAwa
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pauseEntry, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
-import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isPausedForUpdate, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, runUpdatedAt, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
+import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isPausedForUpdate, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, replaceRunFile, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, runUpdatedAt, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
 import { outsideGateStep, outsideRequestBase, resolveGateName, type OutsideOutcome } from "./outside-gate.js";
 import { approveExactCommit, prepareExactCommit, recordApprovalOutcome, verifyChange } from "../merge-approval.js";
 import { gateCommands } from "../merge-scan-gate.js";
@@ -1073,15 +1073,24 @@ export function cancelStoppedRun(runsDir: string, runId: string, config: Config 
 }
 
 export class AnswerRefused extends Error {
-  constructor(public kind: "state" | "size" | "secrets", message: string) {
+  constructor(public kind: "state" | "size" | "secrets" | "text", message: string) {
     super(message);
   }
 }
 
-/** Saves an answer with a stopped run that no engine runs. Throws AnswerRefused and writes nothing when it cannot. `undo` puts the old bytes of run.json back. */
-export function saveAnswer(runsDir: string, runId: string, text: string, by: string, comments?: string[]): { run: RunSummary; undo: () => void } {
+/** The question round of a stopped run: an answer read for one round must not land in a later one. */
+export function answerWaitKey(s: Pick<RunSummary, "resumes" | "finishedAt">): string {
+  return `${s.resumes ?? 0}@${s.finishedAt ?? ""}`;
+}
+
+/**
+ * Saves an answer with a stopped run that no engine runs. Throws AnswerRefused and writes nothing when it cannot. `undo` puts the old bytes of run.json back.
+ * With a `waitKey` (see answerWaitKey) the answer is saved only while the run is still in the round the key names.
+ */
+export function saveAnswer(runsDir: string, runId: string, text: string, by: string, comments?: string[], waitKey?: string): { run: RunSummary; undo: () => void } {
   const s = loadRun(runsDir, runId);
   if (!s || s.status !== "stopped" || !s.flowDef || !s.state?.next) throw new AnswerRefused("state", "this run did not stop with questions");
+  if (waitKey !== undefined && answerWaitKey(s) !== waitKey) throw new AnswerRefused("state", "the run went on since its questions were read");
   let clean: string;
   try {
     clean = requireRedaction().redact(text);
@@ -1090,9 +1099,12 @@ export function saveAnswer(runsDir: string, runId: string, text: string, by: str
   }
   if (Buffer.byteLength(clean) > answerRoom(s)) throw new AnswerRefused("size", `the task and all answers together can be at most ${TASK_MAX_BYTES} bytes`);
   const before = readFileSync(runFile(s.runDir));
-  s.answers = [...(Array.isArray(s.answers) ? s.answers : []), { at: new Date().toISOString(), text: clean, by, ...(comments?.length ? { comments: [...comments] } : {}) }];
+  s.answers = [...(Array.isArray(s.answers) ? s.answers : []), {
+    at: new Date().toISOString(), text: clean, by, ...(comments?.length ? { comments: [...comments] } : {}), ...(waitKey !== undefined ? { round: waitKey } : {}),
+  }];
   saveRun(s);
-  return { run: s, undo: () => writeFileSync(runFile(s.runDir), before) };
+  // the old bytes go back through the same atomic write as every run.json change: a failed restore keeps the file that is there
+  return { run: s, undo: () => replaceRunFile(runFile(s.runDir), before.toString("utf8")) };
 }
 
 /** The usage events of a run that ended (nothing for a run that is only stopped or waiting). Never throws. */

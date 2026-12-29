@@ -205,7 +205,7 @@ describe("posts", () => {
     const w = world();
     withRecord(w, record({ status: "stopped", resumes: 2, history: [rec("plan", false, "1. Which API?\nPLAN_STATUS: NEEDS_INFO"), rec("ask_for_info", true, "1. Which API?")] }), { status: "stopped" });
     await checkJira(w.deps());
-    expect(bodies(w).some((x) => x.includes("1. Which API?") && x.includes("run page") && x.includes("post=needs_info-2"))).toBe(true);
+    expect(bodies(w).some((x) => x.includes("1. Which API?") && x.includes("comment on this ticket") && x.includes("post=needs_info-2"))).toBe(true);
     expect(bodies(w).some((x) => x.includes("post=plan-"))).toBe(false);
 
     const f = world();
