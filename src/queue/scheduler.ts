@@ -8,7 +8,7 @@ import { workspaceRefused } from "../engine/isolation.js";
 import { knownWorkspace, limitsOf as workspaceLimitsOf, workspaceForJob } from "../workspaces/index.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId, type WorkspaceLimits } from "../workspaces/list.js";
 import type { RunInputFile } from "../engine/workspace.js";
-import { AnswerRefused, cancelStoppedRun, cancelWaitingRun, effectiveVars, newRunId, resumeRun, runFlow, saveAnswer, skillWriteRefused } from "../engine/runner.js";
+import { AnswerRefused, answerWaitKey, cancelStoppedRun, cancelWaitingRun, effectiveVars, newRunId, resumeRun, runFlow, saveAnswer, skillWriteRefused } from "../engine/runner.js";
 import { markedRunning, markRunInterrupted, recoverRunBeforeRead, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent } from "../engine/running.js";
 import { steppedAsideFor } from "./waiting-issues.js";
 import { runDriverHolder, RunHeldError, withRunStateLock, type DriverHolder } from "../engine/run-driver.js";
@@ -479,14 +479,15 @@ export class Scheduler {
   }
 
   /** Saves an answer with a stopped run and queues its resume, in one synchronous step. The text goes to run.json only, as do the work item comments it came from. */
-  answer(runId: string, text: string, by: string, meta: JobMeta = {}, comments?: string[]): void {
+  answer(runId: string, text: string, by: string, meta: JobMeta = {}, comments?: string[], waitKey?: string): void {
+    if ([text, by, ...(comments ?? [])].some((v) => v.includes("\u0000"))) throw new AnswerRefused("text", "the answer has characters that are not allowed");
     if (this.removedRun(runId)) throw new AnswerRefused("state", WORKSPACE_REMOVED);
     if (this.inRunsArchive(runId)) throw new AnswerRefused("state", RUN_IN_ARCHIVE);
     if (this.isActive(runId) || this.isQueued(runId)) throw new Error(`run ${runId} is already queued or running`);
     const save = () => {
       const holder = this.heldBy(runId);
       if (holder) throw new RunHeldError(holder);
-      const { undo } = saveAnswer(this.o.runsDir, runId, text, by, comments);
+      const { undo } = saveAnswer(this.o.runsDir, runId, text, by, comments, waitKey);
       try {
         this.put({ kind: "resume", runId }, meta);
       } catch (e) {
@@ -507,6 +508,43 @@ export class Scheduler {
     } catch {
       // The answer and its job are saved: a queue write that fails now does not fail the call. The next queue change writes the file again.
     }
+  }
+
+  /**
+   * Queues the resume of a run whose answer was saved but not resumed (a crash between the two), only while the run is still in the
+   * round `waitKey` names, still stopped, and its last answer names `ref` and is newer than the stop. Returns "queued", or why not.
+   */
+  resumeAnswered(runId: string, waitKey: string, ref: string, meta: JobMeta = {}): string {
+    if (this.removedRun(runId)) return WORKSPACE_REMOVED;
+    if (this.inRunsArchive(runId)) return RUN_IN_ARCHIVE;
+    if (this.isActive(runId) || this.isQueued(runId)) return "the run is already queued or running";
+    const go = (): string => {
+      const holder = this.heldBy(runId);
+      if (holder) throw new RunHeldError(holder);
+      const run = this.get(runId);
+      const last = run?.answers?.at(-1);
+      if (!run || run.status !== "stopped" || answerWaitKey(run) !== waitKey) return "the run went on since its answer was read";
+      if (last?.round !== waitKey || !last.comments?.includes(ref)) return "the last answer is not the one of this reply";
+      try {
+        this.put({ kind: "resume", runId }, meta);
+      } catch (e) {
+        // the queue file was not written: the job leaves memory too, so the next check can queue it again
+        const i = this.pending.findIndex((p) => p.runId === runId);
+        if (i >= 0) this.pending.splice(i, 1);
+        throw e;
+      }
+      return "queued";
+    };
+    const dir = runDirOf(this.o.runsDir, runId);
+    const r = dir ? withRunStateLock(dir, go) : "no such run";
+    if (r === "queued") {
+      try {
+        this.pump();
+      } catch {
+        // the job is saved; the next queue change writes the file again
+      }
+    }
+    return r;
   }
 
   submit(job: Job, meta: JobMeta = {}): string {
