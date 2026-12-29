@@ -113,6 +113,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "run-docker.json", "repositories whose run containers get a Docker of their own for tests", VERSIONED),
   item("essential", "preview-environments.json", "which environment of each repository is used for previews of waiting stories (a name only), and a change whose audit line may not be written yet", VERSIONED),
   item("state", "preview-deploys.json", "the newest previews per story: branch, commit, state, link and who started it (never a token)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "environment-checks.json", "the checks of the running app after each deploy or preview: addresses, status codes, times, the smoke workflow run and its artifact links, and who started the deploy (never a token)", { ...PERSONAL, ...VERSIONED }),
   item("essential", "environments.json","the environments an admin named for each repository (name, GitHub deployment environment, workflow, smoke paths)", VERSIONED),
   item("essential", "run-images.json", "the run image each repository names as its own, and the base version its last run found", VERSIONED),
   item("state", "controller-changes.json", "the controller's recent changes, for its limits (ids, setting names and times only)", VERSIONED),
