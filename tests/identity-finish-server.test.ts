@@ -128,6 +128,14 @@ describe("a provider with finish()", () => {
     expect(problems.filter((p) => p.includes("finish() gave an answer that is not valid"))).toHaveLength(1);
   });
 
+  it("answers the fixed 503 for /\u4f60\u597d and reports the bad answer once", async () => {
+    supply({ resolve: () => null, finish: () => ({ location: "/\u4f60\u597d" }) });
+    const r = await finish("a=b");
+    expect(r.status).toBe(503);
+    expect(r.body).toBe(FIXED_503);
+    expect(problems.filter((p) => p.includes("finish() gave an answer that is not valid"))).toHaveLength(1);
+  });
+
   it("answers 413 for a body over 64 KiB and for 21 fields", async () => {
     supply({ resolve: () => null, finish: () => GOOD });
     expect((await finish(`a=${"x".repeat(64 * 1024)}`)).status).toBe(413);

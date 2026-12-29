@@ -1,3 +1,4 @@
+import { validateHeaderValue } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_REDIRECTING,
@@ -62,6 +63,24 @@ describe("readIdentityRedirect with sameSite", () => {
   it("refuses a location that is not printable ASCII, also without the option (a Location header would not be sent)", () => {
     expect(readIdentityRedirect({ location: "/\u2713" })).toBeUndefined();
     expect(readIdentityRedirect({ location: "https://idp.example.invalid/\u00e9" })).toBeUndefined();
+  });
+  it("refuses every location that Node's header check refuses, with and without sameSite", () => {
+    const wrong: number[] = [];
+    let refused = 0;
+    for (let c = 0; c <= 0xffff; c++) {
+      const v = "/" + String.fromCodePoint(c);
+      let nodeRefuses = false;
+      try {
+        validateHeaderValue("location", v);
+      } catch {
+        nodeRefuses = true;
+      }
+      if (!nodeRefuses) continue;
+      refused++;
+      if (readIdentityRedirect({ location: v }) !== undefined || readIdentityRedirect({ location: v }, { sameSite: true }) !== undefined) wrong.push(c);
+    }
+    expect(wrong).toEqual([]);
+    expect(refused).toBeGreaterThan(0);
   });
   it("refuses a cookie name that is not scf_idp_*", () => {
     expect(readIdentityRedirect({ location: "/", cookies: [{ name: "scf_session_1", value: "a", maxAgeSeconds: 1 }] }, { sameSite: true })).toBeUndefined();
