@@ -2716,7 +2716,7 @@ steps:
     repo_access: false
     jump_only: true
     max_visits: 1
-    timeout_sec: 3600
+    timeout_sec: 4800
     description: "Fixed rules, no model: the repository's own formatter for a failed static check, a simple version bump a review asks for (checked by the test command); each fix is checked again. An empty list goes on to docs"
     run: |-
       out=$(node "$FACTORY_TOOLS/rule-fix.mjs" "{{run.dir}}"); code=$?

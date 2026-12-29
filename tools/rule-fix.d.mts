@@ -1,5 +1,6 @@
 // Types of tools/rule-fix.mjs for the tests (the same pattern as tools/plan-security.d.mts). A result is either its fields or a `reason`.
 export const VERSION_FILES: readonly string[];
+export const RULE_FIX_BUDGET_MS: number;
 export function versionBump(finding: unknown): { file?: string; version?: string; reason?: string };
 export function setVersion(name: string, text: string, version: string): { text?: string; old?: string; reason?: string };
 export function safeWrite(

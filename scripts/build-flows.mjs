@@ -4569,8 +4569,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       type: "shell",
       ...FINDINGS_STEP,
       repo_access: false,
-      // the formatter (10 min), the static check (20 min) and the test command after a bump (15 min) can all run
-      timeout_sec: 3600,
+      // all in a row: the formatter (10 min), the static check (20 min), the test command after a bump (15 min), the static check
+      // once more (20 min) and up to five detect calls (30 s each) = 67.5 min, plus spare time for saving and restoring (tools/rule-fix.mjs RULE_FIX_BUDGET_MS)
+      timeout_sec: 4800,
       description: "Fixed rules, no model: the repository's own formatter for a failed static check, a simple version bump a review asks for (checked by the test command); each fix is checked again. An empty list goes on to docs",
       run: [
         'out=$(node "$FACTORY_TOOLS/rule-fix.mjs" "{{run.dir}}"); code=$?',

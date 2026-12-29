@@ -1,13 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import type { Flow, ShellStep } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
-import { hasVersion, runCommand, safeWrite, setVersion, staticCommand, versionBump } from "../tools/rule-fix.mjs";
+import { hasVersion, RULE_FIX_BUDGET_MS, runCommand, safeWrite, setVersion, staticCommand, versionBump } from "../tools/rule-fix.mjs";
 import { flowPath } from "./helpers/fake-github.js";
 
 // test-budget: about 6 s on a quiet machine; the step cases start a real git repository, node and a shell each (about 25 runs), so a loaded machine can take over 20 s.
@@ -47,7 +47,7 @@ const FORMAT = (stage: boolean) => [
 ].join("\n");
 
 /** A story: a git repository with one commit, a story change in src/a.js, a fake npm, and findings.json in a separate run folder. */
-function story(opts: { formatter?: boolean; stage?: boolean; findings?: Finding[]; version?: string; a?: string; breakAt?: string; testCmd?: string; swap?: boolean; rewriteTo?: string } = {}) {
+function story(opts: { formatter?: boolean; stage?: boolean; findings?: Finding[]; version?: string; a?: string; breakAt?: string; testCmd?: string; swap?: boolean; rewriteTo?: string; tamper?: string; nested?: boolean } = {}) {
   const root = tmp();
   const repo = join(root, "repo");
   const runDir = join(root, "run");
@@ -67,6 +67,8 @@ function story(opts: { formatter?: boolean; stage?: boolean; findings?: Finding[
     `const bad = ${JSON.stringify(opts.breakAt ?? "")};`,
     'const v = JSON.parse(readFileSync("package.json", "utf8")).version;',
     `if (bad && v === bad && ${opts.swap === true}) { unlinkSync("package.json"); symlinkSync(${JSON.stringify(outside)}, "package.json"); }`,
+    // With `tamper`, the failing run runs this code (JavaScript, in the checkout) before it exits: what a hostile or broken test could do.
+    `if (bad && v === bad) {\n${opts.tamper ?? ""}\n}`,
     // With `rewriteTo`, a passing run still changes the version in the manifest (a check that edits what it checks).
     `if (${JSON.stringify(opts.rewriteTo ?? "")}) writeFileSync("package.json", readFileSync("package.json", "utf8").replace(v, ${JSON.stringify(opts.rewriteTo ?? "")}));`,
     "process.exit(bad && v === bad ? 1 : 0);",
@@ -74,6 +76,10 @@ function story(opts: { formatter?: boolean; stage?: boolean; findings?: Finding[
   writeFileSync(join(repo, "scripts", "format.mjs"), FORMAT(opts.stage === true));
   writeFileSync(join(repo, "src", "a.js"), "const a = 1;\n");
   writeFileSync(join(repo, "other.js"), "const o = 1;\n");
+  if (opts.nested === true) {
+    mkdirSync(join(repo, "packages", "a"), { recursive: true });
+    writeFileSync(join(repo, "packages", "a", "package.json"), JSON.stringify({ name: "a", version: "1.3.0" }, null, 2) + "\n");
+  }
   writeFileSync(join(fake, "npm"), '#!/bin/sh\nexec node "scripts/$2.mjs"\n');
   chmodSync(join(fake, "npm"), 0o755);
   git(repo, "init", "-q", "-b", "develop");
@@ -86,7 +92,9 @@ function story(opts: { formatter?: boolean; stage?: boolean; findings?: Finding[
   const run = async (env: Record<string, string> = {}) => {
     const r = await runShellStepAlone({ flow, stepId: "rule_fix", workspace: repo, runDir, runId: "r-1", vars: { static_check_cmd: "node lint.mjs", test_cmd: opts.testCmd ?? "node run-tests.mjs" }, fakeTools: fake, env });
     const step = flow.steps.find((s) => s.id === "rule_fix") as ShellStep & { on_success?: string };
-    const next = r.ok ? (/^NEXT: none$/m.test(r.output) ? "docs" : step.on_success) : undefined;
+    // the engine's rule (src/engine/runner.ts): the first route whose pattern matches the output, else on_success
+    const route = step.routes?.find((rt) => new RegExp(rt.if, "m").test(r.output));
+    const next = r.ok ? (route?.goto ?? step.on_success) : undefined;
     return { ...r, next };
   };
   const saved = () => JSON.parse(readFileSync(join(runDir, "findings.json"), "utf8")) as { collect: { findings: Finding[]; cause: string; fixedByRule?: Array<{ id: string }> } };
@@ -413,6 +421,132 @@ describe("the rule_fix step", () => {
     const again = await s.run();
     expect(again.output).not.toContain("not applied");
     expect(s.saved().collect.findings.map((f) => f.id)).toEqual(["C1", "C2"]);
+  });
+
+  it("the time limit of rule_fix covers every command in a row", () => {
+    const step = flow.steps.find((x) => x.id === "rule_fix") as ShellStep;
+    expect(RULE_FIX_BUDGET_MS).toBeGreaterThanOrEqual(600000 + 2 * 1200000 + 900000);
+    expect((step.timeout_sec ?? 0) * 1000).toBeGreaterThanOrEqual(RULE_FIX_BUDGET_MS + 10 * 60_000);
+  });
+
+  it("an empty list (a repeat after a success) goes to docs and changes nothing", async () => {
+    const s = story({ findings: [] });
+    const listBefore = readFileSync(join(s.runDir, "findings.json"), "utf8");
+    const r = await s.run();
+    expect(r.ok, r.output + r.stderr).toBe(true);
+    expect(r.output.trimEnd().split("\n").at(-1)).toBe("NEXT: none");
+    expect(r.output).toContain("FINDINGS_LEFT: 0 (0 block)");
+    expect(r.next).toBe("docs");
+    expect(readFileSync(join(s.runDir, "findings.json"), "utf8")).toBe(listBefore);
+    expect(s.read("src/a.js")).toBe("const  a  =  1;\n");
+    expect(existsSync(join(s.runDir, "rule-fix-format.log"))).toBe(false);
+  });
+
+  it("a second run after the formatter fix goes to docs, not to the fix step", async () => {
+    const s = story();
+    expect((await s.run()).next).toBe("docs");
+    const again = await s.run();
+    expect(again.ok, again.output + again.stderr).toBe(true);
+    expect(again.next).toBe("docs");
+    expect(s.saved().collect.fixedByRule?.map((f) => f.id)).toEqual(["T1"]);
+  });
+
+  it("the manifest already has the version (a restart before the list was saved): the tests check it again and it is marked", async () => {
+    const s = story({ version: "1.3.0", findings: [review("C1", "package.json: bump the version to 1.3.0"), review("C2", "[low] src/a.js:1 rename the constant")] });
+    const r = await s.run();
+    expect(r.ok, r.output + r.stderr).toBe(true);
+    expect(r.output).toContain("already has 1.3.0");
+    expect(r.output).toContain("RULE_FIX: C1 already satisfied");
+    expect(s.read("package.json")).toContain('"version": "1.3.0"');
+    expect(s.saved().collect.findings.map((f) => [f.id, (f as { appliedByRule?: string }).appliedByRule])).toEqual([["C1", "version"], ["C2", undefined]]);
+    expect(r.next).toBe("fix_findings");
+    const again = await s.run();
+    expect(again.output).not.toContain("not applied");
+    expect(again.output).not.toContain("already satisfied");
+  });
+
+  it("the version is already there but the tests fail: the finding stays unmarked and the file is untouched", async () => {
+    const list = [review("C1", "bump the version in package.json to 1.3.0")];
+    const s = story({ version: "1.3.0", findings: list, breakAt: "1.3.0" });
+    const r = await s.run();
+    expect(r.ok, r.output + r.stderr).toBe(true);
+    expect(s.saved().collect.findings).toEqual(list);
+    expect(s.read("package.json")).toContain('"version": "1.3.0"');
+    expect(r.output).toContain("left as it is");
+    expect(r.next).toBe("fix_findings");
+  });
+
+  it("the version is already there and the test command is off: not marked, file unchanged", async () => {
+    const list = [review("C1", "bump the version in package.json to 1.3.0")];
+    const s = story({ version: "1.3.0", findings: list, testCmd: "off" });
+    const r = await s.run();
+    expect(r.ok, r.output + r.stderr).toBe(true);
+    expect(s.saved().collect.findings).toEqual(list);
+    expect(s.read("package.json")).toContain('"version": "1.3.0"');
+    expect(r.next).toBe("fix_findings");
+  });
+
+  it("two findings for a version the manifest already has are both marked", async () => {
+    const s = story({ version: "1.3.0", findings: [review("C1", "bump the version in package.json to 1.3.0"), review("C2", "package.json: set the version to 1.3.0")] });
+    const r = await s.run();
+    expect(r.ok, r.output + r.stderr).toBe(true);
+    expect(s.saved().collect.findings.map((f) => (f as { appliedByRule?: string }).appliedByRule)).toEqual(["version", "version"]);
+    expect(r.output).toContain("RULE_FIX: C2 already satisfied");
+  });
+
+  it("a version already there with a test command that un-formats a source file: the static finding goes back on the list", async () => {
+    const s = story({ version: "1.3.0", findings: [STATIC, review("C1", "bump the version in package.json to 1.3.0")], testCmd: "node dirty-tests.mjs" });
+    writeFileSync(join(s.repo, "dirty-tests.mjs"), 'import { writeFileSync } from "node:fs";\nwriteFileSync("src/a.js", "const  a  =  1;\\n");\n');
+    git(s.repo, "add", "dirty-tests.mjs");
+    git(s.repo, "commit", "-q", "-m", "tests");
+    const r = await s.run();
+    expect(r.ok, r.output + r.stderr).toBe(true);
+    expect(r.output).toContain("the static check fails after the version bumps");
+    expect(s.saved().collect.findings.map((f) => f.id)).toEqual(["T1", "C1"]);
+    expect(r.next).toBe("fix_findings");
+  });
+
+  it("the tests replace an already-there manifest by a FIFO: the rollback replaces it and does not wait on it", async () => {
+    const list = [review("C1", "bump the version in package.json to 1.3.0")];
+    const s = story({ version: "1.3.0", findings: list, breakAt: "1.3.0", tamper: 'const fs = await import("node:fs"); const cp = await import("node:child_process"); fs.unlinkSync("package.json"); cp.execFileSync("mkfifo", ["package.json"]);' });
+    const r = await s.run();
+    expect(r.ok, r.output + r.stderr).toBe(true);
+    expect(lstatSync(join(s.repo, "package.json")).isFile()).toBe(true);
+    expect(s.read("package.json")).toContain('"version": "1.3.0"');
+    expect(s.saved().collect.findings).toEqual(list);
+    expect(r.next).toBe("fix_findings");
+  });
+
+  it("the tests replace an already-there manifest by a link to an identical copy: the rollback puts the regular file back", async () => {
+    const list = [review("C1", "bump the version in package.json to 1.3.0")];
+    const s = story({ version: "1.3.0", findings: list, breakAt: "1.3.0", tamper: 'const fs = await import("node:fs"); fs.writeFileSync("../same.json", fs.readFileSync("package.json")); fs.unlinkSync("package.json"); fs.symlinkSync("../same.json", "package.json");' });
+    const r = await s.run();
+    expect(r.ok, r.output + r.stderr).toBe(true);
+    expect(lstatSync(join(s.repo, "package.json")).isSymbolicLink()).toBe(false);
+    expect(s.read("package.json")).toContain('"version": "1.3.0"');
+    expect(s.saved().collect.findings).toEqual(list);
+    expect(r.next).toBe("fix_findings");
+  });
+
+  it("the tests change only the mode of an already-there manifest: the rollback restores the mode", async () => {
+    const list = [review("C1", "bump the version in package.json to 1.3.0")];
+    const s = story({ version: "1.3.0", findings: list, breakAt: "1.3.0", tamper: 'const fs = await import("node:fs"); fs.chmodSync("package.json", 0o600);' });
+    const before = statSync(join(s.repo, "package.json")).mode & 0o777;
+    expect(before).not.toBe(0o600);
+    const r = await s.run();
+    expect(r.ok, r.output + r.stderr).toBe(true);
+    expect(statSync(join(s.repo, "package.json")).mode & 0o777).toBe(before);
+    expect(s.read("package.json")).toContain('"version": "1.3.0"');
+    expect(r.next).toBe("fix_findings");
+  });
+
+  it("the tests replace the folder of an already-there manifest by a link: the rollback stops and reports it, the file is not written through the link", async () => {
+    const list = [review("C1", "bump the version in packages/a/package.json to 1.3.0")];
+    const s = story({ version: "1.3.0", nested: true, findings: list, breakAt: "1.3.0", tamper: 'const fs = await import("node:fs"); fs.renameSync("packages", "../moved"); fs.symlinkSync("../moved", "packages");' });
+    const r = await s.run();
+    expect(r.ok).toBe(false);
+    expect(r.output).toContain("could not put packages/a/package.json back");
+    expect(readFileSync(join(s.repo, "..", "moved", "a", "package.json"), "utf8")).toContain('"version": "1.3.0"');
   });
 
   it("a version bump that makes the test command fail is undone, and the review point stays on the list", async () => {
