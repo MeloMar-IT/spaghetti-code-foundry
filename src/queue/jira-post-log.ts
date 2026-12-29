@@ -17,25 +17,37 @@ const LogSchema = logSchema(JIRA_POST_LOG_KEYS);
 const StrictLogSchema = logSchema(WORK_POST_LOG_KEYS);
 /** The Jira log without the count limit per run: a file written with too many keys (the bug of #2062) is read and compacted, not dropped. */
 const LegacySchema = z.object({ version: z.literal(1), runs: z.record(z.string(), z.array(z.string().max(JIRA_POST_KEY_MAX))) }).strict();
-const WATERMARK = /^(ignored|rejected):(\d{1,40})$/;
+const IGNORED_KEY = /^ignored:(\d{1,40})$/;
+const REJECTED_KEY = /^rejected:(?:upto-)?(\d{1,40})$/;
+/**
+ * The key that stands for "every numeric reply id up to this one was rejected". It starts with `rejected:` so that older builds keep the
+ * run, and an older reader takes the rest as a comment id that does not exist (it ignores it). Exact `rejected:<id>` keys keep their meaning.
+ */
+export const REJECTED_UPTO = "rejected:upto-";
 
-/** Folds the numeric `ignored:` and `rejected:` keys into the largest one of each kind (they are watermarks); other keys are kept in order. */
-function compact(keys: readonly string[]): string[] {
-  const top = new Map<string, string>();
-  const out: string[] = [];
+/**
+ * The keys without repeats. The numeric `ignored:` keys are always folded into the largest (a watermark). Only when the result is still
+ * over `limit` are the numeric `rejected:` keys folded into one `rejected:upto-<largest>`. Other keys keep their order.
+ */
+export function compactKeys(keys: readonly string[], limit: number): string[] {
+  let topIgnored: string | undefined;
+  const rest: string[] = [];
   for (const k of keys) {
-    const m = WATERMARK.exec(k);
+    const m = IGNORED_KEY.exec(k);
     if (!m) {
-      if (!out.includes(k)) out.push(k);
-      continue;
-    }
-    const kind = m[1]!;
-    const id = m[2]!;
-    const old = top.get(kind);
-    if (old === undefined || BigInt(id) > BigInt(old)) top.set(kind, id);
+      if (!rest.includes(k)) rest.push(k);
+    } else if (topIgnored === undefined || BigInt(m[1]!) > BigInt(topIgnored)) topIgnored = m[1]!;
   }
-  for (const [kind, id] of top) out.push(`${kind}:${id}`);
-  return out;
+  const out = topIgnored === undefined ? rest : [...rest, `ignored:${topIgnored}`];
+  if (out.length <= limit) return out;
+  let topRejected: bigint | undefined;
+  const kept: string[] = [];
+  for (const k of out) {
+    const m = REJECTED_KEY.exec(k);
+    if (!m) kept.push(k);
+    else if (topRejected === undefined || BigInt(m[1]!) > topRejected) topRejected = BigInt(m[1]!);
+  }
+  return topRejected === undefined ? out : [...kept, `${REJECTED_UPTO}${topRejected}`];
 }
 
 /** The posts (and transitions) already delivered, by run: a file written to a temporary name and renamed, so a crash leaves the old one. */
@@ -66,7 +78,7 @@ export class JiraPostLog {
       const limit = strict ? WORK_POST_LOG_KEYS : JIRA_POST_LOG_KEYS;
       let dropped = 0;
       for (const [id, keys] of Object.entries(parsed.data.runs)) {
-        const kept = strict ? keys : compact(keys);
+        const kept = strict ? keys : compactKeys(keys, JIRA_POST_LOG_KEYS);
         if (kept.length > limit) dropped++;
         else this.runs.set(id, new Set(kept));
       }
@@ -98,7 +110,7 @@ export class JiraPostLog {
   add(runId: string, key: string): boolean {
     if (this.blocked) return false;
     const before = this.runs.get(runId);
-    const set = new Set(before ?? []);
+    const set = this.strict ? new Set(before ?? []) : new Set(compactKeys([...(before ?? []), key], JIRA_POST_LOG_KEYS));
     set.add(key);
     if (!this.fits(runId, set)) return false;
     this.runs.set(runId, set);
@@ -115,7 +127,7 @@ export class JiraPostLog {
   replace(runId: string, keys: readonly string[]): boolean {
     if (this.blocked) return false;
     const before = this.runs.get(runId);
-    const set = new Set(keys);
+    const set = new Set(this.strict ? keys : compactKeys(keys, JIRA_POST_LOG_KEYS));
     if (!this.fits(runId, set)) return false;
     this.runs.set(runId, set);
     if (this.save()) return true;

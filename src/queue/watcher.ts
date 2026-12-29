@@ -5,7 +5,7 @@ import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
-import { OVERRULED_REASON, appendLiveLog, appendLiveLogChecked,isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, runPlace, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
+import { OVERRULED_REASON, appendLiveLog, appendLiveLogChecked,isOverruledStop, isStoppedCancel, liveLogLineAt, liveLogSize, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, runPlace, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.js";
 import { activeRefusals, refusalFor, refusalLifted, refusalOf, type ActiveRefusal, type RefusalCheck } from "../governance/refusals.js";
 import { signInRetry } from "../auth/ai-sign-in.js";
@@ -3947,6 +3947,16 @@ export class Watcher {
             const run = sch.get(runId);
             if (!run) throw new Error(`run ${runId} cannot be read`);
             appendLiveLogChecked(run.runDir, line);
+          },
+          logEnd: (runId) => {
+            const run = sch.get(runId);
+            if (!run) throw new Error(`run ${runId} cannot be read`);
+            return liveLogSize(run.runDir);
+          },
+          logLineAt: (runId, offset, line) => {
+            const run = sch.get(runId);
+            if (!run) throw new Error(`run ${runId} cannot be read`);
+            return liveLogLineAt(run.runDir, offset, line);
           },
         },
       } : {}),

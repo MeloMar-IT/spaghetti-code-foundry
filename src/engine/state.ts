@@ -3,7 +3,7 @@ import type { DependencyFolder } from "../containers/deps-volume.js";
 import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
 import { isHeldRunDir, writeHeldRun } from "./held-run.js";
-import { appendFileSync, chmodSync, existsSync, lstatSync,mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, lstatSync,mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
@@ -985,6 +985,38 @@ export function appendLiveLog(runDir: string, line: string) {
 /** Like appendLiveLog, but a failed write throws: the caller must know that the line is not there. */
 export function appendLiveLogChecked(runDir: string, line: string): void {
   appendFileSync(liveLogFile(runDir), line + "\n");
+}
+
+/** The size of the run's live log in bytes; 0 when there is no file yet. Any other error throws. */
+export function liveLogSize(runDir: string): number {
+  try {
+    return statSync(liveLogFile(runDir)).size;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw e;
+  }
+}
+
+/**
+ * Whether the live log holds `line` followed by a newline at this byte offset. It reads exactly the bytes of the line: no scan, so the
+ * cost does not grow with the log. A missing file or a shorter one is false; any other read error throws.
+ */
+export function liveLogLineAt(runDir: string, offset: number, line: string): boolean {
+  const want = Buffer.from(`${line}\n`);
+  let fd: number;
+  try {
+    fd = openSync(liveLogFile(runDir), "r");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw e;
+  }
+  try {
+    const buf = Buffer.alloc(want.length);
+    const n = readSync(fd, buf, 0, want.length, offset);
+    return n === want.length && buf.equals(want);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function readLiveLog(runDir: string): string[] {
