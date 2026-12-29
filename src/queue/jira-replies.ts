@@ -3,6 +3,7 @@ import { answerWaitKey } from "../engine/runner.js";
 import type { RunSummary } from "../engine/state.js";
 import type { WorkComment } from "../work-sources/contract.js";
 import { parseOverrule } from "./overrule.js";
+import { REJECTED_UPTO } from "./jira-post-log.js";
 
 /**
  * Jira replies as answers (#1948): the pure decisions of the reply phase of the Jira watcher (see jira-watch.ts). A reply by a person
@@ -106,31 +107,52 @@ export const ignoredKey = (commentId: string): string => `${IGNORED}${commentId}
 /** A reply that was too long for an answer: never taken again for this run, so a shorter reply alone can be (the post log key). */
 const rejectedKey = (commentId: string): string => `${REJECTED}${commentId}`;
 
-/** The largest numeric id of the `rejected:` keys. */
-function rejectedWatermark(keys: readonly string[]): string | undefined {
-  return keys.filter((k) => k.startsWith(REJECTED)).map((k) => k.slice(REJECTED.length)).filter((id) => DIGITS.test(id)).sort(compareJiraIds).at(-1);
+/** The largest id of the `rejected:upto-` keys: every numeric id at or below it was rejected (written only when the exact keys would not fit). */
+function rejectedUpto(keys: readonly string[]): string | undefined {
+  return keys.filter((k) => k.startsWith(REJECTED_UPTO)).map((k) => k.slice(REJECTED_UPTO.length)).filter((id) => DIGITS.test(id)).sort(compareJiraIds).at(-1);
 }
 
 /**
- * Whether a reply was rejected as too long. A numeric id counts when it is at or below the watermark (the largest rejected id: one key
- * for all of them, so the log stays small); any other id needs its own key.
+ * Whether a reply was rejected as too long: its own `rejected:<id>` key (the meaning older versions give it), or a numeric id at or
+ * below the `rejected:upto-` mark.
  */
 export function rejectedOf(keys: readonly string[]): (commentId: string) => boolean {
-  const mark = rejectedWatermark(keys);
+  const mark = rejectedUpto(keys);
   const exact = new Set(keys);
-  return (id) => (DIGITS.test(id) ? mark !== undefined && compareJiraIds(id, mark) <= 0 : exact.has(rejectedKey(id)));
+  return (id) => exact.has(rejectedKey(id)) || (mark !== undefined && DIGITS.test(id) && compareJiraIds(id, mark) <= 0);
 }
 
-/** The keys with these replies added as rejected: one watermark key for the numeric ids (old per-id keys are folded into it), one key for each other id. */
+/** The keys with these replies added as rejected: one exact key each. The post log folds them when they would not fit. */
 export function withRejected(keys: readonly string[], ids: readonly string[]): string[] {
-  const numeric = [rejectedWatermark(keys), ...ids.filter((id) => DIGITS.test(id))].filter((id): id is string => id !== undefined).sort(compareJiraIds);
-  const kept = keys.filter((k) => !(k.startsWith(REJECTED) && DIGITS.test(k.slice(REJECTED.length))));
-  const out = [...kept];
-  const top = numeric.at(-1);
-  if (top !== undefined) out.push(rejectedKey(top));
-  for (const id of ids) if (!DIGITS.test(id) && !out.includes(rejectedKey(id))) out.push(rejectedKey(id));
+  const out = [...keys];
+  for (const id of ids) if (!out.includes(rejectedKey(id))) out.push(rejectedKey(id));
   return out;
 }
+
+export type IgnoredKind = "unmapped" | "not-owner";
+
+/** The line of an ignored comment: it names the comment, so a restart can tell whether it was written. No text of the comment. */
+export function ignoredLine(kind: IgnoredKind, commentId: string): string {
+  return `${kind === "unmapped" ? JIRA_UNMAPPED_LINE : JIRA_NOT_OWNER_LINE} (comment ${commentId})`;
+}
+
+/**
+ * The post log key of a note that is recorded and not yet cleared. `offset` is the byte position in the run's live log where the line
+ * is written: a recovery checks that one place, it does not search the log.
+ */
+export const noteKey = (commentId: string, kind: IgnoredKind, offset: number): string => `note:${commentId}:${kind}:${offset}`;
+const NOTE_KEY = /^note:(\d{1,40}):(unmapped|not-owner):(\d{1,15})$/;
+
+/** The notes recorded and not yet cleared. */
+export function pendingNotes(keys: readonly string[]): { key: string; commentId: string; kind: IgnoredKind; offset: number }[] {
+  const out: { key: string; commentId: string; kind: IgnoredKind; offset: number }[] = [];
+  for (const key of keys) {
+    const m = NOTE_KEY.exec(key);
+    if (m) out.push({ key, commentId: m[1]!, kind: m[2] === "unmapped" ? "unmapped" : "not-owner", offset: Number.parseInt(m[3]!, 10) });
+  }
+  return out;
+}
+
 /** The largest ignored id a run's post log keys hold. */
 export function ignoredWatermark(keys: readonly string[]): string | undefined {
   return keys.filter((k) => k.startsWith(IGNORED)).map((k) => k.slice(IGNORED.length)).sort(compareJiraIds).at(-1);

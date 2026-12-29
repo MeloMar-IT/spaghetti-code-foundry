@@ -5,7 +5,7 @@ import { createUserWithLink, setJiraAccount } from "../src/auth/users.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { answerWaitKey, saveAnswer } from "../src/engine/runner.js";
 import { loadRun, readLiveLog } from "../src/engine/state.js";
-import { JIRA_NOT_OWNER_LINE, JIRA_UNMAPPED_LINE, jiraCommentRef } from "../src/queue/jira-replies.js";
+import { ignoredLine, jiraCommentRef } from "../src/queue/jira-replies.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { jiraPersonOf } from "../src/server/jira-people.js";
@@ -93,17 +93,17 @@ describe("a reply on a Jira ticket", { timeout: 120_000 }, () => {
     // the next round: an unmapped person's comment changes nothing, and the log says so once, without the text
     await w.tick();
     expect(comments().filter((c) => c.body.includes("post=needs_info-1"))).toHaveLength(1);
-    say("acct-stranger", "secret words of a stranger");
+    const stranger = say("acct-stranger", "secret words of a stranger");
     // a mapped person who is not the run's owner: refused, with its own fixed line
-    say("acct-bob", "bob's words");
+    const notOwner = say("acct-bob", "bob's words");
     await w.tick();
     await w.tick();
     run = loadRun(runsDir(), jiraRun().runId)!;
     expect(run.answers).toHaveLength(1);
     expect(run.resumes).toBe(1);
     const log = readLiveLog(run.runDir);
-    expect(log.filter((l) => l === JIRA_UNMAPPED_LINE)).toHaveLength(1);
-    expect(log.filter((l) => l === JIRA_NOT_OWNER_LINE)).toHaveLength(1);
+    expect(log.filter((l) => l === ignoredLine("unmapped", stranger))).toHaveLength(1);
+    expect(log.filter((l) => l === ignoredLine("not-owner", notOwner))).toHaveLength(1);
     expect(log.join("\n")).not.toContain("secret words");
     expect(log.join("\n")).not.toContain("bob's words");
 
