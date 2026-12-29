@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2029, follow-up of the reliability review of #1973): a run record of an incident that exists but cannot be read, or cannot be looked up, no longer drops out of its postmortem. The postmortem file, its issue and the listing of its gaps wait and are tried again at the next check. A run record that is confirmed removed is left out, as before. The error text (which can hold a local path) is not logged or published.
 - Fixed (#2060): compatibility mode of the `users.json` downgrade stays off after a partial `scf user downgrade-undo`, even when the last grant, group access or Jira account is removed later. Before, removing the last newer field turned the mode on again, so grant and Jira writes were refused although the undo had finished.
   - **The finished undo is recorded.** `scf user downgrade-undo` writes `users-downgrade-undone.json` in the data folder before it saves the committed sidecar. The file holds only the `prepared` time of the downgrade (no account data), and it is listed as `essential` in the data catalogue. A mark that is missing, damaged or left over from an earlier downgrade counts as no mark. The mark is removed when the sidecar is removed (its last entry restored or discarded) and when a new `scf user downgrade` starts.
   - **If the mark cannot be written,** the undo stops with the sidecar still uncommitted, so account writes stay refused until the undo runs again.

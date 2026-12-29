@@ -942,8 +942,22 @@ export function rewriteRunMark(runDir: string, change: (s: Record<string, unknow
 export function loadRun(runsDir: string, runId: string): RunSummary | undefined {
   const dir = runDirOf(runsDir, runId);
   if (!dir) return undefined;
+  return readRunAt(runsDir, dir);
+}
+
+/** Reads the run in one run folder (a run in the archive is marked as such). */
+function readRunAt(runsDir: string, dir: string): RunSummary {
   const s = fromStoredRun(parseRunText(readFileSync(runFile(dir), "utf8")) as RunSummary);
   return dirname(dir) === runsArchiveDir(runsDir) ? fromArchive(s, dir) : s;
+}
+
+/**
+ * Like loadRun, but `undefined` means the run is in no runs folder for certain. It throws when a run.json cannot be looked
+ * at, or when the runs folders cannot all be listed and the run was not found (#2029).
+ */
+export function loadRunStrict(runsDir: string, runId: string): RunSummary | undefined {
+  const dir = runDirOfStrict(runsDir, runId);
+  return dir ? readRunAt(runsDir, dir) : undefined;
 }
 
 /** Like loadRun, but reads with fs/promises so the event loop stays free. A missing run.json gives undefined. */
@@ -1552,6 +1566,49 @@ export function runDirOf(runsDir: string, runId: string): string | undefined {
     const d = join(archive, runId);
     if (existsSync(runFile(d))) return d;
   }
+  return undefined;
+}
+
+/** True when `<dir>/run.json` is there; false when it is not; throws when it cannot be looked at (EACCES and the like). */
+function runFileThere(dir: string): boolean {
+  try {
+    statSync(runFile(dir));
+    return true;
+  } catch (e) {
+    if (notThere(e)) return false;
+    throw e;
+  }
+}
+
+/** True for a real folder (a link is not followed); false when it is not there; throws when it cannot be looked at. */
+function realDirThere(p: string): boolean {
+  try {
+    return lstatSync(p).isDirectory();
+  } catch (e) {
+    if (notThere(e)) return false;
+    throw e;
+  }
+}
+
+/**
+ * Like runDirOf, but `undefined` means the run is in no runs folder for certain. It throws when a look fails for another
+ * reason than "not there", or when the workspace listing is incomplete and the run was not found (#2029).
+ */
+export function runDirOfStrict(runsDir: string, runId: string): string | undefined {
+  if (typeof runId !== "string" || !RUN_ID_RE.test(runId)) return undefined;
+  const first = join(runsDir, runId);
+  if (runFileThere(first)) return first;
+  const listing = listRunsDirs(runsDir);
+  for (const dir of listing.dirs.slice(1)) {
+    const d = join(dir, runId);
+    if (runFileThere(d)) return d;
+  }
+  const archive = runsArchiveDir(runsDir);
+  if (realDirThere(archive)) {
+    const d = join(archive, runId);
+    if (runFileThere(d)) return d;
+  }
+  if (!listing.complete) throw new Error("a runs folder cannot be listed");
   return undefined;
 }
 
