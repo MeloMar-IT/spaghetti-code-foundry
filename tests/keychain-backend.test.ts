@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +7,7 @@ import { KEYCHAIN_SERVICE, KeyError, KeyRemoveUnconfirmed, KeyWriteUnconfirmed, 
 import { addCredential, checkKeychain, readSecret, removeCredential, warmCredentialKey, WARM_KEY_MS, withWarmKeyOnly } from "../src/credentials/store.js";
 import { fakeSecurity } from "./fixtures/fake-keychain-core.mjs";
 import { useDefaultKeychain } from "./helpers/default-keychain.js";
+import { waitUntil } from "./helpers/gate-wait.js";
 import { fakeKeychain, fakeKeychainTool,fakeToken, type FakeKeychain } from "./helpers/keychain.js";
 import { recordSpawn, takeToolSpawns, unexpectedSpawns } from "./helpers/keychain-spawns.js";
 
@@ -57,6 +58,12 @@ describe("the calls that do not block (#1623)", () => {
   const item = ["example-service", "example-account"] as const;
   const stored = () => kc!.items()["example-service\0example-account"];
   const add = () => addItemAsync(...item, "example-value");
+  /** A folder outside the data folder, removed after the test. */
+  const scratch = (): string => {
+    const d = mkdtempSync(join(tmpdir(), "keychain-record-"));
+    dirs.push(d);
+    return d;
+  };
 
   it("store, read and remove an item through the tool, with the value on stdin only", async () => {
     kc = fakeKeychainTool();
@@ -92,6 +99,67 @@ describe("the calls that do not block (#1623)", () => {
     kc.fail("delete");
     await expect(deleteItemAsync(...item)).rejects.toBeInstanceOf(KeyError);
     expect(stored()).toBe("example-value");
+  });
+
+  it("record the tool before it runs (#2039): its pid is on disk while it holds, and nothing is stored yet", async () => {
+    kc = fakeKeychainTool();
+    const rec = join(scratch(), "tool.json");
+    const gate = join(scratch(), "gate");
+    process.env.FAKE_KEYCHAIN_HOLD_ADD = gate;
+    const change = addItemAsync(...item, "example-value", { record: { path: rec, id: ID } }).catch((e: unknown) => e);
+    try {
+      await waitUntil(() => existsSync(`${gate}.started`), "the held tool");
+      expect(JSON.parse(readFileSync(rec, "utf8"))).toEqual({ version: 1, id: ID, pid: Number.parseInt(readFileSync(`${gate}.started`, "utf8"), 10), time: expect.any(String) });
+      expect(statSync(rec).mode & 0o777).toBe(0o600);
+      expect(stored()).toBeUndefined();
+      expect(readFileSync(rec, "utf8")).not.toContain("example-value");
+    } finally {
+      writeFileSync(gate, "");
+      delete process.env.FAKE_KEYCHAIN_HOLD_ADD;
+      await change; // the tool and the read-back have ended before the folders are removed
+    }
+    expect(await change).toBeUndefined();
+    expect(stored()).toBe("example-value");
+    expect(JSON.parse(readFileSync(rec, "utf8")).id).toBe(ID);
+    expect(existsSync(`${rec}.tmp`)).toBe(false);
+    expect(kc.calls().flat()).not.toContain("example-value");
+  });
+
+  it("do not run the tool when its record cannot be written, for an add and for a delete (#2039)", async () => {
+    kc = fakeKeychainTool();
+    const record = { path: join(scratch(), "missing", "tool.json"), id: ID };
+    const added = await addItemAsync(...item, "example-value", { record }).catch((e: unknown) => e);
+    expect(added).toBeInstanceOf(KeyError);
+    expect(added).not.toBeInstanceOf(KeyWriteUnconfirmed);
+    expect(stored()).toBeUndefined();
+    expect(kc.calls()).toEqual([]);
+    expect(kc.toolRuns()).toEqual({ self: 0, children: 0 });
+    await addItemAsync(...item, "example-value");
+    kc.clearLog();
+    const runs = kc.toolRuns().self;
+    const removed = await deleteItemAsync(...item, { record }).catch((e: unknown) => e);
+    expect(removed).toBeInstanceOf(KeyError);
+    expect(removed).not.toBeInstanceOf(KeyRemoveUnconfirmed);
+    expect(stored()).toBe("example-value");
+    expect(kc.calls()).toEqual([]);
+    expect(kc.toolRuns().self).toBe(runs);
+  });
+
+  it("refuse a record with a relative path or an id that is no uuid, before any tool starts (#2039)", async () => {
+    kc = fakeKeychainTool();
+    await expect(addItemAsync(...item, "example-value", { record: { path: "tool.json", id: ID } })).rejects.toThrow("absolute path and a uuid");
+    const rec = join(scratch(), "tool.json");
+    await expect(addItemAsync(...item, "example-value", { record: { path: rec, id: "x" } })).rejects.toThrow("absolute path and a uuid");
+    expect(kc.calls()).toEqual([]);
+    expect(existsSync(rec)).toBe(false);
+  });
+
+  it("ignore the record in the in-process backend (#2039)", async () => {
+    kc = fakeKeychain();
+    const rec = join(scratch(), "tool.json");
+    await addItemAsync(...item, "example-value", { record: { path: rec, id: ID } });
+    expect(stored()).toBe("example-value");
+    expect(existsSync(rec)).toBe(false);
   });
 
   it("warm the credential key, so the read that follows makes no blocking call (#1711)", async () => {

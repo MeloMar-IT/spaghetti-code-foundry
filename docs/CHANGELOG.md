@@ -4,6 +4,14 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2039, part 1 of #2012): a Copilot token change stays in progress while the Keychain tool it started is still running, also when the server that started it was killed. Before, a tool left behind could overwrite a newer token.
+  - **The tool is recorded before it runs.** Each Keychain call of the change starts through `/bin/sh` with a fixed script. The process writes the tool's pid to `copilot-token-tool.json` in the data folder (mode 0600, through a tmp file and a rename) and only then lets the tool run. If the record cannot be written, the tool never runs, and the change reports "not run" (`KeyNotRun`), not "unconfirmed".
+  - **Busy until the tool ends.** A change of a record of this version is busy while its tool is alive, even if its server is gone. A tool file that cannot be read also counts as busy. A hung tool keeps changes busy until it ends. No signal is sent to a pid read from a file.
+  - **Only code holding `auth.lock` removes the tool file:** the start of a change, both completions and recovery. A file of another id is ignored and replaced by the next change.
+  - **Records of version 3.** An older version refuses a version 3 record, so it never settles a change whose tool may still run.
+  - **The busy marker is removed only while its own record is on disk.** This closes a race where a late cleanup could remove the marker of a newer change.
+  - **Code:** `src/credentials/keychain.ts` (`record` option, `KeyNotRun`), `src/auth/copilot-token.ts`, `src/auth/copilot-token-pending.ts`, `src/data/catalogue.ts` (`copilot-token-tool.json` as state, personal and versioned).
+  - **Tests:** `tests/keychain-backend.test.ts` (record written before the tool runs, a failed record write stops add and delete, a bad path or id is refused), `tests/copilot-token-async.test.ts` (planted record, tool and marker files, a live change through the real tool process, a frozen pre-change schema), `tests/copilot-token-tool-lifetime.test.ts` (new: the driver is killed while the tool runs, and the change settles once the tool ends).
 - Fixed (#1909): the follow-up findings of the reliability review of #1757, in the fixes by rule of `issue-gitflow` (`rule_fix`).
   - **Time limit.** `rule_fix` runs up to the formatter (10 min), the static check twice (20 min each), the tests (15 min) and five detect calls (30 s each) in one step. Its limit is 4800 s (80 min), up from 3600 s, so a healthy run is not cut off. The total is `RULE_FIX_BUDGET_MS` in `tools/rule-fix.mjs`.
   - **Empty list.** A repeat of a successful fix with no findings left returns `NEXT: none`: nothing is run or written and no fix agent runs. Before, it sent the story to `fix`.
