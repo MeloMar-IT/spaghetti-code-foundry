@@ -1,11 +1,12 @@
 // The quick part of the round-trip rules (#1046): the samples cover the whole catalogue, every release keeps a bundle
 // fixture, and every fixture still imports. The full round trip is in tests/large/data-roundtrip.test.ts.
+// test-budget: every fixture of the older versions is imported in full (about 27 s); that import is the check, so no case is cut.
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { CATALOGUE, matchItem } from "../src/data/catalogue.js";
 import { LARGE_TESTS } from "../vitest.config.js";
-import { checkFixtureImport, fixtureContents, fixtureNames } from "./data-bundle-fixtures.js";
+import { checkFixtureImport, fixtureContents, fixtureNames, fixturesOfVersion } from "./data-bundle-fixtures.js";
 import { dataSamples, SHADOWED } from "./data-samples.js";
 
 const version = (JSON.parse(readFileSync(resolve("package.json"), "utf8")) as { version: string }).version;
@@ -28,7 +29,7 @@ describe("samples", () => {
 
 describe("bundle fixtures of earlier versions", () => {
   it("keeps one for the version of package.json: a release adds one with scripts/make-bundle-fixture.ts", () => {
-    expect(fixtureNames().filter((n) => n.startsWith(`${version}-`))).not.toEqual([]);
+    expect(fixturesOfVersion(fixtureNames(), version)).not.toEqual([]);
   });
 
   it.each(fixtureNames())("imports %s", async (name) => {

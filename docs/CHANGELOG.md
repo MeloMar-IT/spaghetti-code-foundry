@@ -14,6 +14,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
   - **Limits, not done.** A process that holds a folder without its path in its command line is not seen by the sweep. The sweep does not reach folders of another user or of a run on another machine.
   - Code: `tests/helpers/test-temp.ts` (new), `tests/helpers/test-env.ts`, `tests/helpers/default-keychain.ts`, `tests/setup.ts`, `tests/browser/layouts-server.ts`, `tests/global-setup.ts`.
   - Tests: `tests/test-temp.test.ts` (new, unit: owner file, pid checks, the sweep's rules and limits), `tests/temp-check.test.ts` (new: runs a small suite from `tests/fixtures/temp-check/` with its own empty `TMPDIR`; a passing run and a failing run leave nothing, and a killed run's folder stays while a child process names it and is removed after the child exits).
+- Fixed (#2083): tests cover the release's version raise followed by the data fixture of the new version, and the hold when the fixture cannot be made or committed. Raising the version by hand with `tools/next-version.mjs` still needs `npx tsx scripts/make-bundle-fixture.ts current --encrypt`.
 
 ## 0.16.0 — 2026-12-30
 
