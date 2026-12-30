@@ -18,7 +18,7 @@ import { isSkillGapStop } from "../skills/gap-issues.js";
 import { commentReads, extraWaitingIssues, EXTRA_READS_PER_CHECK, EXTRA_READ_MEMO_MS, isPaused, openQuestion, steppedAsideFor, waitingLabelOf, waitsAs, type CommentReads } from "./waiting-issues.js";
 import { localWatcherProblem } from "../repos/watchers.js";
 import { localWatcherConfig, watcherRepoAccess, type WatcherRepoAccess } from "./watcher-local.js";
-import { commentsAfter, ghActsAsApp, ghJson, isBot, isOverruleReply, isStatusComment, withGhEnv, type Comment, type Issue, type RestIssue } from "../github.js";
+import { commentsAfter, ghActsAsApp, ghJson, isBot, isOpenRestIssue, isOverruleReply, isStatusComment, withGhEnv, type Comment, type Issue, type RestIssue } from "../github.js";
 import { storeFor, type BranchMergeState, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
 import { dependencyTriesFor } from "./dependency-tries.js";
@@ -2117,7 +2117,7 @@ export class Watcher {
       alive();
       const names = got ? issueLabelNames(got) : [];
       const isPull = (got as { pull_request?: unknown } | undefined)?.pull_request;
-      if (got && !isPull && got.state === "open" && names.includes(this.cfg.label)) {
+      if (got && !isPull && isOpenRestIssue(got) && names.includes(this.cfg.label)) {
         issues.push({ number: got.number, title: got.title, labels: names.map((name) => ({ name })), body: got.body ?? "", createdAt: got.created_at } as Issue);
       } else {
         this.d.log(`[${this.cfg.id}] webhook ticket #${n} is not ready: it is not an open issue with the label "${this.cfg.label}"; nothing is started for it`);
@@ -2347,7 +2347,7 @@ export class Watcher {
           const fixNo = red.state.fix.issue;
           const got = await this.store.get(fixNo, 20_000).catch(() => undefined);
           alive();
-          if (got && got.state === "open" && eligible(issueLabelNames(got))) {
+          if (got && isOpenRestIssue(got) && eligible(issueLabelNames(got))) {
             issues.push({ number: got.number, title: got.title, labels: issueLabelNames(got).map((name) => ({ name })), body: got.body ?? "", createdAt: got.created_at } as Issue);
           }
         }
