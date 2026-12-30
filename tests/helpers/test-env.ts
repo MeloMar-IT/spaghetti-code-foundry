@@ -1,12 +1,17 @@
 // The environment of a test process: a temporary data folder, a fake Keychain, no real services.
 // No imports from vitest: tests/setup.ts and the seeded server of the browser tests (tests/browser/server.ts) both use this.
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { useDefaultKeychain } from "./default-keychain.js";
+import { testTempFolder, useTestTempRoot } from "./test-temp.js";
 
-/** Cleans `process.env` and points it at temporary folders and fakes. Call it before anything of the app is loaded. */
-export function isolateTestEnv(): void {
+/**
+ * Cleans `process.env` and points it at temporary folders and fakes. Call it before anything of the app is loaded.
+ * All folders go inside the run folder `root` (made by tests/global-setup.ts); without one, this process makes its own.
+ */
+export function isolateTestEnv(root?: string): void {
+  if (root) useTestTempRoot(root);
   // Tests must behave the same everywhere — also inside a factory run, which sets FACTORY_* variables
   // and a git pre-push hook (through GIT_CONFIG_*) that blocks pushes to "main". The tests push to
   // fake remotes and set their own FACTORY_* values, so drop the inherited ones
@@ -22,21 +27,21 @@ export function isolateTestEnv(): void {
   // Tests commit in temporary repositories. A machine with no git settings of its own (a run container) gets the ones the
   // tests on GitHub use.
   if (![join(homedir(), ".gitconfig"), join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "git", "config")].some((f) => existsSync(f))) {
-    const xdg = mkdtempSync(join(tmpdir(), "git-config-"));
+    const xdg = testTempFolder("git-");
     mkdirSync(join(xdg, "git"));
     writeFileSync(join(xdg, "git", "config"), "[user]\n\tname = CI\n\temail = ci@example.invalid\n[init]\n\tdefaultBranch = main\n");
     process.env.XDG_CONFIG_HOME = xdg;
   }
   // No test finds a credential key of this computer: no systemd credentials folder, and the Docker secrets folder is an empty one.
   delete process.env.CREDENTIALS_DIRECTORY;
-  process.env.SCF_DOCKER_SECRETS_DIR = mkdtempSync(join(tmpdir(), "docker-secrets-"));
+  process.env.SCF_DOCKER_SECRETS_DIR = testTempFolder("secrets-");
   // No test may reach the real Keychain: a default fake `security` with its own, empty items file (`fakeKeychain()` replaces it
   // where a test looks at the items).
   useDefaultKeychain();
   // No test looks at the real home folder: the home folder check of a test step gets an empty one (see tools/home-watch.mjs).
-  process.env.SCF_WATCH_HOME = mkdtempSync(join(tmpdir(), "watch-home-"));
+  process.env.SCF_WATCH_HOME = testTempFolder("watch-");
   // Keep tests away from the real ~/.claude-factory (config, hooks, learnings, locks) and notifications.
-  process.env.FACTORY_HOME = mkdtempSync(join(tmpdir(), "factory-home-"));
+  process.env.FACTORY_HOME = testTempFolder("h-");
   process.env.FACTORY_LOCK_DIR = join(process.env.FACTORY_HOME, "locks");
   process.env.FACTORY_NO_NOTIFY = "1";
   // No server of a test starts the built-in monitor (config.yaml without a monitor); tests/monitor-builtin-server.test.ts drives it.
@@ -70,7 +75,7 @@ export function isolateTestEnv(): void {
   // Steps of a user's run get a short environment; the tests' own FAKE_* switches and the area-lock poll must still reach them.
   process.env.FACTORY_STEP_ENV_PASS = "FAKE_*,AREA_LOCK_POLL_MS";
   // No test may reach the real ~/.codex: the personal Codex folder is a temporary one with a fake login file.
-  const codexHome = mkdtempSync(join(tmpdir(), "codex-home-"));
+  const codexHome = testTempFolder("codex-");
   writeFileSync(join(codexHome, "auth.json"), JSON.stringify({ tokens: { access_token: "fake-test-token" } }));
   process.env.CODEX_HOME = codexHome;
 }

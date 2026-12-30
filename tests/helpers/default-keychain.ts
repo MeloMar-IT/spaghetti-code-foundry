@@ -1,9 +1,9 @@
 // The default fake `security` tool of a test process, and the report of refused Keychain calls.
 // No imports from src or vitest: tests/global-setup.ts and the browser harness load this too.
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { testTempFolder } from "./test-temp.js";
 
 export interface DefaultKeychain {
   bin: string;
@@ -13,7 +13,7 @@ export interface DefaultKeychain {
 let made: DefaultKeychain | undefined;
 
 function make(): DefaultKeychain {
-  const dir = mkdtempSync(join(tmpdir(), "test-keychain-"));
+  const dir = testTempFolder("keychain-");
   const bin = join(dir, "security");
   const items = join(dir, "items.json");
   const fake = fileURLToPath(new URL("../fixtures/fake-security.mjs", import.meta.url));
