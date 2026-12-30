@@ -26,6 +26,12 @@ const UPTO_REJECTED = /^rejected:upto-(\d{1,40})$/;
  * This build reads every numeric `rejected:` key (exact or `upto`) as such a mark, as the #2062 build wrote its mark as one exact key.
  */
 export const REJECTED_UPTO = "rejected:upto-";
+/**
+ * The format key (#2074): a run whose `rejected:` keys were written by this build holds it. In such a run a numeric exact key rejects that
+ * comment only, and only `rejected:upto-<n>` keys reject a range. A run without it was written by an older build: its largest numeric
+ * `rejected:` key is a mark. The key is not numeric, so every older reader ignores it, and it starts with `rejected:` so older builds keep the run.
+ */
+export const REJECTED_EXACT = "rejected:format-exact";
 /** The keys a fold leaves free, so that the #1948 build (which knows only exact keys) can still add its own posts after a rollback. */
 export const JIRA_FOLD_FREE = 10;
 
@@ -34,7 +40,8 @@ const cmpBig = (a: bigint, b: bigint): number => (a < b ? -1 : a > b ? 1 : 0);
 /**
  * The keys without repeats. The numeric `ignored:` keys are always folded into the largest (a watermark) and kept last. A run with a
  * `rejected:upto-<top>` key also holds the exact `rejected:<top>` key (the #2062 build reads that as its mark), and a run with one exact
- * numeric key also gets the `upto` key (so the #2065 build reads the mark too). Only when the result is still over `limit` are the numeric
+ * numeric key also gets the `upto` key (so the #2065 build reads the mark too; not in a run with the `rejected:format-exact` key, where an
+ * exact key means that comment only). Only when the result is still over `limit` are the numeric
  * `rejected:` keys folded: the other keys, then the largest exact keys while JIRA_FOLD_FREE keys stay free, then `rejected:upto-<top>`,
  * then the ignored key. The result is the same when it is compacted again. When even the folded keys do not fit, the keys are returned
  * unfolded (the caller refuses them).
@@ -64,7 +71,7 @@ export function compactKeys(keys: readonly string[], limit: number): string[] {
     if (hasUpto && !rest.includes(`rejected:${top}`)) {
       rest.push(`rejected:${top}`);
       exactIds.push(top);
-    } else if (!hasUpto && exactIds.length === 1) rest.push(`${REJECTED_UPTO}${top}`);
+    } else if (!hasUpto && exactIds.length === 1 && !rest.includes(REJECTED_EXACT)) rest.push(`${REJECTED_UPTO}${top}`);
   }
   const ignoredKeys = topIgnored === undefined ? [] : [`ignored:${topIgnored}`];
   const out = [...rest, ...ignoredKeys];

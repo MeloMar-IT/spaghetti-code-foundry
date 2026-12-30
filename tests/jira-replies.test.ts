@@ -276,11 +276,12 @@ describe("the reply phase of a check", () => {
       },
       // the offset is the index of the line in the run's log (the real one is a byte offset)
       logTail: (runId) => ({ size: st.logged.filter((x) => x.runId === runId).length, endsWithNewline: true }),
-      findLogLine: (runId, from, line) => {
+      searchLogLine: (runId, from, line) => {
         const own = st.logged.filter((x) => x.runId === runId);
-        for (let i = from; i < own.length; i++) if (own[i]!.line === line) return i;
-        return undefined;
+        for (let i = from; i < own.length; i++) if (own[i]!.line === line) return { found: true, at: i, read: 0 };
+        return { found: false, next: own.length, done: true, read: 0 };
       },
+      noteCursor: {},
     };
     const posts = new JiraPostLog(join(dir, "posts.json"));
     const handle = suppliedWorkSource("jira")!;
@@ -486,6 +487,31 @@ describe("the reply phase of a check", () => {
     for (let i = 0; i < 3000; i++) w.st.logged.push({ runId: "r1", line: `· other line ${i}` });
     await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
     expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
+  });
+
+  it("remap: an unmapped comment 11, a too-long comment 12 rejected, then 11's author is mapped: the next check answers with comment 11", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-bob", "short"), reply("12", "acct-ann", "x".repeat(50))])]);
+    w.st.maxLength = 20;
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1")).toEqual(expect.arrayContaining(["rejected:12", "rejected:format-exact"]));
+    expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
+    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: false });
+    w.st.answers.length = 0;
+    await checkJira(w.deps());
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "11")]);
+  });
+
+  it("holds an answer while the check's budget runs out before every ignored comment is noted; the next check notes the rest, then answers", async () => {
+    const strangers = Array.from({ length: 21 }, (_, i) => reply(String(11 + i), "acct-stranger", "x"));
+    const w = world([issue(1, [q("10"), ...strangers, reply("50", "acct-ann", "use file B")])]);
+    await checkJira(w.deps());
+    expect(w.st.answers).toEqual([]);
+    expect(w.st.logged).toHaveLength(20);
+    await checkJira(w.deps());
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "50")]);
+    expect(w.st.logged).toHaveLength(21);
   });
 
   it("keeps over 100 too-long replies as one record, reopens the log, and answers a later short reply alone", async () => {

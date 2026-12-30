@@ -2,6 +2,7 @@ import { BOT_MARKERS } from "../github.js";
 import { answerWaitKey } from "../engine/runner.js";
 import type { RunSummary } from "../engine/state.js";
 import type { WorkComment } from "../work-sources/contract.js";
+import { REJECTED_EXACT, REJECTED_UPTO } from "./jira-post-log.js";
 import { parseOverrule } from "./overrule.js";
 
 /**
@@ -121,19 +122,41 @@ function rejectedMark(keys: readonly string[]): string | undefined {
   return ids.sort(compareJiraIds).at(-1);
 }
 
+/** The largest numeric id of the `rejected:upto-<id>` keys only. */
+function uptoMark(keys: readonly string[]): string | undefined {
+  const ids: string[] = [];
+  for (const k of keys) {
+    if (!k.startsWith(REJECTED_UPTO)) continue;
+    const id = k.slice(REJECTED_UPTO.length);
+    if (DIGITS.test(id)) ids.push(id);
+  }
+  return ids.sort(compareJiraIds).at(-1);
+}
+
 /**
- * Whether a reply was rejected as too long: its own `rejected:<id>` key (any id), or a numeric id at or below the largest numeric
- * `rejected:` mark (an exact key or a `rejected:upto-` key).
+ * Whether a reply was rejected as too long: its own `rejected:<id>` key (any id), or a numeric id at or below a mark. In a run with the
+ * `rejected:format-exact` key (written by this build) only the `rejected:upto-` keys are marks. In an older record the largest numeric
+ * `rejected:` key, exact or `upto`, is the mark.
  */
 export function rejectedOf(keys: readonly string[]): (commentId: string) => boolean {
-  const mark = rejectedMark(keys);
+  const mark = keys.includes(REJECTED_EXACT) ? uptoMark(keys) : rejectedMark(keys);
   const exact = new Set(keys);
   return (id) => exact.has(rejectedKey(id)) || (mark !== undefined && DIGITS.test(id) && compareJiraIds(id, mark) <= 0);
 }
 
-/** The keys with these replies added as rejected: one exact key each. The post log folds them when they would not fit. */
+/**
+ * The keys with these replies added as rejected: one exact key each, and the format key (`rejected:format-exact`), so that an exact key
+ * means that comment only. A record without the format key is first migrated: its old mark becomes `rejected:upto-<mark>`, so no reply
+ * rejected before is offered again. The post log folds the keys when they would not fit.
+ */
 export function withRejected(keys: readonly string[], ids: readonly string[]): string[] {
+  if (ids.length === 0) return [...keys];
   const out = [...keys];
+  if (!out.includes(REJECTED_EXACT)) {
+    const old = rejectedMark(out);
+    if (old !== undefined && !out.includes(`${REJECTED_UPTO}${old}`)) out.push(`${REJECTED_UPTO}${old}`);
+    out.push(REJECTED_EXACT);
+  }
   for (const id of ids) if (!out.includes(rejectedKey(id))) out.push(rejectedKey(id));
   return out;
 }

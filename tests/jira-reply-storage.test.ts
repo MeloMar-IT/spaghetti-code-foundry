@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { liveLogFindLine, liveLogTail } from "../src/engine/state.js";
+import { liveLogFindLine, liveLogSearchLine, liveLogTail } from "../src/engine/state.js";
 import { JIRA_POST_LOG_KEYS, JiraPostLog, WORK_POST_LOG_KEYS, compactKeys } from "../src/queue/jira-post-log.js";
 import { rejectedOf, withRejected } from "../src/queue/jira-replies.js";
 
@@ -70,10 +70,25 @@ describe("JiraPostLog limits", () => {
 });
 
 describe("rejected replies", () => {
-  it("reads a numeric exact key as a mark: every numeric id up to the largest (the #2062 meaning)", () => {
+  it("a record without the format key reads a numeric exact key as a mark: every numeric id up to the largest (the #2062 meaning)", () => {
     const rejected = rejectedOf(["rejected:11", "rejected:15", "started"]);
     expect(["11", "13", "15", "16"].map((id) => rejected(id))).toEqual([true, true, true, false]);
     expect(["11", "160", "161"].map((id) => rejectedOf(["started", "rejected:160"])(id))).toEqual([true, true, false]);
+  });
+
+  it("a record with the format key rejects an exact key for that comment only", () => {
+    const rejected = rejectedOf(["started", "rejected:format-exact", "rejected:12"]);
+    expect(["11", "12", "13"].map((id) => rejected(id))).toEqual([false, true, false]);
+    const range = rejectedOf(["started", "rejected:format-exact", "rejected:upto-160"]);
+    expect(["11", "160", "161"].map((id) => range(id))).toEqual([true, true, false]);
+  });
+
+  it("the first rejection added to an older record keeps its old mark as an upto key", () => {
+    const keys = withRejected(["started", "rejected:160"], ["200"]);
+    expect(keys).toEqual(expect.arrayContaining(["rejected:format-exact", "rejected:upto-160", "rejected:200"]));
+    const rejected = rejectedOf(keys);
+    expect(["11", "160", "170", "200"].map((id) => rejected(id))).toEqual([true, true, false, true]);
+    expect(withRejected(["started"], [])).toEqual(["started"]);
   });
 
   it("reads rejected:upto- as every numeric id up to it", () => {
@@ -89,7 +104,9 @@ describe("rejected replies", () => {
   });
 
   it("adds one exact key for each id that is not there yet", () => {
-    expect(withRejected(["started", "rejected:11"], ["11", "20", "x"])).toEqual(["started", "rejected:11", "rejected:20", "rejected:x"]);
+    expect(withRejected(["started", "rejected:format-exact", "rejected:11"], ["11", "20", "x"])).toEqual(["started", "rejected:format-exact", "rejected:11", "rejected:20", "rejected:x"]);
+    // an older record gets its mark as an upto key, then the format key
+    expect(withRejected(["started", "rejected:11"], ["20"])).toEqual(["started", "rejected:11", "rejected:upto-11", "rejected:format-exact", "rejected:20"]);
   });
 
   it("an old log with three exact keys reopens unchanged and a version-1 reader reads exactly those", () => {
@@ -98,8 +115,8 @@ describe("rejected replies", () => {
     expect(log.replace("r1", withRejected(["started"], ["11", "12", "13"]))).toBe(true);
     const raw = JSON.parse(readFileSync(file, "utf8")) as { runs: Record<string, string[]> };
     const v1 = new Set(raw.runs.r1!.filter((k) => k.startsWith("rejected:")).map((k) => k.slice("rejected:".length)));
-    expect([...v1]).toEqual(["11", "12", "13"]);
-    expect(new JiraPostLog(file).keys("r1")).toEqual(["started", "rejected:11", "rejected:12", "rejected:13"]);
+    expect([...v1].filter((k) => /^\d+$/.test(k))).toEqual(["11", "12", "13"]);
+    expect(new JiraPostLog(file).keys("r1")).toEqual(["started", "rejected:format-exact", "rejected:11", "rejected:12", "rejected:13"]);
   });
 
   it("150 rejected ids stay within what a version-1 reader accepts, and are still read as rejected", () => {
@@ -125,6 +142,12 @@ describe("compactKeys", () => {
   it("adds the exact top key to an upto-only record and the upto key to a lone exact key (a #2065 or #2062 record, rewritten)", () => {
     expect(compactKeys(["started", "rejected:upto-160"], 100)).toEqual(["started", "rejected:upto-160", "rejected:160"]);
     expect(compactKeys(["started", "rejected:160"], 100)).toEqual(["started", "rejected:160", "rejected:upto-160"]);
+  });
+  it("a marked record keeps a lone exact key as it is, and compacting twice gives the same", () => {
+    const marked = ["started", "rejected:format-exact", "rejected:12"];
+    expect(compactKeys(marked, 100)).toEqual(marked);
+    const once = compactKeys(["started", "rejected:format-exact", "rejected:upto-5", "rejected:12"], 100);
+    expect(compactKeys(once, 100)).toEqual(once);
   });
   it("a fold keeps the upto key, the top exact key, and 10 keys free", () => {
     const ids = range(11, 160).map((n) => `rejected:${n}`);
@@ -166,6 +189,34 @@ describe("liveLogTail", () => {
     expect(liveLogTail(dir)).toEqual({ size: 3, endsWithNewline: true });
     writeFileSync(join(dir, "live.log"), "ab");
     expect(liveLogTail(dir)).toEqual({ size: 2, endsWithNewline: false });
+  });
+});
+
+describe("liveLogSearchLine", () => {
+  const line = "· Jira: a note (comment 11)";
+  const put = (text: string) => writeFileSync(join(dir, "live.log"), text);
+  const size = Buffer.byteLength(`${line}\n`);
+  it("finds the line, and says done for a missing file or `from` at the end", () => {
+    expect(liveLogSearchLine(dir, 0, line)).toMatchObject({ found: false, done: true, read: 0 });
+    put(`ab\n${line}\n`);
+    expect(liveLogSearchLine(dir, 0, line)).toMatchObject({ found: true, at: 3 });
+    expect(liveLogSearchLine(dir, 3 + size, line)).toMatchObject({ found: false, done: true });
+  });
+  it("a miss inside the window says not done, and going on from `next` finds a line across the chunk edge", () => {
+    const pad = "x".repeat(300) + "\n";
+    put(`${pad}${line}\n`);
+    const first = liveLogSearchLine(dir, 0, line, 320);
+    expect(first.found).toBe(false);
+    if (first.found) return;
+    expect(first.done).toBe(false);
+    expect(first.next).toBeGreaterThan(0);
+    expect(first.next).toBeLessThanOrEqual(pad.length);
+    expect(liveLogSearchLine(dir, first.next, line, 320)).toMatchObject({ found: true, at: pad.length });
+  });
+  it("raises a window smaller than the line, so every call makes progress", () => {
+    put(`${"x".repeat(50)}\n${line}\n`);
+    const res = liveLogSearchLine(dir, 0, line, 1);
+    expect(res.found === false && res.next).toBeGreaterThan(0);
   });
 });
 

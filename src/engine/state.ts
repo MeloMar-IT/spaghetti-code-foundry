@@ -1033,19 +1033,36 @@ export function liveLogTail(runDir: string): { size: number; endsWithNewline: bo
  * log. Returns the byte offset of the first match, or undefined (no match, a missing file, `from` beyond the end). Other errors throw.
  */
 export function liveLogFindLine(runDir: string, from: number, line: string, maxBytes: number = LIVE_LOG_FIND_MAX): number | undefined {
+  const r = liveLogSearchLine(runDir, from, line, maxBytes);
+  return r.found ? r.at : undefined;
+}
+
+/**
+ * The result of one bounded search: the line was found at `at`, or it was not found in what was read. Then `done` says whether the
+ * search reached the end of the log (the line is absent from `from` on), and `next` is where to go on when it did not (a line that
+ * crosses the end of the chunk is read again). `read` is the number of bytes read.
+ */
+export type LogLineSearch = { found: true; at: number; read: number } | { found: false; next: number; done: boolean; read: number };
+
+/**
+ * Like `liveLogFindLine`, but a miss says whether the whole stretch to the end of the log was searched. The window is at least the
+ * line's length plus one byte, so every call makes progress. Other errors throw.
+ */
+export function liveLogSearchLine(runDir: string, from: number, line: string, maxBytes: number = LIVE_LOG_FIND_MAX): LogLineSearch {
   const want = Buffer.from(`${line}\n`);
   let fd: number;
   try {
     fd = openSync(liveLogFile(runDir), "r");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { found: false, next: from, done: true, read: 0 };
     throw e;
   }
   try {
     const size = fstatSync(fd).size;
-    if (from < 0 || from >= size) return undefined;
+    if (from < 0 || from >= size) return { found: false, next: from, done: true, read: 0 };
+    const window = Math.max(maxBytes, want.length + 1);
     const base = from > 0 ? from - 1 : 0;
-    const len = Math.min(maxBytes + (from - base), size - base);
+    const len = Math.min(window + (from - base), size - base);
     const buf = Buffer.alloc(len);
     let got = 0;
     while (got < len) {
@@ -1056,10 +1073,11 @@ export function liveLogFindLine(runDir: string, from: number, line: string, maxB
     const data = buf.subarray(0, got);
     let i = data.indexOf(want, from - base);
     while (i !== -1) {
-      if (base + i === 0 || data[i - 1] === 0x0a) return base + i;
+      if (base + i === 0 || data[i - 1] === 0x0a) return { found: true, at: base + i, read: got };
       i = data.indexOf(want, i + 1);
     }
-    return undefined;
+    const readEnd = base + got;
+    return { found: false, next: Math.max(from + 1, readEnd - want.length + 1), done: readEnd >= size, read: got };
   } finally {
     closeSync(fd);
   }
