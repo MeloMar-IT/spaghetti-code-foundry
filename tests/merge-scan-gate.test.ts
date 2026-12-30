@@ -315,7 +315,8 @@ describe("the generated flow", () => {
   it("asks the outside gate about the merge commit right before push_develop, and the hotfix before push_main", () => {
     expect(step("risky_gate_develop").on_success).toBe("merge_approval_facts");
     expect(goto("merge_approval_facts", "MERGE_APPROVAL: off")).toBe("push_develop");
-    expect(step("merge_approval").on_success).toBe("push_develop");
+    expect(step("merge_approval").on_success).toBe("merge_approval_turn");
+    expect(step("merge_approval_turn").on_success).toBe("push_develop");
     expect(step("test_main").on_success).toBe("hotfix_approval_facts");
     expect(goto("hotfix_approval_facts", "MERGE_APPROVAL: off")).toBe("push_main");
     expect(step("hotfix_approval").on_success).toBe("push_main");

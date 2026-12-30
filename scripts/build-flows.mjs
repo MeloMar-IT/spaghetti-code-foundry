@@ -1345,10 +1345,25 @@ const APPROVAL_ON = 'appr_on=yes; [ -n "$(printf \'%s\' "$FACTORY_VAR_MERGE_APPR
 // The commit the outside gate said yes to is the commit the step is about to push (`tip`). The server keeps the approval (merge-approval-commit,
 // never in the files a container step can write); in a run container the step reads the server's read-only copy that the environment names.
 const APPROVAL_TIP_OK = (tip) => `[ "$appr_on" = no ] || { [ -n "${tip}" ] && [ "$(cat "\${FACTORY_MERGE_APPROVAL_FILE:-{{run.dir}}/merge-approval-commit}" 2>/dev/null)" = "${tip}" ]; }`;
+// #2014: the outside gate was asked about a change on top of the develop tip its facts name (the base). A develop that moved since is
+// not that base, even when the push would be a fast-forward (a rewind): it merges again, and is tested and asked about again. Only with
+// merge_approval_gate set. The remote tip is asked directly (ls-remote): a fetch cannot move a rewound remote-tracking ref.
+const APPROVAL_BASE_OK = [
+  'if [ "$appr_on" = yes ]; then',
+  '  rtip=$(git ls-remote origin "refs/heads/$dev" 2>/dev/null | cut -f1 | head -n 1)',
+  '  [ -n "$rtip" ] || { echo "cannot read $dev on GitHub before the push — nothing was pushed"; exit 1; }',
+  '  fbase=$(node "$FACTORY_TOOLS/merge-approval.mjs" base "{{run.dir}}" 2>/dev/null)',
+  '  [ -n "$fbase" ] || { echo "the facts of the outside approval are missing — nothing was pushed to $dev"; exit 1; }',
+  '  if [ "$fbase" != "$rtip" ]; then echo "$dev moved after the outside gate was asked — merging again"; echo "MOVED"; exit 0; fi',
+  'fi',
+].join("\n");
 const APPROVAL_STEP_SEC = 86400;
 // Two steps: `<id>_facts` (off: goes on to `offTarget`; on: writes the facts of the change, which the engine checks against HEAD) and `<id>`
 // (the approval step: asks the gate about exactly that commit, and waits). A refusal, no answer or a bad fact stops the run: no on_failure.
-const mergeApprovalSteps = (id, ontoCode, offTarget, onSuccess, description) => [
+// With `turn` ({ waitSec, timeoutSec, lost, routes?, onFailure }, #2014) the run gives up the @develop merge turn after the facts are
+// written (the wait can last 24 hours) and a third step `<id>_turn` takes it again after the yes, checks the workspace and the
+// approved commit, and only then goes on to the push. A develop that moved meanwhile is refused by the push (not forced): MOVED.
+const mergeApprovalSteps = (id, ontoCode, offTarget, onSuccess, description, turn) => [
   {
     id: `${id}_facts`,
     type: "shell",
@@ -1359,7 +1374,11 @@ const mergeApprovalSteps = (id, ontoCode, offTarget, onSuccess, description) => 
       ontoCode,
       APPROVAL_ON,
       'if [ "$appr_on" = no ]; then echo "outside approval: off — no approval gate is set (merge_approval_gate)"; echo "MERGE_APPROVAL: off"; exit 0; fi',
-      'node "$FACTORY_TOOLS/merge-approval.mjs" facts "{{run.dir}}" "$onto"',
+      'node "$FACTORY_TOOLS/merge-approval.mjs" facts "{{run.dir}}" "$onto" || exit 1',
+      ...(turn ? [
+        '# The turn is not held while the outside gate is asked. If it cannot be given up, stop here: the commit stays local for a retry.',
+        'if "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1; then echo "gave up the merge turn of $onto while the outside gate is asked"; else echo "could not give up the merge turn of $onto (the area-lock release failed): the outside gate was not asked"; exit 1; fi',
+      ] : []),
     ].join("\n"),
     routes: [{ if: "^MERGE_APPROVAL: off\\s*$", goto: offTarget }],
     on_success: id,
@@ -1371,8 +1390,34 @@ const mergeApprovalSteps = (id, ontoCode, offTarget, onSuccess, description) => 
     max_visits: 10,
     message: "Merge commit for {{vars.github_repo}}#{{vars.issue}}?",
     outside: { gate: "{{vars.merge_approval_gate}}", wait_for: "approval", exact_commit: true, every_sec: 60, wait_sec: APPROVAL_STEP_SEC },
-    on_success: onSuccess,
+    on_success: turn ? `${id}_turn` : onSuccess,
   },
+  ...(turn ? [{
+    // No repo_access (no token while waiting); a restart may cut it, and the resume takes the turn again.
+    id: `${id}_turn`,
+    type: "shell",
+    jump_only: true,
+    max_visits: 10,
+    timeout_sec: turn.timeoutSec,
+    description: "Take the merge turn again after the outside approval and check that HEAD is the approved commit; the push refuses a develop that moved",
+    run: [
+      ontoCode,
+      APPROVAL_ON,
+      turn.lost,
+      `"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec "\${FACTORY_APPROVAL_TURN_WAIT_SEC:-${turn.waitSec}}" >/dev/null; code=$?`,
+      '[ "$code" -ne 1 ] || lost "$onto stayed locked too long after the outside approval"',
+      '[ "$code" -eq 0 ] || lost "could not take the merge turn of $onto again"',
+      'branch=$(git rev-parse -q --abbrev-ref HEAD 2>/dev/null)',
+      '[ "$branch" = "$onto" ] || lost "the workspace is on ${branch:-no branch}, not on $onto"',
+      'head=$(git rev-parse -q --verify HEAD 2>/dev/null)',
+      `${APPROVAL_TIP_OK("$head")} || lost "the outside approval did not say yes to commit \${head:-?}"`,
+      '# A develop that moved while the turn was given up is caught by the push: it is not forced, and a refused push goes back to the merge.',
+      'echo "took the merge turn of $onto again; HEAD is the approved commit"',
+    ].join("\n"),
+    ...(turn.routes ? { routes: turn.routes } : {}),
+    on_success: onSuccess,
+    on_failure: turn.onFailure,
+  }] : []),
 ];
 
 // The security gate before the merge (#1720): the scanners of merge_gate_cmds run on the base and the head commit; a new finding at or
@@ -3394,6 +3439,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '# With merge_approval_gate set (#1722), only the commit the outside gate said yes to is pushed (backmerge_approval).',
       APPROVAL_ON,
       `${APPROVAL_TIP_OK("$tested")} || behind "the outside approval did not say yes to commit \${tested:-?} (merge_approval_gate is set), so nothing was pushed"`,
+      APPROVAL_BASE_OK,
       '[ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"',
       '# A repair of the merge after the reliability approval is checked again (risky_gate_back sends it back; this is for a resumed run).',
       'out=$(' + RISKY_APPROVAL + ' check "{{run.dir}}" stale); rcode=$?; [ "$rcode" -eq 0 ] || { printf \'%s\\n\' "$out"; behind "the reliability approval is out of date after a repair of the merge, so nothing was pushed"; }',
@@ -3629,9 +3675,11 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // the risky gate. A move of develop makes a new merge, which the flow tests and asks about again. The approval of a hotfix sits after
   // test_main for the same reason.
   const approvalSteps = [
-    ...mergeApprovalSteps("merge_approval", DEV_ONTO, "push_develop", "push_develop", "ask the outside gate about the exact merge commit on develop that is tested and pushed"),
+    ...mergeApprovalSteps("merge_approval", DEV_ONTO, "push_develop", "push_develop", "ask the outside gate about the exact merge commit on develop that is tested and pushed",
+      { waitSec: 28000, timeoutSec: 28800, lost: 'lost() { echo "$1 — nothing was pushed to $onto."; exit 1; }', onFailure: "fail" }),
     ...mergeApprovalSteps("hotfix_approval", 'onto="$FACTORY_VAR_MAIN_BRANCH"', "push_main", "push_main", "ask the outside gate about the exact merge commit on main that is tested and pushed"),
-    ...mergeApprovalSteps("backmerge_approval", DEV_ONTO, "push_back", "push_back", "ask the outside gate about main merged into develop (with any repair) before develop is pushed"),
+    ...mergeApprovalSteps("backmerge_approval", DEV_ONTO, "push_back", "push_back", "ask the outside gate about main merged into develop (with any repair) before develop is pushed",
+      { waitSec: 7000, timeoutSec: 7200, lost: 'lost() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }', routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }], onFailure: "fail" }),
   ];
   // The merge result on develop (feature, develop and any conflict resolution) is scanned against develop as it was fetched (#1720).
   // push_develop pushes only the commit this gate approved (merge-gate/approved), so a repair made after the scan cannot reach develop.
@@ -4281,6 +4329,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '[ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$tested" || refuse "$f has commits that are not in $dev"',
       '# The commit pushed is the one the outside gate said yes to: the tested merge commit (merge_approval, right before this step).',
       `${APPROVAL_TIP_OK("$tested")} || refuse "the outside approval did not say yes to commit \${tested:-?} (merge_approval_gate is set)"`,
+      APPROVAL_BASE_OK,
       '# A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop',
       '# sends it back; this is for a run that was resumed at this step).',
       'out=$(' + RISKY_APPROVAL + ' check "{{run.dir}}" events); rcode=$?; [ "$rcode" -eq 0 ] || { printf \'%s\\n\' "$out"; refuse "the reliability approval is missing or out of date"; }',
@@ -5965,7 +6014,8 @@ const VERSION_STEPS = (() => {
       on_failure: VERSION_END,
     },
     tests,
-    ...mergeApprovalSteps("version_approval", 'onto="$FACTORY_VAR_DEVELOP_BRANCH"', "version_push", "version_push", "ask the outside gate about the tested version commit before it is pushed to develop"),
+    ...mergeApprovalSteps("version_approval", 'onto="$FACTORY_VAR_DEVELOP_BRANCH"', "version_push", "version_push", "ask the outside gate about the tested version commit before it is pushed to develop",
+      { waitSec: 3600, timeoutSec: 4000, lost: 'lost() { echo "VERSION: not raised — $1"; exit 1; }', onFailure: VERSION_END }),
     push,
     {
       // No on_failure: an unknown checkout must not be released.
