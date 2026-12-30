@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { countsMarker, reviewMarker } from "../src/review/pull-request.js";
+import { pluginPlatformRefusal } from "../src/review/platform-guard.js";
 import { fakeGithub, fakeThread, flowPath } from "./helpers/fake-github.js";
 import { runsTestsOrBuild } from "./helpers/repo-access-scan.js";
 
@@ -1389,5 +1390,41 @@ describe("with the fake gh", () => {
         expect(posts()).toBe(0);
       });
     });
+  });
+});
+
+describe("on a plugin code platform (#1891)", () => {
+  it("refuses info, post and both status commands on a platform, and nothing else", () => {
+    for (const cmd of ["info", "post", "status"]) expect(pluginPlatformRefusal("fake", cmd), cmd).toBe("pr-review is not available on code platform fake yet");
+    expect(pluginPlatformRefusal("fake", "status")).toBe("pr-review is not available on code platform fake yet");
+    for (const cmd of ["validate", "ref", "diff", "rules", "check", undefined]) expect(pluginPlatformRefusal("fake", cmd), String(cmd)).toBeUndefined();
+  });
+
+  it("allows every command when no platform is set, and refuses a value that is not a platform name", () => {
+    for (const cmd of ["info", "post", "status"]) expect(pluginPlatformRefusal("", cmd), cmd).toBeUndefined();
+    expect(pluginPlatformRefusal("Bad Name", "info")).toBe("FACTORY_CODE_PLATFORM is not the name of a code platform");
+    expect(pluginPlatformRefusal("Bad Name", "diff")).toBeUndefined();
+  });
+
+  it("wires the refusal into the tool: a bounded process run exits 1 before any gh call", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "pr-review-platform-"));
+    try {
+      const ghLog = join(tmp, "gh.log");
+      const fakeGh = join(tmp, "gh");
+      writeFileSync(fakeGh, `#!/bin/sh\necho "$@" >> "${ghLog}"\n`);
+      chmodSync(fakeGh, 0o755);
+      const r = spawnSync("node", [resolve("tools/pr-review"), "info", join(tmp, "run")], {
+        cwd: tmp,
+        env: { ...process.env, FACTORY_GH_BIN: fakeGh, FACTORY_CODE_PLATFORM: "fake", FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_VAR_PR: "7", FACTORY_RUN_ID: "r-1" },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("pr-review: pr-review is not available on code platform fake yet");
+      expect(existsSync(ghLog)).toBe(false);
+      expect(existsSync(join(tmp, "run"))).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

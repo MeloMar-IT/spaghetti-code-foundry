@@ -121,14 +121,28 @@ describe("story pr-open and pr-merge in shell steps on a plugin platform (#1876)
         step("open", `${STORY} pr-open --head feat/x --base main --title T < /dev/null`) +
         step("checks", `${STORY} pr-checks feat/x`) +
         step("reviews", `${STORY} pr-reviews 1`) +
-        step("comment", `echo hi | ${STORY} pr-comment 1`),
+        step("comment", `echo hi | ${STORY} pr-comment 1`) +
+        step("edit", `echo new | ${STORY} pr-edit 1 --title T2`),
     );
-    expect(s.history.map((h) => [h.id, h.ok])).toEqual([["open", true], ["checks", true], ["reviews", true], ["comment", true]]);
+    expect(s.history.map((h) => [h.id, h.ok])).toEqual([["open", true], ["checks", true], ["reviews", true], ["comment", true], ["edit", true]]);
     expect(s.history[1]?.output).toContain("build\tpass");
     expect(s.history[3]?.output.trim().split("\n").pop()).toBe("n1");
     expect(s.status).toBe("succeeded");
-    expect(fake.calls).toEqual(["openChange acme/app feat/x", "checks acme/app feat/x", "reviews acme/app 1", "comment acme/app 1"]);
+    expect(fake.calls).toEqual(["openChange acme/app feat/x", "checks acme/app feat/x", "reviews acme/app 1", "comment acme/app 1", "updateChange acme/app 1"]);
     expect(fake.changes.get(1)?.comments).toEqual([{ id: "n1", body: "hi\n" }]);
+    expect(fake.changes.get(1)).toMatchObject({ title: "T2", body: "new\n" });
+    expect(readFileSync(join(gh.tmp, "gh.log"), "utf8")).toBe("");
+  });
+
+  it("ends the checks wait before the step's time limit with a clear answer, and calls no gh (#1891)", async () => {
+    const fake = supplyFake();
+    fake.setChecks("acme/app", "feat/x", [{ name: "build", state: "pending" }]);
+    const started = performance.now();
+    const s = await asAdmin(`${header}  - { id: checks, type: shell, repo_access: true, timeout_sec: 61, run: ${JSON.stringify(`${STORY} pr-checks feat/x`)} }\n`);
+    expect(s.status).toBe("failed");
+    expect(s.history[0]?.output).toContain("the checks did not finish within the time limit of the step");
+    expect(s.history[0]?.output).toContain("build\tpending");
+    expect(performance.now() - started).toBeLessThan(30_000);
     expect(readFileSync(join(gh.tmp, "gh.log"), "utf8")).toBe("");
   });
 

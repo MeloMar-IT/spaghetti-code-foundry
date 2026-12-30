@@ -18,6 +18,8 @@
 //                                      (prints ALREADY_REVIEWED: yes) or pending; sets nothing when the reviews cannot be read (only with review_status on)
 // check verify: after 3 bad answers it prints VERIFY_GAVE_UP: yes and exits 0 (the flow routes to status_error).
 // repo-access: remote for info, post, status
+// On a repository on a code platform a plugin supplies (FACTORY_CODE_PLATFORM is set, #1891) info, post and status exit 1 with
+// "pr-review is not available on code platform <name> yet": the plugin contract cannot read or review a pull request. No gh is called.
 // Env of rules: FACTORY_REVIEW_RULES_TEAM, FACTORY_REVIEW_RULES_REPO, FACTORY_REVIEW_RULES_ERROR (set: a rule could not be read), FACTORY_WORKSPACE.
 // Files in <run-dir>: pr.json, changed-lines.json, scope.json, threads.json, review.json, verified.json, posting.json, posted.json, resolved.json,
 // status.json, verify-checks.json.
@@ -849,6 +851,11 @@ async function statusStart() {
   }
   if (found === true) console.log("ALREADY_REVIEWED: yes");
 }
+
+// A repository on a code platform a plugin supplies (#1891): the plugin contract cannot carry what the review needs, so the commands
+// that reach the platform exit 1 before any file is written, any store is loaded or gh is called.
+const refusal = (await import(new URL("../dist/review/platform-guard.js", import.meta.url).href)).pluginPlatformRefusal(env.FACTORY_CODE_PLATFORM ?? "", cmd);
+if (refusal !== undefined) fail(refusal);
 
 if (cmd === "validate") {
   validate();

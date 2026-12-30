@@ -11,7 +11,7 @@ import type { RepoAccess } from "../src/auth/repos.js";
 import type { Engine, Scope } from "../src/engine/execute.js";
 import { PLATFORM_STOP_MS } from "../src/engine/platform-requests.js";
 import {
-  capOutput, checksText, checksVerdict, ciLastOf, ciLastText, cleanLink, commentKey, commentsFile, isPlatformQuery, MAX_QUERY_OUTPUT_BYTES, QUERY_TEXT, reviewsText,
+  capOutput, CHECKS_ANSWER_MS, CHECKS_STEP_MARGIN_MS, checksText, checksVerdict, ciLastOf, ciLastText, cleanLink, commentKey, commentsFile, isPlatformQuery, MAX_QUERY_OUTPUT_BYTES, profileRefusal, QUERY_TEXT, reviewsText,
   runningQueries, servePlatformQuery, type QueryContext,
 } from "../src/engine/platform-queries.js";
 import { parseCiLast } from "../src/release/gate.js";
@@ -304,6 +304,149 @@ describe("servePlatformQuery", () => {
       expect(await t.ask({ op: "comment", id, body })).toEqual({ outcome: "failed", output: QUERY_TEXT.recordsUnreadable });
       expect(t.fake.calls.filter((c) => c.startsWith("comment"))).toEqual([]);
       expect(readFileSync(file, "utf8")).toBe("not json");
+    });
+  });
+
+  describe("the checks watch and the time limit of the step (#1891)", () => {
+    const pending = (f: Fake) => f.setChecks("acme/app", "feat/x", [chk("a", "pending")]);
+    const LINE = "a\tpending\t\n";
+    const STEP_TEXT = `${QUERY_TEXT.stepEnded}\n`;
+
+    it("ends before the step's limit with the list and the step text", async () => {
+      const t = setup({ mutate: pending });
+      const r = await t.ask({ op: "checks", ref: "feat/x" }, { stepEndsAt: performance.now() + CHECKS_STEP_MARGIN_MS + 30 });
+      expect(r).toEqual({ outcome: "failed", output: `${LINE}${STEP_TEXT}` });
+    });
+
+    it("keeps the 6-hour text when the step's end is far", async () => {
+      const t = setup({ mutate: pending });
+      const r = await t.ask({ op: "checks", ref: "feat/x" }, { watchMs: 30, stepEndsAt: performance.now() + 24 * 3600_000 });
+      expect(r).toEqual({ outcome: "failed", output: `${LINE}${QUERY_TEXT.watchEnded}\n` });
+    });
+
+    it("cuts a call that does not answer before the step's end, aborts it and answers with the step text", async () => {
+      // a fake clock: the cut happens at an exact time, so no real window can run out before the plugin is called
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      try {
+        let sawSignal: AbortSignal | undefined;
+        const t = setup({
+          mutate: (f) => {
+            f.platform.checks = (_repo, _ref, sig) => {
+              sawSignal = sig;
+              return new Promise<never>(() => undefined);
+            };
+          },
+        });
+        const asked = t.ask({ op: "checks", ref: "feat/x" }, { stepEndsAt: performance.now() + CHECKS_ANSWER_MS + 300 });
+        await vi.advanceTimersByTimeAsync(CHECKS_ANSWER_MS + 300);
+        expect(await asked).toEqual({ outcome: "failed", output: STEP_TEXT });
+        expect(sawSignal?.aborted).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not start another call after the watch bound: the list seen is the answer (#1891 review)", async () => {
+      const t = setup({ mutate: pending });
+      // the bound is 200 ms ahead; the poll is at once, the pause ends at the bound, and no second call is made
+      const r = await t.ask({ op: "checks", ref: "feat/x" }, { stepEndsAt: performance.now() + CHECKS_STEP_MARGIN_MS + 200, pollMs: 60_000 });
+      expect(r).toEqual({ outcome: "failed", output: `${LINE}${STEP_TEXT}` });
+      expect(t.fake.calls).toEqual(["checks acme/app feat/x"]);
+    });
+
+    it("makes no call when the step's end is within the answer time", async () => {
+      const t = setup({ mutate: pending });
+      const r = await t.ask({ op: "checks", ref: "feat/x" }, { stepEndsAt: performance.now() + CHECKS_ANSWER_MS - 100 });
+      expect(r).toEqual({ outcome: "failed", output: STEP_TEXT });
+      noCalls(t.fake);
+    });
+
+    it("makes one poll for a late request in a short step, then answers", async () => {
+      const t = setup({ mutate: pending });
+      const r = await t.ask({ op: "checks", ref: "feat/x" }, { stepEndsAt: performance.now() + CHECKS_ANSWER_MS + 3000, pollMs: 60_000 });
+      expect(r).toEqual({ outcome: "failed", output: `${LINE}${STEP_TEXT}` });
+      expect(t.fake.calls).toEqual(["checks acme/app feat/x"]);
+    });
+
+    it("clamps a long pause to the watch bound", async () => {
+      const t = setup({ mutate: pending });
+      const started = performance.now();
+      const r = await t.ask({ op: "checks", ref: "feat/x" }, { stepEndsAt: started + CHECKS_STEP_MARGIN_MS + 50, pollMs: 60_000 });
+      expect(r.output).toContain(QUERY_TEXT.stepEnded);
+      expect(performance.now() - started).toBeLessThan(2000);
+    });
+
+    it("still reports a failure of the platform that is not the step's end", async () => {
+      const t = setup({ mutate: (f) => (f.platform.checks = () => { throw new Error("secret detail"); }) });
+      const r = await t.ask({ op: "checks", ref: "feat/x" }, { stepEndsAt: performance.now() + 24 * 3600_000 });
+      expect(r.outcome).toBe("failed");
+      expect(r.output).toContain("checks() failed");
+    });
+  });
+
+  describe("edit (#1891)", () => {
+    const req = (id: number, over: Record<string, unknown> = {}) => ({ op: "edit", id, title: "T2", body: "new text\n", ...over });
+
+    it("changes the title and the text with one plugin call, and keeps no record", async () => {
+      const t = setup();
+      const { id } = await t.open();
+      expect(await t.ask(req(id))).toEqual({ outcome: "done", output: "" });
+      expect(t.fake.calls.filter((c) => c.startsWith("updateChange"))).toEqual(["updateChange acme/app 1"]);
+      expect(t.fake.changes.get(id)).toMatchObject({ title: "T2", body: "new text\n" });
+      expect(existsSync(commentsFile(t.data, t.engine.summary.runId))).toBe(false);
+    });
+
+    it("sends an empty text as an empty text, and is the same when run twice", async () => {
+      const t = setup();
+      const { id } = await t.open();
+      for (let i = 0; i < 2; i++) expect(await t.ask(req(id, { body: "" }))).toEqual({ outcome: "done", output: "" });
+      expect(t.fake.changes.get(id)).toMatchObject({ title: "T2", body: "" });
+    });
+
+    it("fails with a contract text for an unknown change, never the plugin's text", async () => {
+      const t = setup();
+      const r = await t.ask(req(99));
+      expect(r.outcome).toBe("failed");
+      expect(r.output).toContain("updateChange() failed");
+      expect(r.output).not.toContain("unknown change");
+    });
+
+    it("is cancelled by the channel's signal during the call", async () => {
+      let called = 0;
+      const t = setup({ mutate: (f) => (f.platform.updateChange = () => { called++; return new Promise(() => undefined); }) });
+      const { id } = await t.open();
+      const ac = new AbortController();
+      const asked = servePlatformQuery(t.ctxOf(ac.signal), req(id));
+      await vi.waitFor(() => expect(called).toBe(1));
+      ac.abort();
+      expect(await asked).toEqual({ outcome: "failed", output: QUERY_TEXT.cancelled });
+    });
+
+    it("refuses an invalid request without a plugin call", async () => {
+      const t = setup();
+      for (const bad of [req(1, { title: "" }), req(1, { title: "a\u0007b" }), req(1, { body: "x".repeat(65_537) }), req(1, { body: "a\0b" }), req(0), { ...req(1), repository: "acme/other" }]) {
+        expect(await t.ask(bad), JSON.stringify(bad).slice(0, 60)).toEqual({ outcome: "refused", output: QUERY_TEXT.invalid });
+      }
+      noCalls(t.fake);
+      expect(isPlatformQuery({ op: "edit" })).toBe(true);
+    });
+
+    it("is refused without a pull-request.write machine grant, with a deploy key and by policy", async () => {
+      const noWrite = setup({ engine: { toolProfile: profileOf({ operations: ["pull-request.read"] }) } });
+      const user = setup({ engine: { toolProfile: profileOf({ credential: "repository" }) } });
+      const key = setup({ access: { kind: "key", key: "k", url: "u" } });
+      const denied = setup({ engine: { policy: { at: () => ({ decisions: [], denied: { reason: "no", denial: undefined } }) } } });
+      expect(await noWrite.ask(req(1))).toEqual({ outcome: "refused", output: profileRefusal("pull-request.write") });
+      expect((await user.ask(req(1))).outcome).toBe("refused");
+      expect(await key.ask(req(1))).toEqual({ outcome: "refused", output: QUERY_TEXT.deployKey });
+      expect(await denied.ask(req(1))).toEqual({ outcome: "refused", output: QUERY_TEXT.policy });
+      for (const t of [noWrite, user, key, denied]) noCalls(t.fake);
+    });
+
+    it("is allowed by a declared machine grant", async () => {
+      const t = setup({ engine: { toolProfile: profileOf() } });
+      const { id } = await t.open();
+      expect((await t.ask(req(id))).outcome).toBe("done");
     });
   });
 

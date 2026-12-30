@@ -3780,11 +3780,14 @@ too.
 and merge the pull request: `story pr-open` and `story pr-merge` ask the server, which calls the plugin and
 prints its answer; the step never gets the plugin's secret. `story pr-merge <branch>` merges only the pull
 request that the same run opened for that repository and branch. `story pr-checks`, `pr-reviews`,
-`pr-comment` (without `--marker`) and `ci-last` work the same way, so the review, checks and comment steps
-of the built-in flows can run there. `ci-last` reads the commit of `origin/<branch>` in the checkout, so the
-branch must be fetched first. `ci-failed-run`, `ci-run` and `ci-failed-log` exit with an error, because the
-platform has no CI run ids. Every other `pr-` and `ci-` command of `story` exits with "not available on code
-platform <name> yet". A step that asks for repository access on a platform
+`pr-comment` (without `--marker`), `pr-edit` (`--title`, with the text on stdin) and `ci-last` work the same way,
+so the checks and comment steps of the built-in flows can run there. `ci-last` reads the commit of `origin/<branch>`
+in the checkout, so the branch must be fetched first. `pr-checks` ends before the step's time limit: when the checks
+have not finished by then (one minute before the step ends), it exits with an error that says so and prints the last
+checks list. `ci-failed-run`, `ci-run` and `ci-failed-log` exit with an error, because the platform has no CI run ids.
+`pr-review` (`info`, `post` and `status`) exits with "pr-review is not available on code platform <name> yet" and
+does not call `gh`, because the plugin contract cannot read or review a pull request yet. Every other `pr-` and `ci-`
+command of `story` exits with "not available on code platform <name> yet". A step that asks for repository access on a platform
 no plugin supplies is refused with a clear message. On GitHub nothing changes. A call whose outcome the
 server could not record is not repeated: check the platform before you rerun the step.
 
