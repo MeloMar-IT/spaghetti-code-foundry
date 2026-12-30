@@ -1,5 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { askAccessDecider, hasAccessDecider, type AccessQuestion, type AccessVerdict } from "../auth/access-decider.js";
+import {
+  ACCESS_DECIDER_TIMEOUT_MS,
+  REASON_DECIDER_QUEUE_FULL,
+  REASON_DECIDER_QUEUE_TIMEOUT,
+  askAccessDecider,
+  hasAccessDecider,
+  reportAccessDeciderProblem,
+  type AccessQuestion,
+  type AccessVerdict,
+} from "../auth/access-decider.js";
 import { findReposNamed, getRepo } from "../auth/repos.js";
 import type { GrantTarget, Permission } from "../auth/roles.js";
 import type { User } from "../auth/users.js";
@@ -39,6 +48,8 @@ const MAX_ROUNDS = 8;
 /** Questions of lists and checks that wait at the same time: at most half of what the decider takes, so single calls keep room. */
 const MAX_ASKING = 16;
 const PER_CALLER = 4;
+/** Questions that may wait for one of those turns (4 times the turns); one more is refused at once. */
+const MAX_QUEUED = 64;
 
 const newAnswers = (): Answers => ({ verdicts: new Map(), names: new Map() });
 
@@ -78,17 +89,69 @@ export function verdictAt(who: Who, permission: Permission, place: GrantTarget):
 }
 
 let asking = 0;
-const turns: (() => void)[] = [];
-async function inTurn<T>(fn: () => Promise<T>): Promise<T> {
-  if (asking >= MAX_ASKING) await new Promise<void>((go) => turns.push(go));
-  else asking++;
+interface Waiter {
+  go: () => void;
+}
+const turns: Waiter[] = [];
+
+/** Waits for a turn. "turn" when it was granted (the turn is then held), "aborted" or "timeout" when the waiter left the queue. */
+function waitForTurn(deadline: number, signal?: AbortSignal): Promise<"turn" | "aborted" | "timeout"> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const leave = (): void => {
+      const at = turns.indexOf(waiter);
+      if (at >= 0) turns.splice(at, 1);
+    };
+    const finish = (how: "turn" | "aborted" | "timeout"): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (how !== "turn") leave();
+      resolve(how);
+    };
+    const onAbort = (): void => finish("aborted");
+    const waiter: Waiter = { go: () => finish("turn") };
+    turns.push(waiter);
+    timer = setTimeout(() => finish("timeout"), Math.max(0, deadline - performance.now()));
+    timer.unref();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Gives the turn to the next one that waits, or frees it. */
+function passTurn(): void {
+  const next = turns.shift();
+  if (next) next.go();
+  else asking--;
+}
+
+/** Asks one question when a turn is free. The 5 s limit starts here and includes the wait; an aborted question is not asked. */
+async function inTurn(q: AccessQuestion, signal?: AbortSignal): Promise<AccessVerdict> {
+  const deadline = performance.now() + ACCESS_DECIDER_TIMEOUT_MS;
+  if (signal?.aborted) return "error";
+  if (asking < MAX_ASKING) asking++;
+  else {
+    if (turns.length >= MAX_QUEUED) {
+      reportAccessDeciderProblem(REASON_DECIDER_QUEUE_FULL);
+      return "error";
+    }
+    const got = await waitForTurn(deadline, signal);
+    if (got === "timeout") reportAccessDeciderProblem(REASON_DECIDER_QUEUE_TIMEOUT);
+    // this question never held a turn: there is nothing to give back
+    if (got !== "turn") return "error";
+  }
   try {
-    return await fn();
+    const left = deadline - performance.now();
+    if (signal?.aborted) return "error";
+    if (left <= 0) {
+      reportAccessDeciderProblem(REASON_DECIDER_QUEUE_TIMEOUT);
+      return "error";
+    }
+    return await askAccessDecider(q, signal ? { signal, timeoutMs: left } : { timeoutMs: left });
   } finally {
-    // the place goes to the next one that waits
-    const next = turns.shift();
-    if (next) next();
-    else asking--;
+    passTurn();
   }
 }
 
@@ -99,7 +162,7 @@ async function askAll(answers: Answers, questions: readonly AccessQuestion[], si
   const worker = async (): Promise<void> => {
     while (at < questions.length) {
       const q = questions[at++]!;
-      const verdict = failed || signal?.aborted ? "error" : await inTurn(() => askAccessDecider(q, signal ? { signal } : undefined));
+      const verdict = failed ? "error" : await inTurn(q, signal);
       if (verdict === "error") failed = true;
       answers.verdicts.set(keyOf(q), { verdict, at: performance.now() });
     }
