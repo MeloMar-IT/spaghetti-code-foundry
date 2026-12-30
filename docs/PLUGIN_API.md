@@ -584,7 +584,9 @@ export function register(api) {
 - **Only the route's permission is asked.** A permission that a handler checks inside its own code (for
   example `start-work` and `release` in `POST runs`) is not sent to the decider.
 - **Limits.** `decide` has 5 seconds. At most 32 calls can be waiting at once; a call beyond that is
-  refused without asking.
+  refused without asking. The Foundry asks at most 16 questions at a time; up to 64 more wait for a turn
+  inside the same 5 seconds, which include the time spent waiting. A question that is still waiting when
+  the request disconnects is dropped and never sent to `decide`.
 - **Failure.** A throw, a rejection, a timeout, an invalid answer or the waiting limit refuses the call:
   the answer is `403` with the text "your company's access system could not be asked; try again later"
   (a deny gives "your company's access system does not allow this here"). The problem is listed once,
