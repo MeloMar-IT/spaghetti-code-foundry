@@ -3,7 +3,7 @@ import type { LocalStoryFacts } from "../stories/local-store.js";
 import { join } from "node:path";
 import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
-import type { Config, WatcherConfig } from "../config.js";
+import { loadConfig, type Config, type WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
 import { OVERRULED_REASON, appendLiveLog, appendLiveLogCheckedAsync, isOverruledStop, isStoppedCancel, liveLogSearchLineAsync, liveLogTailAsync, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, runPlace, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.js";
@@ -50,6 +50,7 @@ import { freshIssueList, isTrackingEpic, partOfIssue, readIssueList } from "./is
 import type { RepoGhIdentity } from "./gh-identity.js";
 import { CrossDeps, unreadNote } from "./cross-deps.js";
 import type { Scheduler } from "./scheduler.js";
+import { APPROVE_RE } from "../turn-actions.js";
 import { bugStoryLive, runIsLive, stampHolds, waitStarts } from "./wait-reason.js";
 import { StatusComments } from "./status-comment.js";
 import { appBase, appLink } from "../public-url.js";
@@ -285,8 +286,6 @@ export function goesFirst(issue: { labels: { name: string }[] }, labels: string[
 
 const firstMeta = (first?: { storyAt?: string; outsideShare?: boolean }) =>
   first ? { priority: true, ...(first.storyAt ? { storyAt: first.storyAt } : {}), ...(first.outsideShare ? { outsideShare: true } : {}) } : {};
-
-const APPROVE_RE = /^[^\S\r\n\u2028\u2029]*\/(approve|reject)\b[ \t]*(?![ \t])(.*)$/im;
 
 /** The hidden mark of a `/defaults` comment the watcher wrote itself (auto_defaults), and how many it writes per issue. */
 const AUTO_DEFAULTS_MARK = "<!-- spaghetti-code-foundry auto-defaults -->";
@@ -3985,6 +3984,8 @@ export class Watcher {
   private jiraDiscovery: JiraDiscovery = {};
   /** Where the reply phase goes on at the next check (lost at a restart). */
   private jiraReplyCursor = { value: 0 };
+  /** Where the approval phase goes on at the next check (lost at a restart). */
+  private jiraApprovalCursor = { value: 0 };
   private jiraNoteCursor: { after?: string } = {};
   private jiraNoteLock = noteLock();
 
@@ -4059,6 +4060,21 @@ export class Watcher {
           },
           noteCursor: this.jiraNoteCursor,
           noteLock: this.jiraNoteLock,
+        },
+        approvals: {
+          target: (runId) => {
+            const owner = sch.ownerOf(runId);
+            if (owner === undefined) throw new Error("the run's owner is not known");
+            const repo = sch.repoOf(runId);
+            return { owner, workspace: sch.workspaceOf(runId), ...(repo !== undefined ? { repo } : {}), config: this.d.config?.() ?? loadConfig() };
+          },
+          decide: ({ runId, ticketId, decision }) => {
+            if (this.retired) throw new Error("this watcher was stopped");
+            if (sch.isActive(runId) || sch.isQueued(runId)) return "the run is already queued or running";
+            this.queue({ kind: "resume", runId, decision }, { lockKey: jiraLockKey(this.repo, ticketId), source: jiraRunSource(this.cfg.id, ticketId) });
+            return "queued";
+          },
+          cursor: this.jiraApprovalCursor,
         },
       } : {}),
     });

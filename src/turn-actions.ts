@@ -144,3 +144,14 @@ export function composeComment(action: ComposeAction, i: ComposeInput): string {
   }
   return `${body}\n\n${sign}`;
 }
+
+/** The `/approve` and `/reject` commands of a comment (a note may follow on the same line). */
+export const APPROVE_RE = /^[^\S\r\n\u2028\u2029]*\/(approve|reject)\b[ \t]*(?![ \t])(.*)$/im;
+
+/** The decision a comment asks for, or undefined when it holds no `/approve` or `/reject` command. */
+export function parseDecision(body: string): { approved: boolean; note?: string } | undefined {
+  const m = APPROVE_RE.exec(body);
+  if (!m) return undefined;
+  const note = m[2]?.trim();
+  return { approved: m[1]?.toLowerCase() === "approve", ...(note ? { note } : {}) };
+}
