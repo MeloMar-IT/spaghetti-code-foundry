@@ -127,6 +127,8 @@ describe("the steps of the outside approval", () => {
 
     it("pushes when the approved commit is the merge commit that is pushed", async () => {
       merge();
+      // the facts the approval was asked about (their base is the develop tip the push checks, #2014)
+      expect((await step(gitflow, "merge_approval_facts", { vars: { merge_approval_gate: "sec-board" } })).exitCode).toBe(0);
       approve(git("rev-parse", "HEAD"));
       const r = await step(gitflow, "push_develop", { vars: { merge_approval_gate: "sec-board" }, fakeTools: noSleep() });
       expect(r.exitCode, r.output).toBe(0);
@@ -279,6 +281,7 @@ describe("the steps of the outside approval", () => {
     });
     it("pushes the version commit that was approved", async () => {
       setup();
+      expect((await step(release, "version_approval_facts", { vars: { merge_approval_gate: "sec-board" } })).exitCode).toBe(0);
       approve(git("rev-parse", "HEAD"));
       const r = await step(release, "version_push", { vars: { merge_approval_gate: "sec-board" }, fakeTools: noSleep() });
       expect(r.exitCode, r.output).toBe(0);
@@ -309,7 +312,8 @@ describe("the wiring of the generated flows", () => {
   it("the outside approval sits right before each push: develop after the risky gate, main after test_main", () => {
     expect(stepOf(gitflow, "risky_gate_develop").on_success).toBe("merge_approval_facts");
     expect(goto(gitflow, "merge_approval_facts", "MERGE_APPROVAL: off")).toBe("push_develop");
-    expect(stepOf(gitflow, "merge_approval").on_success).toBe("push_develop");
+    expect(stepOf(gitflow, "merge_approval").on_success).toBe("merge_approval_turn");
+    expect(stepOf(gitflow, "merge_approval_turn").on_success).toBe("push_develop");
     expect(stepOf(gitflow, "test_main").on_success).toBe("hotfix_approval_facts");
     expect(goto(gitflow, "hotfix_approval_facts", "MERGE_APPROVAL: off")).toBe("push_main");
     expect(stepOf(gitflow, "hotfix_approval").on_success).toBe("push_main");

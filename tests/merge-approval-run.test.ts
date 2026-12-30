@@ -98,6 +98,7 @@ describe("an approval of an exact commit in a run (#1722)", () => {
         { id: "setup", type: "shell", run: setup, on_success: "merge_approval_facts" },
         own("merge_approval_facts"),
         own("merge_approval"),
+        own("merge_approval_turn"),
         { ...own("push_develop"), routes: [], on_success: "end" },
       ],
     });
@@ -106,7 +107,7 @@ describe("an approval of an exact commit in a run (#1722)", () => {
     supply({ name: "fake", ask: (r, signal) => ((before = remoteDevelop()), gate.ask(r, signal)) });
     const s = await run(flow);
     expect(s.status, `${s.reason}\n${s.history.at(-1)?.output}`).toBe("succeeded");
-    expect(s.history.map((h) => h.id)).toEqual(["setup", "merge_approval_facts", "merge_approval", "push_develop"]);
+    expect(s.history.map((h) => h.id)).toEqual(["setup", "merge_approval_facts", "merge_approval", "merge_approval_turn", "push_develop"]);
     const asked = gate.calls[0]!.change!;
     expect(asked).toMatchObject({ base: before, files: 1, added: 2, removed: 0 });
     expect(asked.commit).toBe(readFileSync(join(s.runDir, "develop-tested"), "utf8").trim());

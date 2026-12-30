@@ -6600,9 +6600,11 @@ flowchart LR
     approval. With a name set, the Foundry asks the gate before a story merge, a hotfix, a back-merge, a
     version commit or a conflict resolution is pushed to `develop` or `main`. The request holds the
     repository, the exact commit SHA, a summary of the diff (file and line counts, never paths or code)
-    and the security gate's findings. The step waits up to 24 hours, and while it waits it can hold the
-    `develop` turn of other runs. Only a yes for that exact commit lets the push go on; a new commit
-    needs a new yes. No answer, a timeout, a refusal or an error stops the run, and nothing is pushed.
+    and the security gate's findings. The step waits up to 24 hours. Only a yes for that exact commit
+    lets the push go on; a new commit needs a new yes. While it waits, the run does not hold the
+    `develop` turn (#2014): it takes the turn again after the yes, and checks that develop is still the
+    base that was asked about. If it cannot take the turn again in time, the story fails and nothing is
+    pushed. No answer, a timeout, a refusal or an error stops the run, and nothing is pushed.
     The answer is recorded in the run evidence (`merge-approval/` records). A batch of stories is not
     pushed while the setting is set, `release-daily` skips its SonarQube fixes and a local release does
     not update `main` while it is set, and the release pull request into `main` has no approval step yet.
