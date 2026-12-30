@@ -22,6 +22,7 @@ import { readIncidents, type Incident } from "../src/monitor/incidents.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { POSTMORTEM_LABEL, postmortemTitle } from "../src/monitor/postmortem.js";
 import { Scheduler } from "../src/queue/scheduler.js";
+import { confirmChainFlow, settle } from "./helpers/confirm-chain.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
 const REPO = "acme/app";
@@ -65,35 +66,8 @@ const DEVELOP_FLOW: Flow = parseFlow(
   }),
 );
 
-const TESTS_FAILED = "echo ' Tests  1 failed | 2 passed'; echo 'result: FAILED (exit 1)'; exit 1";
-const TESTS_PASSED = "echo ' Tests  3 passed'; echo 'result: PASSED'";
-
-/** The real findings_list (the real collect pass), sending a run with findings to the fix stub instead of rule_fix. */
-function findingsList(): ShellStep {
-  const step = gitflowStep("findings_list");
-  if (!step.run.includes('findings-list.mjs" collect')) throw new Error("findings_list must call findings-list.mjs collect");
-  return { ...step, on_success: "fix_findings" };
-}
-
-// The third chain (#1979, postmortem #1978): the real findings_list and findings_confirm of issue-gitflow, with small stubs
-// (the real step ids, which the real steps read as FACTORY_RAN_<ID>) for the steps around them.
-const CONFIRM_FLOW: Flow = parseFlow(
-  JSON.stringify({
-    name: "chain-confirm",
-    workspace: "empty",
-    steps: [
-      { id: "run_tests", type: "shell", run: TESTS_FAILED, on_success: "findings_list", on_failure: "findings_list" },
-      findingsList(),
-      { id: "fix_findings", type: "shell", run: "echo 'fixed what the list names'", jump_only: true, max_visits: 2, on_success: "run_tests_1" },
-      {
-        id: "run_tests_1", type: "shell", jump_only: true, max_visits: 2, on_success: "findings_confirm", on_failure: "findings_confirm",
-        run: `if [ "$FACTORY_VAR_OUTCOME" = fixed ]; then ${TESTS_PASSED}; else ${TESTS_FAILED}; fi`,
-      },
-      gitflowStep("findings_confirm"),
-      { id: "docs", type: "shell", run: "echo documented", jump_only: true },
-    ],
-  }),
-);
+// The third chain (#1979, postmortem #1978): the flow is in tests/helpers/confirm-chain.ts (shared with #2010).
+const CONFIRM_FLOW: Flow = confirmChainFlow();
 
 const lock = (...args: string[]) =>
   spawnSync(resolve("tools/area-lock"), args, {
@@ -114,19 +88,6 @@ function findingsOf(snap: unknown, pass: string): unknown[] {
   if (!isRecord(section)) return [];
   const list: unknown = section.findings;
   return Array.isArray(list) ? list : [];
-}
-
-/** Waits until the scheduler has no job left, for at most `ms`. A job that does not stop in time fails the case. */
-async function settle(s: Scheduler, ms = 20_000): Promise<void> {
-  let timer: NodeJS.Timeout | undefined;
-  const limit = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("the runs did not stop in time")), ms);
-  });
-  try {
-    await Promise.race([s.idle(), limit]);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 describe("the chain of runs that failed in a row, from the failed runs to the gap stories", { timeout: 60_000 }, () => {
@@ -341,13 +302,14 @@ describe("the chain of runs that failed in a row, from the failed runs to the ga
       const h = f.summary.history;
       expect(f.summary.status, `step 1: run ${f.id} failed`).toBe("failed");
       expect(h.map((x) => x.id), "step 1: the history").toEqual([
-        "run_tests", "findings_list", "fix_findings", "run_tests_1", "findings_confirm", "fix_findings", "run_tests_1", "findings_confirm",
+        "run_tests", "findings_list", "fix_findings", "run_tests_1", "review_2", "findings_confirm",
+        "fix_findings", "run_tests_1", "review_2", "findings_confirm",
       ]);
       expect(h[1]?.output, "step 1: the collect pass asks for a fix").toMatch(/^NEXT: fix$/m);
-      expect(h[4]?.ok, "step 1: the first confirm passes").toBe(true);
-      expect(h[4]?.output, "step 1: the second fix round is offered").toMatch(/^NEXT: fix$/m);
-      expect(h[7]?.ok, "step 1: the second confirm fails").toBe(false);
-      expect(h[7]?.output, "step 1: the stop line").toContain("FINDINGS_STOP: story — the confirm pass failed: 1 blocking finding(s) left after the last fix round");
+      expect(h[5]?.ok, "step 1: the first confirm passes").toBe(true);
+      expect(h[5]?.output, "step 1: the second fix round is offered").toMatch(/^NEXT: fix$/m);
+      expect(h[9]?.ok, "step 1: the second confirm fails").toBe(false);
+      expect(h[9]?.output, "step 1: the stop line").toContain("FINDINGS_STOP: story — the confirm pass failed: 1 blocking finding(s) left after the last fix round");
       expect(failure(f.summary).step, "step 1: the failed step").toBe("findings_confirm");
       const snap: unknown = JSON.parse(readFileSync(join(f.summary.runDir, "findings.json"), "utf8"));
       expect(findingsOf(snap, "collect")[0], "step 1: the collect pass kept the blocker").toMatchObject({ id: "T1", blocking: true });
@@ -369,7 +331,7 @@ describe("the chain of runs that failed in a row, from the failed runs to the ga
     // step 3: a run whose tests pass after the fix goes through the real findings_confirm and ends the incident
     const ok = await w.runConfirm("fixed");
     expect(ok.summary.status, "step 3: the run succeeded").toBe("succeeded");
-    expect(ok.summary.history.map((x) => x.id).slice(-3), "step 3: the end of the history").toEqual(["run_tests_1", "findings_confirm", "docs"]);
+    expect(ok.summary.history.map((x) => x.id).slice(-4), "step 3: the end of the history").toEqual(["run_tests_1", "review_2", "findings_confirm", "docs"]);
     expect(ok.summary.history.find((x) => x.id === "findings_confirm")?.output, "step 3: nothing is left").toContain("FINDINGS_LEFT: 0 (0 block)");
     expect(await w.check(ok.finishedAt + MIN), "step 3: the monitor check ran").toBeUndefined();
     expect(need(w.incidents()[0], "step 3: the incident").end, "step 3: it ends at the successful run").toBe(new Date(ok.finishedAt).toISOString());

@@ -2,7 +2,7 @@
 import { inject } from "vitest";
 import { isolateTestEnv } from "./helpers/test-env.js";
 
-isolateTestEnv();
+isolateTestEnv(inject("testRunRoot") || undefined);
 // src refuses the real Keychain tool in a test run and records the call here; tests/global-setup.ts then fails the run.
 const refusals = inject("keychainRefusals");
 if (refusals) process.env.SCF_TEST_KEYCHAIN_REFUSALS = refusals;

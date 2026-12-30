@@ -918,7 +918,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         };
         // a step that signs in does not run beside the AI: it gets the GitHub container of the run (#1522)
         // a step on a plugin code platform gets its request channel just before it starts (#1876); never in a container
-        if (plat.own) channel = startPlatformChannel({ engine, scope, identity, logFile, own: plat.own });
+        if (plat.own) channel = startPlatformChannel({ engine, scope, identity, logFile, own: plat.own, stepTimeoutMs: timeoutMs });
         if (secReq) securityChannel = startSecurityChannel({ engine, scope, own: secReq.own });
         if (engine.container && keyAccess) throw new Error("a deploy key cannot be used in a run container; choose a token or the GitHub App for this repository");
         if (engine.container && tokenAccess) {

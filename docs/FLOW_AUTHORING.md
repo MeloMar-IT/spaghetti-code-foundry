@@ -180,7 +180,7 @@ Use a tier-1 or tier-2 name only for the same meaning. A name you invent is tier
 **Targets:** `next` = the following step (skipping `jump_only` steps) · `end` = the run succeeds ·
 `fail` = the run fails · `stop` = the run stops as *stopped* (waits for a human; they can resume it).
 
-A failed `shell` step with no `on_failure` of its own is tried again by itself (see the User Guide); set `on_failure: fail` to make it run once.
+A failed `shell` step with no `on_failure` of its own is tried again by itself (see the User Guide); set `on_failure: fail` to make it run once. A step whose `on_failure` names another step is tried again only after a brief outage (a `503`, a reset connection); its other failures go to that step at once.
 
 **Warnings.** `scf validate` and the flow editor also warn about things that still run but are
 probably wrong: a step nothing reaches, a loop with no `max_visits` on any of its steps (and no

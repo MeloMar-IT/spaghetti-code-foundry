@@ -17,7 +17,7 @@ import { repoToolOf } from "./repo-request.js";
  * The live channel of a shell step on a plugin code platform (#1876). `story pr-open` and `story pr-merge` write one request file
  * into the step's own folder and wait for the answer file; the engine reads the request, passes it to the repository broker and
  * writes the answer. No HTTP route and no token: the plugin's credential stays in the server. Since #1968 the channel also carries
- * the queries `checks`, `reviews`, `comment` and `ci-last`, which `platform-queries.ts` serves beside the broker.
+ * the queries `checks`, `reviews`, `comment`, `ci-last` and `edit`, which `platform-queries.ts` serves beside the broker.
  */
 
 export { PLATFORM_REQUESTS_DIR };
@@ -101,6 +101,8 @@ export interface PlatformChannelContext {
   logFile: string;
   /** The step's own folder (from platformStepEnv). */
   own: string;
+  /** The step's time limit in ms, when it has one: the queries get its end as `stepEndsAt` (counted from the start of the channel). */
+  stepTimeoutMs?: number;
   /** Tests only. */
   broker?: typeof brokerRequest;
   /** Tests only: serves the query operations (checks, reviews, comment, ci-last). */
@@ -185,6 +187,7 @@ export function startPlatformChannel(c: PlatformChannelContext): PlatformChannel
   const { engine } = c;
   const broker = c.broker ?? brokerRequest;
   const query = c.query ?? servePlatformQuery;
+  const stepEndsAt = c.stepTimeoutMs !== undefined && c.stepTimeoutMs > 0 ? performance.now() + c.stepTimeoutMs : undefined;
   return startRequestChannel({
     engine,
     own: c.own,
@@ -198,7 +201,7 @@ export function startPlatformChannel(c: PlatformChannelContext): PlatformChannel
       const op = (request as { op?: unknown } | null)?.op;
       if (isPlatformQuery(request)) {
         // checks, reviews, comments and the CI state: served beside the broker (#1968)
-        return query({ engine, scope: c.scope, identity: c.identity, signal }, request);
+        return query({ engine, scope: c.scope, identity: c.identity, signal, ...(stepEndsAt !== undefined ? { stepEndsAt } : {}) }, request);
       }
       const target = repositoryFact(c.scope.ctx.vars);
       const grant = target !== undefined && (op === "pull-request" || op === "merge") ? shellPlatformGrant(engine, op, target) : undefined;

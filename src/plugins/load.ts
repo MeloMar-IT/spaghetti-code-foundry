@@ -13,6 +13,7 @@ import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource }
 import { disposeNoticeChannels, readNoticeChannel, supplyNoticeChannel, type NoticeChannel } from "../notice-channels/contract.js";
 import { disposePluginConnectors, readPluginConnector, supplyPluginConnector, type PluginConnector } from "../connectors/plugin-contract.js";
 import { disposeAlertSources, readAlertSource, supplyAlertSource, type AlertSource } from "../alert-sources/contract.js";
+import { disposeFaultSources, readFaultSource, supplyFaultSource, type FaultSource } from "../fault-sources/contract.js";
 import { auditSinkProblems, disposeAuditSinks, readAuditSink, supplyAuditSink, type AuditSink } from "../audit-sinks/contract.js";
 import { disposeUsage, subscribeUsage } from "../usage/hub.js";
 import type { UsageHandler } from "../usage/schema.js";
@@ -25,7 +26,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.15";
+export const PLUGIN_API_VERSION = "0.16";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -128,6 +129,14 @@ export interface PluginApi {
    * in the problem list. Detect it with `typeof api.alertSource === "function"`.
    */
   readonly alertSource: (source: AlertSource) => void;
+  /**
+   * Supplies a fault source (#1801): `source.webhook(request, signal)` gets one signed webhook of a repository (a frozen request with
+   * the headers, a copy of the raw body, the stored signing secret and the repository's settings), checks the vendor's own signature
+   * itself, and answers `refused`, `ignored`, `invalid`, `settings` or one `fault` report. The Foundry stores each report as a
+   * product fault. Once per plugin, and only while register(api) runs; an invalid source stops the start. A second plugin with the
+   * same name is reported in the problem list. Detect it with `typeof api.faultSource === "function"`.
+   */
+  readonly faultSource: (source: FaultSource) => void;
   /**
    * Supplies a read-only connector (#1941): `server.name` must equal the `id` of a connector in config.yaml whose transport is
    * `{ type: plugin, plugin: <label> }`, and every tool has `access: "read"`. Once per plugin, and only while register(api) runs;
@@ -304,6 +313,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeCodePlatforms(owner);
     disposeNoticeChannels(owner);
     disposeAlertSources(owner);
+    disposeFaultSources(owner);
     disposePluginConnectors(owner);
     disposeAuditSinks(owner);
     disposePluginHosts(owner);
@@ -381,6 +391,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let suppliesNoticeChannel = false;
     let suppliesGate = false;
     let suppliesAlertSource = false;
+    let suppliesFaultSource = false;
     let suppliesConnector = false;
     let suppliesAuditSink = false;
     let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
@@ -668,6 +679,30 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         usage.push({ point: "alert-source", name });
       },
+      faultSource: (source: FaultSource): void => {
+        if (!open) throw new Error("faultSource(source) can only be called while register(api) runs");
+        if (suppliesFaultSource) throw new Error("faultSource(source) can only be called once");
+        // one copy: each part is read once, and the copy is what is checked, named and supplied
+        const read = readFaultSource(source);
+        if ("problem" in read) throw new TypeError(`faultSource(source): ${read.problem}`);
+        suppliesFaultSource = true;
+        const copy = read.source;
+        const name = copy.name;
+        const r = supplyFaultSource({
+          owner,
+          plugin: label,
+          source: copy,
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `faultSource(source): plugin "${r.taken}" supplies the fault source "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "fault-source", name });
+      },
       connector: (server: PluginConnector): void => {
         if (!open) {
           if (finished) {
@@ -764,6 +799,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeCodePlatforms(owner);
       disposeNoticeChannels(owner);
       disposeAlertSources(owner);
+      disposeFaultSources(owner);
       disposePluginConnectors(owner);
       disposeAuditSinks(owner);
       disposePluginHosts(owner);

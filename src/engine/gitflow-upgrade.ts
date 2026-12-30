@@ -52,6 +52,18 @@ const UPGRADES: readonly Upgrade[] = [
   { steps: MAIN_STEPS, digests: [SIGNING_MAIN_GITFLOW_DIGEST] },
   { steps: CONFLICT_FINISH_STEPS, digests: [MERGE_MARKERS_GITFLOW_DIGEST, INDEX_CHECK_GITFLOW_DIGEST] },
 ];
+/**
+ * sha256 of the JSON array of the script of finish_back as shipped in 0.16.0, which counts every failure in back-unresolved (#2028).
+ * With the outage retry of steps that have an on_failure handler it would give up develop after a retry, so only its `run` is replaced.
+ */
+export const REPAIR_COUNT_GITFLOW_DIGEST = "174560cdd9eafc790e3fa620c38e2a879e94f928cab9051141289353dca92270";
+
+/** A step of which only the script is replaced: every other field of the saved step (routes, pass_if, on_success, …) stays. */
+interface ScriptUpgrade {
+  step: string;
+  digests: readonly string[];
+}
+const SCRIPT_UPGRADES: readonly ScriptUpgrade[] = [{ step: "finish_back", digests: [REPAIR_COUNT_GITFLOW_DIGEST] }];
 const MARKER = "develop-tested";
 
 function scripts(flow: Flow, ids: readonly string[]): (string | undefined)[] {
@@ -76,7 +88,8 @@ export function gitflowRefusal(flow: Flow): string | undefined {
 export function upgradeGitflowSteps(flow: Flow, builtinDir: string = flowDir("builtin", "")): boolean {
   if (flow.name !== "issue-gitflow") return false;
   const due = UPGRADES.filter((u) => u.digests.includes(digestOf(scripts(flow, u.steps))));
-  if (due.length === 0) return false;
+  const dueScripts = SCRIPT_UPGRADES.filter((u) => u.digests.includes(digestOf(scripts(flow, [u.step]))));
+  if (due.length === 0 && dueScripts.length === 0) return false;
   let current: Flow;
   try {
     current = parseFlow(readFlowText(join(builtinDir, "issue-gitflow.yaml")));
@@ -85,7 +98,20 @@ export function upgradeGitflowSteps(flow: Flow, builtinDir: string = flowDir("bu
   }
   let changed = false;
   for (const u of due) changed = replaceSteps(flow, current, u.steps) || changed;
+  // a whole-step upgrade above may already have brought the current script: the digest is then not due any more
+  for (const u of dueScripts) {
+    if (u.digests.includes(digestOf(scripts(flow, [u.step])))) changed = replaceScript(flow, current, u.step) || changed;
+  }
   return changed;
+}
+
+/** Replaces only the `run` of one shell step with the current one. False when either step is missing or not a shell step. */
+function replaceScript(flow: Flow, current: Flow, id: string): boolean {
+  const saved = flow.steps.find((s) => s.id === id);
+  const fresh = current.steps.find((s) => s.id === id);
+  if (!saved || !fresh || saved.type !== "shell" || fresh.type !== "shell") return false;
+  saved.run = fresh.run;
+  return true;
 }
 
 function replaceSteps(flow: Flow, current: Flow, ids: readonly string[]): boolean {

@@ -8,6 +8,7 @@ import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { cleanupStory, story } from "./helpers/risky-story.js";
 
 // finish_back gives up a merge only when it really ended (#2067); each case runs the step alone in a real git repository.
+// test-budget: every case builds its own real git repository and runs the real shell step (git and sh); the cases run concurrently, but on a loaded machine the file takes longer than 20 s.
 const extra: string[] = [];
 afterAll(() => {
   cleanupStory();
@@ -16,22 +17,22 @@ afterAll(() => {
 
 const flow = loadFlow("issue-gitflow", process.cwd()).flow;
 type Story = ReturnType<typeof story>;
-const step = (st: Story, fakeTools?: string) =>
+const step = (st: Story, fakeTools?: string, outputs?: Array<[string, string]>) =>
   runShellStepAlone({
-    flow, stepId: "finish_back", workspace: st.dir, runDir: st.runDir, runId: "r1", fakeTools,
+    flow, stepId: "finish_back", workspace: st.dir, runDir: st.runDir, runId: "r1", fakeTools, outputs,
     vars: { develop_branch: "develop", main_branch: "main", feature_prefix: "feature/", github_repo: "local:x", issue: "6", test_slots: "0" },
   });
 const mergeHead = (st: Story) => st.git("rev-parse", "-q", "--verify", "MERGE_HEAD");
 
 /** develop and the feature branch changed src/c.ts differently; develop is left in the merge, unresolved. */
-function unresolved(st: Story, failures?: number) {
-  st.write("src/c.ts", "feature\n");
+function unresolved(st: Story, failures?: number, record = `${failures} 0 0`, file = "src/c.ts") {
+  st.write(file, "feature\n");
   st.commit("feature side");
   st.git("checkout", "-q", "develop");
-  st.write("src/c.ts", "develop\n");
+  st.write(file, "develop\n");
   st.commit("develop side");
   st.git("merge", "-q", "--no-ff", "-m", "Merge #6", "feature/6-x");
-  if (failures !== undefined) writeFileSync(st.file("back-unresolved"), `${failures}\n`);
+  if (failures !== undefined) writeFileSync(st.file("back-repairs"), `${record}\n`);
 }
 const lock = (st: Story) => writeFileSync(join(st.dir, ".git", "index.lock"), "");
 const marker = /^MERGE_NOT_ABORTED$/m;
@@ -118,10 +119,10 @@ describe.concurrent("finish_back: a second failure gives up only a merge that en
     expect(existsSync(st.file("develop-behind"))).toBe(false);
   });
 
-  it("stops when the failure count cannot be written", async () => {
+  it("stops when the repair count cannot be written", async () => {
     const st = story();
     unresolved(st, 1);
-    mkdirSync(st.file("back-unresolved.tmp"));
+    mkdirSync(st.file("back-repairs.tmp"));
     const r = await step(st);
     expect(r.output).toMatch(marker);
     expect(mergeHead(st)).not.toBe("");
@@ -135,12 +136,108 @@ describe.concurrent("finish_back: a second failure gives up only a merge that en
     expect(r.output).toContain("still unresolved");
     expect(r.output).not.toMatch(marker);
     expect(mergeHead(st)).not.toBe("");
-    expect(readFileSync(st.file("back-unresolved"), "utf8").trim()).toBe("1");
+    expect(readFileSync(st.file("back-repairs"), "utf8").trim()).toBe("1 0 0");
   });
 
   it("routes MERGE_NOT_ABORTED to fail, before DEVELOP_BEHIND", () => {
     const routes = (flow.steps.find((s) => s.id === "finish_back") as { routes?: unknown[] }).routes;
     expect(routes?.[0]).toEqual({ if: "^MERGE_NOT_ABORTED\\s*$", goto: "fail" });
     expect(routes).toContainEqual({ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" });
+  });
+});
+
+type Outputs = Array<[string, string]>;
+const same: Outputs = [["merge_back", ""], ["resolve_back", ""]];
+const later: Outputs = [["merge_back", ""], ["resolve_back", ""], ["finish_back", ""], ["resolve_back", ""]];
+const round2: Outputs = [["merge_back", ""], ["resolve_back", ""], ["merge_back", ""], ["resolve_back", ""]];
+const record = (st: Story) => readFileSync(st.file("back-repairs"), "utf8").trim();
+
+describe.concurrent("finish_back: the repair count (#2028)", () => {
+  it("counts every failure when only merge_back is in the history (empty resolve_back position)", async () => {
+    const st = story();
+    unresolved(st);
+    const only: Outputs = [["merge_back", ""]];
+    expect((await step(st, undefined, only)).exitCode).toBe(1);
+    expect(record(st)).toBe("1 0 1");
+    const second = await step(st, undefined, only);
+    expect(second.output).toMatch(/^DEVELOP_BEHIND:/m);
+    expect(mergeHead(st)).toBe("");
+  });
+
+  it("three tries of the same repair count once", async () => {
+    const st = story();
+    // the unresolved file is named 503.txt in the repository, so the output that names it looks like an outage
+    unresolved(st, undefined, undefined, "503.txt");
+    for (let i = 0; i < 3; i++) {
+      const r = await step(st, undefined, same);
+      expect(r.exitCode).toBe(1);
+      expect(r.output).toContain("still unresolved");
+      expect(r.output).not.toMatch(/^DEVELOP_BEHIND:/m);
+    }
+    expect(mergeHead(st)).not.toBe("");
+    expect(record(st)).toBe("1 2 1");
+  });
+
+  it("a later repair in the same round gives up", async () => {
+    const st = story();
+    unresolved(st, 1, "1 2 1");
+    const r = await step(st, undefined, later);
+    expect(r.output).toMatch(/^DEVELOP_BEHIND:/m);
+    expect(mergeHead(st)).toBe("");
+  });
+
+  it("a new merge_back round starts again at 1", async () => {
+    const st = story();
+    unresolved(st, 1, "1 2 1");
+    const r = await step(st, undefined, round2);
+    expect(r.exitCode).toBe(1);
+    expect(r.output).not.toMatch(/^DEVELOP_BEHIND:/m);
+    expect(mergeHead(st)).not.toBe("");
+    expect(record(st)).toBe("1 4 3");
+  });
+
+  it("ignores an old back-unresolved counter", async () => {
+    for (const old of ["1", "2"]) {
+      const st = story();
+      unresolved(st);
+      writeFileSync(st.file("back-unresolved"), `${old}\n`);
+      const r = await step(st, undefined, same);
+      expect(r.exitCode).toBe(1);
+      expect(r.output).not.toMatch(/^DEVELOP_BEHIND:/m);
+      expect(mergeHead(st)).not.toBe("");
+      expect(readFileSync(st.file("back-unresolved"), "utf8").trim()).toBe(old);
+    }
+  });
+
+  it("reads a corrupt count as 0", async () => {
+    const st = story();
+    unresolved(st, 1, "x 9 1");
+    const r = await step(st, undefined, later);
+    expect(r.exitCode).toBe(1);
+    expect(mergeHead(st)).not.toBe("");
+  });
+
+  it("stops when the record cannot be read", async () => {
+    const st = story();
+    unresolved(st);
+    mkdirSync(st.file("back-repairs"));
+    const r = await step(st, undefined, same);
+    expect(r.output).toMatch(marker);
+    expect(mergeHead(st)).not.toBe("");
+  });
+
+  it("keeps the earlier record when the new one cannot be written", async () => {
+    const st = story();
+    unresolved(st, 1, "1 2 1");
+    mkdirSync(st.file("back-repairs.tmp"));
+    const r = await step(st, undefined, later);
+    expect(r.output).toMatch(marker);
+    expect(mergeHead(st)).not.toBe("");
+    expect(record(st)).toBe("1 2 1");
+  });
+
+  it("the script does not use back-unresolved", () => {
+    const run = (flow.steps.find((s) => s.id === "finish_back") as { run: string }).run;
+    expect(run).not.toContain("back-unresolved");
   });
 });

@@ -93,7 +93,8 @@ export interface CodePlatformHandle {
   readonly plugin: string;
   /** `options.signal` (the caller's cancel) and `options.timeoutMs` (shorter than the contract's deadline) only shorten the call. */
   openChange(change: NewChange, options?: CallOptions): Promise<OpenedChange>;
-  updateChange(repo: string, id: number, edit: ChangeEdit): Promise<void>;
+  /** `call.signal` and `call.timeoutMs` only shorten the call, as for `openChange`. */
+  updateChange(repo: string, id: number, edit: ChangeEdit, call?: CallOptions): Promise<void>;
   /** `call.signal` and `call.timeoutMs` only shorten the call, as for `openChange`. */
   mergeChange(repo: string, id: number, options: MergeOptions, call?: CallOptions): Promise<MergeOutcome>;
   /** `call.signal` and `call.timeoutMs` only shorten the call, as for `openChange`. */
@@ -443,10 +444,10 @@ export function suppliedCodePlatform(name: string, o?: { timeoutMs?: number }): 
         return p.success ? { id: p.data.id, url: p.data.url } : undefined;
       }, options?.signal);
     },
-    async updateChange(repo: string, id: number, edit: ChangeEdit): Promise<void> {
+    async updateChange(repo: string, id: number, edit: ChangeEdit, opts?: CallOptions): Promise<void> {
       const a = checkRepoId(reg, "updateChange", repo, id);
       const e = readEdit(reg, edit);
-      await call(reg, "updateChange", t, (sig) => f.updateChange(a.repo, a.id, e, sig), (v) => (v === undefined ? { done: true } : undefined));
+      await call(reg, "updateChange", shorter(opts, t), (sig) => f.updateChange(a.repo, a.id, e, sig), (v) => (v === undefined ? { done: true } : undefined), opts?.signal);
     },
     async mergeChange(repo: string, id: number, options: MergeOptions, opts?: CallOptions): Promise<MergeOutcome> {
       const a = checkRepoId(reg, "mergeChange", repo, id);

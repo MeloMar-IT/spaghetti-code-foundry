@@ -14,10 +14,12 @@ import { startTestServer } from "./helpers/port.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
 
 // The real chain of a SCIM deactivation (#1709): HTTP, the server, its scheduler and runs that really work. One server for the file.
+// test-budget: the test body takes about 1 s; the rest of the file's time is vitest transforming the server's import graph (about 50 s cold, 94% of the run), which a real-server test cannot avoid.
 const PIA = randomUUID();
 const BOB = randomUUID();
 // it works until it is cancelled; the limit only ends it when the test fails
-const LONG = "name: long\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: \"sleep 30\"}\n";
+// one job per repository: a second job of the same flow waits in the queue behind the first
+const LONG = "name: long\nworkspace: empty\none_per_repo: true\nsteps:\n  - {id: a, type: shell, run: \"sleep 30\"}\n";
 const SHORT = "name: short\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: \"true\"}\n";
 
 const savedHome = process.env.FACTORY_HOME;
@@ -73,6 +75,9 @@ it("a deactivation over HTTP ends the sessions, stops the running work and lets 
   const { scheduler } = server.ctx;
   const running = submit(LONG, PIA);
   await expect.poll(() => scheduler.isActive(running) && existsSync(join(runsDir, running, "run.json")), { timeout: 10_000 }).toBe(true);
+  // work queued before the deactivation waits behind the running job
+  const queuedBefore = submit(LONG, PIA);
+  expect(scheduler.isQueued(queuedBefore)).toBe(true);
 
   const r = await scim("PATCH", `Users/${PIA}`, { schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], Operations: [{ op: "Replace", path: "active", value: "False" }] });
   expect(r).toMatchObject({ status: 200, body: { active: false } });
@@ -80,6 +85,8 @@ it("a deactivation over HTTP ends the sessions, stops the running work and lets 
   expect(readSessions().map((s) => s.userId)).toEqual([BOB]);
   await scheduler.wait(running);
   expect(statusOf(running)).toBe("cancelled");
+  expect(scheduler.isQueued(queuedBefore)).toBe(false);
+  expect(existsSync(join(runsDir, queuedBefore))).toBe(false);
 
   // a job that reaches the queue after the block is held at its start, while the job behind it runs
   const late = submit(SHORT, PIA);

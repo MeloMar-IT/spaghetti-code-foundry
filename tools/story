@@ -36,8 +36,8 @@
 //   story pr-merge-state <branch>                              one line: <head> <base> <APPROVED|CHANGES_REQUESTED|REVIEW_REQUIRED|NONE> <yes|no: approved on the head> <OPEN|MERGED>
 //                                                              (GitHub only; exit 1 for a closed pull request or an unsafe value)
 //   story pr-checks <branch> | pr-checkout <pr>                wait for the checks, check out (live gh)
-// On a repository whose code platform a plugin supplies (FACTORY_CODE_PLATFORM is set, #1876, #1968) only pr-open, pr-merge, pr-checks,
-// pr-reviews, pr-comment (no --marker) and ci-last work: they write one request into $FACTORY_PLATFORM_REQUESTS (a shell step with
+// On a repository whose code platform a plugin supplies (FACTORY_CODE_PLATFORM is set, #1876, #1968, #1891) only pr-open, pr-merge,
+// pr-checks (the server stops waiting before the step's time limit), pr-reviews, pr-comment (no --marker), pr-edit and ci-last work: they write one request into $FACTORY_PLATFORM_REQUESTS (a shell step with
 // repo_access: true) and wait for the server's answer. ci-last takes the commit of origin/<branch> in this checkout. ci-failed-run,
 // ci-run and ci-failed-log exit 1 (the platform has no CI run ids). Every other pr- and ci- command exits 1 with
 // "story <sub> is not available on code platform <name> yet". None of them calls gh.
@@ -234,7 +234,7 @@ if (codePlatform !== "" && (sub.startsWith("pr-") || sub.startsWith("ci-"))) awa
 
 async function platformCommand() {
   // declared inside: this function runs before the rest of the module has been evaluated
-  const PLATFORM_COMMANDS = new Set(["pr-open", "pr-merge", "pr-checks", "pr-reviews", "pr-comment", "ci-last"]);
+  const PLATFORM_COMMANDS = new Set(["pr-open", "pr-merge", "pr-checks", "pr-reviews", "pr-comment", "pr-edit", "ci-last"]);
   const MAX_COMMENT_CHARS = 65_536;
   // the contract of a code platform has no CI run ids: these exit 1 and never print an empty answer, which would mean "no failed run"
   if (sub === "ci-failed-run") fail(`story ci-failed-run needs CI run ids, and code platform ${codePlatform} has none; use pr-checks for the failed checks`);
@@ -266,6 +266,13 @@ async function platformCommand() {
     if (body.length === 0) fail("pr-comment needs the text of the comment on stdin");
     if (body.length > MAX_COMMENT_CHARS) fail("the comment is too long");
     request = { op: "comment", id: Number(arg), body };
+  } else if (sub === "pr-edit") {
+    // an empty text clears the text of the pull request, as `gh pr edit --body-file -` does
+    const title = values.get("--title");
+    if (!title) fail("pr-edit needs --title <value>");
+    const body = readFileSync(0, "utf8");
+    if (body.length > MAX_COMMENT_CHARS) fail("the text is too long");
+    request = { op: "edit", id: Number(arg), title, body };
   } else if (sub === "ci-last") {
     // the commit of origin/<branch> in this checkout; git is started with arguments, never through a shell
     const branch = values.get("--branch");
