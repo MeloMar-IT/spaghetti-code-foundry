@@ -910,6 +910,15 @@ A test step runs the repository's own code, so it must not hold the repository's
 - **Not checked.** A real Docker Engine: `docker exec -i` stdin on Docker Desktop for macOS, and the tmpfs options under
   `--read-only`. The threat model is in `docs/THREAT_MODEL.md` ("Run containers (#1238)").
 
+### GitHub steps stop before the first step (#2078)
+
+- **Choice.** `githubStepsStop` (`src/containers/github-steps.ts`) is called from `runCredentials` after the GitHub token section, only when no earlier stop is set. The runner passes it for a fresh run only (`summary.history.length === 0 && !summary.containerStep`), the same as the Codex check, so a resumed run is never stopped by it.
+- **What it looks at.** The first shell step, in the flow or a sub-flow up to `SUB_FLOW_DEPTH`, that `wantsRepoAccess` accepts and `wantsReleaseSignIn` does not. Sub-flows are walked with the same `seen` set and depth limit as `flowAgentTargets`. A sub-flow that cannot be loaded is skipped here; it reports its own error when it runs.
+- **What it reads.** `findOwnedRepo` for the run's owner and repository: the method and the installation id only. The GitHub App with an installation and the `github-token` and `https-token` methods (a stored token) pass. No record, no owner, method `none`, a deploy key, or an App record without an installation id stop the run. An unreadable record list gives `TOKEN_UNREADABLE` (fail closed). The check never calls `repoAccess`, which reads the stored secret.
+- **Skipped cases.** No `github_repo`, a local project, a code platform host (refused earlier at `runner.ts`), an invalid repository name, and any flow with no such step (the `github_tests` helper does not count).
+- **Why before the first step.** Without the check the run starts its container and loses the run at the pull request or clone step. The existing deploy-key stop at the step (`execute.ts`) still applies to a resumed run, which this check does not see.
+- **Tests.** `tests/containers-github-steps.test.ts` (the decision, injected lookup and loader), `tests/container-step-files.test.ts` (the walk of the built-in flows' shell steps, which keeps the container's mounts and packages in step with the tools), `tests/run-containers.test.ts` (the stop in a real runner, no container started).
+
 ### Run container Codex login (#1514)
 
 - **Decision: closed, API key only.** A Codex step in a run container signs in with `OPENAI_API_KEY` or `CODEX_API_KEY`

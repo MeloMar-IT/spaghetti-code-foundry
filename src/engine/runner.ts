@@ -929,7 +929,7 @@ async function drive(
               readAccount,
               roles: runRoles(summary),
               repoToken: () => containerRepoToken({ engine, vars: scope.ctx.vars }),
-              ...(fresh ? { codexCheck: true } : {}),
+              ...(fresh ? { codexCheck: true, githubSteps: { owner: summary.owner, source: summary.source } } : {}),
               ...(fresh ? { visibility:() => containerRepoVisibility({ vars: scope.ctx.vars, owner: summary.owner }, config, opts.containerVisibility) } : {}),
             })
           : undefined;
