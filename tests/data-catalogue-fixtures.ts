@@ -10,6 +10,8 @@ const wrongKind: Record<string, string[]> = {
   "environments-smoke-service": ["audit.jsonl"],
   "product-fault-stories-chain": ["product-faults.stories.json", "product-faults.stories.json.aside"],
   "sonar-token": ["sonar-token.json"],
+  // a folder in the place of the deliveries file, so the save of dropped tickets fails (#2045)
+  "webhooks-resume": ["webhook-deliveries.json"],
   "api-restart": ["monitor-repairs.jsonl"],
   "auto-retry": ["monitor-repairs.jsonl"],
   "break-glass": ["audit.jsonl"],

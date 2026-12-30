@@ -9070,7 +9070,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 **Tickets of signed webhooks (#1751).** A watcher reads a list of at most 100 open issues with its label. When a
 webhook names an issue that this list does not show, the watcher keeps the ticket, also across a restart, and looks
 at the issue in every check until it is closed, loses the label, gets an excluded label or is done. So a story that
-waits (a dependency, a limit, an answer) or could not be read is not lost. At most 20 tickets wait per watcher; a call
+waits (a dependency, a limit, an answer) or could not be read is not lost. If the saved tickets cannot be read when the watcher starts, the watcher tries again at the end of its next checks, so it does not wait for a restart. At most 20 tickets wait per watcher; a call
 for one more is answered 409, and its delivery id is not used up.
 
 **Signed webhooks (#1751): how to call one.** An admin creates a webhook for a repository watcher with `POST /api/admin/webhooks` (`{ "watcher": "<watcher id>" }`). The answer holds the webhook `id` and its `secret`. The secret is shown once only; the Foundry keeps it encrypted and never shows it again. To start the check, send the body (empty, `{}` or `{ "ticket": "<issue number>" }`) with these headers:

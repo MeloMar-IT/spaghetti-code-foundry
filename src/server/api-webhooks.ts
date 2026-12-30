@@ -126,9 +126,24 @@ interface State {
   guard: ReplayGuard;
   work: PendingWork;
 }
-const states = new WeakMap<ApiContext, State>();
-const clock = (ctx: ApiContext): number => (ctx.opts.signInClock ?? Date.now)();
-function stateOf(ctx: ApiContext): State {
+/** What the hand-over of saved tickets uses of the server context (an `ApiContext` fits). */
+export interface WorkContext {
+  opts: { log?: (msg: string) => void; signInClock?: () => number };
+  watchers: { kickNow(id: string, ticket?: string): boolean };
+}
+const states = new WeakMap<WorkContext, State>();
+const clock = (ctx: WorkContext): number => (ctx.opts.signInClock ?? Date.now)();
+/** Per watcher whose hand-over is unfinished: the tickets still to hand over (undefined: all saved ones). Apart from `State`, as `stateOf` may be what fails. */
+const unresumed = new WeakMap<WorkContext, Map<string, Set<string> | undefined>>();
+function owedOf(ctx: WorkContext): Map<string, Set<string> | undefined> {
+  let m = unresumed.get(ctx);
+  if (!m) {
+    m = new Map();
+    unresumed.set(ctx, m);
+  }
+  return m;
+}
+function stateOf(ctx: WorkContext): State {
   let s = states.get(ctx);
   if (!s) {
     // The deliveries accepted before a restart are read back: a failure here refuses the call (nothing is remembered) and is tried again.
@@ -142,26 +157,55 @@ function stateOf(ctx: ApiContext): State {
  * Watcher `id` was started: it gets the saved tickets no check has finished. Looking at a ticket twice is harmless, as every check applies
  * the same gates. A ticket of a webhook deleted meanwhile is dropped. Never throws.
  */
-export function resumeWebhookWork(ctx: ApiContext, id: string): void {
+export function resumeWebhookWork(ctx: WorkContext, id: string): void {
+  owedOf(ctx).delete(id); // a new start hands over every saved ticket
+  takeUp(ctx, id);
+}
+
+function takeUp(ctx: WorkContext, id: string): void {
   try {
     const st = stateOf(ctx);
-    let dropped = false;
-    for (const w of st.work.of(id)) {
-      if (findWebhook(w.hook)) {
-        if (ctx.watchers.kickNow(id, w.ticket)) ctx.opts.log?.(`webhooks: watcher ${id} looks again at ticket ${w.ticket}, which no check had finished`);
-      } else {
-        st.work.remove(w);
-        dropped = true;
+    const owed = owedOf(ctx);
+    const only = owed.get(id); // tickets the watcher refused before; undefined: all saved tickets
+    const mine = st.work.of(id).filter((w) => !only || only.has(w.ticket));
+    const gone = mine.filter((w) => !findWebhook(w.hook));
+    if (gone.length > 0) {
+      for (const w of gone) st.work.remove(w);
+      try {
+        saveDeliveries(st.guard, st.work, clock(ctx));
+      } catch (e) {
+        // the file still holds them: put them back, so the next try drops and saves them again
+        for (const w of gone) st.work.add(w);
+        throw e;
       }
     }
-    if (dropped) saveDeliveries(st.guard, st.work, clock(ctx));
+    const refused = new Set<string>();
+    for (const w of mine) {
+      if (gone.includes(w)) continue;
+      if (ctx.watchers.kickNow(id, w.ticket)) ctx.opts.log?.(`webhooks: watcher ${id} looks again at ticket ${w.ticket}, which no check had finished`);
+      else refused.add(w.ticket);
+    }
+    // a refused ticket (watcher full or stopped) is tried again at the end of a later check; a new start hands over everything anyway
+    if (refused.size > 0) owed.set(id, refused);
+    else owed.delete(id);
   } catch (e) {
-    ctx.opts.log?.(`! webhooks: the unfinished tickets of watcher ${id} could not be taken up (${errorName(e)})`);
+    // `only` stays as it was: nothing is lost, everything not yet handed over is tried again
+    if (!owedOf(ctx).has(id)) owedOf(ctx).set(id, undefined);
+    ctx.opts.log?.(`! webhooks: the unfinished tickets of watcher ${id} could not be taken up (${errorName(e)}); the end of its next check tries again`);
+  }
+}
+
+/** After a check of watcher `id`: takes up its saved tickets again if that failed before. Never throws. */
+export function retryWebhookWork(ctx: WorkContext, id: string): void {
+  try {
+    if (owedOf(ctx).has(id)) takeUp(ctx, id);
+  } catch {
+    // takeUp does not throw; nothing to do
   }
 }
 
 /** A check that looked at the ticket ended well: it is no unfinished work any more. Never throws. */
-export function webhookTicketDone(ctx: ApiContext, id: string, ticket: string): void {
+export function webhookTicketDone(ctx: WorkContext, id: string, ticket: string): void {
   try {
     const st = stateOf(ctx);
     if (st.work.done(id, ticket)) saveDeliveries(st.guard, st.work, clock(ctx));
