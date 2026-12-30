@@ -181,16 +181,11 @@ async function readFeedback(store, reviews, login, at) {
     const threads = await store.reviewThreads(prNumber, 90_000);
     const trusted = P.trustedReviewIds(reviews, login);
     const comments = P.openComments(threads, login, trusted);
-    // Only people with write access on the repository count: an outsider's reaction cannot steer what is posted. A lookup that fails counts nobody.
-    const people = new Set();
-    for (const who of A.feedbackLogins(threads, login, trusted)) {
-      try {
-        if (["write", "maintain", "admin"].includes(await store.permission(who, 30_000))) people.add(who);
-      } catch {
-        // unknown: not counted
-      }
-    }
-    const outcomes = A.observedOutcomes(threads, login, trusted, people).slice(0, 1000).map((o) => ({ ...o, at }));
+    // Only people with write access on the repository count: an outsider's reaction cannot steer what is posted. A lookup that fails counts
+    // nobody (the same rule as the watcher's feedback sweep: one shared function).
+    const found = await A.outcomesOfPeople(threads, login, trusted, (who) => store.permission(who, 30_000), () => true);
+    if (!found.complete) console.log("A permission lookup failed: some feedback is not counted in this run.");
+    const outcomes = found.outcomes.map((o) => ({ ...o, at }));
     console.log(`${outcomes.length} comments of the Foundry that people accepted or rejected`);
     console.log(`${comments.length} open comments of the Foundry (of ${threads.length} threads)`);
     return { comments, outcomes };
@@ -206,7 +201,9 @@ async function kindsOnGithub(store, pr, reviews, login) {
     const ids = P.trustedReviewIds(reviews.filter((r) => r.commitId === pr.head), login);
     const kinds = {};
     for (const t of await store.reviewThreads(pr.number, 60_000)) {
-      const kind = t.author === login && ids.has(t.reviewId) ? A.kindFromBody(t.body) : undefined;
+      // with no login (a GitHub App token) the thread's `mine` flag says it is the Foundry's own
+      const ours = login ? t.author === login : t.mine === true;
+      const kind = ours && ids.has(t.reviewId) ? A.kindFromBody(t.body) : undefined;
       if (kind) kinds[kind] = (kinds[kind] ?? 0) + 1;
     }
     return kinds;
@@ -654,6 +651,20 @@ async function finalStatus(store, dir, pr, counts, url) {
   }
 }
 
+/** Reads the kinds of a review found on GitHub again and adds them to its receipt. Never fails the step; a failed read changes nothing. */
+async function retryKinds(dir, pr, done) {
+  try {
+    const { storeForTool } = await import(new URL("../dist/stories/store.js", import.meta.url).href);
+    const store = storeForTool(repo);
+    const login = await loginOf(store);
+    const reviews = await readReviews(store, pr.number, login, 60_000);
+    const kinds = await kindsOnGithub(store, pr, reviews, login);
+    if (kinds) saveJson(dir, "posted.json", { ...done, kinds });
+  } catch (e) {
+    console.log(`The kinds of the posted comments could not be read again (${firstLine(e)}): they are tried at the next run.`);
+  }
+}
+
 async function post() {
   validate();
   const dir = runDirOf(args[0]);
@@ -662,6 +673,8 @@ async function post() {
   const done = receiptOf(dir, "posted.json", pr.head);
   if (done) {
     console.log(`Already posted for commit ${pr.head.slice(0, 12)}${done.url ? `: ${done.url}` : ""}. Nothing was posted again.`);
+    // A receipt that found the review on GitHub but could not read its kinds: read them again. The receipt stays as it is when this fails.
+    if (done.found && !done.kinds) await retryKinds(dir, pr, done);
     syncAcceptance(dir, pr); // before the status: a status failure must not lose the counts
     if (level !== undefined) {
       const store = (ctx.store = await storeOf());

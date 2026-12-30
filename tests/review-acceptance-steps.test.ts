@@ -178,6 +178,31 @@ describe("post_review", () => {
     expect((await step("post_review")).output).toContain("has a review of the Foundry already");
     expect(read("acceptance.json").posted).toEqual({ style: 1, correctness: 1 });
   });
+  it("finds the posted kinds on GitHub also when gh has no login (a GitHub App token)", async () => {
+    put("pr.json", { number: 7, head: HEAD, base: "main" });
+    gh.setPrReviews([{ body: reviewMarker("r-1", HEAD), commitId: HEAD, login: "foundry-owner", id: 12 }, trusted]);
+    gh.setPrThreads([ours("N1", { reviewId: 12 }), ours("N2", { reviewId: 12, body: marked("correctness") }), ours("E1"), ours("P1", { reviewId: 12, author: "alice" })]);
+    process.env.FAKE_GH_NO_USER = "1";
+    const r = await step("post_review");
+    expect(r.output).toContain("has a review of the Foundry already");
+    expect(read("posted.json")).toMatchObject({ head: HEAD, found: true, kinds: { style: 1, correctness: 1 } });
+    expect(read("acceptance.json").posted).toEqual({ style: 1, correctness: 1 });
+  });
+  it("keeps a receipt whose kinds could not be read, and reads them again at the next run that finds it", async () => {
+    put("pr.json", { number: 7, head: HEAD, base: "main" });
+    gh.setPrReviews([{ body: reviewMarker("r-1", HEAD), commitId: HEAD, login: "foundry-owner", id: 12 }, trusted]);
+    gh.setPrThreads([ours("N1", { reviewId: 12 }), ours("N2", { reviewId: 12, body: marked("correctness") })]);
+    process.env.FAKE_GH_FAIL_API = "threads";
+    expect((await step("post_review")).output).toContain("has a review of the Foundry already");
+    const first = read("posted.json");
+    expect(first).toMatchObject({ head: HEAD, found: true });
+    expect(first.kinds).toBeUndefined();
+    expect(read("acceptance.json").posted).toEqual({});
+    delete process.env.FAKE_GH_FAIL_API;
+    expect((await step("post_review")).output).toContain("Already posted for commit");
+    expect(read("posted.json")).toMatchObject({ head: HEAD, found: true, kinds: { style: 1, correctness: 1 } });
+    expect(read("acceptance.json").posted).toEqual({ style: 1, correctness: 1 });
+  });
   it("rebuilds acceptance.json on a rerun, when the receipt stops the post", async () => {
     plant(both, ["F1", "F2"]);
     expect((await step("post_review")).ok).toBe(true);

@@ -1,12 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { z } from "zod";
 import { RepoError } from "../auth/repo-url.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
 import {
-  DEFAULT_ACCEPTANCE, PROTECTED_KINDS, REVIEW_KINDS, RUN_FILE, kindRates, type AcceptanceRunFile, type AcceptanceSettings, type KindCounts, type KindRow, type ReviewKind,
+  DEFAULT_ACCEPTANCE, PROTECTED_KINDS, REVIEW_KINDS, RUN_FILE, kindRates, type AcceptanceRunFile, type AcceptanceSettings, type KindCounts, type KindRow, type ObservedOutcome, type ReviewKind,
 } from "../review/acceptance.js";
 import { runDriverHolder, withRunStateLock } from "../engine/run-driver.js";
 import { standingKeyOfName } from "./standing-decisions.js";
@@ -51,16 +51,22 @@ export function readAcceptance(key: string): AcceptanceEntry {
 
 // ---- the fold of a run file ----
 
+// `at`: when this outcome was observed (a resumed resolution keeps its own time, not the start of the run)
+const OutcomeSchema = z.object({ thread: z.string().regex(/^[A-Za-z0-9_=-]{1,200}$/), kind: KindSchema, outcome: z.enum(["accepted", "rejected"]), at: z.string().max(40).optional() });
+const HeadSchema = z.string().regex(/^[0-9a-f]{40}$/);
 const RunFileSchema = z.object({
   version: z.literal(1),
   pr: z.number().int().min(1).max(999_999_999),
-  head: z.string().regex(/^[0-9a-f]{40}$/),
+  head: HeadSchema,
   startedAt: z.string().max(40).refine((s) => Number.isFinite(Date.parse(s))),
   posted: PostedSchema,
-  // `at`: when this outcome was observed (a resumed resolution keeps its own time, not the start of the run)
-  outcomes: z.array(z.object({ thread: z.string().regex(/^[A-Za-z0-9_=-]{1,200}$/), kind: KindSchema, outcome: z.enum(["accepted", "rejected"]), at: z.string().max(40).optional() })).max(1000),
+  outcomes: z.array(OutcomeSchema).max(1000),
   folded: z.boolean(),
 });
+// The receipts of tools/pr-review (written by the sandboxed step, so untrusted): only the fields the accounting needs; others are ignored.
+const PrFileSchema = z.object({ number: z.number().int().min(1).max(999_999_999), head: HeadSchema }).passthrough();
+const PostedReceiptSchema = z.object({ head: HeadSchema, kinds: PostedSchema.optional() }).passthrough();
+const ResolvedReceiptSchema = z.object({ head: HeadSchema, outcomes: z.array(OutcomeSchema).max(1000).optional() }).passthrough();
 
 /**
  * The text of a run file, read without following a link and without blocking on a pipe: the run folder is written by the sandboxed step,
@@ -81,13 +87,89 @@ function readRunFileSafely(file: string): string | undefined {
   }
 }
 
-/** Is this run folder's run file still waiting for its fold? A cheap check, so start-up reads a whole run only when it is pending. */
-export function hasPendingFold(runDir: string): boolean {
-  const raw = readRunFileSafely(join(runDir, RUN_FILE));
-  if (raw === undefined) return false;
+/** A run folder file read safely and checked: undefined when it is missing, linked, too large, not JSON or not of this shape. */
+function readChecked<T>(file: string, schema: z.ZodType<T>): T | undefined {
+  const raw = readRunFileSafely(file);
+  if (raw === undefined) return undefined;
   try {
-    const p = RunFileSchema.safeParse(JSON.parse(raw));
-    return p.success && !p.data.folded;
+    const p = schema.safeParse(JSON.parse(raw));
+    return p.success ? p.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const sameKinds = (a: Readonly<Record<string, number | undefined>>, b: Readonly<Record<string, number | undefined>>): boolean => {
+  const ka = Object.keys(a);
+  return ka.length === Object.keys(b).length && ka.every((k) => a[k] === b[k]);
+};
+
+type RunFile = z.infer<typeof RunFileSchema>;
+export type ReconciledRun = { kind: "none" } | { kind: "invalid" } | { kind: "ok"; run: RunFile; changed: boolean };
+
+/**
+ * The accounting of a run folder as it should be folded (#2016): the run file, brought up to date from the receipts of the step
+ * (posted.json: the kinds posted; resolved.json: the comments resolved as fixed) when they are for the head of pr.json. This rebuilds
+ * the counts of a run whose acceptance.json could not be written, or is older than its receipts. Reads only; writes nothing.
+ * "invalid": a run file is there but cannot be used (not valid, linked, too large): it is left alone, with no merge. "none": nothing to fold.
+ * `changed`: the merge added something, so the result is `folded: false`.
+ */
+export function reconcileRunFile(runDir: string, startedAt?: string): ReconciledRun {
+  const file = join(runDir, RUN_FILE);
+  let present = true;
+  try {
+    lstatSync(file);
+  } catch {
+    present = false;
+  }
+  let old: RunFile | undefined;
+  if (present) {
+    old = readChecked(file, RunFileSchema);
+    if (!old) return { kind: "invalid" };
+  }
+  const pr = readChecked(join(runDir, "pr.json"), PrFileSchema);
+  const posted = pr ? readChecked(join(runDir, "posted.json"), PostedReceiptSchema) : undefined;
+  const resolved = pr ? readChecked(join(runDir, "resolved.json"), ResolvedReceiptSchema) : undefined;
+  const kinds = posted && posted.head === pr?.head ? posted.kinds : undefined;
+  const fixed = resolved && resolved.head === pr?.head ? resolved.outcomes : undefined;
+  if (!pr || (old && old.head !== pr.head) || (!kinds && !fixed?.length)) return old ? { kind: "ok", run: old, changed: false } : { kind: "none" };
+  let base: RunFile;
+  if (old) {
+    base = old;
+  } else {
+    let at = startedAt;
+    if (at === undefined || !Number.isFinite(Date.parse(at))) {
+      try {
+        at = statSync(join(runDir, "pr.json")).mtime.toISOString();
+      } catch {
+        return { kind: "none" };
+      }
+    }
+    base = { version: 1, pr: pr.number, head: pr.head, startedAt: at, posted: {}, outcomes: [], folded: false };
+  }
+  let changed = !old && ((kinds !== undefined && Object.keys(kinds).length > 0) || (fixed?.length ?? 0) > 0);
+  let nextPosted = base.posted;
+  if (kinds && !sameKinds(kinds, base.posted)) {
+    nextPosted = kinds;
+    changed = true;
+  }
+  const list = new Map(base.outcomes.map((o) => [o.thread, o]));
+  for (const o of fixed ?? []) {
+    const had = list.get(o.thread);
+    if (had && had.kind === o.kind && had.outcome === o.outcome) continue;
+    list.set(o.thread, { thread: o.thread, kind: o.kind, outcome: o.outcome, at: o.at ?? base.startedAt });
+    changed = true;
+  }
+  if (!changed) return old ? { kind: "ok", run: old, changed: false } : { kind: "none" };
+  const merged: RunFile = { ...base, posted: nextPosted, outcomes: [...list.values()].slice(0, 1000), folded: false };
+  return { kind: "ok", run: merged, changed: true };
+}
+
+/** Is this run folder's accounting still waiting for its fold (a run file not folded, or receipts it does not have yet)? Start-up reads a whole run only when it is pending. */
+export function hasPendingFold(runDir: string): boolean {
+  try {
+    const r = reconcileRunFile(runDir);
+    return r.kind === "ok" && !r.run.folded;
   } catch {
     return false;
   }
@@ -116,20 +198,57 @@ export function applyRunFile(entry: AcceptanceEntry, run: z.infer<typeof RunFile
   const id = `${run.pr}:${run.head}`;
   // a run that posted no line comment (it found a review already there, or posted none) must not shadow the run that did
   if (Object.keys(run.posted).length > 0 && (!Object.hasOwn(reviews, id) || reviews[id]?.startedAt === run.startedAt) && fresh(run.startedAt)) reviews[id] = { posted: run.posted, startedAt: run.startedAt };
-  const threads = { ...entry.threads };
-  for (const o of run.outcomes) {
-    const at = o.at ?? run.startedAt;
-    const old = Object.hasOwn(threads, o.thread) ? threads[o.thread] : undefined;
-    if (!fresh(at) || (old && old.startedAt > at)) continue;
-    threads[o.thread] = { kind: o.kind, outcome: o.outcome, pr: run.pr, startedAt: at };
-  }
   const r = trimOldest(reviews, MAX_REVIEWS, (v) => v.startedAt);
-  const t = trimOldest(threads, MAX_THREADS, (v) => v.startedAt);
+  const t = foldThreads(entry, run.pr, run.outcomes, run.startedAt);
   for (const e of [r.evictedAt, t.evictedAt]) if (e !== undefined && (watermark === undefined || e > watermark)) watermark = e;
-  return { ...entry, reviews: r.kept, threads: t.kept, ...(watermark === undefined ? {} : { watermark }) };
+  return { ...entry, reviews: r.kept, threads: t.threads, ...(watermark === undefined ? {} : { watermark }) };
 }
 
-export interface FinishedRun { flow: string; githubRepo: string | undefined; runDir: string }
+/**
+ * The threads of an entry with these outcomes added (at most MAX_THREADS kept). An outcome older than the watermark, or older than
+ * the one already there, changes nothing. `fallbackAt`: the time of an outcome that has none.
+ */
+function foldThreads(entry: AcceptanceEntry, pr: number, outcomes: readonly ObservedOutcome[], fallbackAt: string): { threads: AcceptanceEntry["threads"]; evictedAt?: string } {
+  const watermark = entry.watermark;
+  const threads = { ...entry.threads };
+  for (const o of outcomes) {
+    const at = o.at ?? fallbackAt;
+    const old = Object.hasOwn(threads, o.thread) ? threads[o.thread] : undefined;
+    if ((watermark !== undefined && at <= watermark) || (old && old.startedAt > at)) continue;
+    threads[o.thread] = { kind: o.kind, outcome: o.outcome, pr, startedAt: at };
+  }
+  const t = trimOldest(threads, MAX_THREADS, (v) => v.startedAt);
+  return { threads: t.kept, ...(t.evictedAt === undefined ? {} : { evictedAt: t.evictedAt }) };
+}
+
+/** Adds outcomes the watcher's sweep read (no run file) to the entry of a repository. Pure: the same outcomes twice give the same entry. */
+export function applyOutcomes(entry: AcceptanceEntry, pr: number, outcomes: readonly ObservedOutcome[], at: string): AcceptanceEntry {
+  const t = foldThreads(entry, pr, outcomes, at);
+  const watermark = t.evictedAt !== undefined && (entry.watermark === undefined || t.evictedAt > entry.watermark) ? t.evictedAt : entry.watermark;
+  return { ...entry, threads: t.threads, ...(watermark === undefined ? {} : { watermark }) };
+}
+
+/**
+ * Folds outcomes the watcher read from GitHub into the data file of a repository. Never throws: an unknown repository or no outcomes
+ * is "skipped"; a failed read or write (lock, disk, broken file) leaves the file as it was and says "pending".
+ */
+export function foldObservedOutcomes(githubRepo: string | undefined, pr: number, outcomes: readonly ObservedOutcome[], at: string, log: (m: string) => void = () => undefined): FoldResult {
+  try {
+    const key = standingKeyOfName(githubRepo);
+    if (!key || outcomes.length === 0) return "skipped";
+    withAuthLock(() => {
+      const data = readJsonFile(reviewAcceptancePath(), FileSchema, emptyFile());
+      const current = Object.hasOwn(data.repos, key) ? (data.repos[key] ?? emptyEntry()) : emptyEntry();
+      writeJsonFile(reviewAcceptancePath(), { ...data, version: 1, repos: { ...data.repos, [key]: applyOutcomes(current, pr, outcomes, at) } });
+    });
+    return "folded";
+  } catch (e) {
+    log(`[review-acceptance] could not fold the feedback of #${pr}: ${e instanceof Error ? e.message : String(e)}`);
+    return "pending";
+  }
+}
+
+export interface FinishedRun { flow: string; githubRepo: string | undefined; runDir: string; startedAt?: string }
 export type FoldResult = "folded" | "skipped" | "pending";
 
 /**
@@ -162,20 +281,14 @@ function foldLocked(run: FinishedRun, log: (m: string) => void): FoldResult {
     const key = standingKeyOfName(run.githubRepo);
     if (!key) return "skipped";
     const file = join(run.runDir, RUN_FILE);
-    const raw = readRunFileSafely(file);
-    if (raw === undefined) return "skipped";
-    let json: unknown;
-    try {
-      json = JSON.parse(raw);
-    } catch {
-      json = undefined;
-    }
-    const parsed = RunFileSchema.safeParse(json);
-    if (!parsed.success) {
+    // the run file, brought up to date from the receipts (a run file that could not be written, or is older than them)
+    const rec = reconcileRunFile(run.runDir, run.startedAt);
+    if (rec.kind === "invalid") {
       log(`[review-acceptance] ${run.runDir}: the run file is not valid`);
       return "skipped";
     }
-    if (parsed.data.folded) return "skipped";
+    if (rec.kind === "none" || rec.run.folded) return "skipped";
+    const parsed = { data: rec.run };
     try {
       withAuthLock(() => {
         const data = readJsonFile(reviewAcceptancePath(), FileSchema, emptyFile());
@@ -203,11 +316,34 @@ function foldLocked(run: FinishedRun, log: (m: string) => void): FoldResult {
   }
 }
 
+/** The posted receipt of a run folder for this head, read safely and checked; undefined when missing, linked or not valid (#2016). */
+export function readPostedReceipt(runDir: string, head: string): z.infer<typeof PostedReceiptSchema> | undefined {
+  const r = readChecked(join(runDir, "posted.json"), PostedReceiptSchema);
+  return r && r.head === head ? r : undefined;
+}
+
+/**
+ * Writes the posted kinds into the receipt, keeping its other fields. A new temporary name (created exclusively) is renamed over the
+ * receipt, so a failed write leaves the earlier receipt as it was. true when written.
+ */
+export function writePostedKinds(runDir: string, receipt: z.infer<typeof PostedReceiptSchema>, kinds: Record<string, number>): boolean {
+  const file = join(runDir, "posted.json");
+  const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify({ ...receipt, kinds }), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, file);
+    return true;
+  } catch {
+    rmSync(tmp, { force: true });
+    return false;
+  }
+}
+
 /** A run as the run index knows it: enough to look for a pending file without reading its run.json. */
 export interface RunRef { flow: string; runDir: string; dirName: string }
 export interface RecoverOptions {
   /** The whole run; read only for a run whose file is pending. */
-  load: (dirName: string) => { githubRepo: string | undefined; runDir: string } | undefined;
+  load: (dirName: string) => { githubRepo: string | undefined; runDir: string; startedAt?: string } | undefined;
   /** An active or queued run: its own end folds it. */
   busy?: (dirName: string) => boolean;
   /** True ends the recovery (the server closes). */
