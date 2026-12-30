@@ -191,7 +191,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   const gateCard = generatedSection("Promotion gate", "governance.", c, described, { section, readOnly });
   const retryCard = generatedSection("Retries", "auto_retry.", c, described, { section, readOnly });
   const watchdogCard = generatedSection("Watchdog", "watchdog.", c, described, { section, readOnly });
-  const sizeCard = generatedSection("Story sizes", "size.", c, described, { section, readOnly });
+  const sizeCard = generatedSection("Change sizes", "size.", c, described, { section, readOnly });
   const reliabilityCard = generatedSection("Reliability targets", "reliability.", c, described, { section, readOnly });
   const backupCard = generatedSection("Scheduled backups", "backup.", c, described, { section, readOnly });
   const sonarCard = generatedSection("SonarQube", "sonar.", c, described, { section, readOnly });
