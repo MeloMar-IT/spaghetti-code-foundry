@@ -2811,10 +2811,16 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     description: "Plans over the size limit are split instead of built (unless the change is mechanical, or a split part at most 25% over)",
     run: [
       PICK_PLAN,
-      'size=$(printf \'%s\\n\' "$out" | sed -n \'s/^SIZE: *//p\' | tail -1)',
-      'files=$(printf \'%s\\n\' "$size" | sed -n \'s/^\\([0-9][0-9]*\\) *files.*/\\1/p\'); lines=$(printf \'%s\\n\' "$size" | sed -n \'s/.*[, ] *\\([0-9][0-9]*\\) *lines.*/\\1/p\')',
+      // The numbers and the "over the limit" decision come from tools/story-size.mjs, the code `scf size` (src/story-size.ts) uses too (#1821).
+      // A tool that fails stops the step: a plan is never let through on a size nobody could read.
+      'sz=$(printf \'%s\\n\' "$out" | node "$FACTORY_TOOLS/story-size.mjs" gate "$FACTORY_VAR_MAX_FILES" "$FACTORY_VAR_MAX_CODE_LINES" 2>&1) || { printf \'could not read the planned size: %s\\n\' "$sz"; exit 1; }',
+      'read -r files lines over <<EOF',
+      '$sz',
+      'EOF',
+      '[ "$files" = - ] && files=""; [ "$lines" = - ] && lines=""',
+      'case "$files$lines" in *[!0-9]*) echo "could not read the planned size: $sz"; exit 1 ;; esac',
+      'case "$over" in yes|no) ;; *) echo "could not read the planned size: $sz"; exit 1 ;; esac',
       'echo "planned size: ${files:-?} files, ${lines:-?} lines of production code (limit ${FACTORY_VAR_MAX_FILES} files, ${FACTORY_VAR_MAX_CODE_LINES} lines)"',
-      'over=no; if [ -n "$files" ] && [ "$files" -gt "$FACTORY_VAR_MAX_FILES" ] || { [ -n "$lines" ] && [ "$lines" -gt "$FACTORY_VAR_MAX_CODE_LINES" ]; }; then over=yes; fi',
       '[ "$over" = yes ] || { echo "SIZE: ok"; exit 0; }',
       // Did someone with write access write or last edit the issue text? Both exceptions below rest on that text.
       // Sets `checked` to who was looked up; a failed lookup counts as no.
