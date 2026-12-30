@@ -146,19 +146,19 @@ describe("a retry asked for by removing the failed label (#2063)", () => {
       expect(JSON.stringify(submit.mock.calls)).not.toContain("issue #5");
     });
 
-    it("putting the failed label back takes the retry back; a later waiting label is corrected again", async () => {
+    it("putting the failed label back keeps the retry and puts the waiting label back", async () => {
       plantFailed("r2", 5);
       issues([3, [TRIGGER]], [5, [TRIGGER]]);
       const w = watcher({ max_per_tick: 1 });
       await w.tick();
       expect(asks().get(5)).toBe("r2");
       issues([3, [TRIGGER]], [5, [TRIGGER, FAILED]]);
+      process.env.FAKE_GH_FRESH = JSON.stringify([{ number: 5, state: "OPEN", labels: [{ name: TRIGGER }, { name: FAILED }] }]);
       await w.tick();
-      expect(asks().get(5)).toBeUndefined();
+      delete process.env.FAKE_GH_FRESH;
+      expect(asks().get(5)).toBe("r2");
+      expect(gh.ghLog()).toContain(`--add-label ${WAITING}`);
       expect(gh.ghLog()).not.toContain(`--add-label ${FAILED}`);
-      issues([3, [TRIGGER]], [5, [TRIGGER, WAITING]]);
-      await w.tick();
-      expect(gh.ghLog()).toContain(`--add-label ${FAILED}`);
     });
 
     it("a waiting label on a failed run that was not asked for is corrected to failed", async () => {
