@@ -13083,6 +13083,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf policy break-glass --reason "<text>" --for <n>m\|<n>h` | Start a time-limited, audited break-glass record in the data folder. The reason is required (up to 200 characters, no credential-like text) and so is the duration (1 minute to 4 hours). A start while one is active is refused. While it is active, a privileged step that a broken mandatory policy would stop goes on ([Break-glass](#break-glass)) |
 | `scf policy break-glass --end` | End the active break-glass now and write its audit line. Exit 1 when none is active. The steps it let go on are denied again ([Break-glass](#break-glass)) |
 | `scf size <issue-number \| run-id \| plan-file> [--repo owner/name] [--json]` | Say how big a story is from its plan: `small`, `normal`, `large` or `split` (see "How big a story is" below). Exit code 0 a size is given, 2 `unknown` (no plan yet, or no readable `SIZE:` line). Reads only; works when the server is not running |
+| `scf size downgrade` | Take the `size` section out of `config.yaml` so the version before `scf size` can read the file, and keep its values as a comment at the end (see "Going back to an older version" under "How big a story is"). Writes nothing when there is no `size` section. Stop the server first |
 
 **How big a story is.** `scf size` reads the `SIZE:` line of a plan and prints one of four sizes.
 It needs no server and no network, and it prints no cost, price or model name.
@@ -13107,6 +13108,19 @@ $ scf size 1821 --json
   `--json` for it unless the plan says so.
 - `unknown` gives the reason and exit code 2 for a plan that does not exist yet, or a `SIZE:` line with no
   readable numbers. The command never guesses and never starts a planner.
+
+**Going back to an older version.** The version before `scf size` refuses the whole `config.yaml` when it has a `size`
+section, so the server would not start. Before you go back, run `scf size downgrade` on this version, then stop the server
+and start the older one:
+
+1. Stop the server, so nothing writes `config.yaml` while the command runs. A settings save made while the server runs is overwritten.
+2. Run `scf size downgrade`. It removes the `size:` section and writes its values as a last line, `# size: {…}`, with a note above it.
+   If the file has no `size` section, it writes nothing and says so. If it cannot change the file safely (for example a layout it
+   cannot check), it changes nothing and says "edit the file by hand".
+3. Start the older version. Other settings are unchanged.
+
+To use `scf size` again on this version, remove the `# ` from the last line of `config.yaml` (or set the sizes on the Settings
+page), then start the server.
 
 **Plan records.** When `issue-plan` posts a plan, the Foundry saves a small plan record in
 `<data folder>/skill-plans/`. It holds the skill request, the plan comment ID and hash, the HEAD
