@@ -23,6 +23,9 @@ const SETTLED = new Set(["sonar-hold.pending.json", "repo-signing.pending.json"]
 
 export const fixtureNames = (): string[] => readdirSync(FIXTURE_DIR).filter((n) => /\.tar(\.enc)?$/.test(n)).sort();
 
+/** The fixtures among `names` that are made for `version`: the rule that every release keeps one (#1046, #2083). */
+export const fixturesOfVersion = (names: string[], version: string): string[] => names.filter((n) => n.startsWith(`${version}-`) && /\.tar(\.enc)?$/.test(n));
+
 /** The manifest and the files of a fixture, as they are in the bundle. */
 export async function fixtureContents(name: string): Promise<{ manifest: Manifest; files: Map<string, Buffer> }> {
   const stream = createReadStream(join(FIXTURE_DIR, name));

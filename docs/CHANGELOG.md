@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2083): tests cover the release's version raise followed by the data fixture of the new version, and the hold when the fixture cannot be made or committed. Raising the version by hand with `tools/next-version.mjs` still needs `npx tsx scripts/make-bundle-fixture.ts current --encrypt`.
+
 ## 0.16.0 — 2026-12-30
 
 - Fixed (#2076, follow-up of the reliability review of #2075): an answer waits when an ignored-comment note cannot be recorded because of a storage failure, and note writes no longer block the event loop.
