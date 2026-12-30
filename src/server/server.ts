@@ -931,7 +931,17 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (!call && plain && (await scimRoute(ctx, req, res, seg, method))) return;
     // a signed webhook that starts a watcher's check (#1751): no session, the signature is the check
     if (!call && plain && (await webhookRoute(ctx, req, res, seg, method))) return;
-    const caller = call ? serviceCaller(ctx, req, call, as) : await requireSession(ctx, req, method);
+    // a request that disconnects stops its checks and its route (#1710, #2017): the listener is attached before the first wait
+    const gone = new AbortController();
+    const onClose = (): void => gone.abort();
+    res.on("close", onClose);
+    let caller: User;
+    try {
+      caller = call ? serviceCaller(ctx, req, call, as) : await requireSession(ctx, req, method);
+    } catch (e) {
+      res.off("close", onClose);
+      throw e;
+    }
     // in a view an unexpected error gets the fixed sentence of a user
     const admin = as === undefined && caller.role === "admin";
     let user = caller;
@@ -943,12 +953,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (!rule) throw new HttpError(404, "not found");
       where = rule.path;
       // the GitHub reads for platform access (#1711) happen here, so that authorize() and the list filters stay synchronous
-      await preparePlatformAccess(user);
-      // a request that disconnects aborts the call to the access decider (#1710)
-      const gone = new AbortController();
-      const onClose = (): void => gone.abort();
-      res.on("close", onClose);
       try {
+        if (gone.signal.aborted) return;
+        await preparePlatformAccess(user);
+        if (gone.signal.aborted) return;
         await authorizeAsking(ctx, user, rule, seg, gone.signal);
         // the answers that the filters of a list need are asked here too, so that they can stay synchronous
         await prepareSight(ctx, user, rule, seg, gone.signal);
@@ -971,6 +979,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (admin || e instanceof HttpError) throw e;
       log(`api ${method} ${where}: ${(e as Error).message}`);
       throw new HttpError(500, USER_ERROR);
+    } finally {
+      // every path, also the ones before the checks and the ones after the route
+      res.off("close", onClose);
     }
   }
 

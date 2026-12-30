@@ -33,6 +33,9 @@ export const REASON_DECIDER_TIMEOUT = "accessDecider decide() did not answer wit
 export const REASON_DECIDER_BAD = "accessDecider decide() gave an answer that is not valid; the call is refused";
 export const REASON_DECIDER_BUSY = "accessDecider decide() has 32 calls waiting; the call is refused";
 export const REASON_DECIDER_UNREADABLE = "accessDecider(decider): the decider could not be read";
+// the queue of questions that wait for a turn lives in server/access-scope.ts; its reasons are kept here with the others
+export const REASON_DECIDER_QUEUE_FULL = "accessDecider: 64 questions wait for a turn; the call is refused";
+export const REASON_DECIDER_QUEUE_TIMEOUT = "accessDecider: a question waited 5 s for a turn; the call is refused";
 
 interface Supplier {
   owner: string;
@@ -86,6 +89,11 @@ function problem(s: Slot, reason: string): void {
   } catch {
     /* a failing report must not reach the caller */
   }
+}
+
+/** Reports a problem of the queue for turns, once per reason. Fixed text only. */
+export function reportAccessDeciderProblem(reason: typeof REASON_DECIDER_QUEUE_FULL | typeof REASON_DECIDER_QUEUE_TIMEOUT): void {
+  if (slot) problem(slot, reason);
 }
 
 const AnswerSchema = z.object({ decision: z.enum(["allow", "deny"]) }).strict();

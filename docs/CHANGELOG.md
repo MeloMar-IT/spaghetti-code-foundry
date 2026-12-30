@@ -28,6 +28,10 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
   - Code: `src/engine/transient-retry.ts` (`hasFailureHandler`, the `failureHandler` flag), `src/engine/runner.ts` (passes the flag), `src/engine/gitflow-upgrade.ts` (`REPAIR_COUNT_GITFLOW_DIGEST`, `replaceScript`), `scripts/build-flows.mjs` (`finishBack`, `mergeBack`), `flows/issue-gitflow.yaml` (regenerated).
   - Tests: `tests/transient-retry.test.ts` (outage retries with a handler, the engine cases), `tests/hotfix-finish-back.test.ts` (the repair count), `tests/gitflow-upgrade-repair-count.test.ts` (the upgrade of a 0.16.0 `finish_back`).
   - Docs: `docs/USER_GUIDE.md` (automatic retries of shell steps), `docs/FLOW_AUTHORING.md` (`on_failure`).
+- Fixed (#2017, follow-up of the reliability review of #1710): a request that disconnects stops its access checks, and the access queue is bounded.
+  - **Disconnect stops the checks.** The disconnect listener is attached before the session check and removed on every path. A request that is gone before the platform step or before authorization does not call the access decider. The 32 decider slots are no longer held by requests nobody waits for.
+  - **Bounded queue.** At most 64 questions wait for one of the 16 turns (`src/server/access-scope.ts`). A question beyond that is refused at once. A waiting question leaves the queue when its request disconnects or after 5 s, and the 5 s includes the time in the queue. A question that is aborted while it waits is never sent to the decider.
+  - **Reasons in problems.** The two new refusals (queue full, queue timeout) are listed once in `scf plugins` and `GET /api/plugins`, in fixed words.
 
 ## 0.16.0 — 2026-12-30
 
