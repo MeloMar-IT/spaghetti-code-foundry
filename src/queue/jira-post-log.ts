@@ -1,5 +1,6 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, renameSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { factoryHome } from "../home.js";
 import { MAX_COMMENTS } from "../work-sources/contract.js";
@@ -93,9 +94,37 @@ export function compactKeys(keys: readonly string[], limit: number): string[] {
   return [...others, ...exact, `${REJECTED_UPTO}${top}`, ...ignoredKeys];
 }
 
+/** The file operations of the asynchronous write: a seam for tests (a held or failing storage). */
+export interface PostLogFiles {
+  mkdir(dir: string): Promise<unknown>;
+  writeFile(file: string, text: string): Promise<void>;
+  rename(from: string, to: string): Promise<void>;
+  rm(file: string): Promise<void>;
+}
+export const nodePostLogFiles: PostLogFiles = {
+  mkdir: (dir) => mkdir(dir, { recursive: true }),
+  writeFile: (file, text) => writeFile(file, text),
+  rename: (from, to) => rename(from, to),
+  rm: (file) => rm(file, { force: true }),
+};
+
+/** One state per file in this process: the run keys, and the asynchronous writes of the file, which run one at a time. */
+interface FileState {
+  runs: Map<string, Set<string>>;
+  /** The asynchronous writes, one after the other. */
+  chain: Promise<unknown>;
+  /** The asynchronous writes queued or running. */
+  pending: number;
+}
+/** The state of each file by path. A log that replaces another one (a watcher reconfigured) shares its state while a write is pending. */
+const owners = new Map<string, FileState>();
+
 /** The posts (and transitions) already delivered, by run: a file written to a temporary name and renamed, so a crash leaves the old one. */
 export class JiraPostLog {
-  private runs = new Map<string, Set<string>>();
+  private readonly state: FileState;
+  private get runs(): Map<string, Set<string>> {
+    return this.state.runs;
+  }
   /** Why the file was not used or not written; undefined when all is well. The marker on the ticket guards the posts meanwhile. */
   problem: string | undefined;
   /**
@@ -104,32 +133,44 @@ export class JiraPostLog {
    */
   blocked = false;
 
-  constructor(private readonly file: string, private readonly what = "Jira post log", private readonly strict = false) {
+  constructor(private readonly file: string, private readonly what = "Jira post log", private readonly strict = false, private readonly files: PostLogFiles = nodePostLogFiles) {
+    const live = owners.get(file);
+    if (live !== undefined && live.pending > 0) {
+      // a write of this file is pending: its memory is the newest, so this log shares it instead of reading the file
+      this.state = live;
+      return;
+    }
+    this.state = { runs: new Map(), chain: live?.chain ?? Promise.resolve(), pending: 0 };
+    owners.set(file, this.state);
+    this.load();
+  }
+
+  private load(): void {
     let text: string;
     try {
-      text = readFileSync(file, "utf8");
+      text = readFileSync(this.file, "utf8");
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") this.fail(`the ${what} cannot be read; it starts empty`, what);
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") this.fail(`the ${this.what} cannot be read; it starts empty`, this.what);
       return;
     }
     try {
       const json: unknown = JSON.parse(text);
       // the Jira log reads any file with watermark keys and compacts them: a file with too many keys (written before #2062) keeps its
       // records; the file itself is only replaced by the next write
-      const parsed = (strict ? StrictLogSchema : LegacySchema).safeParse(json);
+      const parsed = (this.strict ? StrictLogSchema : LegacySchema).safeParse(json);
       if (!parsed.success) throw new Error("not a post log");
-      const limit = strict ? WORK_POST_LOG_KEYS : JIRA_POST_LOG_KEYS;
+      const limit = this.strict ? WORK_POST_LOG_KEYS : JIRA_POST_LOG_KEYS;
       let dropped = 0;
       for (const [id, keys] of Object.entries(parsed.data.runs)) {
-        let kept = strict ? keys : compactKeys(keys, JIRA_POST_LOG_KEYS);
+        let kept = this.strict ? keys : compactKeys(keys, JIRA_POST_LOG_KEYS);
         // the keys added for an older reader may not fit a full record: the record as it was written fits and keeps its history
         if (kept.length > limit && keys.length <= limit) kept = keys;
         if (kept.length > limit) dropped++;
         else this.runs.set(id, new Set(kept));
       }
-      if (dropped > 0) this.problem = `the ${what} held ${dropped} run${dropped === 1 ? "" : "s"} with more than ${limit} keys that could not be compacted; they start empty`;
+      if (dropped > 0) this.problem = `the ${this.what} held ${dropped} run${dropped === 1 ? "" : "s"} with more than ${limit} keys that could not be compacted; they start empty`;
     } catch {
-      this.fail(`the ${what} is broken; it starts empty`, what);
+      this.fail(`the ${this.what} is broken; it starts empty`, this.what);
     }
   }
 
@@ -142,6 +183,21 @@ export class JiraPostLog {
     this.problem = `the ${what} cannot be used and is left as it is: fix or remove ${this.file}`;
   }
 
+  /** True when a newer log replaced this one for the same file: this one must not write the file any more. */
+  private get retired(): boolean {
+    return owners.get(this.file) !== this.state;
+  }
+
+  /**
+   * True (and `problem` says so) while an asynchronous write of the file is pending, or when a newer log replaced this one. A synchronous
+   * change is then refused: it cannot be acknowledged before its snapshot is on disk, and the owner of the file writes it.
+   */
+  private unavailable(): boolean {
+    if (this.state.pending === 0 && !this.retired) return false;
+    this.problem = `the ${this.what} is being written; the change is not recorded now, it is tried again`;
+    return true;
+  }
+
   has(runId: string, key: string): boolean {
     return this.runs.get(runId)?.has(key) === true;
   }
@@ -151,9 +207,9 @@ export class JiraPostLog {
     return [...(this.runs.get(runId) ?? [])];
   }
 
-  /** Records the key. Answers false when it was not written (strict mode: blocked file or failed write); then nothing changed in memory either. */
+  /** Records the key. Answers false when it was not written (strict mode: blocked file or failed write; an asynchronous write pending); then nothing changed in memory either. */
   add(runId: string, key: string): boolean {
-    if (this.blocked) return false;
+    if (this.blocked || this.unavailable()) return false;
     const before = this.runs.get(runId);
     const set = this.strict ? new Set(before ?? []) : new Set(compactKeys([...(before ?? []), key], JIRA_POST_LOG_KEYS));
     set.add(key);
@@ -168,9 +224,9 @@ export class JiraPostLog {
     return true;
   }
 
-  /** Puts exactly these keys on a run, in one write. False when it was not written; then the old keys stay. */
+  /** Puts exactly these keys on a run, in one write. False when it was not written (or an asynchronous write is pending); then the old keys stay. */
   replace(runId: string, keys: readonly string[]): boolean {
-    if (this.blocked) return false;
+    if (this.blocked || this.unavailable()) return false;
     const before = this.runs.get(runId);
     const set = new Set(this.strict ? keys : compactKeys(keys, JIRA_POST_LOG_KEYS));
     if (!this.fits(runId, set)) return false;
@@ -179,6 +235,72 @@ export class JiraPostLog {
     if (before) this.runs.set(runId, before);
     else this.runs.delete(runId);
     return false;
+  }
+
+  /**
+   * Like `replace`, but the file is written without blocking the event loop. The writes of one file run one after the other, and each
+   * one changes memory only in its turn, so memory is what the file holds when the write ends. "refused": the keys do not fit or the log
+   * is blocked (nothing changed). "failed": the write failed (the old file stays, memory goes back to the keys before). "saved": the file
+   * holds these keys. Synchronous changes of the file are refused while this write is pending.
+   */
+  async replaceAsync(runId: string, keys: readonly string[]): Promise<"saved" | "refused" | "failed"> {
+    if (this.strict) return this.replace(runId, keys) ? "saved" : "failed";
+    if (this.blocked) return "refused";
+    if (this.retired) {
+      this.problem = `the ${this.what} was replaced by a newer log of the same file; the change is not recorded here`;
+      return "failed";
+    }
+    const state = this.state;
+    state.pending++;
+    const run = state.chain.then(() => this.replaceNow(runId, keys));
+    state.chain = run.catch(() => undefined);
+    try {
+      return await run;
+    } finally {
+      state.pending--;
+    }
+  }
+
+  /** One queued write: memory changes, the file is written, and memory goes back when the write failed. */
+  private async replaceNow(runId: string, keys: readonly string[]): Promise<"saved" | "refused" | "failed"> {
+    const before = this.runs.get(runId);
+    const set = new Set(compactKeys(keys, JIRA_POST_LOG_KEYS));
+    if (!this.fits(runId, set)) return "refused";
+    this.runs.set(runId, set);
+    if (await this.writeOnce()) return "saved";
+    if (before) this.runs.set(runId, before);
+    else this.runs.delete(runId);
+    return "failed";
+  }
+
+  /** Writes the memory through a temporary name; true when the file holds it. A failure keeps the old file. */
+  private async writeOnce(): Promise<boolean> {
+    const tmp = `${this.file}.${process.pid}.tmp`;
+    try {
+      await this.files.mkdir(dirname(this.file));
+      await this.files.writeFile(tmp, this.serialize());
+      await this.files.rename(tmp, this.file);
+      this.problem = undefined;
+      return true;
+    } catch {
+      try {
+        await this.files.rm(tmp);
+      } catch {
+        /* a temporary name that cannot be removed leaves the old file as it is */
+      }
+      this.problem = "the Jira post log cannot be written; the marker on the ticket stops a repeated post";
+      return false;
+    }
+  }
+
+  /** The file text of the memory now; throws when the reader would not accept it. */
+  private serialize(): string {
+    const runs: Record<string, string[]> = {};
+    for (const [id, keys] of this.runs) runs[id] = [...keys];
+    const obj = { version: 1, runs };
+    // the last guard: never write what the reader would reject
+    if (!(this.strict ? StrictLogSchema : LogSchema).safeParse(obj).success) throw new Error("the post log would not be readable");
+    return JSON.stringify(obj);
   }
 
   /** Whether the keys are within what the reader accepts; if not, sets `problem` and answers false (nothing is changed). */
@@ -191,7 +313,7 @@ export class JiraPostLog {
 
   /** Drops the oldest runs beyond the newest JIRA_POST_LOG_RUNS, never one of `keep` (runs with posts still to deliver). */
   prune(keep: ReadonlySet<string>): void {
-    if (this.blocked) return;
+    if (this.blocked || this.state.pending > 0 || this.retired) return;
     let over = this.runs.size - JIRA_POST_LOG_RUNS;
     if (over <= 0) return;
     const old = new Map(this.runs);
@@ -201,21 +323,16 @@ export class JiraPostLog {
       this.runs.delete(id);
       over--;
     }
-    if (!this.save() && this.strict) this.runs = old;
+    if (!this.save() && this.strict) this.state.runs = old;
   }
 
   /** Writes the file through a temporary name; true when it is written. A failure keeps the old file. */
   private save(): boolean {
-    if (this.blocked) return false;
+    if (this.blocked || this.unavailable()) return false;
     const tmp = `${this.file}.${process.pid}.tmp`;
     try {
       mkdirSync(join(this.file, ".."), { recursive: true });
-      const runs: Record<string, string[]> = {};
-      for (const [id, keys] of this.runs) runs[id] = [...keys];
-      const obj = { version: 1, runs };
-      // the last guard: never write what the reader would reject
-      if (!(this.strict ? StrictLogSchema : LogSchema).safeParse(obj).success) throw new Error("the post log would not be readable");
-      writeFileSync(tmp, JSON.stringify(obj));
+      writeFileSync(tmp, this.serialize());
       renameSync(tmp, this.file);
       this.problem = undefined;
       return true;

@@ -337,10 +337,11 @@ describe("the reply phase of a check", () => {
     expect(w.st.logged).toEqual([{ runId: "r1", line: ignoredLine("unmapped", "11") }]);
     expect(JSON.stringify(w.st.logged)).not.toContain("secret");
     // a restart: a new post log over the same file
-    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    const again = new JiraPostLog(join(dir, "posts.json"));
+    await checkJira(w.deps({ posts: again }));
     expect(w.st.logged).toHaveLength(1);
     w.comments().push(reply("12", "acct-stranger", "again"));
-    await checkJira(w.deps());
+    await checkJira(w.deps({ posts: again }));
     expect(w.st.logged).toHaveLength(2);
     // the comment that was the watermark is deleted: nothing is repeated
     w.comments().splice(w.comments().findIndex((x) => x.id === "12"), 1);
@@ -365,7 +366,7 @@ describe("the reply phase of a check", () => {
 
   it("writes one line when the record was not saved at the first check and the process restarted", async () => {
     const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
-    const spy = vi.spyOn(w.posts, "replace").mockReturnValueOnce(false);
+    const spy = vi.spyOn(w.posts, "replaceAsync").mockResolvedValueOnce("failed");
     await checkJira(w.deps());
     spy.mockRestore();
     expect(w.st.logged).toEqual([]);
@@ -397,8 +398,8 @@ describe("the reply phase of a check", () => {
 
   it("a crash after the line, before the record is cleared, writes no second line", async () => {
     const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
-    const real = w.posts.replace.bind(w.posts);
-    const spy = vi.spyOn(w.posts, "replace").mockImplementationOnce(real).mockReturnValueOnce(false);
+    const real = w.posts.replaceAsync.bind(w.posts);
+    const spy = vi.spyOn(w.posts, "replaceAsync").mockImplementationOnce(real).mockResolvedValueOnce("failed");
     await checkJira(w.deps());
     spy.mockRestore();
     expect(w.st.logged).toHaveLength(1);
@@ -411,8 +412,8 @@ describe("the reply phase of a check", () => {
 
   it("resolves a pending record over a long log", async () => {
     const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
-    const real = w.posts.replace.bind(w.posts);
-    const spy = vi.spyOn(w.posts, "replace").mockImplementationOnce(real).mockReturnValueOnce(false);
+    const real = w.posts.replaceAsync.bind(w.posts);
+    const spy = vi.spyOn(w.posts, "replaceAsync").mockImplementationOnce(real).mockResolvedValueOnce("failed");
     await checkJira(w.deps());
     spy.mockRestore();
     for (let i = 0; i < 3000; i++) w.st.logged.push({ runId: "r1", line: `· other line ${i}` });
@@ -782,7 +783,7 @@ describe("the reply phase of a check", () => {
 
   it("writes an ignored comment's line once, at the check after its record could not be saved", async () => {
     const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
-    vi.spyOn(w.posts, "replace").mockReturnValueOnce(false);
+    vi.spyOn(w.posts, "replaceAsync").mockResolvedValueOnce("failed");
     await checkJira(w.deps());
     expect(w.st.logged).toEqual([]);
     expect(w.posts.keys("r1").some((k) => k.startsWith("ignored:"))).toBe(false);

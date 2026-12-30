@@ -102,9 +102,9 @@ describe("finishPending against real files", () => {
     });
     expect(await finishPending(deps(posts), log, "r1", budget())).toBe("failed");
     for (const n of [1, 2, 3]) appendFileSync(logPath(), `run line ${n}\n`);
-    const real = posts.replace.bind(posts);
+    const real = posts.replaceAsync.bind(posts);
     let calls = 0;
-    vi.spyOn(posts, "replace").mockImplementation((id, keys) => (++calls === 1 ? real(id, keys) : false));
+    vi.spyOn(posts, "replaceAsync").mockImplementation(async (id, keys) => (++calls === 1 ? real(id, keys) : "failed"));
     expect(await finishPending(deps(posts), log, "r1", budget())).toBe("failed");
     expect(count(text(), line)).toBe(1);
     expect(acts.some((a) => a.includes("could not be cleared"))).toBe(true);
@@ -119,7 +119,7 @@ describe("finishPending against real files", () => {
   it("when the record cannot be moved, nothing is written to the live log", async () => {
     const posts = planted(0);
     writeFileSync(logPath(), "ab"); // a partial last line: the new place differs from the record
-    vi.spyOn(posts, "replace").mockReturnValue(false);
+    vi.spyOn(posts, "replaceAsync").mockResolvedValue("failed");
     expect(await finishPending(deps(posts), noteLog(), "r1", budget())).toBe("failed");
     expect(text()).toBe("ab");
     expect(acts).toHaveLength(1);
@@ -353,9 +353,9 @@ describe("cancellation and the note lock", () => {
     writeFileSync(logPath(), "ab");
     const posts = planted(0);
     let alive = true;
-    const real = posts.replace.bind(posts);
-    vi.spyOn(posts, "replace").mockImplementation((id, keys) => {
-      const ok = real(id, keys);
+    const real = posts.replaceAsync.bind(posts);
+    vi.spyOn(posts, "replaceAsync").mockImplementation(async (id, keys) => {
+      const ok = await real(id, keys);
       alive = false; // given up right after the record was moved
       return ok;
     });
@@ -496,5 +496,29 @@ describe("noteIgnored", () => {
     expect(text().split("\n").filter(Boolean)).toHaveLength(20);
     expect(await noteIgnored(deps(posts), noteLog(), "r1", ignored(...ids), budget())).toBe("done");
     expect(text().split("\n").filter(Boolean)).toHaveLength(23);
+  });
+
+  it("a record write that fails holds the answer; a restart writes the note once", async () => {
+    const posts = new JiraPostLog(file);
+    vi.spyOn(posts, "replaceAsync").mockResolvedValueOnce("failed");
+    expect(await noteIgnored(deps(posts), noteLog(), "r1", ignored("11"), budget())).toBe("later");
+    expect(acts.some((a) => a.includes("the answer waits"))).toBe(true);
+    expect(existsSync(logPath())).toBe(false);
+    expect(await noteIgnored(deps(new JiraPostLog(file)), noteLog(), "r1", ignored("11"), budget())).toBe("done");
+    expect(count(text(), line)).toBe(1);
+  });
+
+  it("a record that can never fit does not hold the answer", async () => {
+    const posts = new JiraPostLog(file);
+    vi.spyOn(posts, "replaceAsync").mockResolvedValueOnce("refused");
+    expect(await noteIgnored(deps(posts), noteLog(), "r1", ignored("11"), budget())).toBe("failed");
+  });
+
+  it("while an earlier check holds the note lock, ignored comments say later", async () => {
+    const posts = new JiraPostLog(file);
+    const lock = noteLock();
+    lock.busy = true;
+    expect(await noteIgnored(deps(posts, { lock }), noteLog(), "r1", ignored("11"), budget())).toBe("later");
+    expect(posts.keys("r1")).toEqual([]);
   });
 });
