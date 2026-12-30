@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { authLockHeld, dataHome, readJsonFile, withAuthLock, withAuthLockAsync, writeJsonFile } from "../auth/store.js";
 import { registerFileBackend } from "./keychain.js";
+import { runInWorker, secretFileWorkerMode } from "./secret-file-runner.js";
 import { KeyError, NO_KEY_HELP, findMasterKeys, originText, type KeySourceOptions, type MasterKey } from "./key-source.js";
 
 export const secretFilePath = () => join(dataHome(), "secrets.json");
@@ -208,4 +209,6 @@ registerFileBackend({
   remove: (service, account) => underLock(() => fileRemove(service, account)),
   accounts: fileAccounts,
   lockAsync: (access) => withAuthLockAsync(access, undefined, () => {}), // a lock left behind: the access is done
+  // only where the worker module exists (the built code); the source run under vitest keeps the `lockAsync` path
+  ...(secretFileWorkerMode() === "worker" && { runAsync: runInWorker }),
 });

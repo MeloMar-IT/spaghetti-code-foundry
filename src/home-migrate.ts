@@ -125,6 +125,22 @@ export function releaseLock(lock: string): void {
   rmSync(lock, { recursive: true, force: true });
 }
 
+/**
+ * Removes the lock only when its pid file names this process. A lock of another process, or one without a pid file, stays.
+ * For a lock that a worker thread of this process left behind (threads share the pid). Returns true when it removed it.
+ */
+export function releaseLockIfOurs(lock: string): boolean {
+  let pid: string;
+  try {
+    pid = readFileSync(join(lock, "pid"), "utf8").trim();
+  } catch {
+    return false; // no lock, or no pid file yet: not ours to remove
+  }
+  if (pid !== String(process.pid)) return false;
+  rmSync(lock, { recursive: true, force: true });
+  return true;
+}
+
 export interface RunningRun {
   id: string;
   why: string;
