@@ -14,6 +14,7 @@ import { closeSync, constants, existsSync, fchmodSync, fsyncSync, lstatSync, mkd
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { clean, readSnapshot, roundCause, writeSnapshot } from "./findings-list.mjs";
+import { STATE_DIR, clearManifest, findingsDigest, openNew, readCopy, readManifest, removeRecord, sha256, writeManifest, writeNew } from "./rule-fix-state.mjs";
 
 export const VERSION_FILES = ["package.json", "Cargo.toml", "pyproject.toml", "gradle.properties"];
 const SEMVER = /^v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})$/;
@@ -26,6 +27,8 @@ const STATIC_MS = 1200000;
 const TEST_MS = 900000;
 const BATCH = 200;
 const ZEROS = "0".repeat(40);
+const GIT_MS = 120000;
+const FORMATTER_PID = "formatter.pid"; // in the record folder: empty before the formatter starts, then its process group id
 const ENV_KEEP = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "CI", "FACTORY_TOOLS"];
 const SECRET_NAME = /(?:TOKEN|SECRET|PASSWORD|CREDENTIAL|API_?KEY|PRIVATE)/i;
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -166,7 +169,7 @@ export function testCommand(env, detect) {
  * Runs `sh -c cmd` in its own process group; output to `logFile`. On a timeout the whole group gets SIGKILL before this resolves.
  * `deps` replaces the process and timer functions in tests (a fake child and a fake clock); the defaults are the real ones.
  */
-export function runCommand(cmd, { timeoutMs, env, cwd, logFile }, deps = {}) {
+export function runCommand(cmd, { timeoutMs, env, cwd, logFile, onStart }, deps = {}) {
   const spawnFn = deps.spawn ?? spawn;
   const setTimer = deps.setTimer ?? setTimeout;
   const clearTimer = deps.clearTimer ?? clearTimeout;
@@ -210,6 +213,12 @@ export function runCommand(cmd, { timeoutMs, env, cwd, logFile }, deps = {}) {
     }
     child.on("error", () => finish(127));
     child.on("close", (code, signal) => finish(timedOut ? 124 : (code ?? (signal ? 128 : 1))));
+    try {
+      onStart?.(child.pid); // the record learns the group id before the command does anything else; if it cannot, the command is stopped
+    } catch {
+      finish(127);
+      return;
+    }
     timer = setTimer(() => {
       timedOut = true;
       killGroup();
@@ -227,7 +236,8 @@ const detectIn = (cwd, env) => (kind) => {
 
 // ── Saving and restoring the repository state ─────────────────────────────────────────────────────────────────────────────────────
 
-const git = (cwd, args, input) => execFileSync("git", args, { cwd, input, maxBuffer: 256 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
+/** A git call with a bound: a stalled git stops the step (a RestoreError when it is part of a restore), the record is kept. */
+const git = (cwd, args, input) => execFileSync("git", args, { cwd, input, timeout: GIT_MS, maxBuffer: 256 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
 const nul = (buf) => buf.toString("utf8").split("\0").filter(Boolean);
 
 /** The paths the working tree has changed against HEAD (also deleted) and the untracked ones (not ignored). Throws when git fails. */
@@ -238,29 +248,48 @@ export function changedPaths(cwd) {
   };
 }
 
-/** The index: path → its `mode sha stage\tpath` lines. */
-function indexMap(cwd) {
+/** The index: path → its `mode sha stage\tpath` lines, from the output of `git ls-files -s -z`. */
+function parseIndex(buf) {
   const out = new Map();
-  for (const entry of nul(git(cwd, ["ls-files", "-s", "-z"]))) {
+  for (const entry of nul(buf)) {
     const path = entry.slice(entry.indexOf("\t") + 1);
     out.set(path, [...(out.get(path) ?? []), entry]);
   }
   return out;
 }
+const indexMap = (cwd) => parseIndex(git(cwd, ["ls-files", "-s", "-z"]));
 
 const inside = (cwd, p) => {
   const abs = resolve(cwd, p);
   return !isAbsolute(p) && !p.split("/").includes("..") && abs.startsWith(resolve(cwd) + sep) ? abs : undefined;
 };
 
-/** The state before the formatter: every changed or untracked path (content or absence), and the whole index. Copies go to `dir`. */
-function saveState(cwd, dir) {
+/** The run folder as a path of the checkout ("" when it is outside). */
+const runRelOf = (cwd, runDir) => {
+  const rel = relative(resolve(cwd), resolve(runDir)).split(sep).join("/");
+  return rel.startsWith("..") || isAbsolute(rel) ? "" : rel;
+};
+/** A path under the git folder, in any letter case (a case-insensitive file system treats `.GIT` as `.git`). */
+const isGitPath = (p) => p.split("/")[0].normalize("NFD").toLowerCase() === ".git";
+const inRun = (runRel, p) => runRel !== "" && (p === runRel || p.startsWith(runRel + "/"));
+
+/**
+ * The state before the formatter: every changed or untracked path (content or absence), and the whole index. The copies and a
+ * manifest go to `dir` (the recovery record); the manifest is written last. Refuses when an unfinished record is there.
+ */
+function saveState(cwd, dir, runRel, digest, hooks) {
+  if (readManifest(dir) !== undefined) throw new Error("an unfinished recovery record is there");
   const { tracked, untracked } = changedPaths(cwd);
-  const idx = indexMap(cwd);
+  const indexRaw = git(cwd, ["ls-files", "-s", "-z"]);
+  const idx = parseIndex(indexRaw);
+  const head = git(cwd, ["rev-parse", "--verify", "HEAD"]).toString("utf8").trim();
   rmSync(dir, { recursive: true, force: true }); // an older copy, or a link planted there: a link itself is removed, never its target
   mkdirSync(dir, { recursive: true });
   const files = new Map();
-  for (const [n, p] of [...tracked, ...untracked].entries()) {
+  const entries = [];
+  const all = [...new Set([...tracked, ...untracked])].filter((p) => !inRun(runRel, p) && !isGitPath(p));
+  let n = 0;
+  for (const p of all) {
     const abs = inside(cwd, p);
     if (!abs) continue;
     let st;
@@ -269,15 +298,26 @@ function saveState(cwd, dir) {
     } catch {
       st = undefined;
     }
-    if (!st) files.set(p, { exists: false });
-    else if (st.isSymbolicLink()) files.set(p, { exists: true, link: readlinkSync(abs) });
-    else if (st.isFile()) {
+    if (!st) {
+      files.set(p, { exists: false });
+      entries.push({ path: p, exists: false });
+    } else if (st.isSymbolicLink()) {
+      const link = readlinkSync(abs);
+      files.set(p, { exists: true, link });
+      entries.push({ path: p, exists: true, link });
+    } else if (st.isFile()) {
       const content = readFileSync(abs);
-      writeNew(join(dir, String(n)), content);
-      files.set(p, { exists: true, content, mode: st.mode & 0o777 });
+      const copy = String(n++);
+      writeNew(join(dir, copy), content);
+      const mode = st.mode & 0o777;
+      files.set(p, { exists: true, content, mode });
+      entries.push({ path: p, exists: true, mode, copy, sha256: sha256(content) });
     }
   }
-  return { paths: new Set([...tracked, ...untracked]), files, idx };
+  writeNew(join(dir, "index"), indexRaw);
+  hooks?.beforeManifest?.(); // a seam for the tests: a write that fails before the manifest
+  writeManifest(dir, { version: 1, id: randomBytes(6).toString("hex"), head, findings: digest, paths: entries.map((e) => e.path), index: { copy: "index", sha256: sha256(indexRaw) }, files: entries });
+  return { paths: new Set(all), files, idx };
 }
 
 /**
@@ -359,21 +399,6 @@ function folderInside(cwd, abs) {
   }
 }
 
-/** A new file for a log or a copy: what is at the path is removed first (a link itself, never its target), then it is made with O_EXCL | O_NOFOLLOW. */
-function openNew(file) {
-  rmSync(file, { force: true });
-  return openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-}
-
-function writeNew(file, content) {
-  const fd = openNew(file);
-  try {
-    writeFileSync(fd, content);
-  } finally {
-    closeSync(fd);
-  }
-}
-
 /** The state a path has in HEAD, as its index entry says (a submodule has none here). */
 const headState = (cwd, p, entries) => {
   const mode = Number.parseInt(entries[0].split(" ")[0], 8);
@@ -441,6 +466,126 @@ function restoreStory(cwd, before) {
   }
 }
 
+/** Whether a path has the saved content, mode-free (the read-back of a recovery). */
+function hasState(abs, v) {
+  let st;
+  try {
+    st = lstatSync(abs);
+  } catch {
+    st = undefined;
+  }
+  if (!v.exists) return st === undefined;
+  if (!st) return false;
+  if (v.link !== undefined) return st.isSymbolicLink() && readlinkSync(abs) === v.link;
+  return st.isFile() && readFileSync(abs).equals(v.content);
+}
+
+/**
+ * Puts the story's own files and their index entries back from the saved state, then reads them back. Throws RestoreError when that
+ * cannot be done or verified. `hooks.afterIndex` is a test seam (it runs before the index entries are written).
+ */
+function putBackStory(cwd, before, hooks) {
+  try {
+    for (const [p, v] of before.files) restoreFile(cwd, inside(cwd, p), v);
+    hooks?.afterIndex?.();
+    const now = indexMap(cwd);
+    const lines = [];
+    for (const p of before.files.keys()) if (JSON.stringify(now.get(p)) !== JSON.stringify(before.idx.get(p))) lines.push(...(before.idx.get(p) ?? [`0 ${ZEROS}\t${p}`]));
+    for (let i = 0; i < lines.length; i += BATCH) git(cwd, ["update-index", "-z", "--index-info"], lines.slice(i, i + BATCH).join("\0") + "\0");
+    const idxNow = indexMap(cwd);
+    for (const [p, v] of before.files) {
+      if (JSON.stringify(idxNow.get(p)) !== JSON.stringify(before.idx.get(p))) throw new Error(`the index entry of ${p} differs`);
+      if (!hasState(inside(cwd, p), v)) throw new Error(`the content of ${p} differs`);
+    }
+  } catch (e) {
+    if (e instanceof RestoreError) throw e;
+    throw new RestoreError(`could not put the story's files back (${clean(e?.message, 100)})`, { cause: e });
+  }
+}
+
+/** Whether a process group with this id still exists (EPERM means it exists, owned by someone else). */
+const groupAlive = (pid) => {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === "EPERM";
+  }
+};
+
+/**
+ * Whether the formatter of a stopped run may still run: its pid file is there but holds no pid (the stop came between the start and
+ * the pid), or its process group is alive. No pid file means the formatter never started.
+ */
+function formatterMayRun(file, alive) {
+  let st;
+  try {
+    st = lstatSync(file);
+  } catch (e) {
+    if (e?.code === "ENOENT") return false;
+    return true;
+  }
+  if (!st.isFile()) return true;
+  const text = readFileSync(file, "utf8").trim();
+  if (!/^\d{1,9}$/.test(text)) return true;
+  return alive(Number.parseInt(text, 10));
+}
+
+/**
+ * An unfinished recovery record (the step was stopped while the formatter ran): the story's files and their index entries are put
+ * back from the copies. Everything is checked and read before the first write; a record that is damaged or does not match this run
+ * (HEAD or findings.json changed: later steps may have changed the files) is never applied. The record is removed only after the
+ * result is read back, so the same call can run again after a stop. Throws RestoreError.
+ */
+function recoverInterrupted(cwd, runDir, say, hooks, alive) {
+  const dir = join(runDir, STATE_DIR);
+  const stop = (why) => new RestoreError(`${why} — the copies in ${STATE_DIR}/ of the run folder are kept`);
+  try {
+    let m;
+    try {
+      m = readManifest(dir);
+    } catch (e) {
+      throw stop(`the record of an interrupted formatter run cannot be used (${clean(e?.message, 120)})`);
+    }
+    if (!m) return;
+    let digest;
+    let head;
+    try {
+      digest = findingsDigest(runDir);
+      head = git(cwd, ["rev-parse", "--verify", "HEAD"]).toString("utf8").trim();
+    } catch (e) {
+      throw stop(`the record of an interrupted formatter run cannot be checked (${clean(e?.message, 120)})`);
+    }
+    if (m.head !== head || m.findings !== digest) {
+      throw stop(`the record of an interrupted formatter run does not match this run (the commit or findings.json changed since); later steps may have changed the story files, so it is not applied. A person must check the work of the later steps and move ${STATE_DIR}/ aside`);
+    }
+    const runRel = runRelOf(cwd, runDir);
+    const files = new Map();
+    let idxRaw;
+    try {
+      for (const f of m.files) {
+        if (!inside(cwd, f.path) || inRun(runRel, f.path)) throw new Error(`the path ${clean(f.path, 80)} is not allowed`);
+        files.set(f.path, !f.exists ? { exists: false } : f.link !== undefined ? { exists: true, link: f.link } : { exists: true, content: readCopy(dir, f.copy, f.sha256), mode: f.mode });
+      }
+      idxRaw = readCopy(dir, m.index.copy, m.index.sha256);
+    } catch (e) {
+      throw stop(`the record of an interrupted formatter run is damaged (${clean(e?.message, 120)})`);
+    }
+    // The formatter of the stopped run must not be able to write any more: its process group is not alive (the pid file is checked first).
+    if (formatterMayRun(join(dir, FORMATTER_PID), alive ?? groupAlive)) throw stop("the formatter of the interrupted run may still be running (its process group is alive, or its pid is not known)");
+    const before = { paths: new Set(m.paths), files, idx: parseIndex(idxRaw) };
+    const others = restoreOthers(cwd, runRel, before);
+    hooks?.afterRestore?.();
+    putBackStory(cwd, before, hooks);
+    clearManifest(dir);
+    removeRecord(dir);
+    say(`an interrupted formatter run was found — ${files.size} story file(s) were put back from the saved copies, ${others.length} other file(s) as in the commit`);
+  } catch (e) {
+    if (e instanceof RestoreError) throw e;
+    throw stop(`the interrupted formatter run could not be put back (${clean(e?.message, 120)})`);
+  }
+}
+
 // ── The step ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 const isStatic = (f) => f.sources.length === 1 && f.sources[0] === "static";
@@ -481,6 +626,8 @@ export async function ruleFix(env, runDir, cwd, deps = {}) {
     left,
     changed,
   });
+  const run = deps.run ?? runCommand;
+  recoverInterrupted(cwd, runDir, say, deps.hooks, deps.groupAlive); // before anything is read or saved: an earlier run may have been stopped mid-formatter
   let snap;
   try {
     snap = readSnapshot(runDir);
@@ -503,7 +650,7 @@ export async function ruleFix(env, runDir, cwd, deps = {}) {
     const cmd = staticCommand(env, runDir, detect);
     if (!cmd) return { state: "none" };
     const log = join(runDir, "rule-fix-static.log");
-    const r = await runCommand(cmd, { timeoutMs: STATIC_MS, env: runEnv, cwd, logFile: log });
+    const r = await run(cmd, { timeoutMs: STATIC_MS, env: runEnv, cwd, logFile: log });
     if (r.status === 0 && !r.timedOut) return { state: "ok", log };
     return { state: r.timedOut || r.status === 126 || r.status === 127 ? "unknown" : "failed", log, status: r.status };
   };
@@ -518,16 +665,26 @@ export async function ruleFix(env, runDir, cwd, deps = {}) {
     else if (!staticCommand(env, runDir, detect)) say("the static check is off or not found — the static finding goes to the fix step");
     else {
       try {
-        before = saveState(cwd, join(runDir, "rule-fix-before"));
+        before = saveState(cwd, join(runDir, STATE_DIR), runRelOf(cwd, runDir), findingsDigest(runDir), deps.hooks);
       } catch (e) {
         say(`the files could not be saved (${clean(e?.message, 100)}) — the formatter is not run`);
       }
     }
     if (before) {
       say(`formatter: ${clean(fmt, 200)}`);
-      const r = await runCommand(fmt, { timeoutMs: FORMAT_MS, env: runEnv, cwd, logFile: join(runDir, "rule-fix-format.log") });
-      const runRel = relative(resolve(cwd), resolve(runDir)).split(sep).join("/");
-      const restored = restoreOthers(cwd, runRel.startsWith("..") ? "" : runRel, before);
+      const pidFile = join(runDir, STATE_DIR, FORMATTER_PID);
+      writeNew(pidFile, ""); // the marker is there before the formatter can start; a stop before its pid is written is then refused
+      const r = await run(fmt, { timeoutMs: FORMAT_MS, env: runEnv, cwd, logFile: join(runDir, "rule-fix-format.log"), onStart: (pid) => writeNew(pidFile, `${pid}\n`) });
+      const restored = restoreOthers(cwd, runRelOf(cwd, runDir), before);
+      // A formatter that failed or timed out may have written anything: the story's files go back to the saved state before the record is
+      // removed, so that a failed run leaves no damage. A failure to do so is a RestoreError and the record stays for the next run.
+      if (r.timedOut || r.status !== 0) putBackStory(cwd, before);
+      try {
+        clearManifest(join(runDir, STATE_DIR)); // the record is done: what the story's files hold now is the formatter's output, to be kept
+        removeRecord(join(runDir, STATE_DIR));
+      } catch (e) {
+        throw new RestoreError(`could not record that the formatter step ended (${clean(e?.message, 100)})`, { cause: e });
+      }
       if (restored.length) say(`${restored.length} file(s) the story had not changed were put back`);
       if (r.timedOut) say("the formatter timed out (its process group was killed)");
       else if (r.status !== 0) say(`the formatter exited ${r.status}`);
@@ -594,7 +751,7 @@ export async function ruleFix(env, runDir, cwd, deps = {}) {
   if (bumps.length) {
     const cmd = testCommand(env, detect);
     const logFile = join(runDir, "rule-fix-tests.log");
-    const t = cmd ? await runCommand(cmd, { timeoutMs: TEST_MS, env: runEnv, cwd, logFile }) : undefined;
+    const t = cmd ? await run(cmd, { timeoutMs: TEST_MS, env: runEnv, cwd, logFile }) : undefined;
     if (!t || t.timedOut || t.status !== 0) {
       undoBumps();
       kept = [];
