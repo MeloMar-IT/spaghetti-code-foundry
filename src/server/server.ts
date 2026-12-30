@@ -581,7 +581,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // A new succeeded run is a new sample: the next estimate must see it.
       if (s.status === "succeeded") forgetHistory(ctx);
       // The kinds of line comments people accepted or rejected (#1737): folded into the data file; never throws, a failed fold is retried at start-up.
-      if (s.flow === "pr-review") foldAcceptanceRun({ flow: s.flow, githubRepo: s.vars?.github_repo, runDir: s.runDir }, log);
+      if (s.flow === "pr-review") foldAcceptanceRun({ flow: s.flow, githubRepo: s.vars?.github_repo, runDir: s.runDir, startedAt: s.startedAt }, log);
       ctx.feed?.kick();
       // while something is down, every finished run is a chance to see it came back
       if (s.status === "failed" || repairs?.hasOpen()) checkHealth();
@@ -1191,7 +1191,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
           recoverPendingFolds(scheduler.newestWhere((b) => b.flow === "pr-review", Number.MAX_SAFE_INTEGER), {
             load: (id) => {
               const s = scheduler.get(id);
-              return s && { githubRepo: s.vars?.github_repo, runDir: s.runDir };
+              return s && { githubRepo: s.vars?.github_repo, runDir: s.runDir, startedAt: s.startedAt };
             },
             busy: (id) => scheduler.isActive(id) || scheduler.isQueued(id),
             stopped: () => closed,

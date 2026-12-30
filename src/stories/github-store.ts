@@ -89,7 +89,7 @@ const KEEP_COMMENT_BUDGET_MS = 120_000;
 const lastLine = (s: string): string => (s.replace(/\r\n/g, "\n").trimEnd().split("\n").at(-1) ?? "").trim();
 const THREAD_ID = /^[A-Za-z0-9_=-]{1,200}$/;
 
-/** A list of at most 20 short logins; anything else is not a list (the field is left out). */
+/** A list of at most 80 short logins; anything else is not a list (the field is left out). */
 function logins(v: unknown): string[] | undefined {
   // four reaction groups of up to 20 users each can be joined: at most 80 entries
   if (!Array.isArray(v) || v.length > 80) return undefined;

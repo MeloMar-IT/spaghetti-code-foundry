@@ -64,6 +64,8 @@ import { releasedLater, retainedSuccesses, SUPERSEDED_BY } from "../release/supe
 import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { checkFixCommands } from "./pr-fix-watch.js";
+import { checkReviewFeedback, recoverPostedKinds, type FeedbackMark } from "./pr-feedback-watch.js";
+import { foldAcceptanceRun, foldObservedOutcomes } from "../repos/review-acceptance.js";
 import { FixBacklogFile, prFixBacklogFile, type FixBacklog } from "./pr-fix-backlog.js";
 import type { JiraPerson } from "./jira-replies.js";
 import { noteLock } from "./jira-notes.js";
@@ -3915,6 +3917,60 @@ export class Watcher {
     }
     // the sweep reads on past the window only when the window began at page 1: later windows are read by the review check itself
     await this.tickFixCommands(token, prs, reviewListComplete(first, listed.more), first === 1 ? REVIEW_PAGES : 0);
+    await this.tickReviewFeedback(token, open, history);
+  }
+
+  /** What the feedback sweep has read per pull request (lost at a restart; the fold is idempotent). */
+  private feedbackMarks = new Map<number, FeedbackMark>();
+
+  /** Counts what people did with the Foundry's review comments, apart from review runs (see pr-feedback-watch.ts). A problem here never stops the reviews. */
+  private async tickReviewFeedback(token: number, open: OpenHeads, history: ReviewHistoryEntry[]) {
+    const { reviewThreads, stepLogin, changeForFix } = this.store;
+    if (!reviewThreads || !stepLogin) return;
+    try {
+      const store = this.store;
+      const runDirs = new Map(this.d.scheduler.briefs().map((b) => [b.runId, b.runDir]));
+      await checkReviewFeedback({
+        watcherId: this.cfg.id,
+        clock: () => Date.now(),
+        history,
+        hasReceipt: (runId) => {
+          const dir = runDirs.get(runId);
+          return dir !== undefined && existsSync(join(dir, "posted.json"));
+        },
+        open,
+        marks: this.feedbackMarks,
+        busy: (pr) => this.d.scheduler.isLocked(`${this.repo}#${pr}`),
+        stopped: () => token !== this.tickToken || this.retired,
+        store: {
+          reviewThreads: (pr, t) => reviewThreads.call(store, pr, t),
+          stepLogin: (t) => stepLogin.call(store, t),
+          changeReviews: (pr, t) => store.changeReviews(pr, t),
+          permission: (who, t) => store.permission(who, t),
+          ...(changeForFix ? { changeForFix: (pr: number, t?: number) => changeForFix.call(store, pr, t) } : {}),
+        },
+        fold: (pr, outcomes, at) => foldObservedOutcomes(this.repo, pr, outcomes, at, (m) => this.d.log(m)),
+        log: (m) => this.d.log(`[${this.cfg.id}] ${m}`),
+      });
+      // a receipt whose kinds could not be read when it was written: read again here, not only when the posting step runs again (#2016)
+      await recoverPostedKinds({
+        watcherId: this.cfg.id,
+        clock: () => Date.now(),
+        history,
+        runDir: (runId) => runDirs.get(runId),
+        busy: (pr) => this.d.scheduler.isLocked(`${this.repo}#${pr}`),
+        stopped: () => token !== this.tickToken || this.retired,
+        store: { reviewThreads: (pr, t) => reviewThreads.call(store, pr, t), stepLogin: (t) => stepLogin.call(store, t), changeReviews: (pr, t) => store.changeReviews(pr, t) },
+        fold: (runId) => {
+          const dir = runDirs.get(runId);
+          if (!dir) return "skipped";
+          return foldAcceptanceRun({ flow: "pr-review", githubRepo: this.repo, runDir: dir, startedAt: this.d.scheduler.get(runId)?.startedAt }, (m) => this.d.log(m));
+        },
+        log: (m) => this.d.log(`[${this.cfg.id}] ${m}`),
+      });
+    } catch (e) {
+      this.d.log(`[${this.cfg.id}] ! review feedback could not be read: ${errorLine((e as Error).message)}`);
+    }
   }
 
   /** Replies `/fix` to the Foundry's line comments (see pr-fix-watch.ts). A problem here never stops the reviews. */
