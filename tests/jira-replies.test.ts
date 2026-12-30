@@ -275,8 +275,12 @@ describe("the reply phase of a check", () => {
         st.logged.push({ runId, line });
       },
       // the offset is the index of the line in the run's log (the real one is a byte offset)
-      logEnd: (runId) => st.logged.filter((x) => x.runId === runId).length,
-      logLineAt: (runId, offset, line) => st.logged.filter((x) => x.runId === runId)[offset]?.line === line,
+      logTail: (runId) => ({ size: st.logged.filter((x) => x.runId === runId).length, endsWithNewline: true }),
+      findLogLine: (runId, from, line) => {
+        const own = st.logged.filter((x) => x.runId === runId);
+        for (let i = from; i < own.length; i++) if (own[i]!.line === line) return i;
+        return undefined;
+      },
     };
     const posts = new JiraPostLog(join(dir, "posts.json"));
     const handle = suppliedWorkSource("jira")!;
@@ -434,13 +438,44 @@ describe("the reply phase of a check", () => {
   });
 
   it("a legacy 100-key log followed by an ignored and a valid reply logs the note once and saves the answer", async () => {
-    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x"), reply("12", "acct-ann", "use B")])]);
+    // the comments are newer than every rejected id (the rejected ids are a mark: comments below it are not taken)
+    const w = world([issue(1, [q("10"), reply("300", "acct-stranger", "x"), reply("301", "acct-ann", "use B")])]);
     const legacy = ["started", "needs_info-0", ...Array.from({ length: 98 }, (_, i) => `rejected:${100 + i}`)];
     writeFileSync(join(dir, "posts.json"), JSON.stringify({ version: 1, runs: { r1: legacy } }));
     const posts = new JiraPostLog(join(dir, "posts.json"));
     await checkJira(w.deps({ posts }));
-    expect(w.st.logged).toEqual([{ runId: "r1", line: ignoredLine("unmapped", "11") }]);
+    expect(w.st.logged).toEqual([{ runId: "r1", line: ignoredLine("unmapped", "300") }]);
     expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "301")]);
+  });
+
+  it("does not take a comment below a rejected reply (a rejected id is a mark)", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-ann", "use B")])]);
+    writeFileSync(join(dir, "posts.json"), JSON.stringify({ version: 1, runs: { r1: ["started", "needs_info-0", "rejected:150"] } }));
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.answers).toEqual([]);
+    expect(w.st.logged).toEqual([]);
+  });
+
+  it("reads a log of the #2062 build (one mark key): the old long replies are not offered again, a short one is the answer", async () => {
+    const long = Array.from({ length: 150 }, (_, i) => reply(String(11 + i), "acct-ann", "x".repeat(20)));
+    const w = world([issue(1, [q("10"), ...long, reply("200", "acct-ann", "short")])]);
+    w.st.maxLength = 100;
+    writeFileSync(join(dir, "posts.json"), JSON.stringify({ version: 1, runs: { r1: ["started", "needs_info-0", "rejected:160"] } }));
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "200")]);
+  });
+
+  it("writes a pending note after the ticket lost its trigger label", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
+    w.st.failLog = true;
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1").some((k) => k.startsWith("note:11:unmapped:"))).toBe(true);
+    fake.issues[0]!.labels = [];
+    w.st.failLog = false;
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
   });
 
   it("does not write a comment's note again after the live log has grown past any tail", async () => {
@@ -458,7 +493,9 @@ describe("the reply phase of a check", () => {
     const w = world([issue(1, [q("10"), ...long])]);
     w.st.maxLength = 100;
     await checkJira(w.deps());
-    expect(w.posts.keys("r1").filter((k) => k.startsWith("rejected:"))).toEqual(["rejected:upto-160"]);
+    const rejectedKeys = w.posts.keys("r1");
+    expect(rejectedKeys).toEqual(expect.arrayContaining(["rejected:160", "rejected:upto-160"]));
+    expect(rejectedKeys.length).toBeLessThanOrEqual(100);
     const reopened = new JiraPostLog(join(dir, "posts.json"));
     expect(reopened.problem).toBeUndefined();
     expect(reopened.keys("r1")).toEqual(expect.arrayContaining(["started", "needs_info-0"]));

@@ -3,7 +3,6 @@ import { answerWaitKey } from "../engine/runner.js";
 import type { RunSummary } from "../engine/state.js";
 import type { WorkComment } from "../work-sources/contract.js";
 import { parseOverrule } from "./overrule.js";
-import { REJECTED_UPTO } from "./jira-post-log.js";
 
 /**
  * Jira replies as answers (#1948): the pure decisions of the reply phase of the Jira watcher (see jira-watch.ts). A reply by a person
@@ -107,17 +106,27 @@ export const ignoredKey = (commentId: string): string => `${IGNORED}${commentId}
 /** A reply that was too long for an answer: never taken again for this run, so a shorter reply alone can be (the post log key). */
 const rejectedKey = (commentId: string): string => `${REJECTED}${commentId}`;
 
-/** The largest id of the `rejected:upto-` keys: every numeric id at or below it was rejected (written only when the exact keys would not fit). */
-function rejectedUpto(keys: readonly string[]): string | undefined {
-  return keys.filter((k) => k.startsWith(REJECTED_UPTO)).map((k) => k.slice(REJECTED_UPTO.length)).filter((id) => DIGITS.test(id)).sort(compareJiraIds).at(-1);
+/**
+ * The largest numeric id of the `rejected:<id>` and `rejected:upto-<id>` keys: every numeric id at or below it was rejected. The build
+ * of #2062 wrote one such exact key as its mark, so every numeric key is read as a mark.
+ */
+function rejectedMark(keys: readonly string[]): string | undefined {
+  const ids: string[] = [];
+  for (const k of keys) {
+    if (!k.startsWith(REJECTED)) continue;
+    const rest = k.slice(REJECTED.length);
+    const id = rest.startsWith("upto-") ? rest.slice("upto-".length) : rest;
+    if (DIGITS.test(id)) ids.push(id);
+  }
+  return ids.sort(compareJiraIds).at(-1);
 }
 
 /**
- * Whether a reply was rejected as too long: its own `rejected:<id>` key (the meaning older versions give it), or a numeric id at or
- * below the `rejected:upto-` mark.
+ * Whether a reply was rejected as too long: its own `rejected:<id>` key (any id), or a numeric id at or below the largest numeric
+ * `rejected:` mark (an exact key or a `rejected:upto-` key).
  */
 export function rejectedOf(keys: readonly string[]): (commentId: string) => boolean {
-  const mark = rejectedUpto(keys);
+  const mark = rejectedMark(keys);
   const exact = new Set(keys);
   return (id) => exact.has(rejectedKey(id)) || (mark !== undefined && DIGITS.test(id) && compareJiraIds(id, mark) <= 0);
 }

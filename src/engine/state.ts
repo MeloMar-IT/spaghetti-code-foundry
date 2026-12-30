@@ -3,7 +3,7 @@ import type { DependencyFolder } from "../containers/deps-volume.js";
 import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
 import { isHeldRunDir, writeHeldRun } from "./held-run.js";
-import { appendFileSync, chmodSync, closeSync, existsSync, lstatSync,mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, lstatSync,mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
@@ -1001,33 +1001,65 @@ export function appendLiveLogChecked(runDir: string, line: string): void {
   appendFileSync(liveLogFile(runDir), line + "\n");
 }
 
-/** The size of the run's live log in bytes; 0 when there is no file yet. Any other error throws. */
-export function liveLogSize(runDir: string): number {
+/** The most bytes `liveLogFindLine` reads in one search. */
+export const LIVE_LOG_FIND_MAX = 65_536;
+
+/**
+ * The size of the run's live log and whether it ends in a newline (or is empty). It reads at most one byte. A missing file is empty.
+ * Any other error throws.
+ */
+export function liveLogTail(runDir: string): { size: number; endsWithNewline: boolean } {
+  let fd: number;
   try {
-    return statSync(liveLogFile(runDir)).size;
+    fd = openSync(liveLogFile(runDir), "r");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { size: 0, endsWithNewline: true };
     throw e;
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return { size: 0, endsWithNewline: true };
+    const buf = Buffer.alloc(1);
+    const n = readSync(fd, buf, 0, 1, size - 1);
+    return { size, endsWithNewline: n === 1 && buf[0] === 0x0a };
+  } finally {
+    closeSync(fd);
   }
 }
 
 /**
- * Whether the live log holds `line` followed by a newline at this byte offset. It reads exactly the bytes of the line: no scan, so the
- * cost does not grow with the log. A missing file or a shorter one is false; any other read error throws.
+ * Where the live log holds `line` followed by a newline as a whole line (at the start of the file or right after a newline), looking
+ * from byte `from` on. It reads at most `maxBytes` (plus one byte before `from`, to see the line start), so its cost does not grow with the
+ * log. Returns the byte offset of the first match, or undefined (no match, a missing file, `from` beyond the end). Other errors throw.
  */
-export function liveLogLineAt(runDir: string, offset: number, line: string): boolean {
+export function liveLogFindLine(runDir: string, from: number, line: string, maxBytes: number = LIVE_LOG_FIND_MAX): number | undefined {
   const want = Buffer.from(`${line}\n`);
   let fd: number;
   try {
     fd = openSync(liveLogFile(runDir), "r");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw e;
   }
   try {
-    const buf = Buffer.alloc(want.length);
-    const n = readSync(fd, buf, 0, want.length, offset);
-    return n === want.length && buf.equals(want);
+    const size = fstatSync(fd).size;
+    if (from < 0 || from >= size) return undefined;
+    const base = from > 0 ? from - 1 : 0;
+    const len = Math.min(maxBytes + (from - base), size - base);
+    const buf = Buffer.alloc(len);
+    let got = 0;
+    while (got < len) {
+      const n = readSync(fd, buf, got, len - got, base + got);
+      if (n === 0) break;
+      got += n;
+    }
+    const data = buf.subarray(0, got);
+    let i = data.indexOf(want, from - base);
+    while (i !== -1) {
+      if (base + i === 0 || data[i - 1] === 0x0a) return base + i;
+      i = data.indexOf(want, i + 1);
+    }
+    return undefined;
   } finally {
     closeSync(fd);
   }
