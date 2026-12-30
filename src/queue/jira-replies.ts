@@ -2,7 +2,7 @@ import { BOT_MARKERS } from "../github.js";
 import { answerWaitKey } from "../engine/runner.js";
 import type { RunSummary } from "../engine/state.js";
 import type { WorkComment } from "../work-sources/contract.js";
-import { REJECTED_EXACT, REJECTED_UPTO } from "./jira-post-log.js";
+import { JIRA_FOLD_FREE, JIRA_POST_LOG_KEYS, REJECTED_EXACT, REJECTED_RANGE, REJECTED_UPTO } from "./jira-post-log.js";
 import { parseOverrule } from "./overrule.js";
 
 /**
@@ -141,15 +141,76 @@ function uptoMark(keys: readonly string[]): string | undefined {
 export function rejectedOf(keys: readonly string[]): (commentId: string) => boolean {
   const mark = keys.includes(REJECTED_EXACT) ? uptoMark(keys) : rejectedMark(keys);
   const exact = new Set(keys);
-  return (id) => exact.has(rejectedKey(id)) || (mark !== undefined && DIGITS.test(id) && compareJiraIds(id, mark) <= 0);
+  const ranges = rangesOf(keys);
+  return (id) => {
+    if (exact.has(rejectedKey(id))) return true;
+    if (!DIGITS.test(id)) return false;
+    if (mark !== undefined && compareJiraIds(id, mark) <= 0) return true;
+    if (ranges.length === 0) return false;
+    const n = BigInt(id);
+    return ranges.some(([lo, hi]) => lo <= n && n <= hi);
+  };
+}
+
+const RANGE_REJECTED = /^rejected:range-(\d{1,40})-(\d{1,40})$/;
+const EXACT_REJECTED = /^rejected:(\d{1,40})$/;
+const UPTO_REJECTED = /^rejected:upto-(\d{1,40})$/;
+const cmpBig = (a: bigint, b: bigint): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/** The `rejected:range-<lo>-<hi>` keys as number pairs. A malformed range (lo above hi) rejects nothing. */
+function rangesOf(keys: readonly string[]): [bigint, bigint][] {
+  const out: [bigint, bigint][] = [];
+  for (const k of keys) {
+    const m = RANGE_REJECTED.exec(k);
+    if (!m) continue;
+    const lo = BigInt(m[1]!);
+    const hi = BigInt(m[2]!);
+    if (lo <= hi) out.push([lo, hi]);
+  }
+  return out;
+}
+
+/**
+ * The rejected ids of a record that holds too many keys, written as ranges that keep their gaps. The rejected numeric ids (exact keys and
+ * ranges, those above the largest `upto` mark) are put in order and two neighbours are joined only when no comment of the ticket
+ * (`open`) that is not rejected lies between them. Jira ids rise with time, so a later comment is never inside a range. A lone id stays
+ * an exact key. The other keys keep their place and come first.
+ */
+function asRanges(keys: readonly string[], open: readonly string[]): string[] {
+  const upto = uptoMark(keys);
+  const floor = upto === undefined ? undefined : BigInt(upto);
+  const others: string[] = [];
+  const spans: [bigint, bigint][] = [];
+  for (const k of keys) {
+    const e = EXACT_REJECTED.exec(k);
+    const r = RANGE_REJECTED.exec(k);
+    if (e) spans.push([BigInt(e[1]!), BigInt(e[1]!)]);
+    else if (r) {
+      if (BigInt(r[1]!) <= BigInt(r[2]!)) spans.push([BigInt(r[1]!), BigInt(r[2]!)]);
+    } else others.push(k);
+  }
+  const live = spans.filter(([, hi]) => floor === undefined || hi > floor).sort((a, b) => cmpBig(a[0], b[0]));
+  const gaps = open.filter((id) => DIGITS.test(id)).map((id) => BigInt(id))
+    .filter((n) => (floor === undefined || n > floor) && !live.some(([lo, hi]) => lo <= n && n <= hi))
+    .sort(cmpBig);
+  const merged: [bigint, bigint][] = [];
+  for (const span of live) {
+    const last = merged.at(-1);
+    if (last && (span[0] <= last[1] + 1n || !gaps.some((g) => g > last[1] && g < span[0]))) {
+      if (span[1] > last[1]) last[1] = span[1];
+    } else merged.push([span[0], span[1]]);
+  }
+  return [...others, ...merged.map(([lo, hi]) => (lo === hi ? `${REJECTED}${lo}` : `${REJECTED_RANGE}${lo}-${hi}`))];
 }
 
 /**
  * The keys with these replies added as rejected: one exact key each, and the format key (`rejected:format-exact`), so that an exact key
  * means that comment only. A record without the format key is first migrated: its old mark becomes `rejected:upto-<mark>`, so no reply
- * rejected before is offered again. The post log folds the keys when they would not fit.
+ * rejected before is offered again. When the result holds more than JIRA_POST_LOG_KEYS - JIRA_FOLD_FREE keys, the rejected ids are
+ * written as ranges that keep their gaps (`open`: the comment ids of the ticket; see asRanges). Nothing is ever folded into a mark that
+ * would reject a comment that was not rejected. The post log refuses what still does not fit.
  */
-export function withRejected(keys: readonly string[], ids: readonly string[]): string[] {
+export function withRejected(keys: readonly string[], ids: readonly string[], open: readonly string[]): string[] {
   if (ids.length === 0) return [...keys];
   const out = [...keys];
   if (!out.includes(REJECTED_EXACT)) {
@@ -157,8 +218,9 @@ export function withRejected(keys: readonly string[], ids: readonly string[]): s
     if (old !== undefined && !out.includes(`${REJECTED_UPTO}${old}`)) out.push(`${REJECTED_UPTO}${old}`);
     out.push(REJECTED_EXACT);
   }
-  for (const id of ids) if (!out.includes(rejectedKey(id))) out.push(rejectedKey(id));
-  return out;
+  const covered = rejectedOf(out); // an id that a range or a mark covers already needs no key of its own
+  for (const id of ids) if (!out.includes(rejectedKey(id)) && !covered(id)) out.push(rejectedKey(id));
+  return out.length > JIRA_POST_LOG_KEYS - JIRA_FOLD_FREE ? asRanges(out, open) : out;
 }
 
 export type IgnoredKind = "unmapped" | "not-owner";

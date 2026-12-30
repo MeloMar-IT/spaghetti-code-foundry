@@ -9,7 +9,7 @@ import {
   jiraAnswerBy, jiraAnswerText, jiraCommentRef, pendingNotes, pendingRef, questionRound, rejectedOf, withRejected,
   repliesAfter, savedRefs, type IgnoredKind, type JiraPerson,
 } from "./jira-replies.js";
-import { JIRA_NOTE_PHASE_MS, budgetUsedUp, drainNotes, noteBudget, noteIgnored, type NoteBudget, type NoteLog } from "./jira-notes.js";
+import { JIRA_NOTE_PHASE_MS, drainNotes, noteBudget, noteIgnored, type NoteBudget, type NoteDeps, type NoteLock, type NoteLog } from "./jira-notes.js";
 import type { Scheduler } from "./scheduler.js";
 
 export { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile };
@@ -404,10 +404,12 @@ export interface JiraReplyDeps extends NoteLog {
   cursor: { value: number };
   /** The run the note drain worked on last (in memory): the next check starts with the run after it. */
   noteCursor: { after?: string };
+  /** Keeps two checks from working on a note at the same time (a check that was given up may still wait for its storage). */
+  noteLock: NoteLock;
 }
 
 /** Takes the replies on the tickets of this watcher's stopped runs: a reply by a mapped person is the run's answer. A failure of one run never stops the next. */
-async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps, budget: NoteBudget): Promise<void> {
+async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps, nd: NoteDeps, budget: NoteBudget): Promise<void> {
   const own = d.runs();
   const waiting = own.runs
     .filter((x) => x.watcherId === d.watcherId && x.status === "stopped" && !x.archived)
@@ -459,10 +461,13 @@ async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps, budget: NoteBudget
         else if (!r.mayAnswer(ref.runId, person.userId)) ignored.push({ comment: c, kind: "not-owner" });
         else used.push({ comment: c, person });
       }
-      const noted = noteIgnored(d, r, ref.runId, ignored, budget); // a failure is reported there and never holds back an answer
-      // the budget ran out before every ignored comment was recorded: the answer waits for a check with budget. Once the run resumes,
-      // no later check looks at its ignored comments again, so they must be recorded first.
-      if (!noted && budgetUsedUp(budget)) continue;
+      const noted = await noteIgnored(nd, r, ref.runId, ignored, budget);
+      // after the wait for the notes: nothing is answered, replayed or rejected for a check that was given up or whose time is over
+      if (!d.alive()) return;
+      if (d.now() >= end) return;
+      // an ignored comment has no record yet: once the run resumes, no later check looks at its ignored comments, so the answer waits.
+      // A delivery that failed with everything recorded ("failed") is reported there and tried again by the drain: the answer goes ahead.
+      if (noted === "later") continue;
       if (d.isLocked(jiraLockKey(d.repo, ref.ticketId))) continue;
       const pending = used.length === 0 ? pendingRef(run, ref.ticketId) : undefined;
       if (used.length === 0 && pending === undefined) continue;
@@ -487,7 +492,7 @@ async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps, budget: NoteBudget
         d.act(`Jira ${key}: answer of ${used.length} comment${used.length === 1 ? "" : "s"} → run ${ref.runId} resumes`);
       } else if (result === "too long") {
         // these replies are superseded: a shorter reply is then answered alone, and they are not counted again
-        if (d.posts.replace(ref.runId, withRejected(d.posts.keys(ref.runId), used.map((u) => u.comment.id)))) {
+        if (d.posts.replace(ref.runId, withRejected(d.posts.keys(ref.runId), used.map((u) => u.comment.id), got.comments.map((c) => c.id)))) {
           d.actOnce(`Jira ${key}: the answer is too long for run ${ref.runId}; the comments are not used, a shorter reply is`);
         } else {
           d.actOnce(`Jira ${key}: ${d.posts.problem ?? "the Jira post log cannot be written"}; the answer for run ${ref.runId} waits`);
@@ -509,11 +514,11 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
   if (d.replies) {
     // the pending notes of every run go first: a run that finished or was archived still gets its note
     // one budget for the drain and the reply phase: a check writes a bounded number of notes and goes on at the next check
-    const budget = noteBudget();
-    const end = Math.min(d.now() + JIRA_NOTE_PHASE_MS, d.deadline ?? Number.POSITIVE_INFINITY);
-    await drainNotes(d, d.replies, d.runs().runs.filter((x) => x.watcherId === d.watcherId).map((x) => x.runId), { end, budget, cursor: d.replies.noteCursor });
+    const budget = noteBudget(Math.min(d.now() + JIRA_NOTE_PHASE_MS, d.deadline ?? Number.POSITIVE_INFINITY));
+    const nd: NoteDeps = { posts: d.posts, actOnce: d.actOnce, alive: d.alive, now: d.now, lock: d.replies.noteLock };
+    await drainNotes(nd, d.replies, d.runs().runs.filter((x) => x.watcherId === d.watcherId).map((x) => x.runId), { budget, cursor: d.replies.noteCursor });
     if (!d.alive()) return;
-    await replyPhase(d, d.replies, budget);
+    await replyPhase(d, d.replies, nd, budget);
     if (!d.alive()) return;
   }
 

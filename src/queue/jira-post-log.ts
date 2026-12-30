@@ -32,6 +32,12 @@ export const REJECTED_UPTO = "rejected:upto-";
  * `rejected:` key is a mark. The key is not numeric, so every older reader ignores it, and it starts with `rejected:` so older builds keep the run.
  */
 export const REJECTED_EXACT = "rejected:format-exact";
+/**
+ * `rejected:range-<lo>-<hi>` (#2075): every numeric reply id from `lo` to `hi` was rejected, and no comment of the ticket in between
+ * was left open (the reply phase builds it from the ticket's comment ids, so a range keeps its gaps). Only a run with the format key
+ * holds one. It starts with `rejected:` (older builds keep the run) and is not numeric, so every older reader ignores it. At most 96 characters.
+ */
+export const REJECTED_RANGE = "rejected:range-";
 /** The keys a fold leaves free, so that the #1948 build (which knows only exact keys) can still add its own posts after a rollback. */
 export const JIRA_FOLD_FREE = 10;
 
@@ -44,7 +50,8 @@ const cmpBig = (a: bigint, b: bigint): number => (a < b ? -1 : a > b ? 1 : 0);
  * exact key means that comment only). Only when the result is still over `limit` are the numeric
  * `rejected:` keys folded: the other keys, then the largest exact keys while JIRA_FOLD_FREE keys stay free, then `rejected:upto-<top>`,
  * then the ignored key. The result is the same when it is compacted again. When even the folded keys do not fit, the keys are returned
- * unfolded (the caller refuses them).
+ * unfolded (the caller refuses them). A run with the `rejected:format-exact` key is never folded: it is returned unfolded and the
+ * post log refuses it when it does not fit.
  */
 export function compactKeys(keys: readonly string[], limit: number): string[] {
   let topIgnored: string | undefined;
@@ -75,7 +82,9 @@ export function compactKeys(keys: readonly string[], limit: number): string[] {
   }
   const ignoredKeys = topIgnored === undefined ? [] : [`ignored:${topIgnored}`];
   const out = [...rest, ...ignoredKeys];
-  if (out.length <= limit || top === undefined) return out;
+  // a run with the format key is never folded into `upto` marks (a mark would reject comments that were not rejected): its keys
+  // are returned as they are, and the post log refuses them when they do not fit (the reply phase writes ranges that keep gaps)
+  if (out.length <= limit || top === undefined || rest.includes(REJECTED_EXACT)) return out;
   const others = rest.filter((k) => !EXACT_REJECTED.test(k) && !UPTO_REJECTED.test(k));
   const free = limit - others.length - ignoredKeys.length - 1;
   if (free < 1) return out;

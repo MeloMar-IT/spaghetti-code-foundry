@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { JiraPostLog } from "../src/queue/jira-post-log.js";
 import { rejectedOf, withRejected } from "../src/queue/jira-replies.js";
+import { JiraPostLog as ReleaseJiraPostLog } from "./fixtures/release-2026-12-29/jira-post-log.js";
 
 // Frozen copies of how older builds read the post log. They stay as they are, whatever the code does.
 const v1948 = (keys: readonly string[]) => {
@@ -31,7 +32,14 @@ const v2070 = (keys: readonly string[]) => {
   const exact = new Set(keys);
   return (id: string) => exact.has(`rejected:${id}`) || (top !== undefined && /^\d+$/.test(id) && BigInt(id) <= top);
 };
-const frozenSchema = z.object({ version: z.literal(1), runs: z.record(z.string(), z.array(z.string().max(120)).max(100)) }).strict();
+/** #2074: an exact key rejects that comment only when the format key is there; only `upto` keys are marks. No range keys. */
+const v2074 = (keys: readonly string[]) => {
+  const exact = new Set(keys);
+  const ups = keys.map((k) => /^rejected:upto-(\d+)$/.exec(k)?.[1]).filter((m): m is string => m !== undefined).map((m) => BigInt(m));
+  const top = ups.reduce<bigint | undefined>((a, b) => (a === undefined || b > a ? b : a), undefined);
+  return (id: string) => exact.has(`rejected:${id}`) || (top !== undefined && /^\d+$/.test(id) && BigInt(id) <= top);
+};
+const frozenSchema =z.object({ version: z.literal(1), runs: z.record(z.string(), z.array(z.string().max(120)).max(100)) }).strict();
 
 let dir: string;
 let file: string;
@@ -50,40 +58,48 @@ const onDisk = (): string[] => {
 };
 
 describe("the post log across versions", () => {
-  it("150 rejected ids: the old schema accepts the file, every reader that can hold the range rejects all of them, none rejects 161", () => {
+  it("150 rejected ids over a ticket whose comments 10 and 11 stay open: one range that keeps 11 out, no mark, and the old schema accepts the file", () => {
     const log = new JiraPostLog(file);
-    expect(log.replace("r1", withRejected(["started", "needs_info-0"], ids(11, 160)))).toBe(true);
+    expect(log.replace("r1", withRejected(["started", "needs_info-0"], ids(12, 160), ["10", "11", ...ids(12, 160)]))).toBe(true);
     const keys = onDisk();
     expect(keys.length).toBeLessThanOrEqual(100);
-    expect(keys).toEqual(expect.arrayContaining(["rejected:upto-160", "rejected:160"]));
-    for (const read of [v2062(keys), v2065(keys), v2070(keys), rejectedOf(keys)]) {
-      expect(ids(11, 160).every((id) => read(id))).toBe(true);
-      expect(read("161")).toBe(false);
-    }
-    // Rollback to #1948 (exact keys only) is NOT supported: it can hold only the newest exact keys, so it rejects exactly those
-    // and offers the older ids again. This pins that behaviour, so it is not hidden.
-    const old = v1948(keys);
-    expect(ids(11, 160).filter((id) => old(id))).toEqual(ids(75, 160));
-    expect(old("161")).toBe(false);
-    expect(keys.length).toBeLessThanOrEqual(90);
+    expect(keys).toContain("rejected:range-12-160");
+    expect(keys.some((k) => k.startsWith("rejected:upto-"))).toBe(false);
+    const read = rejectedOf(keys);
+    expect(ids(12, 160).every((id) => read(id))).toBe(true);
+    expect([read("10"), read("11"), read("161")]).toEqual([false, false, false]);
+    // reopened (and compacted again) the meaning is the same
+    const again = rejectedOf(new JiraPostLog(file).keys("r1"));
+    expect([again("11"), again("12"), again("160"), again("161")]).toEqual([false, true, true, false]);
   });
 
-  it("the supported way back is the last release: its reader accepts the folded file, and after a round trip every id is still rejected", () => {
+  it("the development builds #1948 to #2074 do not know the range key: they offer the rejected replies again (not a supported way back)", () => {
     const log = new JiraPostLog(file);
-    expect(log.replace("r1", withRejected(["started", "needs_info-0"], ids(11, 160)))).toBe(true);
-    // the release (release-2026-12-29) reads the file with this schema and writes the same runs back unchanged
-    const parsed = frozenSchema.parse(JSON.parse(readFileSync(file, "utf8")));
-    writeFileSync(file, JSON.stringify(parsed));
+    expect(log.replace("r1", withRejected(["started", "needs_info-0"], ids(12, 160), ["10", "11", ...ids(12, 160)]))).toBe(true);
+    const keys = onDisk();
+    // pins the unsupported case, so it is not hidden: none of them reads a range, and none of them fails on the file
+    for (const read of [v1948(keys), v2062(keys), v2065(keys), v2070(keys), v2074(keys)]) expect(ids(12, 160).some((id) => read(id))).toBe(false);
+    expect(v2074(keys)("11")).toBe(false);
+  });
+
+  it("the supported way back is the release of 2026-12-29: its real reader opens the file, writes a post back, and this build still reads every id", () => {
+    const log = new JiraPostLog(file);
+    expect(log.replace("r1", [...withRejected(["started", "needs_info-0"], ids(12, 160), ["10", "11", ...ids(12, 160)]), "ignored:11", "note:11:unmapped:5"])).toBe(true);
+    const release = new ReleaseJiraPostLog(file);
+    expect(release.problem).toBeUndefined();
+    expect(release.keys("r1")).toEqual(expect.arrayContaining(["started", "rejected:format-exact", "rejected:range-12-160", "note:11:unmapped:5"]));
+    expect(release.add("r1", "finished")).toBe(true);
     const again = new JiraPostLog(file);
     expect(again.problem).toBeUndefined();
+    expect(again.keys("r1")).toEqual(expect.arrayContaining(["finished", "rejected:range-12-160", "note:11:unmapped:5"]));
     const read = rejectedOf(again.keys("r1"));
-    expect(ids(11, 160).every((id) => read(id))).toBe(true);
-    expect(read("161")).toBe(false);
+    expect(ids(12, 160).every((id) => read(id))).toBe(true);
+    expect([read("10"), read("11"), read("161")]).toEqual([false, false, false]);
   });
 
   it("an exact rejection written by this build applies to that comment only; the frozen readers reject at least it", () => {
     const log = new JiraPostLog(file);
-    expect(log.replace("r1", withRejected(["started"], ["12"]))).toBe(true);
+    expect(log.replace("r1", withRejected(["started"], ["12"], []))).toBe(true);
     const keys = onDisk();
     expect(keys).toContain("rejected:format-exact");
     const read = rejectedOf(keys);
@@ -116,7 +132,7 @@ describe("the post log across versions", () => {
 
   it("a log under the limit is written with its exact keys: #1948 sees exactly those, this build reads exactly those", () => {
     const log = new JiraPostLog(file);
-    expect(log.replace("r1", withRejected(["started"], ["11", "15"]))).toBe(true);
+    expect(log.replace("r1", withRejected(["started"], ["11", "15"], []))).toBe(true);
     const keys = onDisk();
     const old = v1948(keys);
     expect(["11", "13", "15"].map((id) => old(id))).toEqual([true, false, true]);
@@ -125,7 +141,7 @@ describe("the post log across versions", () => {
   });
 
   it("a non-numeric id stays exact for every reader", () => {
-    const keys = withRejected(["started"], ["abc"]);
+    const keys = withRejected(["started"], ["abc"], []);
     for (const read of [v1948(keys), v2065(keys), rejectedOf(keys)]) {
       expect(read("abc")).toBe(true);
       expect(read("abd")).toBe(false);
