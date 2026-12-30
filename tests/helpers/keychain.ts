@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { setKeychainBackendForTests } from "../../src/credentials/keychain.js";
+import { setBeforeRecordHookForTests, setKeychainBackendForTests } from "../../src/credentials/keychain.js";
 import { resetRedactCache } from "../../src/credentials/redact.js";
 import { fakeSecurity } from "../fixtures/fake-keychain-core.mjs";
 import { useDefaultKeychain } from "./default-keychain.js";
@@ -56,6 +56,7 @@ function setUp(inProcess: boolean): FakeKeychain {
   process.env.FAKE_KEYCHAIN_FILE = file;
   process.env.FAKE_KEYCHAIN_LOG = log;
   delete process.env.FAKE_KEYCHAIN_FAIL;
+  delete process.env.FAKE_KEYCHAIN_HOLD_ADD;
   if (inProcess) {
     try {
       setKeychainBackendForTests({ bin, run: inProcessRun });
@@ -96,6 +97,8 @@ function setUp(inProcess: boolean): FakeKeychain {
       delete process.env.FAKE_KEYCHAIN_FILE;
       delete process.env.FAKE_KEYCHAIN_LOG;
       delete process.env.FAKE_KEYCHAIN_FAIL;
+      delete process.env.FAKE_KEYCHAIN_HOLD_ADD;
+      setBeforeRecordHookForTests(undefined);
       resetRedactCache();
       rmSync(dir, { recursive: true, force: true });
     },

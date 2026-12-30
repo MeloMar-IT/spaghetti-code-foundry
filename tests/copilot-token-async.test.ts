@@ -1,10 +1,10 @@
 // The async Copilot token change (#1779): waiting for auth.lock without blocking, the marker of a change that is running,
 // and a change that is killed at each step. The kill cases run dist/ (`npm run build` first).
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -21,11 +21,20 @@ import {
   tryResolveCopilotTokenPending,
   UNKNOWN_COPILOT_OUTCOME,
 } from "../src/auth/copilot-token.js";
-import { clearPendingCopilotIfLocked, copilotBusyPath, copilotTokenPendingPath, pendingRef, readPendingCopilotLocked } from "../src/auth/copilot-token-pending.js";
+import {
+  clearBusyIfUnlocked,
+  clearPendingCopilotIfLocked,
+  copilotBusyPath,
+  copilotToolPath,
+  copilotTokenPendingPath,
+  pendingRef,
+  readPendingCopilotLocked,
+} from "../src/auth/copilot-token-pending.js";
 import { authLockHeld, readJsonFile, StoreError, withAuthLock, withAuthLockAsync } from "../src/auth/store.js";
 import { acquireLock, releaseLock } from "../src/home-migrate.js";
 import { KeyError } from "../src/credentials/keychain.js";
-import { fakeKeychain, holdKeychainAdd, type FakeKeychain } from "./helpers/keychain.js";
+import { fakeKeychain, fakeKeychainTool, holdKeychainAdd, type FakeKeychain } from "./helpers/keychain.js";
+import { waitUntil } from "./helpers/gate-wait.js";
 
 // Built at run time, so this file holds no token-shaped string.
 const A = "fake-" + "Aq7".repeat(10);
@@ -62,14 +71,19 @@ const everyFile = () =>
     .map((e) => readFileSync(join(e.parentPath, e.name), "utf8"))
     .join("\n");
 
-/** The id of a pid that is certainly gone: a child that has ended. */
-const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid;
+/** A pid no process has (above the largest pid the systems use): no process is started to get it. */
+const DEAD_PID = 2_147_483_646;
 
 /** Leaves the record of a change, and its marker when `pid` is given. */
-function plant(id: string, marker?: { pid: number; time?: string }): void {
+function plant(id: string, marker?: { pid: number; time?: string }, version = 1): void {
   const time = new Date().toISOString();
-  writeFileSync(copilotTokenPendingPath(), JSON.stringify({ version: 1, id, action: "copilot-token-set", by: "cli", time }));
+  writeFileSync(copilotTokenPendingPath(), JSON.stringify({ version, id, action: "copilot-token-set", by: "cli", time }));
   if (marker) writeFileSync(copilotBusyPath(), JSON.stringify({ version: 1, id, pid: marker.pid, time: marker.time ?? time }));
+}
+
+/** Leaves the tool file: a pid is written as a valid record, a text as it is. */
+function plantTool(id: string, pid: number | string): void {
+  writeFileSync(copilotToolPath(), typeof pid === "string" ? pid : JSON.stringify({ version: 1, id, pid, time: new Date().toISOString() }));
 }
 
 describe("withAuthLockAsync", () => {
@@ -197,7 +211,7 @@ describe("a change in progress", () => {
 
   it("of a dead process is settled as before, and its marker goes", () => {
     const id = randomUUID();
-    plant(id, { pid: deadPid() ?? 0 });
+    plant(id, { pid: DEAD_PID });
     expect(settle()).toBe("written");
     expect(auditLines()).toMatchObject([{ action: "copilot-token-set", result: "failed", detail: `${UNKNOWN_COPILOT_OUTCOME["copilot-token-set"]} ${pendingRef(id)}` }]);
     expect(gone(copilotTokenPendingPath()) && gone(copilotBusyPath())).toBe(true);
@@ -239,6 +253,17 @@ describe("a change in progress", () => {
       })
       .strict();
     const oldRead = () => withAuthLock(() => readJsonFile(copilotTokenPendingPath(), OldSchema.optional(), undefined));
+    // the same, as the release before #2039 wrote it: versions 1 and 2
+    const V2Schema = z
+      .object({
+        version: z.union([z.literal(1), z.literal(2)]),
+        id: z.uuid(),
+        action: z.enum(["copilot-token-set", "copilot-token-clear"]),
+        by: z.union([z.literal("cli"), z.literal("anonymous"), z.literal("monitor"), z.uuid()]),
+        time: z.iso.datetime(),
+      })
+      .strict();
+    const v2Read = () => withAuthLock(() => readJsonFile(copilotTokenPendingPath(), V2Schema.optional(), undefined));
 
     const id = randomUUID();
     plant(id);
@@ -250,12 +275,146 @@ describe("a change in progress", () => {
     try {
       await hold.started;
       expect(oldRead).toThrow(StoreError);
+      expect(v2Read).toThrow(StoreError);
+      expect(JSON.parse(readFileSync(copilotTokenPendingPath(), "utf8")).version).toBe(3);
       expect(existsSync(copilotTokenPendingPath())).toBe(true);
     } finally {
       hold.open();
     }
     await change;
+    expect(v2Read()).toBeUndefined();
     expect(oldRead()).toBeUndefined(); // after the change the older version works again
+    expect(stored()).toBe(A);
+  });
+
+  it("of version 3 whose tool is still alive is busy, also when its process is dead; nothing is written", async () => {
+    const id = randomUUID();
+    plant(id, { pid: DEAD_PID }, 3);
+    plantTool(id, process.ppid);
+    expect(settle()).toBe("busy");
+    expect(() => setCopilotToken(A)).toThrow(CopilotChangeBusy);
+    expect(() => clearCopilotToken()).toThrow(CopilotChangeBusy);
+    await expect(setCopilotTokenAsync(A)).rejects.toBeInstanceOf(CopilotChangeBusy);
+    expect(auditLines()).toEqual([]);
+    expect(stored()).toBeUndefined();
+    expect(existsSync(copilotTokenPendingPath())).toBe(true);
+  });
+
+  it("of version 3 whose tool is gone is settled with one failed line, and record, marker and tool file go", () => {
+    const id = randomUUID();
+    plant(id, { pid: DEAD_PID }, 3);
+    plantTool(id, DEAD_PID);
+    expect(settle()).toBe("written");
+    expect(auditLines()).toMatchObject([{ action: "copilot-token-set", result: "failed", detail: `${UNKNOWN_COPILOT_OUTCOME["copilot-token-set"]} ${pendingRef(id)}` }]);
+    expect(gone(copilotTokenPendingPath()) && gone(copilotBusyPath()) && gone(copilotToolPath())).toBe(true);
+  });
+
+  it("ignores a tool file of another id and leaves it alone", () => {
+    plant(randomUUID(), { pid: DEAD_PID }, 3);
+    plantTool(randomUUID(), process.ppid);
+    expect(settle()).toBe("written");
+    expect(existsSync(copilotToolPath())).toBe(true);
+  });
+
+  it("of version 3 with a tool file that cannot be read stays busy; of version 1 it is not looked at", () => {
+    plant(randomUUID(), { pid: DEAD_PID }, 3);
+    plantTool("", "{ not json");
+    expect(settle()).toBe("busy");
+    expect(existsSync(copilotTokenPendingPath())).toBe(true);
+    plant(randomUUID(), { pid: DEAD_PID }, 1);
+    expect(settle()).toBe("written");
+  });
+
+  it("of version 3 without a marker is busy while a tool of its id lives; version 2 has no tool file", () => {
+    const id = randomUUID();
+    plant(id, undefined, 3);
+    plantTool(id, process.ppid);
+    expect(settle()).toBe("busy");
+    plant(randomUUID(), { pid: process.pid }, 3); // this process, not running it: only the tool could keep it busy
+    plantTool(id, process.ppid);
+    expect(settle()).toBe("written"); // the tool file names another id
+    plant(randomUUID(), { pid: DEAD_PID }, 2);
+    expect(settle()).toBe("written");
+  });
+
+  it("of version 3 with this process as owner (not running) and a live tool of its id is busy", () => {
+    const id = randomUUID();
+    plant(id, { pid: process.pid }, 3);
+    plantTool(id, process.ppid);
+    expect(settle()).toBe("busy");
+  });
+
+  it("removes a stale tool file (and its tmp file) before a new change", async () => {
+    plantTool("", "{ not json");
+    writeFileSync(`${copilotToolPath()}.tmp`, "x");
+    await setCopilotTokenAsync(A);
+    expect(stored()).toBe(A);
+    expect(gone(copilotToolPath()) && gone(`${copilotToolPath()}.tmp`)).toBe(true);
+  });
+
+  it("stops before anything is saved when the tool file cannot be removed", async () => {
+    mkdirSync(copilotToolPath());
+    mkdirSync(join(copilotToolPath(), "x")); // a folder with content: rmSync without recursive fails
+    await expect(setCopilotTokenAsync(A)).rejects.toBeInstanceOf(StoreError);
+    expect(stored()).toBeUndefined();
+    expect(auditLines()).toEqual([]);
+    expect(gone(copilotTokenPendingPath()) && gone(copilotBusyPath())).toBe(true);
+  });
+
+  it("works with a relative data folder, and the tool path is absolute", async () => {
+    kc.remove();
+    kc = fakeKeychainTool();
+    process.env.FACTORY_HOME = relative(process.cwd(), home);
+    expect(isAbsolute(copilotToolPath())).toBe(true);
+    await setCopilotTokenAsync(A);
+    expect(stored()).toBe(A);
+    expect(kc.calls().length).toBeGreaterThan(0);
+  });
+
+  it("clears the marker without the lock only while the record of the same id is on disk", () => {
+    const marker = (id: string) => writeFileSync(copilotBusyPath(), JSON.stringify({ version: 1, id, pid: process.pid, time: new Date().toISOString() }));
+    const A1 = randomUUID();
+    const B1 = randomUUID();
+    plant(A1, { pid: process.pid }, 3);
+    clearBusyIfUnlocked(A1);
+    expect(gone(copilotBusyPath())).toBe(true);
+    rmSync(copilotTokenPendingPath());
+    marker(A1); // no record
+    clearBusyIfUnlocked(A1);
+    expect(existsSync(copilotBusyPath())).toBe(true);
+    plant(A1, undefined, 3);
+    marker(B1); // record A, marker B
+    clearBusyIfUnlocked(A1);
+    expect(existsSync(copilotBusyPath())).toBe(true);
+    plant(B1, undefined, 3);
+    marker(A1); // record B, marker A
+    clearBusyIfUnlocked(A1);
+    expect(existsSync(copilotBusyPath())).toBe(true);
+  });
+
+  it("through the real tool process: the tool file names the change and the tool, the marker still reads for older versions", async () => {
+    kc.remove();
+    kc = fakeKeychainTool();
+    const gate = join(dir, "gate");
+    process.env.FAKE_KEYCHAIN_HOLD_ADD = gate;
+    // today's marker schema, frozen
+    const OldBusy = z.object({ version: z.literal(1), id: z.uuid(), pid: z.number().int().positive(), time: z.iso.datetime() }).strict();
+    const change = setCopilotTokenAsync(A);
+    const outcome = change.catch((e: unknown) => e);
+    try {
+      await waitUntil(() => existsSync(`${gate}.started`), "the held tool");
+      const tool = JSON.parse(readFileSync(copilotToolPath(), "utf8")) as { id: string; pid: number };
+      const marker = withAuthLock(() => readJsonFile(copilotBusyPath(), OldBusy, undefined));
+      expect(tool.id).toBe(marker.id);
+      expect(tool.pid).toBe(Number.parseInt(readFileSync(`${gate}.started`, "utf8"), 10));
+      expect(tryResolveCopilotTokenPending()).toEqual({ outcome: "busy" });
+      expect(statSync(copilotToolPath()).mode & 0o777).toBe(0o600);
+    } finally {
+      writeFileSync(gate, "");
+      await outcome;
+    }
+    expect(await outcome).toBeUndefined();
+    expect(gone(copilotToolPath()) && gone(copilotBusyPath()) && gone(copilotTokenPendingPath())).toBe(true);
     expect(stored()).toBe(A);
   });
 

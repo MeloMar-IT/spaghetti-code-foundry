@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,10 +7,11 @@ import { ConfigSchema } from "../src/config.js";
 import { AnswerRefused, answerWaitKey, saveAnswer } from "../src/engine/runner.js";
 import { loadRun, saveRun, type RunSummary } from "../src/engine/state.js";
 import {
-  JIRA_NOT_OWNER_LINE, JIRA_UNMAPPED_LINE, compareJiraIds, ignoredSince, jiraAnswerBy, jiraAnswerText, jiraCommentOrder, jiraCommentRef, pendingRef, questionRound, repliesAfter,
+  compareJiraIds, ignoredLine, ignoredSince, jiraAnswerBy, jiraAnswerText, jiraCommentOrder, jiraCommentRef, pendingRef, questionRound, repliesAfter,
   type JiraPerson,
 } from "../src/queue/jira-replies.js";
 import { JIRA_REPLY_READS_PER_CHECK, JiraPostLog, checkJira, jiraMarker, type JiraCheckDeps, type JiraReplyDeps, type JiraRunRef } from "../src/queue/jira-watch.js";
+import { JIRA_NOTE_BYTES_PER_CHECK, noteLock } from "../src/queue/jira-notes.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { disposeWorkSources, suppliedWorkSource, supplyWorkSource, type WorkComment, type WorkSourceHandle } from "../src/work-sources/contract.js";
 import { fakeJira, type FakeComment, type FakeIssue } from "./fixtures/fake-jira.js";
@@ -251,6 +252,8 @@ describe("the reply phase of a check", () => {
       owners: undefined as undefined | Set<string>,
       /** When set, the answer is refused "too long" for a text longer than this. */
       maxLength: undefined as undefined | number,
+      /** The bytes the next search of a note log reports as read (once); the check's budget pays for them. */
+      firstSearchRead: 0,
     };
     const replies: JiraReplyDeps = {
       cursor: { value: 0 },
@@ -260,7 +263,6 @@ describe("the reply phase of a check", () => {
         return p;
       },
       mayAnswer: (_runId, userId) => st.owners === undefined || st.owners.has(userId),
-      noted: new Set<string>(),
       answer: (o) => {
         st.answers.push(o);
         st.onAnswer?.();
@@ -271,10 +273,21 @@ describe("the reply phase of a check", () => {
         st.replays.push(o);
         return st.replayResult;
       },
-      liveLog: (runId, line) => {
+      liveLog: async (runId, line) => {
         if (st.failLog) throw new Error("disk full");
         st.logged.push({ runId, line });
       },
+      // the offset is the index of the line in the run's log (the real one is a byte offset)
+      logTail: async (runId) => ({ size: st.logged.filter((x) => x.runId === runId).length, endsWithNewline: true }),
+      searchLogLine: async (runId, from, line) => {
+        const read = st.firstSearchRead;
+        st.firstSearchRead = 0;
+        const own = st.logged.filter((x) => x.runId === runId);
+        for (let i = from; i < own.length; i++) if (own[i]!.line === line) return { found: true, at: i, read };
+        return { found: false, next: own.length, done: true, read };
+      },
+      noteCursor: {},
+      noteLock: noteLock(),
     };
     const posts = new JiraPostLog(join(dir, "posts.json"));
     const handle = suppliedWorkSource("jira")!;
@@ -321,13 +334,14 @@ describe("the reply phase of a check", () => {
     await checkJira(w.deps());
     await checkJira(w.deps());
     expect(w.st.answers).toEqual([]);
-    expect(w.st.logged).toEqual([{ runId: "r1", line: JIRA_UNMAPPED_LINE }]);
+    expect(w.st.logged).toEqual([{ runId: "r1", line: ignoredLine("unmapped", "11") }]);
     expect(JSON.stringify(w.st.logged)).not.toContain("secret");
     // a restart: a new post log over the same file
-    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    const again = new JiraPostLog(join(dir, "posts.json"));
+    await checkJira(w.deps({ posts: again }));
     expect(w.st.logged).toHaveLength(1);
     w.comments().push(reply("12", "acct-stranger", "again"));
-    await checkJira(w.deps());
+    await checkJira(w.deps({ posts: again }));
     expect(w.st.logged).toHaveLength(2);
     // the comment that was the watermark is deleted: nothing is repeated
     w.comments().splice(w.comments().findIndex((x) => x.id === "12"), 1);
@@ -335,16 +349,267 @@ describe("the reply phase of a check", () => {
     expect(w.st.logged).toHaveLength(2);
   });
 
-  it("does not record a note whose write failed, and writes it at a later check", async () => {
+  it("keeps the record of a note whose write failed, and writes the line once at a later check", async () => {
     const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
     w.st.failLog = true;
     await checkJira(w.deps());
     expect(w.st.logged).toEqual([]);
-    expect(w.posts.keys("r1").some((k) => k.startsWith("ignored:"))).toBe(false);
+    expect(w.posts.keys("r1")).toContain("ignored:11");
+    expect(w.posts.keys("r1").some((k) => k.startsWith("note:11:unmapped:"))).toBe(true);
     w.st.failLog = false;
     await checkJira(w.deps());
+    expect(w.st.logged).toEqual([{ runId: "r1", line: ignoredLine("unmapped", "11") }]);
+    expect(w.posts.keys("r1").some((k) => k.startsWith("note:"))).toBe(false);
+    await checkJira(w.deps());
     expect(w.st.logged).toHaveLength(1);
-    expect(w.posts.keys("r1")).toContain("ignored:11");
+  });
+
+  it("writes one line when the record was not saved at the first check and the process restarted", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
+    const spy = vi.spyOn(w.posts, "replaceAsync").mockResolvedValueOnce("failed");
+    await checkJira(w.deps());
+    spy.mockRestore();
+    expect(w.st.logged).toEqual([]);
+    expect(w.posts.keys("r1")).not.toContain("ignored:11");
+    // a restart: the commenter is mapped now but may not answer, so the fixed line differs; the record decides
+    w.st.people.set("acct-stranger", ANN);
+    w.st.owners = new Set(["u-other"]);
+    const again = new JiraPostLog(join(dir, "posts.json"));
+    await checkJira(w.deps({ posts: again }));
+    expect(w.st.logged).toEqual([{ runId: "r1", line: ignoredLine("not-owner", "11") }]);
+    expect(again.keys("r1")).toContain("ignored:11");
+  });
+
+  it("a crash between the record and the line writes the note once after the restart", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
+    w.st.failLog = true;
+    await checkJira(w.deps());
+    expect(w.st.logged).toEqual([]);
+    expect(w.posts.keys("r1").some((k) => k.startsWith("note:11:unmapped:"))).toBe(true);
+    // a restart, the log works again: the record is read from the file
+    w.st.failLog = false;
+    const again = new JiraPostLog(join(dir, "posts.json"));
+    await checkJira(w.deps({ posts: again }));
+    expect(w.st.logged).toEqual([{ runId: "r1", line: ignoredLine("unmapped", "11") }]);
+    expect(again.keys("r1").some((k) => k.startsWith("note:"))).toBe(false);
+    await checkJira(w.deps({ posts: again }));
+    expect(w.st.logged).toHaveLength(1);
+  });
+
+  it("a crash after the line, before the record is cleared, writes no second line", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
+    const real = w.posts.replaceAsync.bind(w.posts);
+    const spy = vi.spyOn(w.posts, "replaceAsync").mockImplementationOnce(real).mockResolvedValueOnce("failed");
+    await checkJira(w.deps());
+    spy.mockRestore();
+    expect(w.st.logged).toHaveLength(1);
+    expect(w.posts.keys("r1").some((k) => k.startsWith("note:11:unmapped:"))).toBe(true);
+    const again = new JiraPostLog(join(dir, "posts.json"));
+    await checkJira(w.deps({ posts: again }));
+    expect(w.st.logged).toHaveLength(1);
+    expect(again.keys("r1").some((k) => k.startsWith("note:"))).toBe(false);
+  });
+
+  it("resolves a pending record over a long log", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
+    const real = w.posts.replaceAsync.bind(w.posts);
+    const spy = vi.spyOn(w.posts, "replaceAsync").mockImplementationOnce(real).mockResolvedValueOnce("failed");
+    await checkJira(w.deps());
+    spy.mockRestore();
+    for (let i = 0; i < 3000; i++) w.st.logged.push({ runId: "r1", line: `· other line ${i}` });
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
+  });
+
+  it("a note whose write failed is written once after the owner's answer, the run's end and a restart", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x"), reply("12", "acct-ann", "use B")])]);
+    w.st.failLog = true;
+    await checkJira(w.deps());
+    expect(w.st.answers).toHaveLength(1); // the answer is not held back by the note
+    expect(w.posts.keys("r1").some((k) => k.startsWith("note:11:unmapped:"))).toBe(true);
+    // the run finishes: it is no longer waiting, but its note is still owed
+    w.refs[0]!.status = "done";
+    w.st.failLog = false;
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
+    expect(new JiraPostLog(join(dir, "posts.json")).keys("r1").some((k) => k.startsWith("note:"))).toBe(false);
+  });
+
+  it("a full post log never blocks the owner's answer", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x"), reply("12", "acct-ann", "use B")])]);
+    const full = ["started", "needs_info-0", ...Array.from({ length: 98 }, (_, i) => `plan-${i + 1}`)];
+    writeFileSync(join(dir, "posts.json"), JSON.stringify({ version: 1, runs: { r1: full } }));
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "12")]);
+    expect(w.st.acts.filter((a) => a.includes("may be missing"))).toHaveLength(1);
+  });
+
+  it("a legacy 100-key log followed by an ignored and a valid reply logs the note once and saves the answer", async () => {
+    // the comments are newer than every rejected id (the rejected ids are a mark: comments below it are not taken)
+    const w = world([issue(1, [q("10"), reply("300", "acct-stranger", "x"), reply("301", "acct-ann", "use B")])]);
+    const legacy = ["started", "needs_info-0", ...Array.from({ length: 98 }, (_, i) => `rejected:${100 + i}`)];
+    writeFileSync(join(dir, "posts.json"), JSON.stringify({ version: 1, runs: { r1: legacy } }));
+    const posts = new JiraPostLog(join(dir, "posts.json"));
+    await checkJira(w.deps({ posts }));
+    expect(w.st.logged).toEqual([{ runId: "r1", line: ignoredLine("unmapped", "300") }]);
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "301")]);
+  });
+
+  it("does not take a comment below a rejected reply (a rejected id is a mark)", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-ann", "use B")])]);
+    writeFileSync(join(dir, "posts.json"), JSON.stringify({ version: 1, runs: { r1: ["started", "needs_info-0", "rejected:150"] } }));
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.answers).toEqual([]);
+    expect(w.st.logged).toEqual([]);
+  });
+
+  it("reads a log of the #2062 build (one mark key): the old long replies are not offered again, a short one is the answer", async () => {
+    const long = Array.from({ length: 150 }, (_, i) => reply(String(11 + i), "acct-ann", "x".repeat(20)));
+    const w = world([issue(1, [q("10"), ...long, reply("200", "acct-ann", "short")])]);
+    w.st.maxLength = 100;
+    writeFileSync(join(dir, "posts.json"), JSON.stringify({ version: 1, runs: { r1: ["started", "needs_info-0", "rejected:160"] } }));
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "200")]);
+  });
+
+  it("writes a pending note after the ticket lost its trigger label", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
+    w.st.failLog = true;
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1").some((k) => k.startsWith("note:11:unmapped:"))).toBe(true);
+    fake.issues[0]!.labels = [];
+    w.st.failLog = false;
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
+  });
+
+  it("does not write a comment's note again after the live log has grown past any tail", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
+    await checkJira(w.deps());
+    expect(w.st.logged).toHaveLength(1);
+    // the live log grows a lot before the restart: the record in the post log still holds
+    for (let i = 0; i < 3000; i++) w.st.logged.push({ runId: "r1", line: `· other line ${i}` });
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
+  });
+
+  it("remap: an unmapped comment 11, a too-long comment 12 rejected, then 11's author is mapped: the next check answers with comment 11", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-bob", "short"), reply("12", "acct-ann", "x".repeat(50))])]);
+    w.st.maxLength = 20;
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1")).toEqual(expect.arrayContaining(["rejected:12", "rejected:format-exact"]));
+    expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
+    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: false });
+    w.st.answers.length = 0;
+    await checkJira(w.deps());
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "11")]);
+  });
+
+  it("holds an answer while the check's budget runs out before every ignored comment is noted; the next check notes the rest, then answers", async () => {
+    const strangers = Array.from({ length: 21 }, (_, i) => reply(String(11 + i), "acct-stranger", "x"));
+    const w = world([issue(1, [q("10"), ...strangers, reply("50", "acct-ann", "use file B")])]);
+    await checkJira(w.deps());
+    expect(w.st.answers).toEqual([]);
+    expect(w.st.logged).toHaveLength(20);
+    await checkJira(w.deps());
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "50")]);
+    expect(w.st.logged).toHaveLength(21);
+  });
+
+  it("keeps over 100 too-long replies as one record, reopens the log, and answers a later short reply alone", async () => {
+    const long = Array.from({ length: 150 }, (_, i) => reply(String(11 + i), "acct-ann", "x".repeat(20)));
+    const w = world([issue(1, [q("10"), ...long])]);
+    w.st.maxLength = 100;
+    await checkJira(w.deps());
+    const rejectedKeys = w.posts.keys("r1");
+    expect(rejectedKeys).toContain("rejected:range-11-160");
+    expect(rejectedKeys.some((k) => k.startsWith("rejected:upto-"))).toBe(false);
+    expect(rejectedKeys.length).toBeLessThanOrEqual(100);
+    const reopened = new JiraPostLog(join(dir, "posts.json"));
+    expect(reopened.problem).toBeUndefined();
+    expect(reopened.keys("r1")).toEqual(expect.arrayContaining(["started", "needs_info-0"]));
+    w.comments().push(reply("200", "acct-ann", "short"));
+    await checkJira(w.deps({ posts: reopened }));
+    expect(w.st.answers.at(-1)!.comments).toEqual([jiraCommentRef(1, "200")]);
+  });
+
+  it("remap after compaction: 150 rejected replies are one range that keeps comment 11 out; once 11's author is mapped it is the answer", async () => {
+    const long = Array.from({ length: 149 }, (_, i) => reply(String(12 + i), "acct-ann", "x".repeat(20)));
+    const w = world([issue(1, [q("10"), reply("11", "acct-bob", "short"), ...long])]);
+    w.st.maxLength = 100;
+    await checkJira(w.deps());
+    const keys = w.posts.keys("r1");
+    expect(keys).toContain("rejected:range-12-160");
+    expect(keys.some((k) => k.startsWith("rejected:upto-"))).toBe(false);
+    expect(keys.length).toBeLessThanOrEqual(100);
+    expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
+    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: false });
+    w.st.answers.length = 0;
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "11")]);
+  });
+
+  it("the same over two checks (12-60, then 61-160) gives one range, and comment 11 stays open", async () => {
+    const first = Array.from({ length: 49 }, (_, i) => reply(String(12 + i), "acct-ann", "x".repeat(20)));
+    const w = world([issue(1, [q("10"), reply("11", "acct-bob", "short"), ...first])]);
+    w.st.maxLength = 100;
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1")).toContain("rejected:60");
+    w.comments().push(...Array.from({ length: 100 }, (_, i) => reply(String(61 + i), "acct-ann", "x".repeat(20))));
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1")).toContain("rejected:range-12-160");
+    expect(w.posts.keys("r1").length).toBeLessThanOrEqual(100);
+    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: false });
+    w.st.answers.length = 0;
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "11")]);
+  });
+
+  it("when the ranges cannot fit (more open comments between the rejected ones than the record holds) nothing is over-rejected and the answer waits", async () => {
+    // 100 too-long replies, each followed by a comment of the Foundry itself that is never a reply (it stays open): no two can join
+    const mixed: FakeComment[] = [];
+    for (let i = 0; i < 100; i++) {
+      mixed.push(reply(String(100 + 2 * i), "acct-ann", "x".repeat(20)));
+      mixed.push({ ...reply(String(101 + 2 * i), "acct-me", "a note of the Foundry"), displayName: "Foundry" });
+    }
+    const w = world([issue(1, [q("10"), ...mixed])]);
+    w.st.maxLength = 100;
+    const before = w.posts.keys("r1");
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1")).toEqual(before); // nothing was added: no id is rejected that was not
+    expect(w.posts.keys("r1").some((k) => k.startsWith("rejected:"))).toBe(false);
+    expect(w.st.acts.some((a) => a.includes("the answer for run r1 waits"))).toBe(true);
+    // the same replies are offered again at the next check (and wait again), not answered
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1")).toEqual(before);
+  });
+
+  it("holds the answer while the bytes left pay for less than one search; the next check writes every note once, then answers", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x"), reply("12", "acct-stranger", "x"), reply("13", "acct-stranger", "x"), reply("20", "acct-ann", "use B")])]);
+    w.st.firstSearchRead = JIRA_NOTE_BYTES_PER_CHECK - 10;
+    await checkJira(w.deps());
+    expect(w.st.answers).toEqual([]);
+    await checkJira(w.deps());
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "20")]);
+    for (const id of ["11", "12", "13"]) expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", id))).toHaveLength(1);
+    expect(w.st.logged).toHaveLength(3);
+  });
+
+  it("answers nothing when the check is given up while the notes are written, even if the storage then fails", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x"), reply("12", "acct-ann", "use B")])]);
+    let alive = true;
+    const real = w.st; // the note write gives the check up and then fails
+    const deps = w.deps({ alive: () => alive, replies: { ...(w.deps().replies as JiraReplyDeps), liveLog: async () => { alive = false; throw new Error(`late failure ${real.answers.length}`); } } });
+    await checkJira(deps).catch(() => undefined);
+    expect(w.st.answers).toEqual([]);
+    expect(w.st.replays).toEqual([]);
   });
 
   it("keeps the ignored-comment key of a waiting run through the prune, and drops it for a finished one", async () => {
@@ -498,7 +763,7 @@ describe("the reply phase of a check", () => {
     await checkJira(w.deps());
     await checkJira(w.deps());
     expect(w.st.answers).toEqual([]);
-    expect(w.st.logged).toEqual([{ runId: "r1", line: JIRA_NOT_OWNER_LINE }]);
+    expect(w.st.logged).toEqual([{ runId: "r1", line: ignoredLine("not-owner", "11") }]);
   });
 
   it("supersedes an oversized reply: the shorter reply after it is answered alone, and the long one is not counted again", async () => {
@@ -516,11 +781,11 @@ describe("the reply phase of a check", () => {
     expect(w.st.answers.at(-1)!.text).not.toContain("xxxx");
   });
 
-  it("does not write an ignored comment's line again after the watermark write failed in this process", async () => {
+  it("writes an ignored comment's line once, at the check after its record could not be saved", async () => {
     const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x")])]);
-    vi.spyOn(w.posts, "replace").mockReturnValueOnce(false);
+    vi.spyOn(w.posts, "replaceAsync").mockResolvedValueOnce("failed");
     await checkJira(w.deps());
-    expect(w.st.logged).toHaveLength(1);
+    expect(w.st.logged).toEqual([]);
     expect(w.posts.keys("r1").some((k) => k.startsWith("ignored:"))).toBe(false);
     await checkJira(w.deps());
     expect(w.st.logged).toHaveLength(1);

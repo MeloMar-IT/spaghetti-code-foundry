@@ -6,9 +6,10 @@ import { errorLine } from "../errors.js";
 import { MAX_COMMENTS, isAfterCursor, type WorkComment, type WorkCursor, type WorkItem, type WorkSourceHandle } from "../work-sources/contract.js";
 import { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile } from "./jira-post-log.js";
 import {
-  JIRA_NOT_OWNER_LINE, JIRA_UNMAPPED_LINE, ignoredKey, ignoredSince, ignoredWatermark, jiraAnswerBy, jiraAnswerText, jiraCommentRef, pendingRef, questionRound, rejectedIds, rejectedKey,
-  repliesAfter, savedRefs, withoutIgnored, type JiraPerson,
+  jiraAnswerBy, jiraAnswerText, jiraCommentRef, pendingNotes, pendingRef, questionRound, rejectedOf, withRejected,
+  repliesAfter, savedRefs, type IgnoredKind, type JiraPerson,
 } from "./jira-replies.js";
+import { JIRA_NOTE_PHASE_MS, drainNotes, noteBudget, noteIgnored, type NoteBudget, type NoteDeps, type NoteLock, type NoteLog } from "./jira-notes.js";
 import type { Scheduler } from "./scheduler.js";
 
 export { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile };
@@ -375,8 +376,10 @@ async function postPhase(d: JiraCheckDeps): Promise<void> {
   }
   // the notes of ignored comments and the rejected replies of a run that still waits for an answer are needed at every check
   for (const x of own) {
-    const notes = d.posts.keys(x.runId).some((k) => k.startsWith("ignored:") || k.startsWith("rejected:"));
-    if (x.status === "stopped" && !x.archived && notes) keep.add(x.runId);
+    const keys = d.posts.keys(x.runId);
+    const notes = keys.some((k) => k.startsWith("ignored:") || k.startsWith("rejected:"));
+    // a note that is recorded and not yet cleared stays until its line is written, whatever the run does meanwhile
+    if (pendingNotes(keys).length > 0 || (!x.archived && x.status === "stopped" && notes)) keep.add(x.runId);
   }
   d.posts.prune(keep);
   if (d.posts.problem) d.actOnce(`Jira: ${d.posts.problem}`);
@@ -388,7 +391,7 @@ export const JIRA_REPLY_READS_PER_CHECK = 20;
 export const JIRA_REPLY_PHASE_MS = 180_000;
 
 /** What the reply phase needs from the watcher: who a Jira account is, and how an answer is saved. Without it a check reads no replies. */
-export interface JiraReplyDeps {
+export interface JiraReplyDeps extends NoteLog {
   /** The Foundry account of a Jira account id; undefined: not mapped. Throws when the accounts cannot be read (then the answer waits). */
   person(accountId: string): JiraPerson | undefined;
   /** Saves the answer and queues the resume in one step, bound to the round the wait key names. */
@@ -397,43 +400,16 @@ export interface JiraReplyDeps {
   replay(o: { runId: string; ticketId: number; waitKey: string; ref: string }): string;
   /** Whether this Foundry account may answer this run (the run's owner, as on the run page). */
   mayAnswer(runId: string, userId: string): boolean;
-  /** Writes one line to the run's live log. Throws when the line was not written. */
-  liveLog(runId: string, line: string): void;
-  /** The ignored comments whose line was written in this process ("runId:commentId"): a failed watermark write does not write them again. */
-  noted: Set<string>;
   /** Where the next check goes on (an index into the waiting runs, by run id). */
   cursor: { value: number };
-}
-
-/**
- * Says once per comment, in the run's live log, that a comment by someone who is not mapped was ignored. The line is written first,
- * the watermark (the largest noted id, one key in the post log) after it: a failed write is not recorded and is tried again.
- * False when a note failed.
- */
-function noteIgnored(d: JiraCheckDeps, r: JiraReplyDeps, runId: string, ignored: { comment: WorkComment; line: string }[]): boolean {
-  const lineOf = new Map(ignored.map((x) => [x.comment.id, x.line]));
-  const todo = ignoredSince(ignored.map((x) => x.comment), ignoredWatermark(d.posts.keys(runId)));
-  for (const c of todo) {
-    const line = lineOf.get(c.id)!;
-    if (!r.noted.has(`${runId}:${c.id}`)) {
-      try {
-        r.liveLog(runId, line);
-      } catch (e) {
-        d.actOnce(`Jira: a note for run ${runId} could not be written to its log: ${failure(e)}`);
-        return false;
-      }
-      r.noted.add(`${runId}:${c.id}`);
-    }
-    if (!d.posts.replace(runId, [...withoutIgnored(d.posts.keys(runId)), ignoredKey(c.id)])) {
-      d.actOnce(`Jira: ${d.posts.problem ?? "the Jira post log cannot be written"}; ignored comments of run ${runId} are noted again at the next check`);
-      return false;
-    }
-  }
-  return true;
+  /** The run the note drain worked on last (in memory): the next check starts with the run after it. */
+  noteCursor: { after?: string };
+  /** Keeps two checks from working on a note at the same time (a check that was given up may still wait for its storage). */
+  noteLock: NoteLock;
 }
 
 /** Takes the replies on the tickets of this watcher's stopped runs: a reply by a mapped person is the run's answer. A failure of one run never stops the next. */
-async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps): Promise<void> {
+async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps, nd: NoteDeps, budget: NoteBudget): Promise<void> {
   const own = d.runs();
   const waiting = own.runs
     .filter((x) => x.watcherId === d.watcherId && x.status === "stopped" && !x.archived)
@@ -474,18 +450,25 @@ async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps): Promise<void> {
       if (!key) throw new Error("the ticket has no key in its title");
       if (got.comments.length >= MAX_COMMENTS) throw new Error("the ticket has too many comments to read the replies safely");
       const saved = savedRefs(run);
-      const rejected = rejectedIds(d.posts.keys(ref.runId));
+      const rejected = rejectedOf(d.posts.keys(ref.runId));
       const fresh = repliesAfter(got.comments, jiraMarker(ref.runId, key, `needs_info-${round}`))
-        .filter((c) => !saved.has(jiraCommentRef(ref.ticketId, c.id)) && !rejected.has(c.id));
+        .filter((c) => !saved.has(jiraCommentRef(ref.ticketId, c.id)) && !rejected(c.id));
       const used: { comment: WorkComment; person: JiraPerson }[] = [];
-      const ignored: { comment: WorkComment; line: string }[] = [];
+      const ignored: { comment: WorkComment; kind: IgnoredKind }[] = [];
       for (const c of fresh) {
         const person = c.authorId === undefined ? undefined : r.person(c.authorId); // throws: the answers wait, nothing is noted
-        if (!person) ignored.push({ comment: c, line: JIRA_UNMAPPED_LINE });
-        else if (!r.mayAnswer(ref.runId, person.userId)) ignored.push({ comment: c, line: JIRA_NOT_OWNER_LINE });
+        if (!person) ignored.push({ comment: c, kind: "unmapped" });
+        else if (!r.mayAnswer(ref.runId, person.userId)) ignored.push({ comment: c, kind: "not-owner" });
         else used.push({ comment: c, person });
       }
-      if (!noteIgnored(d, r, ref.runId, ignored)) continue;
+      const noted = await noteIgnored(nd, r, ref.runId, ignored, budget);
+      // after the wait for the notes: nothing is answered, replayed or rejected for a check that was given up or whose time is over
+      if (!d.alive()) return;
+      if (d.now() >= end) return;
+      // an ignored comment has no record yet: once the run resumes, no later check looks at its ignored comments, so the answer waits.
+      // A record that could not be written yet is "later" too. A delivery that failed with everything recorded, or a record that can never
+      // fit ("failed"), is reported there and tried again by the drain: the answer goes ahead.
+      if (noted === "later") continue;
       if (d.isLocked(jiraLockKey(d.repo, ref.ticketId))) continue;
       const pending = used.length === 0 ? pendingRef(run, ref.ticketId) : undefined;
       if (used.length === 0 && pending === undefined) continue;
@@ -510,7 +493,7 @@ async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps): Promise<void> {
         d.act(`Jira ${key}: answer of ${used.length} comment${used.length === 1 ? "" : "s"} → run ${ref.runId} resumes`);
       } else if (result === "too long") {
         // these replies are superseded: a shorter reply is then answered alone, and they are not counted again
-        if (d.posts.replace(ref.runId, [...d.posts.keys(ref.runId), ...used.map((u) => rejectedKey(u.comment.id))])) {
+        if (d.posts.replace(ref.runId, withRejected(d.posts.keys(ref.runId), used.map((u) => u.comment.id), got.comments.map((c) => c.id)))) {
           d.actOnce(`Jira ${key}: the answer is too long for run ${ref.runId}; the comments are not used, a shorter reply is`);
         } else {
           d.actOnce(`Jira ${key}: ${d.posts.problem ?? "the Jira post log cannot be written"}; the answer for run ${ref.runId} waits`);
@@ -530,7 +513,13 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
   await postPhase(d);
   if (!d.alive()) return;
   if (d.replies) {
-    await replyPhase(d, d.replies);
+    // the pending notes of every run go first: a run that finished or was archived still gets its note
+    // one budget for the drain and the reply phase: a check writes a bounded number of notes and goes on at the next check
+    const budget = noteBudget(Math.min(d.now() + JIRA_NOTE_PHASE_MS, d.deadline ?? Number.POSITIVE_INFINITY));
+    const nd: NoteDeps = { posts: d.posts, actOnce: d.actOnce, alive: d.alive, now: d.now, lock: d.replies.noteLock };
+    await drainNotes(nd, d.replies, d.runs().runs.filter((x) => x.watcherId === d.watcherId).map((x) => x.runId), { budget, cursor: d.replies.noteCursor });
+    if (!d.alive()) return;
+    await replyPhase(d, d.replies, nd, budget);
     if (!d.alive()) return;
   }
 

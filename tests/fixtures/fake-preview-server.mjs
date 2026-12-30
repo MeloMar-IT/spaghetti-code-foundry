@@ -1,4 +1,5 @@
 // A small app for the preview runner tests. Listens on $HOST:$PORT. FAKE_PREVIEW_MODE: ok (default), 503, hang, exit, child.
+// FAKE_PREVIEW_FAIL_PATH=/health: that one path answers 503, the others as the mode says.
 import { spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -44,6 +45,10 @@ let openPartial = 0; // responses of mode "partial" whose body never ends and th
 const server = createServer((req, res) => {
   if (req.url === "/open") return void res.end(String(openPartial));
   if (mode === "hang") return; // never answers
+  if (process.env.FAKE_PREVIEW_FAIL_PATH && process.env.FAKE_PREVIEW_FAIL_PATH === req.url) {
+    res.statusCode = 503; // FAKE_PREVIEW_FAIL_PATH: this one path answers 503
+    return void res.end("down");
+  }
   if (mode === "partial") {
     openPartial++;
     res.on("close", () => openPartial--);

@@ -433,7 +433,6 @@ describe("the post log", () => {
     const log = openWorkPostLog(file);
     expect(log.add("r1", "question-0")).toBe(true);
     const old = readFileSync(file, "utf8");
-    expect(openWorkPostLog(file).has("r1", "question-0")).toBe(true);
     // the temporary file cannot be written
     mkdirSync(`${file}.${process.pid}.tmp`);
     expect(log.add("r1", "question-1")).toBe(false);
@@ -441,6 +440,10 @@ describe("the post log", () => {
     expect(readFileSync(file, "utf8")).toBe(old);
     expect(log.problem).toContain("cannot be written");
     rmSync(`${file}.${process.pid}.tmp`, { recursive: true });
+    // a reader that opens the file replaces the log of this process: a replaced log writes nothing more (it reads the old file)
+    expect(openWorkPostLog(file).has("r1", "question-0")).toBe(true);
+    expect(log.add("r1", "question-2")).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe(old);
     // the rename fails: the target is a folder, and no temporary file is left
     const other = join(dir, "log", "b.json");
     const second = openWorkPostLog(other);

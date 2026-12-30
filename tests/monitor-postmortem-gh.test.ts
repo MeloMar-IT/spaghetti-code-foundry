@@ -155,6 +155,7 @@ describe("postmortem issues", () => {
     Object.assign(scheduler, {
       briefs: () => briefs,
       briefsAsync: async () => briefs,
+      getStrict: (d: string) => scheduler.get(d),
       get: (d: string) => ({ dirName: d, runId: d, flow: "f", vars: { github_repo: "acme/app" }, status: "failed", startedAt: ago(90), finishedAt: briefs.find((b) => b.dirName === d)?.finishedAt, history: [{ id: "build", status: "failed", error: "exit code 1" }] }),
     });
     let signIns = 0;

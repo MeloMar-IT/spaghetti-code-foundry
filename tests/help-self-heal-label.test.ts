@@ -13,6 +13,7 @@ import { alonePath } from "../src/help/alone.js";
 import { actsPath, readActStore } from "../src/help/self-heal-acts.js";
 import { healPath, readStore } from "../src/help/self-heal.js";
 import { inOrder } from "../src/queue/release-trigger.js";
+import { RetryAsks, retryAsksFile } from "../src/queue/retry-asks.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { SelfHeal } from "../src/server/help-self-heal.js";
 import { LocalStore } from "../src/stories/local-store.js";
@@ -148,6 +149,13 @@ describe("correcting a status label", () => {
     env.scheduler.submit({ kind: "resume", runId: "busy-1" });
     expect(await watcher.correctStatusLabel(n, "busy-1", { may })).toBe("not-needed");
     expect(await labelsOf(n)).toContain(WORKING);
+  });
+
+  it("leaves a retry asked for by removing the failed label (#2063)", async () => {
+    const n = await storyRun("retry-1", ["go", QUEUED]);
+    expect(new RetryAsks(retryAsksFile(env.runsDir, config.id), local).remember(n, "retry-1", new Date().toISOString())).toBe(true);
+    expect(await watcher.correctStatusLabel(n, "retry-1", { may })).toBe("not-needed");
+    expect(await labelsOf(n)).toEqual([QUEUED, "go"]);
   });
 
   it("leaves a closed story, an older run and a refused write", async () => {

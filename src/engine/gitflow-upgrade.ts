@@ -6,7 +6,8 @@ import type { Flow } from "../flow/schema.js";
 // A run resumes the flow it was saved with, not the file on disk. A run saved from an earlier shipped issue-gitflow would
 // keep the old steps: one before push_develop pushed only the tested commit, one before the quiet wait (MOVED goes back
 // to merge_develop), or one that waits for develop inside merge_develop / merge_back. Such a run is upgraded to the
-// current steps, including the steps they jump to.
+// current steps, including the steps they jump to. The four conflict-finishing steps (finish_merge, finish_back, check_merge,
+// check_merge_back) before the marker count rule (#1923), and with it but before the index check (#2031), are upgraded the same way.
 // Only an exact copy of a shipped step is upgraded (matched by the digest of the step scripts). The develop steps and the
 // hotfix step are matched on their own. Any other copy of issue-gitflow (an override with the same name) keeps its steps,
 // and is refused if it pushes develop unchecked.
@@ -35,6 +36,11 @@ export const SIGNING_MAIN_GITFLOW_DIGEST = "f7a2985fdfbf432304f60e92a70e71e6b4a3
  */
 export const BATCH_ROLLBACK_GITFLOW_DIGEST = "24ab328dc34cb6ae31b22b7d837c417a7ce0fa77e85626ac723788620fe772e6";
 const MAIN_STEPS = ["merge_main"] as const;
+const CONFLICT_FINISH_STEPS = ["finish_merge", "finish_back", "check_merge", "check_merge_back"] as const;
+/** sha256 of the JSON array of the scripts of finish_merge, finish_back, check_merge and check_merge_back as shipped before the marker count rule (#1923). */
+export const MERGE_MARKERS_GITFLOW_DIGEST = "0a919e2b2d42c62d867c176d7946e307b345169610232d6de55732479d907f39";
+/** The same digest for the four steps as shipped with the marker count rule (#1923), before check_merge / check_merge_back looked at the index (#2031). */
+export const INDEX_CHECK_GITFLOW_DIGEST = "9e00f5b2ad1a21f8383c9cfa75ddde9ad647a0027aaaef3b0a12f1be94d605e5";
 
 interface Upgrade {
   steps: readonly string[];
@@ -44,6 +50,7 @@ const UPGRADES: readonly Upgrade[] = [
   { steps: DEVELOP_STEPS, digests: [HISTORICAL_GITFLOW_DIGEST, PREVIOUS_GITFLOW_DIGEST, DEVELOP_WAIT_GITFLOW_DIGEST, SIGNING_GITFLOW_DIGEST, BATCH_ROLLBACK_GITFLOW_DIGEST] },
   { steps: BACK_STEPS, digests: [HOTFIX_WAIT_GITFLOW_DIGEST] },
   { steps: MAIN_STEPS, digests: [SIGNING_MAIN_GITFLOW_DIGEST] },
+  { steps: CONFLICT_FINISH_STEPS, digests: [MERGE_MARKERS_GITFLOW_DIGEST, INDEX_CHECK_GITFLOW_DIGEST] },
 ];
 const MARKER = "develop-tested";
 

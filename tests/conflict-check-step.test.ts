@@ -2,10 +2,12 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { testGateEnv } from "../src/agents/run.js";
 import { TOOLS_DIR } from "../src/engine/guards.js";
 import { parseFlow } from "../src/flow/load.js";
+import { runShellStepAlone } from "../src/flow/step-harness.js";
+import { FastImport } from "./helpers/fast-import.js";
 
 // check_merge and check_merge_back: the work tree is checked after a conflict agent ended without a result.
 // Real git in a temporary folder; no server, no agent. The flow's own script text is used.
@@ -219,6 +221,125 @@ describe("check_merge", () => {
   });
 });
 
+// The marker count rule (#1923) in check_merge: a marker line that was already in the file may stay, one that git added may not.
+// One template repository is built once; each case clones it.
+const STEP_VARS = { develop_branch: "develop", main_branch: "main", feature_prefix: "feature/", github_repo: "local:x", issue: "6", test_slots: "0" };
+describe("check_merge: the marker count rule", () => {
+  const BLOCK = "<<<<<<< HEAD\nexample\n=======\nother\n>>>>>>> branch\n";
+  let tpl = "", root = "";
+  let count = 0;
+  const env = { ...process.env, FACTORY_TOOLS: resolve("tools"), FACTORY_VAR_DEVELOP_BRANCH: "develop", FACTORY_VAR_MAIN_BRANCH: "main", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+  const run = (cwd: string, cmd: string, ...a: string[]) => spawnSync(cmd, a, { cwd, encoding: "utf8", env, timeout: 10_000 });
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "check-merge-rule-"));
+    tpl = join(root, "tpl.git");
+    expect(spawnSync("git", ["init", "-q", "--bare", tpl], { timeout: 10_000 }).status).toBe(0);
+    const doc = (above: string, below: string) => `intro\n${above}\n${BLOCK}${below}\ntail\n`;
+    new FastImport()
+      .commit("base", { "a.txt": "start\n", "doc.md": doc("above", "below") })
+      .commit("ours", { "a.txt": "develop\n", "doc.md": doc("ABOVE", "below") }, ["base"])
+      .commit("theirs", { "a.txt": "feature\n", "doc.md": doc("above", "BELOW") }, ["base"])
+      .run(tpl);
+  });
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  /** develop with the feature merged in and conflicted in a.txt (doc.md merged by git, holding its example block). */
+  const pending = () => {
+    const base = join(root, `case-${++count}`);
+    const work = join(base, "work"), runDir = join(base, "run");
+    mkdirSync(runDir, { recursive: true });
+    expect(spawnSync("git", ["clone", "-q", "--local", "--no-checkout", tpl, work], { timeout: 20_000 }).status).toBe(0);
+    for (const [k, v] of [["user.name", "t"], ["user.email", "t@t"], ["commit.gpgsign", "false"]]) run(work, "git", "config", k!, v!);
+    run(work, "git", "checkout", "-q", "-B", "develop", "origin/ours");
+    run(work, "git", "branch", "feature/6-x", "origin/theirs");
+    writeFileSync(join(runDir, "develop-before"), run(work, "git", "rev-parse", "HEAD").stdout);
+    writeFileSync(join(runDir, "feature-branch"), "feature/6-x\n");
+    expect(run(work, "git", "merge", "--no-ff", "--no-edit", "feature/6-x").status).toBe(1);
+    // the step runs through the repository's step harness, with its own text and environment
+    const check = () => runShellStepAlone({ flow, stepId: "check_merge", workspace: work, runDir, runId: "r1", vars: STEP_VARS });
+    return { work, check, head: () => run(work, "git", "rev-parse", "HEAD").stdout.trim() };
+  };
+
+  it("passes a moved example block, pending", async () => {
+    const c = pending();
+    writeFileSync(join(c.work, "a.txt"), "develop\nfeature\n");
+    writeFileSync(join(c.work, "doc.md"), `intro\nABOVE\nbelow\nBELOW\ntail\n${BLOCK}`);
+    run(c.work, "git", "add", "a.txt", "doc.md");
+    const r = await c.check();
+    expect([r.exitCode, r.output]).toEqual([0, expect.stringMatching(/^MERGE_CHECKED:/m)]);
+  });
+
+  it("refuses git's markers in a committed merge", async () => {
+    const c = pending();
+    run(c.work, "git", "add", "a.txt");
+    run(c.work, "git", "commit", "-q", "--no-edit");
+    const r = await c.check();
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("conflict markers left in:\na.txt");
+  });
+
+  it("refuses git's leftover marker with the same text as an example that stays in the same file (one copy too many)", async () => {
+    const c = pending();
+    writeFileSync(join(c.work, "a.txt"), "develop\nfeature\n");
+    writeFileSync(join(c.work, "doc.md"), `intro\nABOVE\nbelow\nBELOW\ntail\n${BLOCK}<<<<<<< HEAD\n`);
+    run(c.work, "git", "add", "a.txt", "doc.md");
+    const r = await c.check();
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("conflict markers left in:\ndoc.md");
+    expect(run(c.work, "git", "rev-parse", "-q", "--verify", "MERGE_HEAD").status).toBe(0);
+  });
+
+  /** The merge of `pending()` resolved and committed; `doc` is the text of doc.md. */
+  const committed = (doc: string) => {
+    const c = pending();
+    writeFileSync(join(c.work, "a.txt"), "develop\nfeature\n");
+    writeFileSync(join(c.work, "doc.md"), doc);
+    run(c.work, "git", "add", "a.txt", "doc.md");
+    run(c.work, "git", "commit", "-q", "--no-edit");
+    return { ...c, runDir: join(c.work, "..", "run") };
+  };
+  const MOVED = `intro\nABOVE\nbelow\nBELOW\ntail\n${BLOCK}`;
+
+  it("refuses a new marker in a file that already had one, in a committed merge", async () => {
+    const c = committed(`${MOVED}<<<<<<< HEAD\n`);
+    const head = c.head();
+    const r = await c.check();
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("conflict markers left in:\ndoc.md");
+    expect(c.head()).toBe(head);
+  });
+
+  it("passes a moved example block in a committed merge with nothing staged, and makes no new commit", async () => {
+    const c = committed(MOVED);
+    const head = c.head();
+    const r = await c.check();
+    expect([r.exitCode, r.output]).toEqual([0, expect.stringMatching(/^MERGE_CHECKED:/m)]);
+    expect(c.head()).toBe(head);
+  });
+
+  it("refuses a committed merge when more is staged than committed, and commits nothing", async () => {
+    const c = committed(MOVED);
+    const head = c.head();
+    writeFileSync(join(c.work, "b.txt"), "changed\n");
+    run(c.work, "git", "add", "b.txt");
+    const r = await c.check();
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("staged but not committed:\nb.txt");
+    expect(r.output).toMatch(/^MERGE_LEFT:/m);
+    expect(r.output).not.toMatch(/^MERGE_CHECKED:/m);
+    expect(c.head()).toBe(head);
+    expect(existsSync(join(c.runDir, "static-due"))).toBe(false);
+  });
+});
+
+describe("check_merge_back: the index", () => {
+  it("looks at the index of a committed merge, like check_merge", () => {
+    expect(script("check_merge_back")).toContain("git diff --cached --quiet");
+    expect(script("check_merge")).toContain("git diff --cached --quiet");
+  });
+});
+
 describe("the conflict prompts", () => {
   const prompt = (id: string): string => {
     const step = flow.steps.find((s) => s.id === id);
@@ -230,7 +351,7 @@ describe("the conflict prompts", () => {
   it("keep resolve_conflicts and resolve_back on the conflicts", () => {
     for (const id of ids) {
       const p = prompt(id);
-      for (const text of ["`git diff --name-only --diff-filter=U`", "^(<<<<<<< |>>>>>>> )", "a closing `>>>>>>> `", "do not build, finish or improve it here", "do not rewrite a whole file with Write", "Do not run the whole test suite", "a fix step repairs what fails"]) {
+      for (const text of ["`git diff --name-only --diff-filter=U`", "^(<<<<<<< |>>>>>>> )", "a closing `>>>>>>> `", "do not build, finish or improve it here", "do not rewrite a whole file with Write", "Do not run the whole test suite", "a fix step repairs what fails", "The merge check reads what is staged", "Remove every conflict marker git added"]) {
         expect(p, `${id}: ${text}`).toContain(text);
       }
     }

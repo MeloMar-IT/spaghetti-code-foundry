@@ -3,8 +3,8 @@ import type { DependencyFolder } from "../containers/deps-volume.js";
 import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
 import { isHeldRunDir, writeHeldRun } from "./held-run.js";
-import { appendFileSync, chmodSync, existsSync, lstatSync,mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, lstatSync,mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFile, lstat, open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import type { RunPlanCheck, RunSkillCarry } from "./plan-carry.js";
@@ -942,8 +942,22 @@ export function rewriteRunMark(runDir: string, change: (s: Record<string, unknow
 export function loadRun(runsDir: string, runId: string): RunSummary | undefined {
   const dir = runDirOf(runsDir, runId);
   if (!dir) return undefined;
+  return readRunAt(runsDir, dir);
+}
+
+/** Reads the run in one run folder (a run in the archive is marked as such). */
+function readRunAt(runsDir: string, dir: string): RunSummary {
   const s = fromStoredRun(parseRunText(readFileSync(runFile(dir), "utf8")) as RunSummary);
   return dirname(dir) === runsArchiveDir(runsDir) ? fromArchive(s, dir) : s;
+}
+
+/**
+ * Like loadRun, but `undefined` means the run is in no runs folder for certain. It throws when a run.json cannot be looked
+ * at, or when the runs folders cannot all be listed and the run was not found (#2029).
+ */
+export function loadRunStrict(runsDir: string, runId: string): RunSummary | undefined {
+  const dir = runDirOfStrict(runsDir, runId);
+  return dir ? readRunAt(runsDir, dir) : undefined;
 }
 
 /** Like loadRun, but reads with fs/promises so the event loop stays free. A missing run.json gives undefined. */
@@ -985,6 +999,146 @@ export function appendLiveLog(runDir: string, line: string) {
 /** Like appendLiveLog, but a failed write throws: the caller must know that the line is not there. */
 export function appendLiveLogChecked(runDir: string, line: string): void {
   appendFileSync(liveLogFile(runDir), line + "\n");
+}
+
+/** The most bytes `liveLogFindLine` reads in one search. */
+export const LIVE_LOG_FIND_MAX = 65_536;
+
+/**
+ * The size of the run's live log and whether it ends in a newline (or is empty). It reads at most one byte. A missing file is empty.
+ * Any other error throws.
+ */
+export function liveLogTail(runDir: string): { size: number; endsWithNewline: boolean } {
+  let fd: number;
+  try {
+    fd = openSync(liveLogFile(runDir), "r");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { size: 0, endsWithNewline: true };
+    throw e;
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return { size: 0, endsWithNewline: true };
+    const buf = Buffer.alloc(1);
+    const n = readSync(fd, buf, 0, 1, size - 1);
+    return { size, endsWithNewline: n === 1 && buf[0] === 0x0a };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Where the live log holds `line` followed by a newline as a whole line (at the start of the file or right after a newline), looking
+ * from byte `from` on. It reads at most `maxBytes` (plus one byte before `from`, to see the line start), so its cost does not grow with the
+ * log. Returns the byte offset of the first match, or undefined (no match, a missing file, `from` beyond the end). Other errors throw.
+ */
+export function liveLogFindLine(runDir: string, from: number, line: string, maxBytes: number = LIVE_LOG_FIND_MAX): number | undefined {
+  const r = liveLogSearchLine(runDir, from, line, maxBytes);
+  return r.found ? r.at : undefined;
+}
+
+/**
+ * The result of one bounded search: the line was found at `at`, or it was not found in what was read. Then `done` says whether the
+ * search reached the end of the log (the line is absent from `from` on), and `next` is where to go on when it did not (a line that
+ * crosses the end of the chunk is read again). `read` is the number of bytes read.
+ */
+export type LogLineSearch = { found: true; at: number; read: number } | { found: false; next: number; done: boolean; read: number };
+
+/**
+ * Like `liveLogFindLine`, but a miss says whether the whole stretch to the end of the log was searched. The window is at least the
+ * line's length plus one byte, so every call makes progress. Other errors throw.
+ */
+export function liveLogSearchLine(runDir: string, from: number, line: string, maxBytes: number = LIVE_LOG_FIND_MAX): LogLineSearch {
+  const want = Buffer.from(`${line}\n`);
+  let fd: number;
+  try {
+    fd = openSync(liveLogFile(runDir), "r");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { found: false, next: from, done: true, read: 0 };
+    throw e;
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (from < 0 || from >= size) return { found: false, next: from, done: true, read: 0 };
+    const window = Math.max(maxBytes, want.length + 1);
+    const base = from > 0 ? from - 1 : 0;
+    const len = Math.min(window + (from - base), size - base);
+    const buf = Buffer.alloc(len);
+    let got = 0;
+    while (got < len) {
+      const n = readSync(fd, buf, got, len - got, base + got);
+      if (n === 0) break;
+      got += n;
+    }
+    return matchLine(buf.subarray(0, got), base, from, want, size);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The match step of the live log searches, on the bytes read from `base` on: shared by the sync and the async search. */
+function matchLine(data: Buffer, base: number, from: number, want: Buffer, size: number): LogLineSearch {
+  let i = data.indexOf(want, from - base);
+  while (i !== -1) {
+    if (base + i === 0 || data[i - 1] === 0x0a) return { found: true, at: base + i, read: data.length };
+    i = data.indexOf(want, i + 1);
+  }
+  const readEnd = base + data.length;
+  return { found: false, next: Math.max(from + 1, readEnd - want.length + 1), done: readEnd >= size, read: data.length };
+}
+
+/** Like `appendLiveLogChecked`, without blocking the event loop. A failed write rejects. */
+export async function appendLiveLogCheckedAsync(runDir: string, line: string): Promise<void> {
+  await appendFile(liveLogFile(runDir), line + "\n");
+}
+
+/** Like `liveLogTail`, without blocking the event loop. */
+export async function liveLogTailAsync(runDir: string): Promise<{ size: number; endsWithNewline: boolean }> {
+  let fh;
+  try {
+    fh = await open(liveLogFile(runDir), "r");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { size: 0, endsWithNewline: true };
+    throw e;
+  }
+  try {
+    const size = (await fh.stat()).size;
+    if (size === 0) return { size: 0, endsWithNewline: true };
+    const buf = Buffer.alloc(1);
+    const { bytesRead } = await fh.read(buf, 0, 1, size - 1);
+    return { size, endsWithNewline: bytesRead === 1 && buf[0] === 0x0a };
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Like `liveLogSearchLine`, without blocking the event loop: the same results. The file handle is closed on every path. */
+export async function liveLogSearchLineAsync(runDir: string, from: number, line: string, maxBytes: number = LIVE_LOG_FIND_MAX): Promise<LogLineSearch> {
+  const want = Buffer.from(`${line}\n`);
+  let fh;
+  try {
+    fh = await open(liveLogFile(runDir), "r");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { found: false, next: from, done: true, read: 0 };
+    throw e;
+  }
+  try {
+    const size = (await fh.stat()).size;
+    if (from < 0 || from >= size) return { found: false, next: from, done: true, read: 0 };
+    const window = Math.max(maxBytes, want.length + 1);
+    const base = from > 0 ? from - 1 : 0;
+    const len = Math.min(window + (from - base), size - base);
+    const buf = Buffer.alloc(len);
+    let got = 0;
+    while (got < len) {
+      const { bytesRead } = await fh.read(buf, got, len - got, base + got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+    }
+    return matchLine(buf.subarray(0, got), base, from, want, size);
+  } finally {
+    await fh.close();
+  }
 }
 
 export function readLiveLog(runDir: string): string[] {
@@ -1552,6 +1706,49 @@ export function runDirOf(runsDir: string, runId: string): string | undefined {
     const d = join(archive, runId);
     if (existsSync(runFile(d))) return d;
   }
+  return undefined;
+}
+
+/** True when `<dir>/run.json` is there; false when it is not; throws when it cannot be looked at (EACCES and the like). */
+function runFileThere(dir: string): boolean {
+  try {
+    statSync(runFile(dir));
+    return true;
+  } catch (e) {
+    if (notThere(e)) return false;
+    throw e;
+  }
+}
+
+/** True for a real folder (a link is not followed); false when it is not there; throws when it cannot be looked at. */
+function realDirThere(p: string): boolean {
+  try {
+    return lstatSync(p).isDirectory();
+  } catch (e) {
+    if (notThere(e)) return false;
+    throw e;
+  }
+}
+
+/**
+ * Like runDirOf, but `undefined` means the run is in no runs folder for certain. It throws when a look fails for another
+ * reason than "not there", or when the workspace listing is incomplete and the run was not found (#2029).
+ */
+export function runDirOfStrict(runsDir: string, runId: string): string | undefined {
+  if (typeof runId !== "string" || !RUN_ID_RE.test(runId)) return undefined;
+  const first = join(runsDir, runId);
+  if (runFileThere(first)) return first;
+  const listing = listRunsDirs(runsDir);
+  for (const dir of listing.dirs.slice(1)) {
+    const d = join(dir, runId);
+    if (runFileThere(d)) return d;
+  }
+  const archive = runsArchiveDir(runsDir);
+  if (realDirThere(archive)) {
+    const d = join(archive, runId);
+    if (runFileThere(d)) return d;
+  }
+  if (!listing.complete) throw new Error("a runs folder cannot be listed");
   return undefined;
 }
 

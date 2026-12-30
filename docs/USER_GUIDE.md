@@ -1905,7 +1905,8 @@ An admin sets the list with `PUT /api/admin/repos/:id/environments`, or in the *
     workflow: smoke.yml          # optional: the workflow file that runs the check
 ```
 
-- `workflow`, `smoke`, `watch_minutes` and `production` are checked and stored; later parts of the Foundry use them. They change nothing on this page yet.
+- `workflow`, `watch_minutes` and `production` are checked and stored; later parts of the Foundry use them. They change nothing on this page yet.
+- `smoke` makes the Foundry check the running app after each successful deploy, and after each ready preview, once per deploy or preview. It requests the address and each path, one after another, with a 15 second limit per request, and keeps the status and time of each. A path that does not answer 200 to 399 makes the result `failed`. Addresses that are not https (except http to 127.0.0.1), addresses with a user name or password, and private, loopback or link-local hosts are not requested. With `smoke.workflow`, the Foundry starts that workflow for the deployed commit, follows it, and keeps its link and up to 20 artifacts. The results are stored in `environment-checks.json` in the data folder. They are shown on the run page and the epic page (see **Checks of the running change**).
 - A bad list gets 400 with the field that is wrong, for example `environments.0.name: …`. `null`, `[]` or empty text clears the list.
 - A save that finishes a leftover change from an earlier save checks the audit log first, for at most 5 seconds in all. If that check runs out of time or reads more than 32 MB, the save answers 503 "try again in a moment" and the leftover change stays pending; the next save checks again.
 - The list covers every record of the same GitHub repository, and each save writes an audit line.
@@ -1966,6 +1967,34 @@ A preview environment lets you look at a change on a real server before you appr
 **Pause and stop.** The import pause and a stop of the Foundry hold new starts. Previews that are already running are still followed.
 
 **Limits.** The Foundry never deletes a preview. GitHub keeps the preview's deployment environment until your own workflow removes it, for example when the pull request closes. The run page shows the newest preview of its branch, which is the commit the last check saw on that branch. The local preview (**Try it** and `.factory/preview.yaml`, see above) is unchanged and does not use the environment list.
+
+### Checks of the running change
+
+When an environment has `smoke` (see **Environments**), the Foundry checks the running app after each deploy and each ready preview, and shows the result next to the place it describes. You can see a failing app without opening GitHub.
+
+**Where it shows.** On a run's page, in the **Environments** section:
+
+- **Checks passed on staging** — every path answered 200 to 399.
+- **Checks failed on staging: /health** — the first path that did not answer 200 to 399 is named. The line is shown after "Deployed to staging".
+- **Checks running on staging** — the check has not finished yet.
+- **Checks unknown on staging: <reason>** — the check could not be finished, with the reason.
+
+The same line is shown for the preview, as "Checks failed on the preview: /health" after the preview line.
+
+On the epic page, a story that is deployed reads "Deployed to staging; checks failed on staging (/health)". A story whose check passed, or has not finished, shows only the deploy line. A failed preview check adds "checks failed on the preview (/health)" after the preview link.
+
+**Proof.** Under the check line, the run page has a **Proof on staging** list. It is text only:
+
+- each address with its status (or "timed out" or "no answer") and its time in ms;
+- the smoke workflow with its state (queued, running, succeeded, failed) and its reason, when there is one;
+- each artifact of that workflow with its size, and a link when the link is a `https://github.com/` address;
+- how many more paths were not checked, or how many more artifacts are on GitHub, when the list was cut short.
+
+The date and time of the check are shown above the list.
+
+**Which check.** A run shows the check of the commit it deployed. A newer deploy of the same environment does not hide it, so the proof stays on its run. A preview shows the check of its own preview. Query strings and fragments are removed from every address shown, so a secret in an address is not shown.
+
+**When it changes.** A check is made once per deploy or preview. An open run page asks again every 5 minutes, so a new check appears within about 5 minutes without a reload.
 
 ### Safe points
 
@@ -4357,6 +4386,7 @@ token is never shown again. **Remove** asks first, and Copilot steps then wait a
 The card stays usable while a change is slow (the Keychain can take a while). If a second save or removal is sent while a
 change is still running, it is refused with "another change of the Copilot token is in progress; try again in a moment";
 wait a moment and try again. Nothing is changed by a refused request.
+A change stays "in progress" until the Keychain tool it started has ended, also when the server was stopped. A tool that hangs keeps it "in progress" until it ends.
 Without Copilot, the card only says "Token: not stored", with no error.
 
 **What the Copilot messages mean.**
@@ -4711,6 +4741,16 @@ watchers:
   of the plan are still taken as answers. A reply counts only for the round of questions it follows: an answer
   for an earlier round is refused, and a run that moved on while the read was pending gets nothing. Each
   comment is used once, also after a restart. A reply too long for an answer is not used; a shorter reply is.
+  While the run waits for an answer, the ignored-comment line is written once per comment, and it names the
+  comment: `· Jira: a comment by a person who is not mapped to a Foundry account was ignored (comment 10042)`.
+  The comment's text is never written. If the Foundry stops between recording the comment and writing its
+  line, the next check finds the record and writes the line once, at the place it was meant for. A line that
+  cannot be written yet (for example, the check has used up its note budget of 20 notes or 1 MiB of log reads,
+  or its time) holds the answer back: the answer goes ahead only once every ignored comment of the run has its
+  line, so it is written at a later check first. If the post log is full or cannot be used, so the line can never be recorded, the
+  answer goes ahead anyway and the line is tried again at a later check. If the post log or the live log cannot be
+  written or read at that moment (a storage error), the answer waits as well, until the line is recorded and written
+  at a later check.
   A check reads the replies of at most 20 waiting tickets. The place rotates from check to check, so a run
   that is 21st in line is reached at a later check.
 - **Status changes.** With `jira_transitions`, the ticket moves to `started` after the started comment, and
@@ -5084,6 +5124,14 @@ The records are kept in `monitor-incidents.json` in the data folder and survive 
 file is written in one step, so a crash leaves the old version. A file that cannot be read is kept
 as `monitor-incidents.json.broken` and is read as empty, so the monitor goes on.
 
+The product-fault records are kept in `monitor-incidents.product-faults.json` next to it. Older
+versions read and write that file, so the logins they need to take up a fault's issue or gap story
+after a lost save are kept apart in `monitor-incidents.recovery.json`, which an older version leaves
+alone. An entry is used only while its record still waits for that issue or story, in the same
+repository and attempt, and the next save removes the rest. The file has at most 1,000 entries,
+which is enough for the 500 records the monitor keeps. A recovery file that cannot be read is kept as
+`monitor-incidents.recovery.json.broken`, and the monitor then goes on without its entries.
+
 To list them, on the command line:
 
 - `scf incidents list`: newest first, one line per incident with its evidence below it.
@@ -5109,6 +5157,9 @@ The text is a fixed template filled from the records. No agent writes it, and it
 cause. Every value is cleaned first: tokens and secrets are removed, the names of this install and its repositories and the
 home folder are taken out, and a value that cannot be cleaned with certainty is shown as `(left out)`.
 Nothing of the text goes out that the cleaner would not have allowed.
+
+When a run record of the incident is there but cannot be read, the postmortem, its issue and the
+listing of its gaps wait and are tried again at the next check. A run record that was removed is left out.
 
 The same write-up is filed as one issue, labelled `postmortem`, in the repository of bug stories:
 `monitor.report_to`, or the Foundry's own connected repository when that is not set (see
@@ -5509,6 +5560,8 @@ watcher says so (see [Why is nothing happening?](#why-is-nothing-happening)) and
 whether to cancel the run. A GitHub label command that does not answer is stopped after 30 seconds: the check's log shows it as failed, and the next label change for that issue goes ahead. Every label change is in the card's **Recent activity**. Next to the
 repository the card shows **last successful check …**, also when the newest check failed.
 
+**A retry asked for by removing the failed label.** If you remove `factory:failed` to retry a story and the start is held (by the base check, the run limit, a lock or a slot), the watcher keeps the retry and starts the run when the hold ends. The retry is taken back, and the card's **Recent activity** says so, when the run has started, when the failed label or another status label is back on the issue, or when the issue is closed or loses the trigger label. To ask again after a retry was taken back, remove the label. A saved retry of an issue outside the watcher's current list is checked on GitHub, a few per check; it is dropped only when GitHub says the issue is closed or no longer has the trigger label. If GitHub cannot be read, the retry is kept.
+
 The labels follow the end of a run whoever drives it: the service, the interface, or `scf resume` in a terminal. When such a run ends, the next check sets the label of its outcome: `factory:done` for a run that succeeded, which also removes the working and trigger labels (the labels in `remove_on_done`), and `factory:failed` for a run that failed. While another process drives a run, the issue shows `factory:working`; the watcher does not resume that run or start a second one beside it. An issue that is closed on GitHub gets the same outcome label when its run succeeded or failed (a split gets none); a stopped or cancelled run only loses its status labels. If GitHub does not take a label write (for example, `gh` does not answer in time), the watcher logs the failure on its own line, and the run's finished line says `label → … not written`; the next check sets the label.
 
 The needs-info and waiting labels stay only while the Foundry really waits for you. Once you have
@@ -5520,6 +5573,8 @@ pull request. A run that is answered and starts again shows `factory:working` on
 `factory:waiting` while it is queued. The needs-info label comes back only for new, unanswered
 questions. A waiting label on an issue that has no run, or next to another status label, is not changed; the
 issue is listed under **Needs you** on **Today** as waiting for you. Remove the label to start it.
+
+A failed story whose `factory:failed` (`Factory_ERROR`) label you remove to start it over keeps its retry while the start is held (for example by the base check, the limit of new stories per check, a lock or a free slot). It shows `factory:waiting` and starts when the hold ends, also after a server restart. The retry is dropped when the run starts, when the failed label or another status label is back, or when the issue is closed; to take it back, put the failed label on again or close the issue.
 
 **Something to do.** A question that needs something only you can do keeps the needs-info label, and `/defaults` does not answer it. The story waits with no run, no cost and no comment until someone answers on the issue, or the file the question names is on the develop branch (the default branch without gitflow). The Foundry checks for that file at each check: when it is there, it posts one note ("Nothing needed from you — …, so the Foundry goes on.") and resumes the story. It does this at most twice for one issue; after that the story waits for a person. A file path that is not a plain repository path is not checked. While every open question waits for a file, an answer that only takes the recommendation ("Go with the recommendation." or `/defaults`, with nothing else) does not resume the story: the run would only ask again. The story keeps waiting for the file, and the Your turn item says that going with the recommendation cannot do it. Any other answer, or an answer to a question that is not an owner action, resumes it as usual.
 
@@ -5982,7 +6037,7 @@ and the others). A run started before this change keeps its own steps when it is
 Before `fix_findings`, a shell step (`rule_fix`) fixes the findings that a fixed rule can repair. No model runs for them, so these rounds cost no model time.
 
 - **Formatting.** A finding that only the static check raised is fixed by the repository's own formatter, but only when the repository has one: a formatter pinned for the repository, or else one that `tools/detect-commands` finds (a `format` script in `package.json`, `gofmt`, `cargo fmt`, Spotless, or a `format:` target in a Makefile). The formatter may change only the story's files. Every other file goes back as it was, and the static check runs again. A passing check takes the finding off the list.
-- **Version bumps.** A review finding that names one manifest (`package.json`, `Cargo.toml`, `pyproject.toml` or `gradle.properties`) and one higher version (`x.y.z`) is applied by rule, in the form "bump the version in <file> to <x.y.z>". The repository's test command must pass with the bump, or the bump is undone and the finding goes to the fix step. A bumped finding stays on the list, marked as applied, until the review confirms it. A finding that asks for something else, or names two files, is left to the fix step.
+- **Version bumps.** A review finding that names one manifest (`package.json`, `Cargo.toml`, `pyproject.toml` or `gradle.properties`) and one higher version (`x.y.z`) is applied by rule, in the form "bump the version in <file> to <x.y.z>". The repository's test command must pass with the bump, or the bump is undone and the finding goes to the fix step. A bumped finding stays on the list, marked as applied, until the review confirms it. If the manifest already has the asked version (a restart after the write), it is not written again: the tests check it, and the finding is marked as applied only when they pass. A finding that asks for something else, or names two files, is left to the fix step.
 - **A stopped formatter.** Before the formatter runs, the step saves the story's files in `rule-fix-pending/` of the run folder. If the run stops while the formatter writes, the next run puts those files back before it reads the findings. The record is removed when the files are back at HEAD. If the record does not match the run (the HEAD or the `findings.json` differs, or the record is damaged), the step stops with an error that names `rule-fix-pending/` and changes nothing, so the record can be checked by hand.
 - **What is left.** Findings that were not fixed this way go to `fix_findings`, unchanged. When none is left, no fix agent runs and the story goes on to the docs step. A run that has risky collect in it skips this step.
 
@@ -6396,13 +6451,26 @@ flowchart LR
   unchanged, on a malformed marker, a stale revision, a symlink, a path outside the workspace or a file
   over 20 MB. Bytes outside the picked blocks, a byte order mark included, stay as they were. The agent
   uses Edit for parts that need lines from both sides.
+- **The conflict agent finishes.** When the conflict agent (`resolve_conflicts`, or `resolve_back` in a
+  hotfix) has resolved its files, a finish step commits the merge (`finish_merge`, or `finish_back` in a
+  hotfix). It commits only when all of these hold: no file is still unmerged; no tracked file is changed
+  but not staged; and no new conflict marker is staged. A marker counts as new only when the merge result
+  holds that marker line more often than both sides of the merge together, minus their common base. A
+  marker that was already there stays allowed, and so does a marker block that was moved, or an unchanged
+  example with an edit next to it: the rule counts lines, not places. If a condition fails, the run lists
+  the files (`conflict markers left in:`, or `changed but not staged:`) and the agent tries again, up to 3
+  times in all. If the scan itself fails (a git timeout, too much output, more than 500 files with
+  markers, a file over 32 MiB, or a file name that is not UTF-8), the merge is refused and nothing is
+  committed.
 - **The conflict agent ends without a result.** The agent that resolves a merge conflict
   (`resolve_conflicts`, or `resolve_back` in a hotfix) may finish its files and still end with no
   result event, or run out of time. The run then does not stop at once: a check step looks at the
   work tree (`check_merge`, or `check_merge_back` in a hotfix). It goes on only when all of these
-  hold: no file is still unmerged; no file holds a conflict marker in the merge result (a marker that
-  was already in the base does not count); no tracked file is changed but not staged; and the merge is
-  committed (a pending merge is committed by the check). The merge is never aborted. Then the run goes
+  hold: no file is still unmerged; no file gets a new conflict marker from the merge (see "The conflict
+  agent finishes" above; a marker that was already there does not count); no tracked file is changed but not staged; and the merge is
+  committed (a pending merge is committed by the check). When the merge is already committed, nothing may be
+  staged beyond it either: a file staged after the commit stops the check (`staged but not committed:`), and
+  nothing is committed by the check (#2031). The merge is never aborted. Then the run goes
   to the tests (`test_develop`, or `test_back`), and the tests must pass before anything is pushed. The
   digest gets one line, `conflict-tree-clean` (fixes alone). If a condition fails, the run stops, lists
   the files left, and one **Needs you** item asks you to resolve them (`conflict-tree-left`, asks you
@@ -12253,7 +12321,7 @@ features do not pile on top of an unstable base. This applies to each repository
   day, the minor `error-budget-burn` detector shows it sooner, while the target is not yet low; the finding names the days
   left at that pace. When one more bad story, release or fault would use up the budget of a target that is not yet low or
   burning, and less than 75% of it is used, the minor `error-budget-edge` detector shows it too; the finding names the bad
-  events left before the budget is used up. Records that cannot be read never end such a finding: when a record
+  events left before the budget is used up. When stories that already needed help (a failed, cancelled or resumed run, or a decided approval) are still running, and counting them as bad would use up the 7-day budget of Stories done without help, the minor `error-budget-pending` detector names them; it is shown before they end, and it stays open while the budget is used up. Records that cannot be read never end such a finding: when a record
   of a target is damaged or not readable, lost history in the last 7 days (a damaged file that was replaced; the data
   folder then has an empty `<name>.lost` or a `<name>.broken` file beside it), or a finished run has no readable evidence,
   that target keeps its open finding. The other targets are judged as usual.
@@ -12652,7 +12720,9 @@ cases:
   more output tokens than `max_tokens`. Without `max_tokens` the limit is the monitor's
   `abnormal_output.min_tokens` (20000). The case also fails when the step did not run, or a visit has no
   output count. The failure lowers `passed` only, not `quality`, and the log line shows `output ✘`. The
-  suite `evals/reliability-repair/suite.yaml` uses it; it calls a real model, so run it by hand.
+  suite `evals/reliability-repair/suite.yaml` uses it; it calls a real model, so run it by hand. The live
+  suite `evals/merge-conflict/suite.yaml` (the gitflow conflict agent and merge check, #1923) also calls a
+  real model and runs the agent's code on your machine, so run it by hand and only where that is fine.
 
 Run every safety suite with one command:
 
@@ -13876,6 +13946,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `error-budget-low` | fixes alone | a reliability target of a watched repository used at least 75% of its 7-day error budget (minor), or all of it (major); it names the target, its bad events and what is allowed. The finding ends only when the target was read again, in full, and is below 75% (see "The error budget changes what is built first") |
 | `error-budget-burn` | fixes alone | a reliability target of a watched repository used at least 25% of its 7-day error budget within the last 24 hours (and at least 2 bad events or minutes), while it is still below 75% (minor). It names the target, the bad events of the last day, the share of the budget used in one day and the days left at that pace. It ends when the target is no longer burning, and stays open while the target is low |
 | `error-budget-edge` | fixes alone | a reliability target of a watched repository has at least one bad event in the last 7 days, and one more bad story, release or fault would use up its 7-day error budget, while less than 75% of the budget is used (minor). Targets counted in minutes are not judged. It names the target, its bad events, what is allowed and what is left. It ends when the target is no longer at the edge, burning or low |
+| `error-budget-pending` | fixes alone | a reliability target of a watched repository is not yet used up, but stories that already needed help and are still running (a failed, cancelled or resumed run, or a decided approval) would use up its 7-day error budget if they ended as bad (minor). Only Stories done without help is judged. It names the target, the pending stories and their issue numbers. It ends only on a fresh reading without the target, and stays open while the budget is used up |
 | `self-update` | asks you first | an update failed; the checkout may need repairing by hand (major or critical). After the third failed try of one commit, when the last try failed in the tests, the self-update files its own bug story for that commit, naming the failing tests. The monitor's finding asks you first: while it has no story, **Approve** in Your turn makes it |
 | `memory-growth` | fixes alone | the server's memory stayed above `server.memory_limit_mb`; it restarts at the next safe moment (major) |
 | `disk-low` | fixes alone | less than `monitor.disk_low.percent` (10) of the disk of the data folder is free; the finding names the free space, the sizes of the data folder, `runs/` (its workspace, home and temp folders) and `runs-archive/`, and the biggest folders. The server removes old workspaces by itself (see Housekeeping) (major) |
@@ -14030,6 +14101,11 @@ What "off" stops:
   remove the label and build the story as a feature.
 - **`develop` is behind after a hotfix.** The fix is on `main`, but `develop` could not take it.
   Merge `main` into `develop` by hand and resolve the conflicts.
+- **The run stops with `MERGE_NOT_ABORTED`.** A hotfix's merge of `main` into `develop` could not
+  be aborted (for example, an index lock or an unstaged edit to a resolved file), so the merge is
+  still pending. The run does not report `develop` as behind while the merge is open. Finish the merge
+  (resolve, `git add`, no commit) or abort it with `git merge --abort` in the repository, then resume
+  the run from `finish_back` with `scf resume <run id> --from finish_back`.
 - **`develop` kept moving.** A gitflow run's work is kept on its feature branch (`feature/<issue>-…`),
   not lost. Check that `develop` is quiet, then resume the run: it waits for a quiet moment and tries
   once more. The item is marked done when the work lands.

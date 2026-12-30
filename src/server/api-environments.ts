@@ -7,14 +7,19 @@ import { projectOfVars } from "../engine/state.js";
 import { checkEnvironmentsInput, environmentsOf, EnvironmentsAuditPending, EnvironmentsBusy, setRepoEnvironments } from "../environments/config.js";
 import { developCommitOf, mirrorGitDir, NO_COMMIT, whereDeployed, type RunEnvironmentsAnswer } from "../environments/deployed.js";
 import { PreviewEnvService, type PreviewCandidate } from "../environments/preview.js";
-import { checkPreviewEnvironment, previewEnvironmentOf, previewOf, recordPreviewIntent, settlePreviewIntent, type PreviewView } from "../environments/preview-store.js";
+import { readRepos, recordOf } from "../environments/deploy-store.js";
+import {
+  allRecords, checkPreviewEnvironment, isHttpsUrl, isPreviewVerified, previewEnvironmentOf, previewIdOf, previewOf, readPreviews, recordPreviewIntent, settlePreviewIntent, type PreviewView,
+} from "../environments/preview-store.js";
 import { clearEnvironmentReads, repoEnvironments } from "../environments/read.js";
+import { SmokeService, type SmokeTarget } from "../environments/smoke-service.js";
+import { allQueued, readChecks, smokeFinder, smokeSettingsOf, WINDOW_MS, type SmokeSettings, type SmokeView } from "../environments/smoke-store.js";
 import { factoryHome } from "../home.js";
 import { COMMENT_KINDS } from "../next-step.js";
 import { runOrigin } from "../your-turn.js";
 import { guardedRepos } from "./api-repos.js";
 import { runBranch } from "./api-preview.js";
-import { issuesParam, storyEnvironments } from "./environment-stories.js";
+import { issuesParam, storyEnvironments, withChecks } from "./environment-stories.js";
 import { HttpError, readJson, send } from "./http.js";
 import { nextFor } from "./next.js";
 import type { ApiContext, Route } from "./server.js";
@@ -122,6 +127,77 @@ export function previewServiceOf(ctx: ApiContext, off?: () => boolean): PreviewE
 }
 
 /**
+ * What the checks of the running app may look at now (#1933): deploys that succeeded (queued when they did, and the environment's newest),
+ * and ready previews, each within the last 24 hours and only where the environment has `smoke` settings. Queued ones come first, so a
+ * later deploy of the same environment cannot hide an earlier one. Each source is looked up on its own: one that fails is left out. Never throws.
+ */
+export function smokeTargets(now: number = Date.now()): SmokeTarget[] {
+  const out: SmokeTarget[] = [];
+  const seen = new Set<string>();
+  const settings = new Map<string, SmokeSettings>();
+  const settingsOf = (githubRepo: string, environment: string): SmokeSettings => {
+    const k = `${githubRepo.toLowerCase()}\u0000${environment}`;
+    if (!settings.has(k)) settings.set(k, smokeSettingsOf(githubRepo, environment));
+    return settings.get(k) ?? { state: "unreadable" };
+  };
+  const add = (t: Omit<SmokeTarget, "smoke">): void => {
+    if (seen.has(t.sourceId) || !(now - t.doneAt < WINDOW_MS)) return;
+    // an unreadable setting is not "no smoke": the source is left for a later sweep, when the setting can be read
+    const s = settingsOf(t.githubRepo, t.environment);
+    if (s.state !== "set") return;
+    seen.add(t.sourceId);
+    out.push({ ...t, smoke: { paths: s.paths, ...(s.workflow ? { workflow: s.workflow } : {}) } });
+  };
+  try {
+    for (const { githubRepo, env, q } of allQueued(readChecks())) {
+      add({ source: "deploy", sourceId: q.sourceId, githubRepo, env, environment: q.environment, githubEnvironment: q.githubEnvironment, commit: q.commit, ref: q.ref, by: q.by, doneAt: Date.parse(q.at) });
+    }
+  } catch {
+    // the queue cannot be read now: the next sweep tries again
+  }
+  try {
+    const deploys = readRepos();
+    for (const githubRepo of Object.keys(deploys)) {
+      for (const env of Object.keys(deploys[githubRepo] ?? {})) {
+        const d = recordOf(deploys, githubRepo, env);
+        if (!d || d.state !== "succeeded") continue;
+        add({
+          source: "deploy", sourceId: d.id, githubRepo, env, environment: d.environment, githubEnvironment: d.githubEnvironment, commit: d.commit, ref: d.workflowRef, by: d.by,
+          doneAt: Date.parse(d.checkedAt ?? d.startedAt),
+        });
+      }
+    }
+  } catch {
+    // the deploys cannot be read now: the next sweep tries again
+  }
+  try {
+    for (const { githubRepo, rec } of allRecords(readPreviews())) {
+      if (rec.state !== "ready" || !rec.commit || !isHttpsUrl(rec.url) || !isPreviewVerified(rec.id)) continue;
+      add({
+        source: "preview", sourceId: rec.id, githubRepo, env: rec.githubEnvironment, environment: rec.environment, githubEnvironment: rec.githubEnvironment, commit: rec.commit,
+        ref: rec.branch, by: rec.by, doneAt: Date.parse(rec.checkedAt), address: rec.url, issue: rec.issue, runId: rec.runId,
+      });
+    }
+  } catch {
+    // the previews cannot be read now: the next sweep tries again
+  }
+  return out;
+}
+
+const smokeServices = new WeakMap<ApiContext, SmokeService>();
+
+/** The checks of the running app on this server: one service, one sweep. */
+export function smokeServiceOf(ctx: ApiContext, off?: () => boolean): SmokeService {
+  let s = smokeServices.get(ctx);
+  if (!s) {
+    const home = process.env.FACTORY_HOME ?? factoryHome();
+    s = new SmokeService({ targets: (n) => smokeTargets(n), home, log: ctx.diagLog, paused: () => isImportPaused(home), ...(off ? { off } : {}) });
+    smokeServices.set(ctx, s);
+  }
+  return s;
+}
+
+/**
  * `PUT /api/admin/repos/:id/environments` (#1812): the environments of a repository, admin only; a save clears the cached reads.
  * `GET /api/repos/:id/environments` (#1813): the list with what GitHub's deployments say is live in each; the owner and admins.
  *   With `?issues=1,2` (#1815, at most 50) it adds `stories`: per issue the commit of its newest merged run and where it is deployed.
@@ -140,6 +216,7 @@ export const environmentRoutes: Route = async (ctx, req, res, seg, method, user)
       return true;
     }
     const name = found.method === "local" ? undefined : githubNameOf(found.url);
+    const checks = smokeFinder();
     const { answer, ...stories } = await storyEnvironments({
       runs: ctx.scheduler,
       rec: found,
@@ -149,6 +226,15 @@ export const environmentRoutes: Route = async (ctx, req, res, seg, method, user)
       list: entry && !("error" in entry) ? entry.environments : [],
       gitDir: () => (name ? mirrorGitDir(found.owner, name) : undefined),
       ...(name && preview_environment ? { previewOf: (issue: number) => previewOf(name, issue, { by: found.owner }) } : {}),
+      ...(name
+        ? {
+            checkOf: (g: string, commit: string) => checks.deploy(name, g, commit),
+            previewCheckOf: (issue: number) => {
+              const pid = previewIdOf(name, issue, { by: found.owner });
+              return pid ? checks.preview(name, pid) : undefined;
+            },
+          }
+        : {}),
     });
     send(res, 200, { ...answer, ...stories, preview_environment });
     return true;
@@ -173,6 +259,10 @@ export const environmentRoutes: Route = async (ctx, req, res, seg, method, user)
     // the branch's commit as the last check saw it (a branch that went back to an older commit shows that commit's preview)
     const head = p.githubRepo && branch && Number.isSafeInteger(issue) && issue > 0 ? previewServices.get(ctx)?.headOf(p.githubRepo, issue, branch) : undefined;
     const preview = p.githubRepo && branch && Number.isSafeInteger(issue) && issue > 0 ? previewOf(p.githubRepo, issue, { branch, by: s.owner, ...(head ? { commit: head } : {}) }) : undefined;
+    const checks = smokeFinder();
+    const previewId = p.githubRepo && branch && Number.isSafeInteger(issue) && issue > 0 ? previewIdOf(p.githubRepo, issue, { branch, by: s.owner, ...(head ? { commit: head } : {}) }) : undefined;
+    const previewCheck = p.githubRepo && previewId ? checks.preview(p.githubRepo, previewId) : undefined;
+    const shownCheck = previewCheck ? { previewCheck } : {};
     if (!commit) {
       send(res, 200, {
         commit: null,
@@ -180,12 +270,15 @@ export const environmentRoutes: Route = async (ctx, req, res, seg, method, user)
         ...(a.readAt ? { readAt: a.readAt } : {}),
         ...(a.error ? { error: a.error } : {}),
         ...(preview ? { preview } : {}),
-      } satisfies RunEnvironmentsAnswer & { preview?: PreviewView });
+        ...shownCheck,
+      } satisfies RunEnvironmentsAnswer & { preview?: PreviewView; previewCheck?: SmokeView });
       return true;
     }
     const owner = s.owner;
     const githubRepo = p.githubRepo;
-    send(res, 200, { ...(await whereDeployed(commit, a, () => (githubRepo ? mirrorGitDir(owner, githubRepo) : undefined))), ...(preview ? { preview } : {}) });
+    const where = await whereDeployed(commit, a, () => (githubRepo ? mirrorGitDir(owner, githubRepo) : undefined));
+    const environments = withChecks(where.environments, commit, githubRepo ? (g, c) => checks.deploy(githubRepo, g, c) : undefined);
+    send(res, 200, { ...where, environments, ...(preview ? { preview } : {}), ...shownCheck });
     return true;
   }
   if (!(seg.length === 4 && seg[0] === "admin" && seg[1] === "repos" && seg[3] === "environments" && method === "PUT")) return false;

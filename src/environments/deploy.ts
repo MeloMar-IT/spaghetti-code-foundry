@@ -79,6 +79,11 @@ export interface DeployServiceOptions {
   off?: () => boolean;
   /** Called after each follow tick of a deploy (a test waits for it). */
   onTick?: (key: string) => void;
+  /**
+   * Called inside withAuthLock, before the record of a deploy that succeeded is saved (#1933). A throw stops the save: the earlier
+   * record stays and the follower tries again. Default none.
+   */
+  onSucceeded?: (githubRepo: string, rec: DeployRecord) => void;
 }
 
 const keyOf = (githubRepo: string, env: string): string => `${githubRepo}\u0000${env}`;
@@ -328,6 +333,15 @@ export class DeployService {
         delete next.checkedAt;
         saveRecord(repos, githubRepo, next);
         return;
+      }
+      if (rec.state === "succeeded" && this.o.onSucceeded) {
+        // queued before the success is saved: a later deploy of this environment cannot drop this one from its check
+        try {
+          this.o.onSucceeded(githubRepo, rec);
+        } catch (e) {
+          this.log("deploy: the check after the deploy could not be queued; the success was not saved");
+          throw e;
+        }
       }
       saveRecord(repos, githubRepo, rec);
     });

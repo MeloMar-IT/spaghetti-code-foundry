@@ -13,7 +13,7 @@ import { markedRunning, markRunInterrupted, recoverRunBeforeRead, RESTART_INTERR
 import { steppedAsideFor } from "./waiting-issues.js";
 import { runDriverHolder, RunHeldError, withRunStateLock, type DriverHolder } from "../engine/run-driver.js";
 import { RunIndex } from "../engine/run-index.js";
-import { listAllRunIds, listAllRunIdsStrict, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots, isPausedForUpdate } from "../engine/state.js";
+import { listAllRunIds, listAllRunIdsStrict, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, loadRunStrict, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots, isPausedForUpdate } from "../engine/state.js";
 import type { Flow } from "../flow/schema.js";
 import { redactText } from "../credentials/redact.js";
 import { withGhEnv } from "../github.js";
@@ -1175,6 +1175,11 @@ export class Scheduler {
 
   async idle(): Promise<void> {
     while (this.pending.length || this.active.size) await new Promise((r) => setTimeout(r, 200));
+  }
+
+  /** Like get, but a run that may be there and cannot be looked up throws (#2029). */
+  getStrict(runId: string): RunSummary | undefined {
+    return this.active.get(runId)?.summary ?? this.markStale(loadRunStrict(this.o.runsDir, runId));
   }
 
   get(runId: string): RunSummary | undefined {

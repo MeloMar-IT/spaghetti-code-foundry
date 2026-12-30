@@ -3,8 +3,12 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { addRepo } from "../src/auth/repos.js";
+import { withAuthLock } from "../src/auth/store.js";
+import { previewDeploysPath, saveRecordLocked, type PreviewRecord } from "../src/environments/preview-store.js";
+import { environmentChecksPath, saveCheckLocked, type CheckRecord } from "../src/environments/smoke-store.js";
 import { idsOfRecord } from "../src/containers/run-docker.js";
 import { setRepoEnvironments } from "../src/environments/config.js";
 import { clearAncestryChecks, mirrorGitDir } from "../src/environments/deployed.js";
@@ -202,5 +206,90 @@ describe("GET repos/:id/environments?issues=", () => {
     const a = (await get(ann, `/api/repos/${annRepo.id}/environments`)).json();
     expect("stories" in a).toBe(false);
     expect("storiesComplete" in a).toBe(false);
+  });
+});
+
+describe("the checks of the running app (#1934)", () => {
+  let minute = 0;
+  const when = () => new Date(Date.parse("2030-01-01T00:00:00Z") + minute++ * 60_000).toISOString();
+  const check = (over: Partial<CheckRecord>): CheckRecord => ({
+    id: randomUUID(), source: "deploy", sourceId: randomUUID(), environment: "staging", githubEnvironment: "staging", commit: c2, by: ann.user.id,
+    createdAt: when(), checkedAt: when(), state: "failed", failing: "/health", skipped: 0,
+    paths: [{ path: "/health", url: "https://app.example.invalid/health", status: 503, ms: 12 }], ...over,
+  });
+  const saveCheck = (env: string, r: CheckRecord) => withAuthLock(() => saveCheckLocked("acme/app", env, r));
+  // every case starts with no stored checks or previews, so each one seeds what it reads
+  beforeEach(() => {
+    rmSync(environmentChecksPath(), { force: true });
+    rmSync(previewDeploysPath(), { force: true });
+  });
+  type Env = { name: string; check?: { state: string; failing?: string } };
+  const envOf = (a: { environments: Env[] }, n: string): Env => {
+    const e = a.environments.find((x) => x.name === n);
+    if (!e) throw new Error(`no environment ${n}`);
+    return e;
+  };
+
+  it("adds the check of the run's own commit to a deployed environment only, and keeps it after a newer deploy", async () => {
+    plant("r-check", ann.user.id, [step("push_develop", `COMMIT: ${c2}`)]);
+    saveCheck("staging", check({ githubEnvironment: "Staging" }));
+    saveCheck("prod", check({ githubEnvironment: "prod" }));
+    const a = (await get(ann, "/api/runs/r-check/environments")).json();
+    expect(envOf(a, "staging").check).toMatchObject({ state: "failed", failing: "/health" });
+    expect(envOf(a, "prod")).toMatchObject({ deployed: false });
+    expect(envOf(a, "prod")).not.toHaveProperty("check");
+    expect(envOf(a, "qa")).not.toHaveProperty("check");
+    // a newer deploy of another commit does not hide the proof of this run's commit
+    saveCheck("staging", check({ commit: c3, state: "passed", failing: undefined }));
+    const b = (await get(ann, "/api/runs/r-check/environments")).json();
+    expect(envOf(b, "staging").check).toMatchObject({ state: "failed", failing: "/health" });
+  });
+
+  it("shows no secret of a stored address", async () => {
+    plant("r-secret", ann.user.id, [step("push_develop", `COMMIT: ${c1}`)]);
+    saveCheck("prod", check({
+      commit: c1, githubEnvironment: "prod", address: "https://app.example.invalid/?access_token=fake-value", failing: "/x?key=fake-value",
+      paths: [{ path: "/x?key=fake-value", url: "https://app.example.invalid/x?key=fake-value#frag", status: 500, ms: 3 }],
+    }));
+    saveCheck("staging", check({ commit: c1, githubEnvironment: "staging", state: "passed", failing: undefined }));
+    const r = await get(ann, "/api/runs/r-secret/environments");
+    expect(r.status).toBe(200);
+    const text = JSON.stringify(r.json());
+    expect(text).toContain("https://app.example.invalid/x");
+    expect(text).not.toContain("fake-value");
+  });
+
+  it("joins the check of a story on the repository route, with none for a story without a commit", async () => {
+    saveCheck("staging", check({ githubEnvironment: "staging" }));
+    plant("s-check", ann.user.id, [step("push_develop", `COMMIT: ${c2}`)], { github_repo: "acme/app", issue: "31" });
+    const a = (await get(ann, `/api/repos/${annRepo.id}/environments?issues=31,32`)).json();
+    const [s31, s32] = a.stories as { environments: Env[] }[];
+    expect(envOf(s31!, "staging").check).toMatchObject({ state: "failed", failing: "/health" });
+    expect(envOf(s31!, "prod")).not.toHaveProperty("check");
+    expect(s32!.environments).toEqual([]);
+  });
+
+  it("shows the check of the preview record that is shown, and not an earlier send of the same commit", async () => {
+    const branch = "feature/41-x";
+    plant("r-prev", ann.user.id, [step("feature_branch", `BRANCH: ${branch} (abc)`), step("push_develop", `COMMIT: ${c2}`)], { github_repo: "acme/app", issue: "41" });
+    const send = (startedAt: string): PreviewRecord => ({
+      id: randomUUID(), issue: 41, runId: "r-prev", environment: "staging", githubEnvironment: "staging", workflow: "preview.yml", branch, commit: c2, by: ann.user.id,
+      startedAt, checkedAt: startedAt, state: "starting",
+    });
+    const first = send("2030-02-01T00:00:00.000Z");
+    withAuthLock(() => saveRecordLocked("acme/app", first));
+    saveCheck("staging", check({ source: "preview", sourceId: first.id, githubEnvironment: "staging", state: "failed", failing: "/old" }));
+    const a = (await get(ann, "/api/runs/r-prev/environments")).json();
+    expect(a.previewCheck).toMatchObject({ source: "preview", failing: "/old" });
+    // the same commit is sent again: the new record has no check yet
+    const second = send("2030-02-02T00:00:00.000Z");
+    withAuthLock(() => saveRecordLocked("acme/app", second));
+    const b = (await get(ann, "/api/runs/r-prev/environments")).json();
+    expect(b.preview).toBeDefined();
+    expect(b).not.toHaveProperty("previewCheck");
+    saveCheck("staging", check({ source: "preview", sourceId: second.id, githubEnvironment: "staging", state: "passed", failing: undefined }));
+    const c = (await get(ann, "/api/runs/r-prev/environments")).json();
+    expect(c.previewCheck).toMatchObject({ state: "passed" });
+    expect(c.previewCheck).not.toHaveProperty("failing");
   });
 });
