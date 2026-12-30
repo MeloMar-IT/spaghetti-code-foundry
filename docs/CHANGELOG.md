@@ -4,6 +4,15 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2082): the test suite no longer leaves thousands of temporary folders in the temp folder.
+  - **One run folder.** The global setup makes one `scf-t-XXXXXX` folder per run (with an `owner.json` holding the pid and start time). The test helpers put their folders in it (`factory-home`, `watch-home`, `docker-secrets`, `codex-home`, `git-config` and the Keychain refusals file), and the teardown removes it. `FACTORY_HOME` is now `h-XXXXXX` inside the run folder, so its path is 2 bytes longer.
+  - **The folder stays when a process of the run is left.** The teardown removes the run folder only when the stray-process check finished and found no stray process. Otherwise it keeps the folder and prints its path, and a later run removes it.
+  - **Clean-up of killed runs.** Each run starts a sweep (`removeLeftFolders` in `tests/helpers/test-temp.ts`) with a 5 s limit. It removes a run folder only when its owner pid is dead and no process has its path in the command line. A folder with a missing or invalid owner file, and an old flat folder of an earlier version, are removed only when they are over 24 h old and no process names them. At most 1,000 old flat folders go per run. If the process table cannot be read, the sweep removes nothing.
+  - **A process without a run folder.** A process that starts without the global setup (such as `tests/browser/server.ts`) makes its own run folder and removes it on exit.
+  - **Limits, not done.** A process that holds a folder without its path in its command line is not seen by the sweep. The sweep does not reach folders of another user or of a run on another machine.
+  - Code: `tests/helpers/test-temp.ts` (new), `tests/helpers/test-env.ts`, `tests/helpers/default-keychain.ts`, `tests/setup.ts`, `tests/browser/layouts-server.ts`, `tests/global-setup.ts`.
+  - Tests: `tests/test-temp.test.ts` (new, unit: owner file, pid checks, the sweep's rules and limits), `tests/temp-check.test.ts` (new: runs a small suite from `tests/fixtures/temp-check/` with its own empty `TMPDIR`; a passing run and a failing run leave nothing, and a killed run's folder stays while a child process names it and is removed after the child exits).
+
 ## 0.16.0 — 2026-12-30
 
 - Fixed (#2076, follow-up of the reliability review of #2075): an answer waits when an ignored-comment note cannot be recorded because of a storage failure, and note writes no longer block the event loop.
