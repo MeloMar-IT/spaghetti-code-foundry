@@ -5,7 +5,7 @@ import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
-import { OVERRULED_REASON, appendLiveLog, appendLiveLogChecked,isOverruledStop, isStoppedCancel, liveLogFindLine, liveLogTail, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, runPlace, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
+import { OVERRULED_REASON, appendLiveLog, appendLiveLogChecked,isOverruledStop, isStoppedCancel, liveLogSearchLine, liveLogTail, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, runPlace, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.js";
 import { activeRefusals, refusalFor, refusalLifted, refusalOf, type ActiveRefusal, type RefusalCheck } from "../governance/refusals.js";
 import { signInRetry } from "../auth/ai-sign-in.js";
@@ -3984,6 +3984,7 @@ export class Watcher {
   private jiraDiscovery: JiraDiscovery = {};
   /** Where the reply phase goes on at the next check (lost at a restart). */
   private jiraReplyCursor = { value: 0 };
+  private jiraNoteCursor: { after?: string } = {};
 
   /** One check of a Jira watcher (#1745): the posts that are due, then new `jira-story` runs for the tickets with the label or assignee. */
   private async tickJira(token: number, checkStartedAt: number) {
@@ -4049,11 +4050,12 @@ export class Watcher {
             if (!run) throw new Error(`run ${runId} cannot be read`);
             return liveLogTail(run.runDir);
           },
-          findLogLine: (runId, from, line) => {
+          searchLogLine: (runId, from, line, maxBytes) => {
             const run = sch.get(runId);
             if (!run) throw new Error(`run ${runId} cannot be read`);
-            return liveLogFindLine(run.runDir, from, line);
+            return liveLogSearchLine(run.runDir, from, line, maxBytes);
           },
+          noteCursor: this.jiraNoteCursor,
         },
       } : {}),
     });

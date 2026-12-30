@@ -24,6 +24,13 @@ const v2065 = (keys: readonly string[]) => {
   const exact = new Set(keys);
   return (id: string) => exact.has(`rejected:${id}`) || (top !== undefined && /^\d+$/.test(id) && BigInt(id) <= top);
 };
+/** #2070: the largest numeric `rejected:` key, exact or `upto`, is a mark; every numeric id up to it was rejected. */
+const v2070 = (keys: readonly string[]) => {
+  const marks = keys.map((k) => /^rejected:(?:upto-)?(\d+)$/.exec(k)?.[1]).filter((m): m is string => m !== undefined).map((m) => BigInt(m));
+  const top = marks.reduce<bigint | undefined>((a, b) => (a === undefined || b > a ? b : a), undefined);
+  const exact = new Set(keys);
+  return (id: string) => exact.has(`rejected:${id}`) || (top !== undefined && /^\d+$/.test(id) && BigInt(id) <= top);
+};
 const frozenSchema = z.object({ version: z.literal(1), runs: z.record(z.string(), z.array(z.string().max(120)).max(100)) }).strict();
 
 let dir: string;
@@ -49,16 +56,41 @@ describe("the post log across versions", () => {
     const keys = onDisk();
     expect(keys.length).toBeLessThanOrEqual(100);
     expect(keys).toEqual(expect.arrayContaining(["rejected:upto-160", "rejected:160"]));
-    for (const read of [v2062(keys), v2065(keys), rejectedOf(keys)]) {
+    for (const read of [v2062(keys), v2065(keys), v2070(keys), rejectedOf(keys)]) {
       expect(ids(11, 160).every((id) => read(id))).toBe(true);
       expect(read("161")).toBe(false);
     }
-    // Rollback to #1948 (exact keys only) is a documented trade-off: it can hold only the newest exact keys, so it rejects exactly those
+    // Rollback to #1948 (exact keys only) is NOT supported: it can hold only the newest exact keys, so it rejects exactly those
     // and offers the older ids again. This pins that behaviour, so it is not hidden.
     const old = v1948(keys);
-    expect(ids(11, 160).filter((id) => old(id))).toEqual(ids(74, 160));
+    expect(ids(11, 160).filter((id) => old(id))).toEqual(ids(75, 160));
     expect(old("161")).toBe(false);
     expect(keys.length).toBeLessThanOrEqual(90);
+  });
+
+  it("the supported way back is the last release: its reader accepts the folded file, and after a round trip every id is still rejected", () => {
+    const log = new JiraPostLog(file);
+    expect(log.replace("r1", withRejected(["started", "needs_info-0"], ids(11, 160)))).toBe(true);
+    // the release (release-2026-12-29) reads the file with this schema and writes the same runs back unchanged
+    const parsed = frozenSchema.parse(JSON.parse(readFileSync(file, "utf8")));
+    writeFileSync(file, JSON.stringify(parsed));
+    const again = new JiraPostLog(file);
+    expect(again.problem).toBeUndefined();
+    const read = rejectedOf(again.keys("r1"));
+    expect(ids(11, 160).every((id) => read(id))).toBe(true);
+    expect(read("161")).toBe(false);
+  });
+
+  it("an exact rejection written by this build applies to that comment only; the frozen readers reject at least it", () => {
+    const log = new JiraPostLog(file);
+    expect(log.replace("r1", withRejected(["started"], ["12"]))).toBe(true);
+    const keys = onDisk();
+    expect(keys).toContain("rejected:format-exact");
+    const read = rejectedOf(keys);
+    expect([read("11"), read("12"), read("13")]).toEqual([false, true, false]);
+    for (const old of [v2062(keys), v2065(keys), v2070(keys), v1948(keys)]) expect(old("12")).toBe(true);
+    // reopened: the meaning is kept
+    expect(rejectedOf(new JiraPostLog(file).keys("r1"))("11")).toBe(false);
   });
 
   it("a log of the #2062 build (one mark key) keeps its meaning in this build, and is read by #2065 after a rewrite", () => {
@@ -82,13 +114,14 @@ describe("the post log across versions", () => {
     expect(v2062(keys)("161")).toBe(false);
   });
 
-  it("a log under the limit is written with its exact keys: #1948 sees exactly those, this build reads a mark", () => {
+  it("a log under the limit is written with its exact keys: #1948 sees exactly those, this build reads exactly those", () => {
     const log = new JiraPostLog(file);
     expect(log.replace("r1", withRejected(["started"], ["11", "15"]))).toBe(true);
     const keys = onDisk();
     const old = v1948(keys);
     expect(["11", "13", "15"].map((id) => old(id))).toEqual([true, false, true]);
-    expect(["11", "13", "15", "16"].map((id) => rejectedOf(keys)(id))).toEqual([true, true, true, false]);
+    expect(["11", "13", "15", "16"].map((id) => rejectedOf(keys)(id))).toEqual([true, false, true, false]);
+    for (const read of [v2062(keys), v2065(keys), v2070(keys)]) expect([read("11"), read("15")]).toEqual([true, true]);
   });
 
   it("a non-numeric id stays exact for every reader", () => {
