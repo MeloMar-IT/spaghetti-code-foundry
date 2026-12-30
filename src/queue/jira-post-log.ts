@@ -18,16 +18,26 @@ const StrictLogSchema = logSchema(WORK_POST_LOG_KEYS);
 /** The Jira log without the count limit per run: a file written with too many keys (the bug of #2062) is read and compacted, not dropped. */
 const LegacySchema = z.object({ version: z.literal(1), runs: z.record(z.string(), z.array(z.string().max(JIRA_POST_KEY_MAX))) }).strict();
 const IGNORED_KEY = /^ignored:(\d{1,40})$/;
-const REJECTED_KEY = /^rejected:(?:upto-)?(\d{1,40})$/;
+const EXACT_REJECTED = /^rejected:(\d{1,40})$/;
+const UPTO_REJECTED = /^rejected:upto-(\d{1,40})$/;
 /**
  * The key that stands for "every numeric reply id up to this one was rejected". It starts with `rejected:` so that older builds keep the
  * run, and an older reader takes the rest as a comment id that does not exist (it ignores it). Exact `rejected:<id>` keys keep their meaning.
+ * This build reads every numeric `rejected:` key (exact or `upto`) as such a mark, as the #2062 build wrote its mark as one exact key.
  */
 export const REJECTED_UPTO = "rejected:upto-";
+/** The keys a fold leaves free, so that the #1948 build (which knows only exact keys) can still add its own posts after a rollback. */
+export const JIRA_FOLD_FREE = 10;
+
+const cmpBig = (a: bigint, b: bigint): number => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
- * The keys without repeats. The numeric `ignored:` keys are always folded into the largest (a watermark). Only when the result is still
- * over `limit` are the numeric `rejected:` keys folded into one `rejected:upto-<largest>`. Other keys keep their order.
+ * The keys without repeats. The numeric `ignored:` keys are always folded into the largest (a watermark) and kept last. A run with a
+ * `rejected:upto-<top>` key also holds the exact `rejected:<top>` key (the #2062 build reads that as its mark), and a run with one exact
+ * numeric key also gets the `upto` key (so the #2065 build reads the mark too). Only when the result is still over `limit` are the numeric
+ * `rejected:` keys folded: the other keys, then the largest exact keys while JIRA_FOLD_FREE keys stay free, then `rejected:upto-<top>`,
+ * then the ignored key. The result is the same when it is compacted again. When even the folded keys do not fit, the keys are returned
+ * unfolded (the caller refuses them).
  */
 export function compactKeys(keys: readonly string[], limit: number): string[] {
   let topIgnored: string | undefined;
@@ -38,16 +48,33 @@ export function compactKeys(keys: readonly string[], limit: number): string[] {
       if (!rest.includes(k)) rest.push(k);
     } else if (topIgnored === undefined || BigInt(m[1]!) > BigInt(topIgnored)) topIgnored = m[1]!;
   }
-  const out = topIgnored === undefined ? rest : [...rest, `ignored:${topIgnored}`];
-  if (out.length <= limit) return out;
-  let topRejected: bigint | undefined;
-  const kept: string[] = [];
-  for (const k of out) {
-    const m = REJECTED_KEY.exec(k);
-    if (!m) kept.push(k);
-    else if (topRejected === undefined || BigInt(m[1]!) > topRejected) topRejected = BigInt(m[1]!);
+  const exactIds: bigint[] = [];
+  let top: bigint | undefined;
+  let hasUpto = false;
+  for (const k of rest) {
+    const e = EXACT_REJECTED.exec(k);
+    const u = UPTO_REJECTED.exec(k);
+    const id = e ? BigInt(e[1]!) : u ? BigInt(u[1]!) : undefined;
+    if (id === undefined) continue;
+    if (e) exactIds.push(id);
+    else hasUpto = true;
+    if (top === undefined || id > top) top = id;
   }
-  return topRejected === undefined ? out : [...kept, `${REJECTED_UPTO}${topRejected}`];
+  if (top !== undefined) {
+    if (hasUpto && !rest.includes(`rejected:${top}`)) {
+      rest.push(`rejected:${top}`);
+      exactIds.push(top);
+    } else if (!hasUpto && exactIds.length === 1) rest.push(`${REJECTED_UPTO}${top}`);
+  }
+  const ignoredKeys = topIgnored === undefined ? [] : [`ignored:${topIgnored}`];
+  const out = [...rest, ...ignoredKeys];
+  if (out.length <= limit || top === undefined) return out;
+  const others = rest.filter((k) => !EXACT_REJECTED.test(k) && !UPTO_REJECTED.test(k));
+  const free = limit - others.length - ignoredKeys.length - 1;
+  if (free < 1) return out;
+  const room = Math.max(1, free - JIRA_FOLD_FREE);
+  const exact = [...new Set(exactIds)].sort(cmpBig).slice(-room).map((id) => `rejected:${id}`);
+  return [...others, ...exact, `${REJECTED_UPTO}${top}`, ...ignoredKeys];
 }
 
 /** The posts (and transitions) already delivered, by run: a file written to a temporary name and renamed, so a crash leaves the old one. */
@@ -78,7 +105,9 @@ export class JiraPostLog {
       const limit = strict ? WORK_POST_LOG_KEYS : JIRA_POST_LOG_KEYS;
       let dropped = 0;
       for (const [id, keys] of Object.entries(parsed.data.runs)) {
-        const kept = strict ? keys : compactKeys(keys, JIRA_POST_LOG_KEYS);
+        let kept = strict ? keys : compactKeys(keys, JIRA_POST_LOG_KEYS);
+        // the keys added for an older reader may not fit a full record: the record as it was written fits and keeps its history
+        if (kept.length > limit && keys.length <= limit) kept = keys;
         if (kept.length > limit) dropped++;
         else this.runs.set(id, new Set(kept));
       }

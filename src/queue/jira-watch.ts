@@ -6,9 +6,10 @@ import { errorLine } from "../errors.js";
 import { MAX_COMMENTS, isAfterCursor, type WorkComment, type WorkCursor, type WorkItem, type WorkSourceHandle } from "../work-sources/contract.js";
 import { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile } from "./jira-post-log.js";
 import {
-  ignoredKey, ignoredLine, ignoredSince, ignoredWatermark, jiraAnswerBy, jiraAnswerText, jiraCommentRef, noteKey, pendingNotes, pendingRef, questionRound, rejectedOf, withRejected,
-  repliesAfter, savedRefs, withoutIgnored, type IgnoredKind, type JiraPerson,
+  jiraAnswerBy, jiraAnswerText, jiraCommentRef, pendingNotes, pendingRef, questionRound, rejectedOf, withRejected,
+  repliesAfter, savedRefs, type IgnoredKind, type JiraPerson,
 } from "./jira-replies.js";
+import { drainNotes, noteIgnored, type NoteLog } from "./jira-notes.js";
 import type { Scheduler } from "./scheduler.js";
 
 export { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile };
@@ -390,7 +391,7 @@ export const JIRA_REPLY_READS_PER_CHECK = 20;
 export const JIRA_REPLY_PHASE_MS = 180_000;
 
 /** What the reply phase needs from the watcher: who a Jira account is, and how an answer is saved. Without it a check reads no replies. */
-export interface JiraReplyDeps {
+export interface JiraReplyDeps extends NoteLog {
   /** The Foundry account of a Jira account id; undefined: not mapped. Throws when the accounts cannot be read (then the answer waits). */
   person(accountId: string): JiraPerson | undefined;
   /** Saves the answer and queues the resume in one step, bound to the round the wait key names. */
@@ -399,75 +400,8 @@ export interface JiraReplyDeps {
   replay(o: { runId: string; ticketId: number; waitKey: string; ref: string }): string;
   /** Whether this Foundry account may answer this run (the run's owner, as on the run page). */
   mayAnswer(runId: string, userId: string): boolean;
-  /** Writes one line to the run's live log. Throws when the line was not written. */
-  liveLog(runId: string, line: string): void;
-  /** The size of the run's live log now, in bytes. Throws when it cannot be read. */
-  logEnd(runId: string): number;
-  /** Whether the run's live log holds this exact line, followed by a newline, at this byte offset. Throws when it cannot be read. */
-  logLineAt(runId: string, offset: number, line: string): boolean;
   /** Where the next check goes on (an index into the waiting runs, by run id). */
   cursor: { value: number };
-}
-
-/**
- * Writes the lines of the notes recorded in the post log and not yet cleared (`note:<id>:<kind>:<offset>`), then clears each record.
- * The line is at its offset when it was written: that one place is checked, the log is not searched. A line already there is not
- * written again; a partial line left by a failed write is ended first, so the whole line starts on a line of its own. A record stays
- * until its line is there. False when one failed (reported once).
- */
-function finishPending(d: JiraCheckDeps, r: JiraReplyDeps, runId: string): boolean {
-  for (const p of pendingNotes(d.posts.keys(runId))) {
-    const line = ignoredLine(p.kind, p.commentId);
-    try {
-      if (!r.logLineAt(runId, p.offset, line)) {
-        if (r.logEnd(runId) > p.offset) r.liveLog(runId, "");
-        r.liveLog(runId, line);
-      }
-    } catch (e) {
-      d.actOnce(`Jira: a note for run ${runId} could not be written to its log: ${failure(e)}; it is written at a later check`);
-      return false;
-    }
-    if (!d.posts.replace(runId, d.posts.keys(runId).filter((k) => k !== p.key))) {
-      d.actOnce(`Jira: the record of the note of comment ${p.commentId} of run ${runId} could not be cleared; it is checked at the next check`);
-      return false;
-    }
-  }
-  return true;
-}
-
-/** Finishes the pending notes of every run of this watcher, whether or not it still waits for an answer (a note is never dropped). */
-function drainNotes(d: JiraCheckDeps, r: JiraReplyDeps, runIds: string[]): void {
-  for (const runId of runIds) if (pendingNotes(d.posts.keys(runId)).length > 0) finishPending(d, r, runId);
-}
-
-/**
- * Says once per comment, in the run's live log, that a comment was ignored. One write records the watermark (the largest noted id)
- * together with a note record that holds the offset where the line goes; then the line is written (built from the record, naming the
- * comment) and the record cleared. A restart between the steps finds the record and checks that offset only: the line is written when
- * it is missing, so the note is written exactly once. A failure never stops an answer; it is reported and tried again at a later check.
- * False when a note failed.
- */
-function noteIgnored(d: JiraCheckDeps, r: JiraReplyDeps, runId: string, ignored: { comment: WorkComment; kind: IgnoredKind }[]): boolean {
-  if (!finishPending(d, r, runId)) return false;
-  const kindOf = new Map(ignored.map((x) => [x.comment.id, x.kind]));
-  const todo = ignoredSince(ignored.map((x) => x.comment), ignoredWatermark(d.posts.keys(runId)));
-  for (const c of todo) {
-    const kind = kindOf.get(c.id);
-    if (kind === undefined) continue;
-    let offset: number;
-    try {
-      offset = r.logEnd(runId);
-    } catch (e) {
-      d.actOnce(`Jira: the live log of run ${runId} cannot be read: ${failure(e)}; its ignored comments are noted at a later check`);
-      return false;
-    }
-    if (!d.posts.replace(runId, [...withoutIgnored(d.posts.keys(runId)), ignoredKey(c.id), noteKey(c.id, kind, offset)])) {
-      d.actOnce(`Jira: ${d.posts.problem ?? "the Jira post log cannot be written"}; the note of comment ${c.id} of run ${runId} may be missing from its log, an answer still goes ahead`);
-      return false;
-    }
-    if (!finishPending(d, r, runId)) return false;
-  }
-  return true;
 }
 
 /** Takes the replies on the tickets of this watcher's stopped runs: a reply by a mapped person is the run's answer. A failure of one run never stops the next. */

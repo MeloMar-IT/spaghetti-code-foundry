@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { liveLogLineAt, liveLogSize } from "../src/engine/state.js";
+import { liveLogFindLine, liveLogTail } from "../src/engine/state.js";
 import { JIRA_POST_LOG_KEYS, JiraPostLog, WORK_POST_LOG_KEYS, compactKeys } from "../src/queue/jira-post-log.js";
 import { rejectedOf, withRejected } from "../src/queue/jira-replies.js";
 
@@ -15,6 +15,7 @@ afterEach(() => {
 });
 
 const keys = (n: number): string[] => Array.from({ length: n }, (_, i) => `k${i}`);
+const range = (from: number, to: number): number[] => Array.from({ length: to - from + 1 }, (_, i) => from + i);
 
 describe("JiraPostLog limits", () => {
   it("refuses 101 keys and a 121-character key; memory and file stay as they were", () => {
@@ -52,7 +53,7 @@ describe("JiraPostLog limits", () => {
     writeFileSync(file, JSON.stringify({ version: 1, runs: { r1: many, r2: ["started"] } }));
     const log = new JiraPostLog(file);
     expect(log.problem).toBeUndefined();
-    expect(log.keys("r1")).toEqual(["started", "needs_info-0", "rejected:upto-219"]);
+    expect(log.keys("r1")).toEqual(["started", "needs_info-0", ...range(133, 219).map((n) => `rejected:${n}`), "rejected:upto-219"]);
     expect(log.keys("r2")).toEqual(["started"]);
   });
 
@@ -69,9 +70,10 @@ describe("JiraPostLog limits", () => {
 });
 
 describe("rejected replies", () => {
-  it("reads an exact key as exactly that comment (the meaning older versions give it)", () => {
+  it("reads a numeric exact key as a mark: every numeric id up to the largest (the #2062 meaning)", () => {
     const rejected = rejectedOf(["rejected:11", "rejected:15", "started"]);
-    expect(["11", "13", "15"].map((id) => rejected(id))).toEqual([true, false, true]);
+    expect(["11", "13", "15", "16"].map((id) => rejected(id))).toEqual([true, true, true, false]);
+    expect(["11", "160", "161"].map((id) => rejectedOf(["started", "rejected:160"])(id))).toEqual([true, true, false]);
   });
 
   it("reads rejected:upto- as every numeric id up to it", () => {
@@ -118,33 +120,93 @@ describe("compactKeys", () => {
     expect(compactKeys(["a", "rejected:11", "ignored:5", "rejected:12", "ignored:9"], 100)).toEqual(["a", "rejected:11", "rejected:12", "ignored:9"]);
   });
   it("folds the rejected keys only when over the limit, with an older upto key", () => {
-    expect(compactKeys(["a", "rejected:11", "rejected:upto-50", "rejected:12"], 3)).toEqual(["a", "rejected:upto-50"]);
+    expect(compactKeys(["a", "rejected:11", "rejected:upto-50", "rejected:12"], 3)).toEqual(["a", "rejected:50", "rejected:upto-50"]);
+  });
+  it("adds the exact top key to an upto-only record and the upto key to a lone exact key (a #2065 or #2062 record, rewritten)", () => {
+    expect(compactKeys(["started", "rejected:upto-160"], 100)).toEqual(["started", "rejected:upto-160", "rejected:160"]);
+    expect(compactKeys(["started", "rejected:160"], 100)).toEqual(["started", "rejected:160", "rejected:upto-160"]);
+  });
+  it("a fold keeps the upto key, the top exact key, and 10 keys free", () => {
+    const ids = range(11, 160).map((n) => `rejected:${n}`);
+    const out = compactKeys(["started", "needs_info-0", ...ids], 100);
+    expect(out.length).toBeLessThanOrEqual(90);
+    expect(out).toContain("rejected:upto-160");
+    expect(out).toContain("rejected:160");
+    expect(out.every((k) => k.length <= 120)).toBe(true);
+  });
+  it("compacting again changes nothing, also with ignored keys and notes", () => {
+    const ids = range(11, 160).map((n) => `rejected:${n}`);
+    for (const input of [
+      ["started", ...ids],
+      ["started", "ignored:5", "note:7:unmapped:3", ...ids, "ignored:9"],
+      ["started", "rejected:upto-50", "ignored:4"],
+      ["started", "rejected:12"],
+    ]) {
+      const once = compactKeys(input, 100);
+      expect(compactKeys(once, 100)).toEqual(once);
+    }
+  });
+  it("returns the keys unfolded when even the folded keys would not fit (the log refuses them)", () => {
+    const input = [...keys(100), "rejected:11", "rejected:12"];
+    expect(compactKeys(input, 100)).toEqual(input);
+    const log = new JiraPostLog(join(dir, "posts.json"));
+    expect(log.replace("r1", input)).toBe(false);
+    expect(log.keys("r1")).toEqual([]);
   });
 });
 
-describe("liveLogLineAt and liveLogSize", () => {
+describe("liveLogTail", () => {
+  it("is empty for a missing or an empty file", () => {
+    expect(liveLogTail(dir)).toEqual({ size: 0, endsWithNewline: true });
+    writeFileSync(join(dir, "live.log"), "");
+    expect(liveLogTail(dir)).toEqual({ size: 0, endsWithNewline: true });
+  });
+  it("tells whether the last line is ended", () => {
+    writeFileSync(join(dir, "live.log"), "ab\n");
+    expect(liveLogTail(dir)).toEqual({ size: 3, endsWithNewline: true });
+    writeFileSync(join(dir, "live.log"), "ab");
+    expect(liveLogTail(dir)).toEqual({ size: 2, endsWithNewline: false });
+  });
+});
+
+describe("liveLogFindLine", () => {
   const line = "· Jira: a note (comment 11)";
   const put = (text: string) => writeFileSync(join(dir, "live.log"), text);
-  it("are false and zero for a missing file", () => {
-    expect(liveLogSize(dir)).toBe(0);
-    expect(liveLogLineAt(dir, 0, line)).toBe(false);
+  it("is undefined for a missing file", () => {
+    expect(liveLogFindLine(dir, 0, line)).toBeUndefined();
   });
-  it("find the line at its offset, and only there", () => {
-    put(`ab\n${line}\nother\n`);
-    expect(liveLogSize(dir)).toBe(Buffer.byteLength(`ab\n${line}\nother\n`));
-    expect(liveLogLineAt(dir, 3, line)).toBe(true);
-    expect(liveLogLineAt(dir, 0, line)).toBe(false);
+  it("finds the line at `from` and at a later line start", () => {
+    put(`${line}\nab\n${line}\n`);
+    expect(liveLogFindLine(dir, 0, line)).toBe(0);
+    const second = Buffer.byteLength(`${line}\nab\n`);
+    expect(liveLogFindLine(dir, 1, line)).toBe(second);
+    expect(liveLogFindLine(dir, second, line)).toBe(second);
   });
-  it("do not match a longer line or a partly written one", () => {
+  it("finds a line at the start of the log, and a later one behind a partial line that was ended", () => {
+    put(`part\n${line}\n`);
+    expect(liveLogFindLine(dir, 2, line)).toBe(5);
+  });
+  it("does not match inside a line, on a longer line, on a fragment, or after a prefix that has no newline", () => {
+    put(`x${line}\n`);
+    expect(liveLogFindLine(dir, 0, line)).toBeUndefined();
+    expect(liveLogFindLine(dir, 1, line)).toBeUndefined();
     put(`${line} more\n`);
-    expect(liveLogLineAt(dir, 0, line)).toBe(false);
+    expect(liveLogFindLine(dir, 0, line)).toBeUndefined();
     put(line.slice(0, 12));
-    expect(liveLogLineAt(dir, 0, line)).toBe(false);
+    expect(liveLogFindLine(dir, 0, line)).toBeUndefined();
   });
-  it("find a line far into a large log, at its own offset", () => {
+  it("is undefined for a line beyond the window and for `from` beyond the end, and reads no more than its window", () => {
+    const pad = "x".repeat(300) + "\n";
+    put(`${pad}${line}\n`);
+    expect(liveLogFindLine(dir, 0, line, 100)).toBeUndefined();
+    expect(liveLogFindLine(dir, 0, line, 1000)).toBe(pad.length);
+    expect(liveLogFindLine(dir, 100_000, line)).toBeUndefined();
+  });
+  it("finds a line far into a large log from its own place", () => {
     const pad = "x".repeat(200_000) + "\n";
     put(`${pad}${line}\n${"z\n".repeat(100_000)}`);
-    expect(liveLogLineAt(dir, pad.length, line)).toBe(true);
+    expect(liveLogFindLine(dir, pad.length, line)).toBe(pad.length);
+    expect(liveLogFindLine(dir, 0, line)).toBeUndefined();
   });
 });
 
@@ -156,7 +218,7 @@ describe("a legacy log with a full run", () => {
     const log = new JiraPostLog(file);
     expect(log.problem).toBeUndefined();
     expect(log.replace("r1", [...log.keys("r1"), "ignored:200", "note:200:unmapped:0"])).toBe(true);
-    expect(new JiraPostLog(file).keys("r1")).toEqual(["started", "needs_info-0", "note:200:unmapped:0", "rejected:upto-108", "ignored:200"]);
+    expect(new JiraPostLog(file).keys("r1")).toEqual(["started", "needs_info-0", "note:200:unmapped:0", ...range(24, 108).map((n) => `rejected:${n}`), "rejected:upto-108", "ignored:200"]);
   });
 
   it("add compacts a full run of 99 rejected keys and succeeds", () => {
@@ -164,7 +226,20 @@ describe("a legacy log with a full run", () => {
     writeFileSync(file, JSON.stringify({ version: 1, runs: { r1: ["started", ...Array.from({ length: 99 }, (_, i) => `rejected:${11 + i}`)] } }));
     const log = new JiraPostLog(file);
     expect(log.add("r1", "plan-1")).toBe(true);
-    expect(log.keys("r1")).toEqual(["started", "plan-1", "rejected:upto-109"]);
+    expect(log.keys("r1")).toEqual(["started", "plan-1", ...range(23, 109).map((n) => `rejected:${n}`), "rejected:upto-109"]);
+  });
+
+  it("keeps a full 100-key record with 99 other keys and rejected:160, reopened and not dropped, and refuses a key that would not fit", () => {
+    const file = join(dir, "posts.json");
+    const full = ["started", ...Array.from({ length: 98 }, (_, i) => `plan-${i + 1}`), "rejected:160"];
+    expect(full).toHaveLength(100);
+    writeFileSync(file, JSON.stringify({ version: 1, runs: { r1: full } }));
+    const log = new JiraPostLog(file);
+    expect(log.problem).toBeUndefined();
+    expect(log.keys("r1")).toEqual(full);
+    expect(log.add("r1", "plan-99")).toBe(false);
+    expect(log.keys("r1")).toEqual(full);
+    expect((JSON.parse(readFileSync(file, "utf8")) as { runs: Record<string, string[]> }).runs.r1).toEqual(full);
   });
 
   it("refuses one key more on 100 keys that cannot be compacted", () => {
