@@ -7,9 +7,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
 import { DEVELOP_WAIT_GITFLOW_DIGEST, gitflowRefusal, HISTORICAL_GITFLOW_DIGEST, HOTFIX_WAIT_GITFLOW_DIGEST,PREVIOUS_GITFLOW_DIGEST, upgradeGitflowSteps } from "../src/engine/gitflow-upgrade.js";
 import { INCOMPLETE_MARKER, parseFlow } from "../src/flow/load.js";
+import { entryFor, withShippedSet } from "./helpers/gitflow-shapes.js";
 import type { Flow } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 
+// test-budget: the push cases run the real merge, test and push steps against a local bare remote with git and sh (retries wait on a fake sleep); each case takes 2-4 s on a quiet machine, so the file is about 21 s.
 // test_develop records the commit it tested (develop-tested); push_develop pushes only that commit. The step harness runs
 // the flow's own steps against a local bare remote: no server, no agent.
 const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
@@ -277,14 +279,15 @@ describe("test_develop and push_develop: only the tested commit is pushed", () =
     });
 
     // As a flow saved before the quiet wait: no such step, and MOVED goes straight back to merge_develop.
+    // The fields of the steps are the ones the shipped flow had then (MOVED goes to merge_develop): see gitflow-shipped-shapes.json.
     const withoutQuietWait = (f: Flow): Flow => {
       f.steps = f.steps.filter((s) => s.id !== "wait_quiet_develop");
-      (f.steps.find((s) => s.id === "push_develop") as { routes: { goto: string }[] }).routes[0]!.goto = "merge_develop";
       return f;
     };
+    const shippedDevelop = (digest: string, runs: string[]): Flow => withShippedSet(flow, "develop", entryFor("develop", digest), runs);
 
     it("a historical run without wait_quiet_develop gets it together with the step that jumps to it", () => {
-      const saved = withoutQuietWait(withScripts(flow, historical));
+      const saved = withoutQuietWait(shippedDevelop(HISTORICAL_GITFLOW_DIGEST, historical));
       expect(upgradeGitflowSteps(saved)).toBe(true);
       expect(saved.steps.find((s) => s.id === "wait_quiet_develop")).toEqual(flow.steps.find((s) => s.id === "wait_quiet_develop"));
       expect(() => parseFlow(stringify(saved))).not.toThrow();
@@ -298,7 +301,7 @@ describe("test_develop and push_develop: only the tested commit is pushed", () =
     });
 
     it("a run saved before the quiet wait gets wait_quiet_develop, and its MOVED route goes there", () => {
-      const saved = withoutQuietWait(withScripts(flow, previous));
+      const saved = withoutQuietWait(shippedDevelop(PREVIOUS_GITFLOW_DIGEST, previous));
       expect(upgradeGitflowSteps(saved)).toBe(true);
       expect(saved.steps.find((s) => s.id === "wait_quiet_develop")).toEqual(flow.steps.find((s) => s.id === "wait_quiet_develop"));
       expect(saved.steps.find((s) => s.id === "push_develop")).toEqual(flow.steps.find((s) => s.id === "push_develop"));
@@ -309,7 +312,7 @@ describe("test_develop and push_develop: only the tested commit is pushed", () =
     });
 
     it("the upgraded run pushes its MOVED back through the quiet wait, not to merge_develop", () => {
-      const saved = withoutQuietWait(withScripts(flow, previous));
+      const saved = withoutQuietWait(shippedDevelop(PREVIOUS_GITFLOW_DIGEST, previous));
       upgradeGitflowSteps(saved);
       const push = saved.steps.find((s) => s.id === "push_develop") as { routes: { if: string; goto: string }[] };
       expect(push.routes).toContainEqual({ if: "^MOVED\\s*$", goto: "wait_quiet_develop" });
@@ -318,13 +321,9 @@ describe("test_develop and push_develop: only the tested commit is pushed", () =
     // The shipped flow before the develop wait steps (#1590): merge_develop, test_develop, push_develop and merge_back.
     const beforeWait: string[] = JSON.parse(readFileSync(resolve("tests/fixtures/gitflow-before-develop-wait.json"), "utf8"));
     const savedBeforeWait = (runs: string[] = beforeWait): Flow => {
-      const f = structuredClone(flow);
+      const withDevelop = withShippedSet(flow, "develop", entryFor("develop", DEVELOP_WAIT_GITFLOW_DIGEST), runs.slice(0, 3));
+      const f = withShippedSet(withDevelop, "back", entryFor("back", HOTFIX_WAIT_GITFLOW_DIGEST), runs.slice(3));
       f.steps = f.steps.filter((s) => s.id !== "wait_develop" && s.id !== "wait_back");
-      ["merge_develop", "test_develop", "push_develop", "merge_back"].forEach((id, i) => {
-        const s = f.steps.find((x) => x.id === id) as { run: string; routes?: { goto: string }[] };
-        s.run = runs[i]!;
-        if (s.routes) s.routes = s.routes.filter((r) => r.goto !== "wait_develop" && r.goto !== "wait_back");
-      });
       return f;
     };
 

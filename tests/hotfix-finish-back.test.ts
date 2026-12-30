@@ -166,7 +166,8 @@ describe.concurrent("finish_back: the repair count (#2028)", () => {
 
   it("three tries of the same repair count once", async () => {
     const st = story();
-    // the unresolved file is named 503.txt in the repository, so the output that names it looks like an outage
+    // script-level check: the unresolved file is named 503.txt in the repository, so the output that names it looks like an outage;
+    // the engine's outage retries of this step are driven in tests/hotfix-finish-back-engine.test.ts
     unresolved(st, undefined, undefined, "503.txt");
     for (let i = 0; i < 3; i++) {
       const r = await step(st, undefined, same);
