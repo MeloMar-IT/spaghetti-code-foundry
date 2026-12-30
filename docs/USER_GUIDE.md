@@ -747,9 +747,11 @@ A run that stops waits as needs you, and the reason names the command, for examp
 A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
 stops the parent run too.
 
-A built-in shell step that stops a run on purpose, such as a failed baseline, a refused push or an input check, is marked
-`on_failure: "fail"`. Such a step is not retried after a short outage or by the watcher's time-limit retry, because a
-wait would not change its answer.
+A shell step whose `on_failure` names another step is tried again twice after a brief outage (a `503`, a reset connection;
+after 1 and 3 minutes, logged with `↻`) before that step runs. Its other failures go to the handler at once. A built-in
+shell step that stops a run on purpose, such as a failed baseline, a refused push or an input check, is marked
+`on_failure: "fail"`. Such a step, and a step whose `on_failure` is `next`, `end` or `stop`, is not retried after a short
+outage or by the watcher's time-limit retry, because a wait would not change its answer.
 
 When the story itself asks for the refused command, the reason says so (#1088). The Foundry reads the "Done when",
 "Acceptance criteria" and "Tests" lines of the story the run read (`issue-body.md`) and looks for one that asks for
