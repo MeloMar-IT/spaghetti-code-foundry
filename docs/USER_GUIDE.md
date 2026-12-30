@@ -6627,7 +6627,7 @@ flowchart LR
     and the security gate's findings. The step waits up to 24 hours. Only a yes for that exact commit
     lets the push go on; a new commit needs a new yes. While it waits, the run does not hold the
     `develop` turn (#2014): it takes the turn again after the yes, and checks that develop is still the
-    base that was asked about. If it cannot take the turn again in time, the story fails and nothing is
+    base that was asked about. If develop already has the approved commit (a push that landed before a restart), the run goes on to its cleanup and does not ask again (#2088). A read of develop before the push is tried up to 3 times, waiting 30 s and then 60 s (`FACTORY_PUSH_RETRY_SEC` sets the first wait); if all tries fail, nothing is pushed. If it cannot take the turn again in time, the story fails and nothing is
     pushed. No answer, a timeout, a refusal or an error stops the run, and nothing is pushed.
     The answer is recorded in the run evidence (`merge-approval/` records). A batch of stories is not
     pushed while the setting is set, `release-daily` skips its SonarQube fixes and a local release does
