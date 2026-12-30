@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tests (#2010, follow-up of the reliability review of #1943): a chain test runs the real findings_confirm through the engine and passes the saved runs through the monitor's same-step-failing check: a stop by the story's own findings is not counted, a check stop (a killed test run) is. Code: tests/findings-stop-monitor-chain.test.ts, tests/helpers/confirm-chain.ts.
+
 ## 0.16.0 — 2026-12-30
 
 - Fixed (#2076, follow-up of the reliability review of #2075): an answer waits when an ignored-comment note cannot be recorded because of a storage failure, and note writes no longer block the event loop.
