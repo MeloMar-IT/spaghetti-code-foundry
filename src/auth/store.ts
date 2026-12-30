@@ -1,4 +1,4 @@
-import { closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ZodType } from "zod";
@@ -24,6 +24,9 @@ export const dataHome = () => process.env.FACTORY_HOME ?? factoryHome();
 
 const LOCK_NAME = "auth.lock";
 const WAIT_MS = 2000;
+
+/** The `auth.lock` folder of a data folder (the one in use by default). */
+export const authLockPath = (home: string = dataHome()): string => join(home, LOCK_NAME);
 const RETRY_MS = 50;
 
 /** The lock this process holds (the account folder), set only inside withAuthLock. */
@@ -52,7 +55,7 @@ const cannotUnlock = (lock: string, e: unknown) =>
 export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS, onUnlockFailed?: (e: StoreError) => void): T {
   if (held) throw new Error("withAuthLock is not re-entrant");
   const home = dataHome();
-  const lock = join(home, LOCK_NAME);
+  const lock = authLockPath(home);
   const until = Date.now() + waitMs;
   let result!: { value: T };
   claimHomeWrite(
@@ -149,13 +152,24 @@ const lstatOk = (p: string) => {
 
 /** Reads and checks a JSON file. A missing file gives `empty`; anything else wrong is a StoreError. */
 export function readJsonFile<T>(path: string, schema: ZodType<T>, empty: T): T {
-  let text: string;
+  let fd: number;
   try {
-    text = readFileSync(path, "utf8");
+    // O_NONBLOCK: a FIFO or another special file is refused at once, instead of holding the caller in open (#2040)
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT" && !lstatOk(path)) return empty; // a dangling symlink is an existing, unreadable entry
     throw new StoreError("unreadable", path, `cannot be read (${code ?? "error"})`);
+  }
+  let text: string;
+  try {
+    if (!fstatSync(fd).isFile()) throw new StoreError("unreadable", path, "is not a regular file");
+    text = readFileSync(fd, "utf8");
+  } catch (e) {
+    if (e instanceof StoreError) throw e;
+    throw new StoreError("unreadable", path, `cannot be read (${(e as NodeJS.ErrnoException).code ?? "error"})`);
+  } finally {
+    closeSync(fd);
   }
   let data: unknown;
   try {

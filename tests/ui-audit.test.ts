@@ -250,7 +250,7 @@ describe("filters", () => {
   it("has the user and action choices", async () => {
     await show();
     expect(field("user").all("option").map((o) => o.textContent)).toEqual(["All users", "Ann (ann@example.com)", "Bob (bob@example.com)"]);
-    expect(field("action").all("option")).toHaveLength(104); // "All actions" and 103 actions, with the four SCIM ones (#1709), the preview start (#1791), the security finding accept (#1721), the deploy start (#1790), the platform login change (#1711), the four campaign ones (#1766), the two deploy token ones (#1789), the three fault hotfix ones (#1805), the mail ones (#1373, #1374), the two Copilot token ones (#1661), the four second-factor ones (#1704) and the four role and grant ones (#1702)
+    expect(field("action").all("option")).toHaveLength(105); // "All actions" and 104 actions, with the four SCIM ones (#1709), the preview start (#1791), the smoke workflow start (#1933), the security finding accept (#1721), the deploy start (#1790), the platform login change (#1711), the four campaign ones (#1766), the two deploy token ones (#1789), the three fault hotfix ones (#1805), the mail ones (#1373, #1374), the two Copilot token ones (#1661), the four second-factor ones (#1704) and the four role and grant ones (#1702)
     expect(field("action").all("option")[0]!.textContent).toBe("All actions");
   });
   it("adds the service accounts to the user choices, and goes on without them when they cannot be read", async () => {

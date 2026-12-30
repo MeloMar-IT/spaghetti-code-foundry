@@ -1,5 +1,5 @@
 import { readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { MONITOR_ACTOR, type AuditRecord, type EventAction } from "./audit.js";
 import { authLockHeld, dataHome, readJsonFile, StoreError, writeJsonFile } from "./store.js";
@@ -17,10 +17,12 @@ export type CopilotTokenAction = Extract<EventAction, "copilot-token-set" | "cop
  * Version 1 is a change that holds `auth.lock` from start to end. Version 2 (#1779) is a change that releases the lock
  * while the secret store works. The fields are the same: the number is there for older versions, which do not know the
  * marker below. They read only version 1, so they refuse to settle this record or to change the token beside it.
+ * Version 3 (#2039) is an async change that records its Keychain tool in `copilot-token-tool.json`. Older versions
+ * refuse it, so they never settle a record while its tool may still run.
  */
 const PendingSchema = z
   .object({
-    version: z.union([z.literal(1), z.literal(2)]),
+    version: z.union([z.literal(1), z.literal(2), z.literal(3)]),
     id: z.uuid(),
     action: z.enum(["copilot-token-set", "copilot-token-clear"]),
     by: z.union([z.literal("cli"), z.literal("anonymous"), z.literal(MONITOR_ACTOR), z.uuid()]),
@@ -124,15 +126,66 @@ export function clearBusyIfLocked(id: string): void {
 
 /**
  * Removes the marker when it names `id`, without `auth.lock`. Best effort, never throws. Only for a change of this
- * process whose last step could not get the lock: while its marker stays, no other change can save a marker, so
- * nobody writes this file meanwhile.
+ * process whose last step could not get the lock. Safe only while the record of this change is still on disk: no
+ * other change can settle that record, so none can save a marker of its own meanwhile. Without the record (it was
+ * settled) the marker is left alone, as a newer change may own it now.
  */
 export function clearBusyIfUnlocked(id: string): void {
   try {
+    const p = PendingSchema.safeParse(JSON.parse(readFileSync(copilotTokenPendingPath(), "utf8")));
+    if (!p.success || p.data.id !== id) return;
     const m = BusySchema.safeParse(JSON.parse(readFileSync(copilotBusyPath(), "utf8")));
     if (m.success && m.data.id === id) rmSync(copilotBusyPath(), { force: true });
   } catch {
     // no marker, or one that is not ours
+  }
+}
+
+/**
+ * The Keychain tool of the change that runs now (#2039): its id, the pid of the tool and the time, never the token.
+ * Written by the process that starts the tool, before the tool runs. Only code that holds `auth.lock` removes it.
+ */
+export const copilotToolPath = () => resolve(join(dataHome(), "copilot-token-tool.json"));
+
+const ToolSchema = z
+  .object({
+    version: z.literal(1),
+    id: z.uuid(),
+    pid: z.number().int().positive(),
+    time: z.iso.datetime(),
+  })
+  .strict();
+
+export type CopilotToolRecord = z.infer<typeof ToolSchema>;
+
+/** The tool record, if any. A file that cannot be read or is not valid is a StoreError. Only inside withAuthLock. */
+export function readToolLocked(): CopilotToolRecord | undefined {
+  if (!authLockHeld()) throw new Error("readToolLocked must run inside withAuthLock");
+  return readJsonFile(copilotToolPath(), ToolSchema.optional(), undefined);
+}
+
+/** Removes the tool file and its tmp file. A file that cannot be removed is a StoreError. Only inside withAuthLock. */
+export function clearToolLocked(): void {
+  if (!authLockHeld()) throw new Error("clearToolLocked must run inside withAuthLock");
+  const path = copilotToolPath();
+  try {
+    rmSync(`${path}.tmp`, { force: true });
+    rmSync(path, { force: true });
+  } catch (e) {
+    const code = e instanceof Error && "code" in e ? String(e.code) : "error";
+    throw new StoreError("cannot-write", path, `cannot be removed (${code})`);
+  }
+}
+
+/** Removes the tool file when it names `id`. Best effort, never throws. Only inside withAuthLock. */
+export function clearToolIfLocked(id: string): void {
+  try {
+    if (readToolLocked()?.id === id) {
+      rmSync(`${copilotToolPath()}.tmp`, { force: true });
+      rmSync(copilotToolPath(), { force: true });
+    }
+  } catch {
+    // a file of another id is ignored, and the next change removes it
   }
 }
 

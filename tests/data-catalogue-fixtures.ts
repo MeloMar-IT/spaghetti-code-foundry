@@ -7,6 +7,7 @@ const wrongKind: Record<string, string[]> = {
   "account-work": ["users.json"],
   "ai-accounts": ["audit.jsonl"],
   "ai-token": ["ai-token.json"],
+  "environments-smoke-service": ["audit.jsonl"],
   "product-fault-stories-chain": ["product-faults.stories.json", "product-faults.stories.json.aside"],
   "sonar-token": ["sonar-token.json"],
   "api-restart": ["monitor-repairs.jsonl"],
@@ -15,7 +16,8 @@ const wrongKind: Record<string, string[]> = {
   "controller-rollback": ["audit.jsonl"],
   "copilot-token-pending": ["audit.jsonl", "copilot-token-pending.json.tmp"],
   // a folder in the place of the audit log, so the line of an async change cannot be written (#1779)
-  "copilot-token-async": ["audit.jsonl"],
+  // and a folder in the place of the tool file, so a leftover cannot be removed (#2039)
+  "copilot-token-async": ["audit.jsonl", "copilot-token-tool.json"],
   "deploy-token": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "deploy-token-recovery": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "environments-config": ["audit.jsonl"],

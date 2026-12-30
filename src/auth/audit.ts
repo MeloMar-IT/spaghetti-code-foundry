@@ -123,6 +123,7 @@ export const EVENT_ACTIONS = [
   "platform-login-change",
   "deploy-start",
   "preview-start",
+  "smoke-start",
   "scim-token-set",
   "scim-token-clear",
   "scim-user-change",

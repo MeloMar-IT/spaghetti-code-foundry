@@ -2905,6 +2905,26 @@ The audit lines of a save come from the diff of the parsed configs before and af
 
 Run ids are timestamps, so folders sort by time. Old workspaces are removed by `scf clean`.
 
+### Secret file worker (#2040)
+
+On systems without the macOS Keychain the saved secrets are in `secrets.json` (see `docs/THREAT_MODEL.md`). The async calls of `src/credentials/keychain.ts` (`hasItemAsync`, `findItemAsync`, `addItemAsync`, `deleteItemAsync`, `findKeyAsync`) run one whole operation (`has`, `find`, `add` or `remove`) in a worker thread, so a slow disk or a large file does not hold up unrelated requests and timers.
+
+- **Two modes, chosen once.** `secretFileWorkerMode()` (`src/credentials/secret-file-runner.ts`) is `worker` when `secret-file-worker.js` exists beside the runner, which is the built `dist/` code. Under vitest the source files have no `.js` sibling, so the mode is `in-process`. Only in `worker` mode does `src/credentials/secret-file.ts` register `runAsync`. Without it the async calls keep the older path: `lockAsync` waits for `auth.lock` without blocking, and the read and write run on the server thread.
+- **The worker** (`src/credentials/secret-file-worker.ts`) takes `auth.lock` itself with `withAuthLock`, so only the worker waits for it. It then calls `fileHas`, `fileFind`, `fileAdd` or `fileRemove` and posts back the value or the error. The thread is unref'd, and it answers one message and ends. The data folder comes from `workerData`.
+- **One at a time.** The main thread keeps one queue. The next worker starts only after the previous one has exited and its locks are cleaned. So the process never has two workers in the vault at once.
+- **Time limit.** `WORKER_LIMIT_MS` (30 s), or the caller's `timeoutMs`, covers the queue wait, the worker start, the lock wait and the work. Its timer stays referenced until the call settles.
+  - A timeout while the operation runs settles as unconfirmed: `KeyWriteUnconfirmed` for an add, `KeyRemoveUnconfirmed` for a removal, `KeyError("failed")` for a read. The worker is terminated.
+  - A timeout while the operation still waits in the queue rejects with `KeyError("failed")`. Nothing ran.
+  - A write that is cut after its rename may already be committed. That is what "unconfirmed" means.
+- **Errors.** The worker sends a `KeyError` as its code and fixed message, and a `StoreError` as its kind, file and fixed detail. `decodeError` rebuilds them on the main thread. Any other error becomes `KeyError("failed")` with fixed text. A malformed or missing answer, or a worker that exits without answering, is an unconfirmed write or removal.
+- **No secret in a side channel.** The value of an `add` travels only in the `postMessage` to the worker. It is never in `workerData`, an error, a log line or a test name.
+- **Lock ownership across threads.** A worker thread has the pid of its process, so a pid file cannot tell the main thread's lock from the worker's. The design relies on two facts:
+  1. The main thread takes `auth.lock` (and the move lock) only inside synchronous code. When a worker's `exit` event runs, the main thread holds no lock.
+  2. The queue starts the next worker only after that exit and its cleanup.
+  So when a worker exits without saying it is done, the main thread calls `releaseLockIfOurs` (`src/home-migrate.ts`) for `auth.lock` and the home lock. It removes a lock only when its pid file names this process, and the remaining lock can only be the worker's. A lock of another process, or one without a pid file, stays.
+- **Test hooks.** `setSecretFileWorkerLimitForTests` and `secretFileWorkerStartsForTests` throw outside a test run.
+- **Tests.** `tests/secret-file-runner.test.ts` (unit: the mode, the error codec, `parseFileOp`, `releaseLockIfOurs`, the hooks). `tests/secret-file-worker.test.ts` with `tests/fixtures/secret-file-worker-driver.mjs` run the built `dist/` modules: the add, find, has and remove round trip, the `wrong-key`, `no-key` and `not-json` errors, the add and remove timeouts, the queue order, and a FIFO `secrets.json`. The FIFO case starts `findItemAsync` while the main thread keeps running timers and `setImmediate` ticks, then writes the vault into the FIFO.
+
 ### Sharing answer (#887)
 
 Each person account has `metricsSharing: { answer, changed }` in `users.json`; no field means `unasked`, and

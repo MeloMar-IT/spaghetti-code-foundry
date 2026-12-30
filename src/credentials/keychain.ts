@@ -1,6 +1,7 @@
 import { spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
-import { appendFileSync, realpathSync, statSync } from "node:fs";
+import { appendFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { Writable } from "node:stream";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { setupOf } from "../platform/setup.js";
 import { KeyError, KeyRemoveUnconfirmed, KeyWriteUnconfirmed, type KeyErrorCode } from "./key-error.js";
@@ -20,6 +21,25 @@ export interface FileBackend {
   accounts(service: string): string[];
   /** Runs a sync file access under the auth lock, waiting for the lock without blocking the event loop. */
   lockAsync?<T>(access: () => T): Promise<T>;
+  /**
+   * Runs the whole operation (the wait for the lock, the read, the decryption, the write) off the main thread.
+   * When it is there, the async calls use it instead of `lockAsync`.
+   */
+  runAsync?<O extends FileOp>(op: O, o?: { timeoutMs?: number }): Promise<FileOpResult[O["op"]]>;
+}
+
+/** One operation on the secret file, as it travels to a worker. `value` goes only in the message of `add`. */
+export type FileOp =
+  | { op: "has"; service: string; account: string }
+  | { op: "find"; service: string; account: string }
+  | { op: "add"; service: string; account: string; value: string }
+  | { op: "remove"; service: string; account: string };
+
+export interface FileOpResult {
+  has: boolean;
+  find: string | undefined;
+  add: undefined;
+  remove: boolean;
 }
 
 let fileImpl: FileBackend | undefined;
@@ -33,9 +53,13 @@ function fileBackend(): FileBackend {
   return fileImpl;
 }
 
-/** A file access of the async calls: the wait for `auth.lock` does not block the event loop. */
-async function fileAsync<T>(access: (b: FileBackend) => T): Promise<T> {
+/**
+ * A file operation of the async calls. With `runAsync` the whole operation runs in a worker. Without it the wait for
+ * `auth.lock` does not block the event loop, and the access runs here.
+ */
+async function fileOp<O extends FileOp>(op: O, access: (b: FileBackend) => FileOpResult[O["op"]], opts?: { timeoutMs?: number }): Promise<FileOpResult[O["op"]]> {
   const b = fileBackend();
+  if (b.runAsync) return b.runAsync(op, opts?.timeoutMs === undefined ? undefined : { timeoutMs: opts.timeoutMs });
   return b.lockAsync ? b.lockAsync(() => access(b)) : access(b);
 }
 
@@ -115,9 +139,48 @@ export interface SecurityResult {
   stdout: string;
 }
 
+/** Where a tool call records itself (#2039): an absolute file path and the uuid of the change. */
+export interface ToolRecord {
+  path: string;
+  id: string;
+}
+
 export interface SecurityOptions {
   timeoutMs?: number;
   maxBuffer?: number;
+  /**
+   * securityAsync only: the tool starts through /bin/sh. The parent writes `{version:1,id,pid,time}` to `path` before it
+   * sends `go` on fd 3, so the tool runs only after its record is on disk. A record that cannot be written kills the
+   * tool before it runs.
+   */
+  record?: ToolRecord;
+}
+
+/** Starts the tool only after the parent said `go` on fd 3; end of file (the parent is gone) ends it with 125. */
+const SH = "/bin/sh";
+const WRAPPER = 'read _ <&3 || exit 125\nexec "$@"';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The call did not start: the tool never ran and nothing changed. Not an "unconfirmed" write or removal. */
+class KeyNotRun extends KeyError {
+  constructor(message: string) {
+    super("failed", message);
+    this.name = "KeyNotRun";
+  }
+}
+
+/** The program and arguments to spawn. With a record the tool runs behind the shell gate. */
+function toolCommand(bin: string, full: string[], record?: ToolRecord): { file: string; args: string[] } {
+  if (!record) return { file: bin, args: full };
+  if (!isAbsolute(record.path) || !UUID.test(record.id)) throw new Error("securityAsync: a tool record needs an absolute path and a uuid");
+  return { file: SH, args: ["-c", WRAPPER, "scf-keychain-tool", bin, ...full] };
+}
+
+/** Through a tmp file and a rename: a failed write never destroys the earlier record. */
+function writeRecord(record: ToolRecord, pid: number): void {
+  const tmp = `${record.path}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ version: 1, id: record.id, pid, time: new Date().toISOString() }) + "\n", { mode: 0o600 });
+  renameSync(tmp, record.path);
 }
 
 /** The calls that take a keychain file as their last argument. */
@@ -133,6 +196,13 @@ export interface KeychainTestBackend {
 
 let testBackend: KeychainTestBackend | undefined;
 let spawnObserver: ((bin: string) => void) | undefined;
+let beforeRecordHook: ((shellPid: number) => void) | undefined;
+
+/** Tests only: called with the pid of the shell after a recorded call spawned it, before the record is written. */
+export function setBeforeRecordHookForTests(hook: ((shellPid: number) => void) | undefined): void {
+  testsOnly(hook);
+  beforeRecordHook = hook;
+}
 
 /** Test hooks can only be set in a test run; clearing them is always allowed. */
 function testsOnly(value: unknown): void {
@@ -172,33 +242,56 @@ function limited(call: Promise<SecurityResult>, timeoutMs: number): Promise<Secu
 
 /**
  * Like `security()`, but it does not block the event loop. `input` goes to the tool's stdin. The tool is killed after
- * the time limit.
+ * the time limit. With `opts.record` the tool starts through /bin/sh and runs only after its pid is on disk (#2039).
  */
 export async function securityAsync(args: string[], opts?: SecurityOptions & { input?: string }): Promise<SecurityResult> {
   const { bin, full } = prepareCall(args);
   const timeoutMs = opts?.timeoutMs ?? TIMEOUT_MS;
   const input = opts?.input;
   if (testBackend?.bin === bin) return testBackend.runAsync ? limited(testBackend.runAsync(full, input), timeoutMs) : testBackend.run(full, input);
+  const record = opts?.record;
+  const command = toolCommand(bin, full, record);
   spawnObserver?.(bin);
   const maxBuffer = opts?.maxBuffer ?? ASYNC_MAX_BUFFER;
   return new Promise((done, fail) => {
-    const child =
-      input === undefined
-        ? spawn(bin, full, { detached: true, stdio: ["ignore", "pipe", "ignore"] })
-        : spawn(bin, full, { detached: true, stdio: ["pipe", "pipe", "ignore"] });
+    const child = record
+      ? input === undefined
+        ? spawn(command.file, command.args, { detached: true, stdio: ["ignore", "pipe", "ignore", "pipe"] })
+        : spawn(command.file, command.args, { detached: true, stdio: ["pipe", "pipe", "ignore", "pipe"] })
+      : input === undefined
+        ? spawn(command.file, command.args, { detached: true, stdio: ["ignore", "pipe", "ignore"] })
+        : spawn(command.file, command.args, { detached: true, stdio: ["pipe", "pipe", "ignore"] });
     // a tool that ends without reading its input (EPIPE) is told by its exit code
     child.stdin?.on("error", () => {});
-    child.stdin?.end(input);
     const chunks: Buffer[] = [];
     let size = 0;
     let problem: string | undefined;
+    let notRun = false;
     const stop = (code: string) => {
       problem ??= code;
       child.kill("SIGKILL");
-      child.stdout.destroy(); // a grandchild may hold the pipe open
+      child.stdout?.destroy(); // a grandchild may hold the pipe open
     };
+    if (record) {
+      const gate = child.stdio[3];
+      const out = gate instanceof Writable ? gate : undefined;
+      out?.on("error", () => {});
+      try {
+        if (child.pid === undefined) throw new Error("no pid"); // the 'error' event tells why
+        beforeRecordHook?.(child.pid);
+        writeRecord(record, child.pid);
+        out?.end("go\n"); // only now may the shell run the tool
+      } catch {
+        notRun = true;
+        stop("ERECORD"); // the shell still waits for `go`: it never runs the tool
+      }
+      if (!notRun) child.stdin?.end(input);
+      else child.stdin?.destroy();
+    } else {
+      child.stdin?.end(input);
+    }
     const timer = setTimeout(() => stop("ETIMEDOUT"), timeoutMs);
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
       size += chunk.length;
       if (size > maxBuffer) stop("ENOBUFS");
       else chunks.push(chunk);
@@ -209,7 +302,8 @@ export async function securityAsync(args: string[], opts?: SecurityOptions & { i
     });
     child.on("close", (status) => {
       clearTimeout(timer);
-      if (problem) fail(cannotRun(problem));
+      if (notRun) fail(new KeyNotRun(`the Keychain tool could not run (${problem})`));
+      else if (problem) fail(cannotRun(problem));
       else done({ status, stdout: Buffer.concat(chunks).toString("utf8") });
     });
   });
@@ -269,7 +363,7 @@ const deleteArgs = (service: string, account: string) => ["delete-generic-passwo
 
 /** The tool did not finish (for example a timeout): the item may have changed. */
 function unfinishedWrite(e: unknown): never {
-  if (e instanceof KeyError && e.code === "failed") throw new KeyWriteUnconfirmed(e.message);
+  if (e instanceof KeyError && e.code === "failed" && !(e instanceof KeyNotRun)) throw new KeyWriteUnconfirmed(e.message);
   throw e;
 }
 
@@ -282,7 +376,7 @@ function checkWritten(r: SecurityResult, problem: string): void {
 
 /** The tool did not finish (for example a timeout): the item may be gone. */
 function unfinishedRemove(e: unknown): never {
-  if (e instanceof KeyError && e.code === "failed") throw new KeyRemoveUnconfirmed(e.message);
+  if (e instanceof KeyError && e.code === "failed" && !(e instanceof KeyNotRun)) throw new KeyRemoveUnconfirmed(e.message);
   throw e;
 }
 
@@ -307,7 +401,13 @@ function writeItem(service: string, account: string, value: string, problem: str
 }
 
 async function writeItemAsync(service: string, account: string, value: string, problem: string, opts?: SecurityOptions): Promise<void> {
-  if (secretBackend() === "file") return fileAsync((b) => b.add(service, account, value));
+  if (secretBackend() === "file") {
+    await fileOp({ op: "add", service, account, value }, (b) => {
+      b.add(service, account, value);
+      return undefined;
+    }, opts);
+    return;
+  }
   let r: SecurityResult;
   try {
     r = await securityAsync(addArgs(service, account), { ...opts, input: addInput(value) });
@@ -350,7 +450,7 @@ function hasOutcome(r: SecurityResult): boolean {
 
 /** Like `hasItem`, but the call to the tool does not block the event loop. */
 export async function hasItemAsync(service: string, account: string, opts?: SecurityOptions): Promise<boolean> {
-  if (secretBackend() === "file") return fileAsync((b) => b.has(service, account));
+  if (secretBackend() === "file") return fileOp({ op: "has", service, account }, (b) => b.has(service, account), opts);
   return hasOutcome(await securityAsync(hasArgs(service, account), opts));
 }
 
@@ -361,9 +461,12 @@ export function findItem(service: string, account: string): string | undefined {
 
 /** Like `findItem`, but the call to the tool does not block the event loop (the encrypted file is read at once). */
 export async function findItemAsync(service: string, account: string, opts?: SecurityOptions): Promise<string | undefined> {
-  if (secretBackend() === "file") return itemValue(await fileAsync(() => readFileItem(service, account)));
+  if (secretBackend() === "file") return itemValue(withNewline(await fileOp({ op: "find", service, account }, (b) => b.find(service, account), opts)));
   return itemValue(itemOutput(await securityAsync(findArgs(service, account), opts), UNREADABLE));
 }
+
+/** A file value in the form the tool prints it. */
+const withNewline = (value: string | undefined): string | undefined => (value === undefined ? undefined : `${value}\n`);
 
 function itemValue(out: string | undefined): string | undefined {
   if (out === undefined) return undefined;
@@ -434,7 +537,7 @@ export function deleteItem(service: string, account: string): boolean {
 
 /** Like `deleteItem`, but the call to the tool does not block the event loop. */
 export async function deleteItemAsync(service: string, account: string, opts?: SecurityOptions): Promise<boolean> {
-  if (secretBackend() === "file") return fileAsync((b) => b.remove(service, account));
+  if (secretBackend() === "file") return fileOp({ op: "remove", service, account }, (b) => b.remove(service, account), opts);
   let r: SecurityResult;
   try {
     r = await securityAsync(deleteArgs(service, account), opts);
@@ -460,7 +563,11 @@ export function findKey(keyId: string): string | undefined {
 
 /** Like `findKey`, but the call to the tool does not block the event loop (the encrypted file is read at once). */
 export async function findKeyAsync(keyId: string, opts?: SecurityOptions): Promise<string | undefined> {
-  if (secretBackend() === "file") return checkedKey(readFileItem(KEYCHAIN_SERVICE, keyId));
+  if (secretBackend() === "file") {
+    const b = fileBackend();
+    if (!b.runAsync) return checkedKey(readFileItem(KEYCHAIN_SERVICE, keyId));
+    return checkedKey(withNewline(await fileOp({ op: "find", service: KEYCHAIN_SERVICE, account: keyId }, (x) => x.find(KEYCHAIN_SERVICE, keyId), opts)));
+  }
   return checkedKey(itemOutput(await securityAsync(findArgs(KEYCHAIN_SERVICE, keyId), opts), KEY_PROBLEM));
 }
 

@@ -192,3 +192,52 @@ export function dispatchAnswer(json: unknown, repo: string): { runId: number; ur
   if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) return undefined;
   return { runId: id, url: goodUrl(json.html_url, repo, id) };
 }
+
+// ---- the artifacts of a run (#1933) ----
+
+export interface RunArtifact {
+  id: number;
+  name: string;
+  bytes: number;
+  url: string;
+}
+
+export const MAX_RUN_ARTIFACTS = 20;
+const ARTIFACT_NAME_RE = /^[^\p{C}\p{Zl}\p{Zp}]+$/u;
+
+/** The artifacts of a run (the first page of 100), as GitHub answers them. The token goes only into this one `gh` child. */
+export async function ghRunArtifacts(token: string, repo: string, runId: number): Promise<unknown> {
+  checkNames(repo);
+  if (!Number.isSafeInteger(runId) || runId < 1) throw new GitHubFailed("failed");
+  let out: string;
+  try {
+    out = await gh(["api", `repos/${repo}/actions/runs/${runId}/artifacts?per_page=100`, "--method", "GET"], deployEnv(token), DEPLOY_CALL_MS);
+  } catch (e) {
+    const kind = kindOf(e);
+    throw new GitHubFailed(kind === "gone" ? "failed" : kind);
+  }
+  return parse(out);
+}
+
+/**
+ * Up to 20 artifacts of an answer: expired ones are skipped, a name that is not printable text becomes `(unnamed)`, and the link is
+ * always built from the repository, the run and the artifact, never copied. `left` is how many GitHub reports beyond those shown.
+ * `undefined` when the answer has no `artifacts` list.
+ */
+export function artifactList(json: unknown, o: { repo: string; runId: number }): { artifacts: RunArtifact[]; left: number } | undefined {
+  if (!isObject(json) || !Array.isArray(json.artifacts)) return undefined;
+  const list: unknown[] = json.artifacts;
+  const artifacts: RunArtifact[] = [];
+  for (const a of list) {
+    if (artifacts.length >= MAX_RUN_ARTIFACTS) break;
+    if (!isObject(a) || a.expired === true) continue;
+    const id = a.id;
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) continue;
+    const name = typeof a.name === "string" && a.name.length >= 1 && a.name.length <= 200 && ARTIFACT_NAME_RE.test(a.name) ? a.name : "(unnamed)";
+    const size = a.size_in_bytes;
+    const bytes = typeof size === "number" && Number.isSafeInteger(size) && size >= 0 ? size : 0;
+    artifacts.push({ id, name, bytes, url: `https://github.com/${o.repo}/actions/runs/${o.runId}/artifacts/${id}` });
+  }
+  const total = typeof json.total_count === "number" && Number.isSafeInteger(json.total_count) ? json.total_count : list.length;
+  return { artifacts, left: Math.max(0, total - artifacts.length) };
+}

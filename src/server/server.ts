@@ -50,6 +50,7 @@ import { replayPlatformLoginAudits } from "../auth/platform-logins.js";
 import { disposePlatformAccess, platformAccessOn, platformRoutes, preparePlatformAccess, refreshStream, usePlatformAccess, type PlatformTarget } from "./platform-access.js";
 import { platformWatchTarget } from "./workspace-scope.js";
 import { metricsShareRoutes } from "./api-metrics-share.js";
+import { jiraPersonOf } from "./jira-people.js";
 import { mailNotifyRoutes } from "./api-mail-notify.js";
 import { adminRoutes } from "./api-admin.js";
 import { connectorRoutes } from "./api-connectors.js";
@@ -91,7 +92,7 @@ import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
 import { agentRoleRoutes } from "./api-agent-roles.js";
-import { environmentRoutes, previewServiceOf } from "./api-environments.js";
+import { environmentRoutes, previewServiceOf, smokeServiceOf } from "./api-environments.js";
 import { deployRoutes, deploysOf } from "./api-deploy.js";
 import { onboardingRoutes } from "./api-onboarding.js";
 import { stopSignIns } from "../onboarding.js";
@@ -659,7 +660,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   };
   opts.onStartStage?.("watchers");
   let budgetFor: ReturnType<typeof budgetService> | undefined;
-  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld, containersUp,
+  const watchers = new WatcherManager({ jiraPerson: jiraPersonOf, scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld, containersUp,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return turnIssues(ctx); } catch { return undefined; } },
     disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace, log: (m) => log(`[disk] ${m}`) }) : undefined,
@@ -836,6 +837,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (!retired()) deploysOf(ctx, retired).resume();
     // previews of waiting stories (#1791): started and followed by one sweep; a start waits while the install is import-paused
     if (!retired()) previewServiceOf(ctx, retired).start();
+    // the running app is checked after a deploy or a ready preview (#1933); held while the install is import-paused
+    if (!retired()) smokeServiceOf(ctx, retired).start();
     // Audit sinks of plugins (#1713) go on where they stopped; before the clean-up, so it knows which lines are not sent yet.
     startAuditDelivery({ off: queueWaits });
     auditSweep();
@@ -1378,6 +1381,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopDeployRecovery();
       deploysOf(ctx).stop();
       void previewServiceOf(ctx).stop();
+      // waits (at most 20 s) for a check that is running; the close promise below includes it
+      const smokeStopped = smokeServiceOf(ctx).stop();
       clearInterval(helpTimer);
       runWatches?.stop();
       selfHeal?.stop();
@@ -1418,7 +1423,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       plugins.dispose?.();
       void usageIdle(2000);
       // the listener is closed and the reads of platform access are settled (their sign-ins disposed) before this resolves
-      return Promise.all([listenerClosed, disposePlatformAccess(), sendBackStopped, alertsIdle]).then(() => undefined);
+      return Promise.all([listenerClosed, disposePlatformAccess(), sendBackStopped, alertsIdle, smokeStopped]).then(() => undefined);
     },
   };
   if (warming) result.begin = begin;

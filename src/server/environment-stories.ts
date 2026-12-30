@@ -6,6 +6,7 @@ import {
   type AncestryChecks, type CheckBudget, type DeployedWhere,
 } from "../environments/deployed.js";
 import type { PreviewView } from "../environments/preview-store.js";
+import type { SmokeView } from "../environments/smoke-store.js";
 import type { EnvironmentsAnswer, EnvironmentState } from "../environments/read.js";
 import { runOrigin } from "../your-turn.js";
 import { projectRun } from "./api-preview.js";
@@ -35,6 +36,20 @@ export interface StoryDeployed {
   environments: DeployedWhere[];
   /** The preview of the story's branch (#1791), when the repository names a preview environment and one was started. */
   preview?: PreviewView;
+  /** The check of that preview (#1934). */
+  previewCheck?: SmokeView;
+}
+
+export type CheckOf = (githubEnvironment: string, commit: string) => SmokeView | undefined;
+
+/** Adds `check` to each environment that is deployed (`deployed === true`); the others are left as they are. */
+export function withChecks(list: DeployedWhere[], commit: string, checkOf?: CheckOf): DeployedWhere[] {
+  if (!checkOf) return list;
+  return list.map((e) => {
+    if (e.deployed !== true) return e;
+    const check = checkOf(e.github_environment, commit);
+    return check ? { ...e, check } : e;
+  });
 }
 
 export interface StoriesAnswer {
@@ -133,7 +148,11 @@ export async function storyEnvironments(o: {
   budgetMs?: number;
   /** The preview of an issue (#1791); never throws. Applied to every story, with or without a commit. */
   previewOf?: (issue: number) => PreviewView | undefined;
-}): Promise<StoriesAnswer & { answer: EnvironmentsAnswer }> {
+  /** The check of a deployed environment for a commit (#1934); never throws. Asked only for `deployed: true`. */
+  checkOf?: CheckOf;
+  /** The check of a story's preview (#1934); never throws. Asked only for a story with a preview. */
+  previewCheckOf?: (issue: number, preview: PreviewView) => SmokeView | undefined;
+}):Promise<StoriesAnswer & { answer: EnvironmentsAnswer }> {
   const budget = checkBudget(o.budgetMs ?? STORIES_MS);
   try {
     const read = await within(o.read(), budget);
@@ -153,13 +172,14 @@ export async function storyEnvironments(o: {
     for (const issue of o.issues) {
       const commit = commits.get(issue);
       const preview = o.previewOf?.(issue);
-      const shown = preview ? { preview } : {};
+      const previewCheck = preview ? o.previewCheckOf?.(issue, preview) : undefined;
+      const shown = { ...(preview ? { preview } : {}), ...(previewCheck ? { previewCheck } : {}) };
       if (!commit) {
         stories.push({ issue, commit: null, environments: [], ...shown });
         continue;
       }
       const r = await whereDeployed(commit, answer, gitDir, checker, budget);
-      stories.push({ issue, commit, environments: r.environments, ...shown });
+      stories.push({ issue, commit, environments: withChecks(r.environments, commit, o.checkOf), ...shown });
     }
     return { stories, storiesComplete: complete && read !== LATE, answer };
   } finally {

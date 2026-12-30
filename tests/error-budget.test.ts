@@ -6,10 +6,12 @@ import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunSummary } from "../src/engine/state.js";
 import { auditPath } from "../src/auth/audit.js";
-import { backText, budgetOf, burnPercent, burningTargets, burnText, daysLeft, edgeTargets, edgeText, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
+import { backText, budgetOf, burnPercent, burningTargets, burnText, daysLeft, edgeTargets, edgeText, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, pendingTargets, pendingText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
 import { backLines, readBudgetFile, setOverride, settleBudget } from "../src/reliability/budget-record.js";
 import { markUp, type UpRecord } from "../src/reliability/record.js";
-import { DEFAULT_SETTINGS, computeReliability, type ReliabilityInput } from "../src/reliability/targets.js";
+import { DEFAULT_SETTINGS, computeReliability, pendingAnalysis, pendingBadStories, type ReliabilityInput } from "../src/reliability/targets.js";
+import { deliveryEvidenceUncertain } from "../src/server/budget-service.js";
+import type { OutcomeFacts } from "../src/outcome-facts.js";
 import { reliabilityRoutes } from "../src/server/api-reliability.js";
 import { epicOf } from "../src/queue/issue-list.js";
 
@@ -70,6 +72,120 @@ describe("when one more bad event would use up a budget (#1527)", () => {
     const results = computeReliability(faults(15, 1), DEFAULT_SETTINGS).filter((t) => t.id === "fault_found");
     expect(edgeTargets(results)).toHaveLength(1);
     expect(edgeTargets(results.map((t) => ({ ...t, counts: "minutes" as const })))).toEqual([]);
+  });
+});
+
+describe("stories still running that already needed help (#2036)", () => {
+  let k = 0;
+  const story = (issue: string | number, over: Partial<RunSummary> = {}): RunSummary => ({
+    runId: `p${++k}`, flow: "story", flowDef: {}, task: "", vars: { github_repo: "o/a", issue: String(issue) }, repo: "o/a", status: "succeeded", runDir: `/x/p${k}`,
+    startedAt: ago(5 * HOUR), finishedAt: ago(4 * HOUR), totalCostUsd: 0, history: [], state: {}, ...over,
+  } as unknown as RunSummary);
+  const failedRun = (issue: number) => story(issue, { status: "failed" });
+  const openRun = (issue: number | string, status: string = "running", over: Partial<RunSummary> = {}) => story(issue, { status, finishedAt: undefined, ...over } as Partial<RunSummary>);
+  const factsFor = (runs: RunSummary[], over: Record<string, Record<string, unknown>> = {}) => new Map(runs.map((r) => [r.runId, {
+    runId: r.runId, evidence: { stream: true, read: true, manifest: true, incomplete: false }, pushed: true, delivered: r.status === "succeeded", policyBlocks: 0, observeDenies: 0,
+    policyBadAt: [], linesSkipped: 0, models: [], policies: [], approvals: { decided: 0, totalMs: 0, maxMs: 0 }, resumes: 0, ...over[r.runId],
+  } as unknown as OutcomeFacts]));
+  const pendingOf = (runs: RunSummary[], over: Record<string, Record<string, unknown>> = {}) => pendingBadStories(runs, factsFor(runs, over));
+
+  it("finds a story with a failed run and a stopped run", () => {
+    expect(pendingOf([failedRun(10), openRun(10, "stopped")])).toEqual({ count: 1, issues: [10] });
+  });
+
+  it("finds a story with a cancelled run and a running run", () => {
+    expect(pendingOf([story(11, { status: "cancelled" }), openRun(11)])).toEqual({ count: 1, issues: [11] });
+  });
+
+  it("finds a waiting run that was resumed, with no facts", () => {
+    const r = openRun(12, "waiting", { resumes: 1 });
+    expect(pendingBadStories([r], new Map())).toEqual({ count: 1, issues: [12] });
+  });
+
+  it("finds an undelivered run with a decided approval plus a running run", () => {
+    const a = story(13, { status: "succeeded" });
+    const b = openRun(13);
+    expect(pendingOf([a, b], { [a.runId]: { delivered: false, approvals: { decided: 1, totalMs: 1, maxMs: 1 } } })).toEqual({ count: 1, issues: [13] });
+  });
+
+  it("does not find stories that did not need help, ended, were delivered, or are refinements", () => {
+    const runningOnly = openRun(1);
+    const approvalOnOpen = openRun(2);
+    expect(pendingOf([runningOnly])).toEqual({ count: 0, issues: [] });
+    expect(pendingOf([approvalOnOpen], { [approvalOnOpen.runId]: { approvals: { decided: 1, totalMs: 1, maxMs: 1 } } }).count).toBe(0);
+    expect(pendingOf([failedRun(3), failedRun(3)]).count).toBe(0);
+    expect(pendingOf([failedRun(4), story(4), openRun(4)]).count).toBe(0); // delivered
+    expect(pendingOf([failedRun(5), openRun(5, "running", { source: "refinement x" })].map((r, i) => (i === 0 ? { ...r, source: "refinement x" } : r))).count).toBe(0);
+    expect(pendingOf([failedRun(6), openRun(6)].map((r) => ({ ...r, vars: { github_repo: "o/a", pr: "6" } }))).count).toBe(0);
+  });
+
+  it("counts malformed issue suffixes but does not list them, and sorts the rest", () => {
+    const runs = ["12junk", "12.5", "9999999999999999999999"].flatMap((s) => [story(s, { status: "failed" }), openRun(s)]);
+    expect(pendingOf(runs)).toEqual({ count: 3, issues: [] });
+    expect(pendingOf([failedRun(30), openRun(30), failedRun(20), openRun(20)])).toEqual({ count: 2, issues: [20, 30] });
+  });
+
+  it("names the open stories, whose delivery decides them", () => {
+    const runs = [failedRun(10), openRun(10), story(11)];
+    expect(pendingAnalysis(runs, factsFor(runs)).openKeys).toEqual(["o/a#issue:10"]);
+  });
+
+  it("looks for unreadable evidence only of the stories that are open", () => {
+    const old = (issue: number, status: string, read: boolean) => {
+      const r = story(issue, { status, finishedAt: ago(20 * DAY) } as Partial<RunSummary>);
+      return { r, f: { evidence: { read, incomplete: false }, linesSkipped: 0 } as unknown as OutcomeFacts };
+    };
+    const unrelated = old(1, "succeeded", false);
+    const own = old(10, "succeeded", false);
+    const input = (rows: { r: RunSummary; f: OutcomeFacts }[]) => ({ runs: rows.map((x) => x.r), facts: new Map(rows.map((x) => [x.r.runId, x.f])) });
+    const openKeys = new Set(["o/a#issue:10"]);
+    expect(deliveryEvidenceUncertain(input([unrelated]), openKeys)).toBe(false);
+    expect(deliveryEvidenceUncertain(input([unrelated, own]), openKeys)).toBe(true);
+    expect(deliveryEvidenceUncertain(input([own]), new Set())).toBe(false);
+    expect(deliveryEvidenceUncertain(input([old(10, "succeeded", true)]), openKeys)).toBe(false);
+  });
+
+  it("says it failed, not that nothing is pending, when it cannot work", () => {
+    const bad = { get: () => { throw new Error("boom"); } } as unknown as ReadonlyMap<string, OutcomeFacts>;
+    expect(pendingBadStories([failedRun(1), openRun(1)], bad)).toEqual({ count: 0, issues: [], failed: true });
+  });
+
+  const withGood = (good: number, extra: RunSummary[]): ReliabilityInput => {
+    const runs = [...Array.from({ length: good }, (_, i) => story(100 + i)), ...extra];
+    return { ...empty(), runs, facts: factsFor(runs) };
+  };
+  const pendingFor = (input: ReliabilityInput) => pendingTargets(computeReliability(input, DEFAULT_SETTINGS), pendingBadStories(input.runs, input.facts));
+
+  it("lists the stories target for 9 good stories and 1 pending one, and for none counted", () => {
+    const extra = [failedRun(10), openRun(10, "waiting")];
+    expect(pendingFor(withGood(9, extra))).toMatchObject([{ id: "stories_unaided", used: 0, allowed: 0.9, pending: 1, issues: [10] }]);
+    expect(pendingFor(withGood(0, extra))).toMatchObject([{ id: "stories_unaided", pending: 1 }]);
+  });
+
+  it("lists nothing for 19 good stories, nothing pending, or a budget that is used up", () => {
+    expect(pendingFor(withGood(19, [failedRun(10), openRun(10)]))).toEqual([]);
+    expect(pendingFor(withGood(9, [openRun(10)]))).toEqual([]);
+    expect(pendingFor(withGood(4, [failedRun(1), failedRun(10), openRun(10)]))).toEqual([]);
+  });
+
+  it("only judges the stories target, and shows at most 5 issues", () => {
+    const results = computeReliability(withGood(0, []), DEFAULT_SETTINGS);
+    const found = pendingTargets(results, { count: 7, issues: [1, 2, 3, 4, 5, 6, 7] });
+    expect(found.map((t) => t.id)).toEqual(["stories_unaided"]);
+    expect(found[0]!.issues).toEqual([1, 2, 3, 4, 5]);
+    expect(pendingTargets(results, { count: 0, issues: [] })).toEqual([]);
+  });
+
+  it("predicts the spent budget: it is spent once the story ends failed", () => {
+    expect(spentTargets(computeReliability(withGood(9, [failedRun(10), openRun(10, "waiting")]), DEFAULT_SETTINGS))).toEqual([]);
+    const ended = withGood(9, [failedRun(10), story(10, { status: "failed", finishedAt: ago(HOUR) })]);
+    expect(spentTargets(computeReliability(ended, DEFAULT_SETTINGS)).map((t) => t.id)).toEqual(["stories_unaided"]);
+  });
+
+  it("says it in words", () => {
+    const [t] = pendingFor(withGood(9, [failedRun(10), openRun(10)]));
+    expect(pendingText(t!)).toBe("Stories done without help: 0 bad stories in 7 days, 0.9 allowed, 1 more already needed help and are still running (#10); if they end as bad, the budget is used up");
+    expect(pendingText({ ...t!, issues: [] })).not.toContain("(#");
   });
 });
 

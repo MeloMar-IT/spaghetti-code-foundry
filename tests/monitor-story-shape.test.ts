@@ -144,7 +144,7 @@ describe("a buildable story", () => {
 });
 
 const DETECTORS = [
-  "error-budget-low", "error-budget-edge", "restart-loop", "watcher-error", "label-mismatch", "github-limit", "watcher-silent", "unexplained-failure", "self-update", "memory-growth", "disk-low",
+  "error-budget-low", "error-budget-edge", "error-budget-pending", "restart-loop", "watcher-error", "label-mismatch", "github-limit", "watcher-silent", "unexplained-failure", "self-update", "memory-growth", "disk-low",
   "ci-main-red", "branch-red", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "bot-prs", "develop-red", "slow-test-file", "monitor-blind", "test-suite-slow", "load-sensitive-test", "dead-chain",
   "same-step-failing", "develop-turn-held", "detector-failed", "repeated-tool-denial", "something-unknown",
 ];

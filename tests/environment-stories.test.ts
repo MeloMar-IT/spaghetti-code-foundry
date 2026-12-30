@@ -166,6 +166,51 @@ describe("storyEnvironments: the scan", () => {
   });
 });
 
+describe("storyEnvironments: checks (#1934)", () => {
+  const view = { source: "deploy", environment: "same", commit: C1, state: "failed", checkedAt: "2030-01-01T00:00:00.000Z", paths: [], skipped: 0, failing: "/health" } as const;
+  const read = async () => answerOf(env("same", { state: "deployed", sha: C1 }), env("none", { state: "none" }), env("unk", { state: "unknown", reason: "why" }));
+
+  it("joins a check to the deployed environment only, and asks only for it", async () => {
+    const { runs } = fake([{ out: `COMMIT: ${C1}` }]);
+    const checkOf = vi.fn(() => view);
+    const a = await run(runs, [7], { read, checkOf });
+    const byName = Object.fromEntries(a.stories[0]!.environments.map((e) => [e.name, e]));
+    expect(byName.same).toMatchObject({ deployed: true, check: view });
+    expect(byName.none).not.toHaveProperty("check");
+    expect(byName.unk).not.toHaveProperty("check");
+    expect(checkOf).toHaveBeenCalledTimes(1);
+    expect(checkOf).toHaveBeenCalledWith("same", C1);
+  });
+
+  it("adds no key without the options, or when nothing is found", async () => {
+    const { runs } = fake([{ out: `COMMIT: ${C1}` }]);
+    const a = await run(runs, [7], { read });
+    expect(a.stories[0]!.environments[0]).not.toHaveProperty("check");
+    const b = await run(runs, [7], { read, checkOf: () => undefined, previewOf: () => undefined, previewCheckOf: () => view });
+    expect(b.stories[0]).not.toHaveProperty("previewCheck");
+    expect(b.stories[0]!.environments[0]).not.toHaveProperty("check");
+  });
+
+  it("adds the check of a preview with or without a commit, and asks only for a story with a preview", async () => {
+    const { runs } = fake([{ issue: "7", out: `COMMIT: ${C1}` }]);
+    const prev = { environment: "preview", state: "queued", branch: "feature/3", startedAt: "2030-01-01T00:00:00.000Z", runId: "r1" } as const;
+    const previewCheckOf = vi.fn(() => view);
+    const a = await run(runs, [3, 7, 9], { read, previewOf: (n: number) => (n === 9 ? undefined : prev), previewCheckOf });
+    expect(a.stories[0]).toMatchObject({ issue: 3, commit: null, previewCheck: view });
+    expect(a.stories[1]).toMatchObject({ issue: 7, previewCheck: view });
+    expect(a.stories[2]).not.toHaveProperty("previewCheck");
+    expect(previewCheckOf.mock.calls.map((c: unknown[]) => c[0])).toEqual([3, 7]);
+  });
+
+  it("gives a story without a commit no check on an environment", async () => {
+    const { runs } = fake([]);
+    const checkOf = vi.fn(() => view);
+    const a = await run(runs, [3], { read, checkOf });
+    expect(a.stories[0]!.environments).toEqual([]);
+    expect(checkOf).not.toHaveBeenCalled();
+  });
+});
+
 describe("storyEnvironments: the time limit", () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });

@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
+import type { JiraPerson } from "./jira-replies.js";
 import { botPrAsks, botPrsResolved } from "../bot-prs.js";
 import { ciWatchFile, mainReds } from "../ci-watch.js";
 import type { Config, WatcherConfig } from "../config.js";
@@ -71,6 +72,8 @@ const BUDGET_REFRESH_MS = 30_000;
 const BUDGET_STALL_MS = 5 * 60_000;
 
 export interface WatcherManagerOptions {
+  /** The Foundry account a Jira account id is mapped to; Jira watchers take replies as answers only with it (#1948). */
+  jiraPerson?: (accountId: string) => JiraPerson | undefined;
   scheduler: Scheduler;
   runsDir: string;
   repo: string;
@@ -175,7 +178,7 @@ export class WatcherManager {
     const at = b.readAt;
     const key = repo.toLowerCase();
     const kept = this.budgetReadings.get(key);
-    if (!kept || !(Date.parse(at) < Date.parse(kept.at))) this.budgetReadings.set(key, { repo, at, low: b.low ?? [], ...(b.burning?.length ? { burning: b.burning } : {}), ...(b.edge?.length ? { edge: b.edge } : {}),...(b.unknown ? { unknown: b.unknown } : {}) });
+    if (!kept || !(Date.parse(at) < Date.parse(kept.at))) this.budgetReadings.set(key, { repo, at, low: b.low ?? [], ...(b.burning?.length ? { burning: b.burning } : {}), ...(b.edge?.length ? { edge: b.edge } : {}), ...(b.pending?.length ? { pending: b.pending } : {}), ...(b.pendingUnsure ? { pendingUnsure: true } : {}),...(b.unknown ? { unknown: b.unknown } : {}) });
     return b;
   }
   /** The GitHub sign-in of each stored repository that has a running watcher. */
@@ -269,6 +272,7 @@ export class WatcherManager {
       if (this.running.has(id)) continue;
       const board = this.boardKey(cfg);
       const watcher = new Watcher(cfg, {
+        ...(this.o.jiraPerson ? { jiraPerson: this.o.jiraPerson } : {}),
         scheduler: this.o.scheduler,
         runsDir: this.o.runsDir,
         repo: this.o.repo,

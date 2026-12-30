@@ -14,6 +14,9 @@ import { TEST_TRIES, type UpdateState } from "../self-update-state.js";
 import { ownerRepo, when } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { ProductFaultFacts } from "./postmortem.js";
+import {
+  applyRecovery, cleanGapScan, MAX_RECOVERY_ENTRIES, mergeRecovery, needed, readRecovery, recoveryFile, recoveryOf, type RecoveryEntry,
+} from "./incident-recovery.js";
 import { cleanFaultFacts, cleanLogin } from "./record-fields.js";
 import type { RepairEntry } from "./repair-log.js";
 
@@ -241,19 +244,6 @@ const cleanGaps = (v: unknown): GapRef[] | undefined => {
   return out.length ? out : undefined;
 };
 
-const cleanGapScan = (v: unknown): GapScan | undefined => {
-  if (!isObject(v) || typeof v.repo !== "string" || v.repo === "" || !isTime(v.top)) return undefined;
-  const next = int(v.next);
-  const b = v.boundary;
-  if (next === undefined || next < 1 || !isObject(b)) return undefined;
-  const number = int(b.number);
-  if (number === undefined || number < 1 || !isTime(b.created_at)) return undefined;
-  const h = v.head;
-  const hn = isObject(h) ? int(h.number) : undefined;
-  const head = isObject(h) && hn !== undefined && hn >= 1 && isTime(h.created_at) ? { number: hn, created_at: h.created_at } : undefined;
-  return { repo: v.repo, top: v.top, next, boundary: { number, created_at: b.created_at }, ...(head ? { head } : {}) };
-};
-
 const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
   if (!isObject(v) || typeof v.file !== "string" || !isTime(v.at)) return undefined;
   const repo = text(v.repo);
@@ -289,9 +279,35 @@ const cleanStreaks = (v: unknown): Record<string, string> | undefined => {
   return Object.keys(out).length ? out : undefined;
 };
 
-const cleanRecord = (i: Incident): Incident => {
-  const { postmortem, writeTriedAt, streaks, faultFacts, factsPending, ...rest } = i;
-  const ref = cleanPostmortem(postmortem);
+/**
+ * The login of each pending gap story as the side file last committed it (#2005). It sits at the top of the record, where an older
+ * version keeps it when it drops the inline logins, so a replaced login cannot be confused with the committed one.
+ */
+const cleanGapLogins = (v: unknown): Partial<Record<GapKind, string>> | undefined => {
+  if (!isObject(v)) return undefined;
+  const out: Partial<Record<GapKind, string>> = {};
+  for (const k of GAP_KINDS) {
+    const by = cleanLogin(v[k]);
+    if (by) out[k] = by;
+  }
+  return Object.keys(out).length ? out : undefined;
+};
+
+/** A pending gap with no login of its own takes the committed one. */
+const withLogins = (ref: PostmortemRef | undefined, logins: Partial<Record<GapKind, string>> | undefined): PostmortemRef | undefined => {
+  if (!ref?.gaps || !logins) return ref;
+  return {
+    ...ref,
+    gaps: ref.gaps.map((g) => {
+      const by = logins[g.kind];
+      return g.attempt && g.issue === undefined && !g.by && by ? { ...g, by } : g;
+    }),
+  };
+};
+
+const cleanRecord = (i: Incident & { gapLogins?: unknown }): Incident => {
+  const { postmortem, writeTriedAt, streaks, faultFacts, factsPending, gapLogins, ...rest } = i;
+  const ref = withLogins(cleanPostmortem(postmortem), cleanGapLogins(gapLogins));
   const kept = cleanStreaks(streaks);
   const facts = i.kind === "product-fault" ? cleanFaultFacts(faultFacts) : undefined;
   const pending = i.kind === "product-fault" && factsPending === true && !facts;
@@ -360,14 +376,17 @@ function readRecords(file: string): Records {
   }
 }
 
-interface Parts { main: Records; side: Records; sideKept: Incident[]; incidents: Incident[] }
+interface Parts { main: Records; side: Records; recovery: { entries: RecoveryEntry[]; broken: boolean }; sideKept: Incident[]; incidents: Incident[] }
 
 function readParts(file: string): Parts {
   const main = readRecords(file);
   const side = readRecords(faultIncidentsFile(file));
+  const recovery = readRecovery(recoveryFile(file));
   const sideKept = side.incidents.filter(isFaultKind);
   const ids = new Set(sideKept.map((i) => i.id));
-  return { main, side, sideKept, incidents: [...main.incidents.filter((i) => !isFaultKind(i) || !ids.has(i.id)), ...sideKept] };
+  // A value kept in the side file always wins; the recovery file fills in only what an older version dropped.
+  const incidents = applyRecovery([...main.incidents.filter((i) => !isFaultKind(i) || !ids.has(i.id)), ...sideKept], recovery.entries);
+  return { main, side, recovery, sideKept, incidents };
 }
 
 function compose(p: Parts): { file: IncidentFile; broken: boolean; partial?: boolean } {
@@ -376,7 +395,7 @@ function compose(p: Parts): { file: IncidentFile; broken: boolean; partial?: boo
   const partial = p.main.partial || p.side.partial || p.sideKept.length < p.side.incidents.length;
   return {
     file: { version: 1, incidents: p.incidents, ...(release ? { release } : {}), ...(j && isTime(j.droppedBefore) ? { droppedBefore: j.droppedBefore } : {}) },
-    broken: p.main.broken || p.side.broken,
+    broken: p.main.broken || p.side.broken || p.recovery.broken,
     ...(partial ? { partial: true } : {}),
   };
 }
@@ -395,6 +414,8 @@ export function loadIncidents(file = incidentsFile()): { file: IncidentFile; bro
   const side = faultIncidentsFile(file);
   if (p.main.broken) renameSync(file, `${file}.broken`);
   if (p.side.broken) renameSync(side, `${side}.broken`);
+  const rec = recoveryFile(file);
+  if (p.recovery.broken) renameSync(rec, `${rec}.broken`);
   if (p.main.partial) markLost(file);
   if (p.side.partial || p.sideKept.length < p.side.incidents.length) markLost(side);
   return compose(p);
@@ -411,13 +432,44 @@ function writeAtomic(file: string, data: unknown): void {
   }
 }
 
-/** The records of product faults go to their own file (see faultIncidentsFile); the main file holds only the kinds an older version knows. */
+/** A copy of a record without the gap-scan place, which is kept in the recovery file. */
+function withoutScan(i: Incident): Incident {
+  if (!i.postmortem?.gapScan) return i;
+  const { gapScan: _scan, ...pm } = i.postmortem;
+  return { ...i, postmortem: pm };
+}
+
+/**
+ * The side copy of a record: no gap-scan place, and the logins of the pending gaps under `gapLogins` (see cleanGapLogins). The
+ * side file is written in one step, so the committed login is never ambiguous, even after an older version strips the inline one.
+ */
+function sideCopy(i: Incident): Incident & { gapLogins?: Record<string, string> } {
+  const base = withoutScan(i);
+  const pending = (base.postmortem?.gaps ?? []).flatMap((g): [string, string][] => (g.attempt && g.issue === undefined && g.by ? [[g.kind, g.by]] : []));
+  return pending.length ? { ...base, gapLogins: Object.fromEntries(pending) } : base;
+}
+
+/**
+ * The records of product faults go to their own file (see faultIncidentsFile); the main file holds only the kinds an older version
+ * knows. The values an older version would drop (logins, gap-scan place) go to the recovery file first. Order: recovery, side,
+ * main, then the recovery file without entries that are no longer needed. A file on disk that cannot be read is never written over.
+ */
 export function saveIncidents(data: IncidentFile, file = incidentsFile()): void {
   mkdirSync(dirname(file), { recursive: true });
   const side = faultIncidentsFile(file);
+  const rec = recoveryFile(file);
   const faults = data.incidents.filter(isFaultKind);
-  if (faults.length || existsSync(side)) writeAtomic(side, { version: 1, incidents: faults });
+  const old = readRecovery(rec);
+  if (old.broken) throw new Error("the recovery file of the incident record cannot be read; it is not written over");
+  const onDisk = readRecords(side);
+  if (onDisk.broken) throw new Error("the product-fault file of the incident record cannot be read; it is not written over");
+  const fresh = recoveryOf(faults);
+  const kept = mergeRecovery(needed(onDisk.incidents.filter(isFaultKind), old.entries), fresh);
+  if (kept.length > MAX_RECOVERY_ENTRIES) throw new Error("the recovery file would go over its limit; nothing is written");
+  if (kept.length || existsSync(rec)) writeAtomic(rec, { version: 1, entries: kept });
+  if (faults.length || existsSync(side)) writeAtomic(side, { version: 1, incidents: faults.map(sideCopy) });
   writeAtomic(file, { ...data, incidents: data.incidents.filter((i) => !isFaultKind(i)) });
+  if (JSON.stringify(kept) !== JSON.stringify(fresh)) writeAtomic(rec, { version: 1, entries: fresh });
 }
 
 // ---- detection, one function per kind
