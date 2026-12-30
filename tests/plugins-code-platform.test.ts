@@ -112,14 +112,14 @@ describe("api.codePlatform", () => {
     expect(suppliedWorkSource("fake")).toBeDefined();
     expect(suppliedCodePlatform("fake")).toBeDefined();
   });
-  it("reports the api version 0.15", async () => {
+  it("reports the api version 0.16", async () => {
     let version = "";
     await load([
       (api) => {
         version = api.version;
       },
     ]);
-    expect(version).toBe("0.15");
+    expect(version).toBe("0.16");
   });
   it("lets the fake work through a loaded plugin", async () => {
     const f = fakeCodePlatform();
