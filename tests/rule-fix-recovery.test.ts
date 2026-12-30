@@ -36,7 +36,7 @@ const STORY = "const  a  =  1;\n";
 const FINDING = { id: "T1", sources: ["static"], severity: "high", text: "static checks failed: exit 1", blocking: true };
 const env = { FACTORY_VAR_STATIC_CHECK_CMD: "lint", FACTORY_VAR_TEST_CMD: "off" };
 // a process group id that no process has (the default liveness check finds it gone)
-const FAKE_PID = 2000000000;
+const FAKE_PID = 999999999; // nine digits at most: the tool reads a pid file of 1 to 9 digits (real pids have 7 at most)
 
 type Mode = "kill" | "bad" | "idle" | "lintThrows";
 type Hooks = { afterRestore?: () => void; afterIndex?: () => void; beforeManifest?: () => void };
