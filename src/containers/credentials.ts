@@ -15,6 +15,7 @@ import type { Flow } from "../flow/schema.js";
 import { gh } from "../github.js";
 import { inheritedEnv } from "../steps/process.js";
 import { CREDENTIAL_VALUE, MAX_CREDENTIALS, RUN_TOOLS, type RunCredential, type RunTool } from "./requests.js";
+import { githubStepsStop, type RecordLookup } from "./github-steps.js";
 import { holdRunCredentials } from "./run-steps.js";
 
 export { releaseRunCredentials } from "./run-steps.js";
@@ -51,6 +52,8 @@ export interface CredentialDeps {
   visibility?: () => Promise<"private" | "unknown">;
   /** #1511: stop a run whose Codex step has no API key (a ChatGPT login is not given to a container); #1516: stop a run whose Codex step would use a model OpenAI refuses. Given only for a fresh run. */
   codexCheck?: boolean;
+  /** #2078: stop a run whose repo_access step would get no sign-in in the GitHub container. Given only for a fresh run. */
+  githubSteps?: { owner: string | undefined; source: string | undefined; find?: RecordLookup };
 }
 
 /** Why a run with a Codex step and no API key must not start in a run container. */
@@ -61,7 +64,7 @@ export interface ChosenCredentials {
   credentials: RunCredential[];
   /** One line for each kind of credential (or why there is none). No value is in any line. */
   lines: string[];
-  /** Why the run must not start: its repository is private and the container gets no token for it. */
+  /** Why the run must not start: its repository is private and the container gets no token for it, or a sign-in step cannot sign in (#2078). */
   stop?: string;
 }
 
@@ -321,6 +324,7 @@ export async function runCredentials(d: CredentialDeps): Promise<ChosenCredentia
     } else if (add("github", token.token)) lines.push("GitHub token (read-only, the run's repository)");
     else lines.push("no GitHub token: the token cannot be given to a container");
   }
+  if (d.githubSteps && !stop) stop = githubStepsStop({ flow: d.flow, config: d.config, repo: d.repo, vars: d.vars, load: d.load ?? loadFlow, maxDepth: SUB_FLOW_DEPTH, ...d.githubSteps });
   if (credentials.length === 0) lines.push("the run container got no credentials");
   holdRunCredentials(d.runId, credentials);
   return { credentials, lines, ...(stop ? { stop } : {}) };

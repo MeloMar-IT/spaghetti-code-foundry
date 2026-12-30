@@ -40,6 +40,30 @@ function deps(over: Partial<CredentialDeps> = {}) {
 
 afterEach(() => releaseRunCredentials("r1"));
 
+describe("the sign-in step stop (#2078)", () => {
+  const PUSH = flow('  - {id: push, type: shell, repo_access: true, run: "true"}', "push");
+  it("sets the stop only when githubSteps is given", async () => {
+    const find = vi.fn(() => undefined);
+    const stopped = await runCredentials(deps({ flow: PUSH, githubSteps: { owner: "u1", source: undefined, find } }).d);
+    expect(stopped.stop).toContain("GitHub App or a stored token");
+    releaseRunCredentials("r1");
+    expect((await runCredentials(deps({ flow: PUSH }).d)).stop).toBeUndefined();
+  });
+
+  it("keeps an earlier private-repository stop and looks nothing up", async () => {
+    const find = vi.fn(() => undefined);
+    const { d } = deps({
+      flow: PUSH,
+      githubSteps: { owner: "u1", source: undefined, find },
+      repoToken: async () => ({ none: "no sign-in", signIn: true }),
+      visibility: async () => "private",
+    });
+    const c = await runCredentials(d);
+    expect(c.stop).toContain("the repository is private");
+    expect(find).not.toHaveBeenCalled();
+  });
+});
+
 describe("the agent sign-in of a run container", () => {
   it("gives a shell-only flow none, and reads no token", async () => {
     const { d, readToken } = deps({ flow: SHELL });
