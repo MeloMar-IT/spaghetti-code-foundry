@@ -22,12 +22,17 @@ import { validBranchName } from "./repo-request.js";
  * The read and comment queries of a shell step on a plugin code platform (#1968): checks, reviews, a comment and the last CI state.
  * They come over the same request folder as `pr-open` and `pr-merge`, but are served beside the repository broker: they change no
  * evidence format. The repository is always the run's own. Nothing a plugin says (an error text) is passed on.
+ * Since #1891 `edit` (title and text of a pull request) is served too, and the checks watch ends before the step's time limit.
  */
 
-export const PLATFORM_QUERY_OPS = ["checks", "reviews", "comment", "ci-last"] as const;
+export const PLATFORM_QUERY_OPS = ["checks", "reviews", "comment", "ci-last", "edit"] as const;
 export type PlatformQueryOp = (typeof PLATFORM_QUERY_OPS)[number];
 export const CHECKS_POLL_MS = 20_000;
 export const CHECKS_WATCH_MS = 6 * 60 * 60 * 1000;
+/** The checks watch ends this long before the step's time limit (#1891). */
+export const CHECKS_STEP_MARGIN_MS = 60_000;
+/** Time kept before the step's end to write the answer: no plugin call may run into it. */
+export const CHECKS_ANSWER_MS = 5_000;
 export const MAX_QUERY_OUTPUT_BYTES = 1024 * 1024;
 export const MAX_COMMENT_CHARS = 65_536;
 const MAX_COMMENT_RECORDS = 200;
@@ -45,6 +50,7 @@ export const QUERY_TEXT = {
   checksTooLarge: "the checks list is too large to show",
   ciTooLarge: "the CI answer is too large to show",
   watchEnded: "the checks did not finish within 6 hours",
+  stepEnded: "the checks did not finish within the time limit of the step",
   mayExist: "a comment with this text may already be on the change; check it before posting again",
   recordsUnreadable: "the record of the comments of this run cannot be read; nothing was sent to the code platform",
   recordNotSaved: "the record of this comment could not be saved; nothing was sent to the code platform",
@@ -54,7 +60,16 @@ export const tooManyQueries = (n: number): string => `the tool profile allows ${
 export const noChecksText = (ref: string): string => `no checks reported on the '${ref}' branch`;
 
 const id = z.number().int().positive().refine((n) => Number.isSafeInteger(n), "must be a safe integer");
+/** True when the text holds no C0 or C1 control character. */
+const noControls = (s: string): boolean => {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) return false;
+  }
+  return true;
+};
 export const PlatformQuerySchema = z.discriminatedUnion("op", [
+  z.object({ op: z.literal("edit"), id, title: z.string().min(1).max(1000).refine(noControls, "must not hold control characters"), body: z.string().max(MAX_COMMENT_CHARS).refine((s) => !s.includes("\0"), "must not hold NUL") }).strict(),
   z.object({ op: z.literal("checks"), ref: z.string().refine(validBranchName, "must be a valid branch name") }).strict(),
   z.object({ op: z.literal("reviews"), id }).strict(),
   z.object({ op: z.literal("comment"), id, body: z.string().min(1).max(MAX_COMMENT_CHARS).refine((s) => !s.includes("\0"), "must not hold NUL") }).strict(),
@@ -76,7 +91,8 @@ export function isPlatformQuery(request: unknown): boolean {
 
 type QueryOperation = "checks.read" | "pull-request.read" | "pull-request.write";
 export function queryOperation(op: PlatformQueryOp): QueryOperation {
-  return op === "checks" || op === "ci-last" ? "checks.read" : op === "reviews" ? "pull-request.read" : "pull-request.write";
+  if (op === "comment" || op === "edit") return "pull-request.write";
+  return op === "checks" || op === "ci-last" ? "checks.read" : "pull-request.read";
 }
 
 type GithubGrant = Extract<ToolGrant, { kind: "github" }>;
@@ -284,6 +300,8 @@ export interface QueryContext {
   identity: StepIdentity;
   /** The channel's signal: it ends every wait and every plugin call. */
   signal: AbortSignal;
+  /** A `performance.now()` time: the step is stopped then. Not set for a step with no time limit. */
+  stepEndsAt?: number;
   /** Tests only. */
   access?: (owner: string | undefined, repo: string, o: { unlisted: "admin-server" }) => RepoAccess;
   pollMs?: number;
@@ -360,6 +378,11 @@ async function run(ctx: QueryContext, req: PlatformQuery, target: string, platfo
       const out = ciLastText(list, req.commit, (ctx.now ?? (() => new Date()))().toISOString(), cap);
       return out === "too-large" ? failed(QUERY_TEXT.ciTooLarge) : done(out);
     }
+    if (req.op === "edit") {
+      // no record: the same title and text twice change nothing, so a retry after an uncertain outcome is safe
+      await handle.updateChange(target, req.id, { title: req.title, body: req.body }, call);
+      return done("");
+    }
     if (req.op === "comment") return await postComment(ctx, req, target, platformName, handle, call);
     return await watchChecks(ctx, req.ref, target, handle, call, cap);
   } catch (e) {
@@ -367,20 +390,49 @@ async function run(ctx: QueryContext, req: PlatformQuery, target: string, platfo
   }
 }
 
-/** Polls the checks until all are done, or one failed (as `gh pr checks --watch --fail-fast`), or the watch bound passes. */
+/**
+ * Polls the checks until all are done, or one failed (as `gh pr checks --watch --fail-fast`), or the watch bound passes. The bound is
+ * the earlier of 6 hours and one minute before the step's end (#1891). No plugin call is started or left running into the last
+ * seconds of the step: each is capped to the time left, and a step that is over its bound gets one last poll at most.
+ */
 async function watchChecks(ctx: QueryContext, ref: string, target: string, handle: Handle, call: { signal: AbortSignal; timeoutMs: number }, cap: number): Promise<QueryResult> {
   const started = performance.now();
-  const watchMs = ctx.watchMs ?? CHECKS_WATCH_MS;
+  const stepEnd = ctx.stepEndsAt;
+  const sixHours = started + (ctx.watchMs ?? CHECKS_WATCH_MS);
+  const byStep = stepEnd !== undefined && stepEnd - CHECKS_STEP_MARGIN_MS < sixHours;
+  const watchEnd = byStep ? stepEnd - CHECKS_STEP_MARGIN_MS : sixHours;
+  const endText = byStep ? QUERY_TEXT.stepEnded : QUERY_TEXT.watchEnded;
+  // the room of the step: no call may run into the seconds kept for the answer
+  const roomEnd = stepEnd === undefined ? Infinity : stepEnd - CHECKS_ANSWER_MS;
+  let last = "";
   while (!ctx.signal.aborted) {
-    const list = await handle.checks(target, ref, call);
+    const now = performance.now();
+    const left = watchEnd - now;
+    const room = roomEnd - now;
+    // the watch bound has passed: the list already seen is the answer, and no further call is started
+    if (left <= 0 && last !== "") return failed(`${last}${endText}\n`);
+    if (room <= 0) return failed(`${last}${QUERY_TEXT.stepEnded}\n`);
+    // a call that is capped by the watch bound ends with that bound's text; a late first poll is capped by the step's room only
+    const bound = left > 0 ? Math.min(left, room) : room;
+    const boundText = left > 0 && left <= room ? endText : QUERY_TEXT.stepEnded;
+    const timeoutMs = Math.min(call.timeoutMs, bound);
+    let list: ChangeCheck[];
+    try {
+      list = await handle.checks(target, ref, { signal: call.signal, timeoutMs });
+    } catch (e) {
+      // a call that our own cap ended is the bound's answer, not a failure of the platform
+      if (timeoutMs < call.timeoutMs && !ctx.signal.aborted && performance.now() - now >= timeoutMs - 250) return failed(`${last}${boundText}\n`);
+      throw e;
+    }
     const verdict = checksVerdict(list);
     if (verdict === "none") return failed(noChecksText(ref));
     const text = checksText(list, cap);
     if (text === "too-large") return failed(QUERY_TEXT.checksTooLarge);
     if (verdict === "passed") return done(text);
     if (verdict === "failed") return failed(text);
-    if (performance.now() - started >= watchMs) return failed(`${text}${QUERY_TEXT.watchEnded}\n`);
-    await pause(ctx.pollMs ?? CHECKS_POLL_MS, ctx.signal);
+    last = text;
+    if (watchEnd - performance.now() <= 0) return failed(`${text}${endText}\n`);
+    await pause(Math.min(ctx.pollMs ?? CHECKS_POLL_MS, watchEnd - performance.now()), ctx.signal);
   }
   return failed(QUERY_TEXT.cancelled);
 }

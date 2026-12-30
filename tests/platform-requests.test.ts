@@ -121,7 +121,7 @@ describe("the channel", () => {
   });
   const ID = (i: number) => i.toString(16).padStart(16, "0");
 
-  function start(over: { engine?: Engine; broker?: (ctx: BrokerContext, req: unknown, grant: RepoGrant | undefined) => Promise<BrokerResult>; stopMs?: number; query?: (req: unknown) => Promise<{ outcome: "done" | "failed" | "refused"; output: string }> } = {}) {
+  function start(over: { engine?: Engine; broker?: (ctx: BrokerContext, req: unknown, grant: RepoGrant | undefined) => Promise<BrokerResult>; stopMs?: number; stepTimeoutMs?: number; query?: (req: unknown) => Promise<{ outcome: "done" | "failed" | "refused"; output: string }> } = {}) {
     supplyFake();
     const runDir = runDirOf();
     const engine = over.engine ?? engineOf(runDir);
@@ -129,15 +129,17 @@ describe("the channel", () => {
     const own = env.own!;
     const calls: { ctx: BrokerContext; req: unknown; grant: RepoGrant | undefined }[] = [];
     const queries: unknown[] = [];
+    const queryContexts: { stepEndsAt?: number }[] = [];
     const broker = over.broker ?? (async () => ({ outcome: "done", output: "ok" }) as BrokerResult);
     const prepare = () => {
       const channel = startPlatformChannel({
-        engine, scope: scopeOf(), identity: { id: "a", visit: 1 } as never, logFile: join(runDir, "a.log"), own, pollMs: 5, stopMs: over.stopMs ?? 2000,
+        engine, scope: scopeOf(), identity: { id: "a", visit: 1 } as never, logFile: join(runDir, "a.log"), own, pollMs: 5, stopMs: over.stopMs ?? 2000, ...(over.stepTimeoutMs !== undefined ? { stepTimeoutMs: over.stepTimeoutMs } : {}),
         broker: (async (ctx: BrokerContext, req: unknown, grant: RepoGrant | undefined) => {
           calls.push({ ctx, req, grant });
           return broker(ctx, req, grant);
         }) as never,
-        query: (async (_ctx: unknown, req: unknown) => {
+        query: (async (ctx: { stepEndsAt?: number }, req: unknown) => {
+          queryContexts.push(ctx);
           queries.push(req);
           return (over.query ?? (async () => ({ outcome: "done", output: "queried" })))(req);
         }) as never,
@@ -145,7 +147,7 @@ describe("the channel", () => {
       stoppable.push(channel);
       return channel;
     };
-    return { own, calls, queries, runDir, prepare };
+    return { own, calls, queries, queryContexts, runDir, prepare };
   }
   const put = (own: string, i: number, body: unknown) => writeFileSync(join(own, `${ID(i)}.req.json`), typeof body === "string" ? body : JSON.stringify(body));
   const answerOf = async (own: string, i: number) => {
@@ -172,7 +174,7 @@ describe("the channel", () => {
   it("sends the query operations to the query handler and every other operation to the broker (#1968)", async () => {
     const t = start();
     t.prepare();
-    const sent = [{ op: "checks", ref: "feat/x" }, { op: "reviews", id: 1 }, { op: "comment", id: 1, body: "x" }, { op: "ci-last", commit: "a".repeat(40) }];
+    const sent = [{ op: "checks", ref: "feat/x" }, { op: "reviews", id: 1 }, { op: "comment", id: 1, body: "x" }, { op: "ci-last", commit: "a".repeat(40) }, { op: "edit", id: 1, title: "T", body: "" }];
     for (const [i, req] of sent.entries()) {
       put(t.own, i + 1, req);
       expect(await answerOf(t.own, i + 1)).toEqual({ outcome: "done", output: "queried" });
@@ -182,7 +184,28 @@ describe("the channel", () => {
     put(t.own, 9, OPEN);
     await answerOf(t.own, 9);
     expect(t.calls).toHaveLength(1);
-    expect(t.queries).toHaveLength(4);
+    expect(t.queries).toHaveLength(5);
+  });
+
+  it("gives the query handler the end of the step's time limit, and none for a step with no limit (#1891)", async () => {
+    const limited = start({ stepTimeoutMs: 120_000 });
+    const before = performance.now();
+    limited.prepare();
+    const after = performance.now();
+    put(limited.own, 1, { op: "checks", ref: "feat/x" });
+    await answerOf(limited.own, 1);
+    const ends = limited.queryContexts[0]?.stepEndsAt;
+    expect(ends).toBeGreaterThanOrEqual(before + 120_000);
+    expect(ends).toBeLessThanOrEqual(after + 120_000);
+  });
+
+  it("gives the query handler no end of the step when the step has no time limit (#1891)", async () => {
+    const open = start();
+    open.prepare();
+    put(open.own, 1, { op: "checks", ref: "feat/x" });
+    await answerOf(open.own, 1);
+    expect(open.queryContexts[0]).toBeDefined();
+    expect(open.queryContexts[0]?.stepEndsAt).toBeUndefined();
   });
 
   it("answers failed when the query handler throws", async () => {
