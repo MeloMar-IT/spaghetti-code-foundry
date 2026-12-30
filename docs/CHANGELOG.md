@@ -4,6 +4,13 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Changed (#2028, postmortem #2027 "Runs failed in a row"): a shell step whose `on_failure` names another step is tried again after a brief outage (2 retries, after 1 and 3 minutes, logged with `↻`) before its handler runs. Its other failures still go to the handler at once. `on_failure: fail`, `next`, `end` and `stop` are unchanged and do not retry an outage.
+  - **Repair count in its own file.** `finish_back` counts repairs in `back-repairs`, a line of `<count> <resolve_back position> <merge_back position>`, replaced by rename. A retry of the same repair counts nothing; a new `merge_back` round starts the count again. `back-unresolved` is no longer read or written.
+  - **Upgrade.** A saved run with the 0.16.0 `finish_back` script gets the new script on resume. Only its `run` is replaced, so its routes and checks stay. The count starts again for such a run, so an interrupted run may get one extra repair.
+  - Code: `src/engine/transient-retry.ts` (`hasFailureHandler`, the `failureHandler` flag), `src/engine/runner.ts` (passes the flag), `src/engine/gitflow-upgrade.ts` (`REPAIR_COUNT_GITFLOW_DIGEST`, `replaceScript`), `scripts/build-flows.mjs` (`finishBack`, `mergeBack`), `flows/issue-gitflow.yaml` (regenerated).
+  - Tests: `tests/transient-retry.test.ts` (outage retries with a handler, the engine cases), `tests/hotfix-finish-back.test.ts` (the repair count), `tests/gitflow-upgrade-repair-count.test.ts` (the upgrade of a 0.16.0 `finish_back`).
+  - Docs: `docs/USER_GUIDE.md` (automatic retries of shell steps), `docs/FLOW_AUTHORING.md` (`on_failure`).
+
 ## 0.16.0 — 2026-12-30
 
 - Fixed (#2076, follow-up of the reliability review of #2075): an answer waits when an ignored-comment note cannot be recorded because of a storage failure, and note writes no longer block the event loop.

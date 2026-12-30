@@ -3310,7 +3310,16 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       // The first failure goes back to the agent; the second gives up: develop stays without the fix.
       // Develop is only given up when the merge really ended (#2067): a lock or an unstaged edit can stop the abort. Otherwise the run stops.
       'stuck() { echo "$1: the merge of $FACTORY_VAR_MAIN_BRANCH into $FACTORY_VAR_DEVELOP_BRANCH could not be ended, so the run stops here. To finish it, resolve the conflicts and run git add on the files, without committing (the resume commits the merge); or abort it with git merge --abort. Then resume: scf resume $FACTORY_RUN_ID --from finish_back"; echo "MERGE_NOT_ABORTED"; exit 0; }',
-      'fail() { echo "$1"; n=$(($(cat "{{run.dir}}/back-unresolved" 2>/dev/null || echo 0) + 1)); echo "$n" > "{{run.dir}}/back-unresolved.tmp" && mv -f "{{run.dir}}/back-unresolved.tmp" "{{run.dir}}/back-unresolved" || stuck "the failure count could not be written"; [ "$n" -le 1 ] && exit 1',
+      // One count per repair (#2028): the record is "<count> <resolve_back position> <merge_back position>" (0 where a position is empty).
+      // A retry of the same repair (same positions) counts nothing; a new merge_back round starts again. The record is replaced by
+      // rename; a record that cannot be read or written stops the run. The old back-unresolved file is not used any more.
+      'fail() { echo "$1"; f="{{run.dir}}/back-repairs"; r="${FACTORY_RAN_RESOLVE_BACK:-}"; mb="${FACTORY_RAN_MERGE_BACK:-0}"; old=""',
+      '  if [ -e "$f" ]; then old=$(cat "$f") || stuck "the repair count cannot be read"; fi',
+      '  n=$(printf \'%s\\n\' "$old" | awk \'NR==1{print $1}\'); seen=$(printf \'%s\\n\' "$old" | awk \'NR==1{print $2}\'); smb=$(printf \'%s\\n\' "$old" | awk \'NR==1{print $3}\')',
+      '  case "$n" in \'\'|*[!0-9]*) n=0 ;; esac; [ "${#n}" -le 3 ] || n=0',
+      '  [ "$smb" = "$mb" ] || { n=0; seen=""; }',
+      '  if [ -z "$r" ] || [ "$seen" != "$r" ]; then n=$((n + 1)); printf \'%s %s %s\\n\' "$n" "${r:-0}" "$mb" > "$f.tmp" && mv -f "$f.tmp" "$f" || stuck "the repair count could not be written"; fi',
+      '  [ "$n" -le 1 ] && exit 1',
       '  gp=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null) && [ -n "$gp" ] || stuck "the state of the merge cannot be read"',
       '  if [ -e "$gp" ]; then git merge --abort >/dev/null 2>&1 || stuck "git merge --abort failed"; fi',
       '  [ ! -e "$gp" ] || stuck "the merge is still in progress"',

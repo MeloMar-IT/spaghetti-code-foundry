@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { liveLogFile, runFile } from "../src/engine/state.js";
-import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryAction, shellRetryLine, stepRetryAction, transientWaits } from "../src/engine/transient-retry.js";
+import { agentFailureRetries, hasFailureHandler, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryAction, shellRetryLine, stepRetryAction, transientWaits } from "../src/engine/transient-retry.js";
 import { parseFlow } from "../src/flow/load.js";
 
 let saved: string | undefined;
@@ -70,6 +70,42 @@ describe("shellRetryAction", () => {
     for (const base of [ask, plain]) {
       for (const c of cases) expect(shellRetryAction({ ...base, ...c, failureRetries: 2 }), JSON.stringify(c)).toBeUndefined();
     }
+  });
+});
+
+describe("an outage of a step with an on_failure handler (#2028)", () => {
+  const handled = { ...ask, ownFailurePath: true, failureHandler: true };
+  const plain = { ...ask, output: "AssertionError: expected 1 to be 2" };
+
+  it("retries an outage twice, then stops", () => {
+    expect(shellRetryAction(handled)).toEqual({ attempt: 1, of: 2, waitMs: 10, cause: "outage" });
+    expect(shellRetryAction({ ...handled, tries: 1 })).toMatchObject({ attempt: 2, of: 2 });
+    expect(shellRetryAction({ ...handled, tries: 2 })).toBeUndefined();
+    expect(shellRetryAction({ ...handled, failureRetries: 4 })).toMatchObject({ of: 2, cause: "outage" });
+  });
+  it("does not retry a plain failure, or an outage without a handler", () => {
+    expect(shellRetryAction({ ...plain, ownFailurePath: true, failureHandler: true, failureRetries: 2 })).toBeUndefined();
+    expect(shellRetryAction({ ...ask, ownFailurePath: true })).toBeUndefined();
+  });
+  it("keeps every exclusion", () => {
+    const cases: Record<string, unknown>[] = [
+      { stepType: "claude" }, { error: "timed out" }, { error: "cancelled" }, { output: "HTTP 401: bad credentials" },
+      { accessFailed: true }, { envFailed: true }, { ranAndFailed: false }, { output: `503 ${"x".repeat(500)}` },
+    ];
+    for (const c of cases) expect(shellRetryAction({ ...handled, ...c }), JSON.stringify(c)).toBeUndefined();
+  });
+  it("hasFailureHandler is true only for a shell step that names another step", () => {
+    expect(hasFailureHandler({ type: "shell", on_failure: "h" })).toBe(true);
+    for (const on_failure of ["fail", "end", "next", "stop", "", undefined]) {
+      expect(hasFailureHandler({ type: "shell", on_failure }), String(on_failure)).toBe(false);
+    }
+    expect(hasFailureHandler({ type: "claude", on_failure: "h" })).toBe(false);
+  });
+  it("noRetryLeft is true for a spent outage with a handler only", () => {
+    const spent = { stepType: "shell" as const, ownFailurePath: true, failureHandler: true, error: "exit code 1", output: "503 Service Unavailable", ranAndFailed: true, tries: 2 };
+    expect(noRetryLeft(spent)).toBe(true);
+    expect(noRetryLeft({ ...spent, output: "boom" })).toBe(false);
+    expect(noRetryLeft({ ...spent, tries: 0 })).toBe(false);
   });
 });
 
@@ -377,6 +413,67 @@ steps:
     const log = readFileSync(liveLogFile(s.runDir), "utf8");
     expect(log.split("retry 1 of 2").length - 1).toBe(1);
     expect(log).toContain("no retry left");
+  });
+
+  describe("a step with an on_failure handler (#2028)", () => {
+    const handlerFlow = (xRun: string, onFailure = "h") => parseFlow(`
+name: t
+workspace: inplace
+steps:
+  - {id: x, type: shell, run: ${JSON.stringify(xRun)}, on_failure: ${onFailure}, on_success: end}
+  - {id: h, type: shell, jump_only: true, run: "echo handled", on_success: end}
+`);
+    const goH = (xRun: string, onFailure?: string) => runFlow(handlerFlow(xRun, onFailure), { task: "t", repo, runsDir: join(tmp, "runs"), config: cfg });
+    const count = (s: { history: { id: string }[] }, id: string) => s.history.filter((r) => r.id === id).length;
+
+    it("retries an outage and the handler never runs when it works", async () => {
+      const s = await goH(`cd ${JSON.stringify(repo)}; ${flaky}`);
+      expect(s.status).toBe("succeeded");
+      expect(recordsOf(s).map((r) => r.ok)).toEqual([false, true]);
+      expect(count(s, "h")).toBe(0);
+      expect(readFileSync(liveLogFile(s.runDir), "utf8")).toContain("retry 1 of 2");
+    });
+
+    it("stops after the limit and then runs the handler once", async () => {
+      const s = await goH(always);
+      expect(recordsOf(s)).toHaveLength(3);
+      expect(count(s, "h")).toBe(1);
+      const log = readFileSync(liveLogFile(s.runDir), "utf8");
+      expect(log).toContain("retry 2 of 2");
+      expect(log).toContain("no retry left");
+    });
+
+    it("sends a plain failure to the handler at once", async () => {
+      const s = await goH(plainAlways);
+      expect(recordsOf(s)).toHaveLength(1);
+      expect(count(s, "h")).toBe(1);
+      expect(readFileSync(liveLogFile(s.runDir), "utf8")).not.toContain("↻");
+    });
+
+    it("does not retry an outage when on_failure is fail", async () => {
+      const s = await goH(always, "fail");
+      expect(s.status).toBe("failed");
+      expect(recordsOf(s)).toHaveLength(1);
+      expect(readFileSync(liveLogFile(s.runDir), "utf8")).not.toContain("↻");
+    });
+
+    it("keeps the retries used when a restart happens during the wait", async () => {
+      process.env.FACTORY_TRANSIENT_RETRY_MS = "60000,60000";
+      const ac = new AbortController();
+      const first = await runFlow(handlerFlow(always), {
+        task: "t", repo, runsDir: join(tmp, "runs"), config: cfg, signal: ac.signal,
+        log: (line) => { if (line.includes("↻")) ac.abort(); },
+      });
+      expect(first.status).toBe("cancelled");
+      expect(recordsOf(first)).toHaveLength(1);
+      process.env.FACTORY_TRANSIENT_RETRY_MS = "10,10";
+      const s = await resumeRun({ runId: first.runId, runsDir: join(tmp, "runs"), config: cfg });
+      expect(recordsOf(s)).toHaveLength(3);
+      expect(count(s, "h")).toBe(1);
+      const log = readFileSync(liveLogFile(s.runDir), "utf8");
+      expect(log.split("retry 1 of 2").length - 1).toBe(1);
+      expect(log).toContain("no retry left");
+    });
   });
 
   // The real chain: the engine's step folder, tools/test-slot and its refusal (a file where its record folder goes).
