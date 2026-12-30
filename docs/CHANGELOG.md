@@ -22,6 +22,12 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
   - **Limits, not done.** Points 1 to 3 of the review (a requested ticket outside the first 100 results, the deletion audit write after a failed save, and HTTP routing through the real watcher manager) are not changed by this entry. The delayed-body and delete-during-upload cases are not tested through the real watcher.
   - Code: `src/server/api-webhooks.ts` (`WorkContext`, `takeUp`, `retryWebhookWork`), `src/queue/watchers.ts` (`checkEnded`), `src/server/server.ts` (wiring).
   - Tests: `tests/webhooks-resume.test.ts` (new: retries, a failed save put back, refused tickets, no-op retries of other watchers), `tests/webhooks-watcher.test.ts` (an unreadable deliveries file at start is restored, and the next check queues the ticket without a restart), `tests/data-catalogue-fixtures.ts` (a folder where the deliveries file belongs, to make the save fail).
+- Changed (#2028, postmortem #2027 "Runs failed in a row"): a shell step whose `on_failure` names another step is tried again after a brief outage (2 retries, after 1 and 3 minutes, logged with `↻`) before its handler runs. Its other failures still go to the handler at once. `on_failure: fail`, `next`, `end` and `stop` are unchanged and do not retry an outage.
+  - **Repair count in its own file.** `finish_back` counts repairs in `back-repairs`, a line of `<count> <resolve_back position> <merge_back position>`, replaced by rename. A retry of the same repair counts nothing; a new `merge_back` round starts the count again. `back-unresolved` is no longer read or written.
+  - **Upgrade.** A saved run with the 0.16.0 `finish_back` script gets the new script on resume. Only its `run` is replaced, so its routes and checks stay. The count starts again for such a run, so an interrupted run may get one extra repair.
+  - Code: `src/engine/transient-retry.ts` (`hasFailureHandler`, the `failureHandler` flag), `src/engine/runner.ts` (passes the flag), `src/engine/gitflow-upgrade.ts` (`REPAIR_COUNT_GITFLOW_DIGEST`, `replaceScript`), `scripts/build-flows.mjs` (`finishBack`, `mergeBack`), `flows/issue-gitflow.yaml` (regenerated).
+  - Tests: `tests/transient-retry.test.ts` (outage retries with a handler, the engine cases), `tests/hotfix-finish-back.test.ts` (the repair count), `tests/gitflow-upgrade-repair-count.test.ts` (the upgrade of a 0.16.0 `finish_back`).
+  - Docs: `docs/USER_GUIDE.md` (automatic retries of shell steps), `docs/FLOW_AUTHORING.md` (`on_failure`).
 
 ## 0.16.0 — 2026-12-30
 
