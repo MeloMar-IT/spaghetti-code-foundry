@@ -1,7 +1,8 @@
 import { execFile, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { toolPath } from "./helpers/tool-path.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { loadSuite, loadSuiteFlow } from "../src/evals.js";
 import { loadFlow } from "../src/flow/load.js";
@@ -15,7 +16,7 @@ const suite = loadSuite(join(ROOT, "suite.yaml"));
 const flow = loadSuiteFlow("flow.yaml", ROOT);
 const caseCheck = suite.cases[0]!.check!;
 
-const env = { ...cleanGitEnv(process.env), PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ""}` };
+const env = { ...cleanGitEnv(process.env), PATH: toolPath(process.env.PATH ?? "") };
 const GIT = ["-c", "user.name=test", "-c", "user.email=test@invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"];
 const made: string[] = [];
 const tmp = () => {

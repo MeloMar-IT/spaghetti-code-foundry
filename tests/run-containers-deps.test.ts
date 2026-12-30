@@ -2,7 +2,8 @@
 // starts the step runner in this process. git is real, npm is a stand-in. A "volume" is emptied when its container goes.
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { join } from "node:path";
+import { toolPath } from "./helpers/tool-path.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { DEPS_VOLUME_LABEL } from "../src/containers/deps-volume.js";
@@ -76,7 +77,7 @@ function docker(): DockerExec {
       const requestsDir = source(args, "/scf/requests");
       const resultsDir = source(args, "/scf/results");
       const r = startStepRunner({ requestsDir, resultsDir, heartbeatMs: 50 });
-      const hostEnv = (env: Record<string, string>) => ({ ...env, PATH: [bin, dirname(process.execPath), env.PATH].join(delimiter) });
+      const hostEnv = (env: Record<string, string>) => ({ ...env, PATH: toolPath(env.PATH ?? "", bin) });
       runners.set(name, { stop: () => r.stop(), volumes, opts: { requestsDir, resultsDir, pollMs: 10, killGraceMs: 200, hostPath, hostEnv, secretsDir: "" } });
     }
     if (args[0] === "rm" && box) {

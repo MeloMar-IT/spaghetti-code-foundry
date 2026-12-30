@@ -14,6 +14,7 @@ import { addRepo, removeReposLocked } from "../src/auth/repos.js";
 import { dataHome, withAuthLockAsync } from "../src/auth/store.js";
 import { createUser } from "../src/auth/users.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
+import { toolPath } from "./helpers/tool-path.js";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { type ContainerRequest, type ContainerResponse, ContainerResponseSchema } from "../src/containers/requests.js";
 import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
@@ -163,7 +164,7 @@ function runnerDocker(): DockerExec {
       // the container's own home (a tmpfs in the real container): the Codex folder of a Codex step lives in it (#1511)
       const home = join(tmp, `home-${name}`);
       mkdirSync(home, { recursive: true });
-      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), codexHomeDir: join(home, ".codex"), codexLockPollMs: 10, hostEnv: (env: Record<string, string>) => (stepEnvs.push(env), { ...env, SCF_TEST_HOME: home, ...(env.CODEX_HOME ? { HOME: home } : {}), PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) };
+      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), codexHomeDir: join(home, ".codex"), codexLockPollMs: 10, hostEnv: (env: Record<string, string>) => (stepEnvs.push(env), { ...env, SCF_TEST_HOME: home, ...(env.CODEX_HOME ? { HOME: home } : {}), PATH: toolPath(env.PATH ?? "") }) };
       const box = { opts, results, controllers: new Set<AbortController>(), running: new Set<Promise<number>>() };
       boxes.set(name, box);
       runners.set(name, {
