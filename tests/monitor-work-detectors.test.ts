@@ -239,6 +239,7 @@ describe("same step failing", () => {
     });
   });
 
+  // The real findings_confirm through the engine and the monitor is in tests/findings-stop-monitor-chain.test.ts (#2010).
   describe("a stop by the story's own findings after the one fix pass (#1943)", () => {
     const stop = (i: string, output: string, id = "findings_confirm", type = "shell") =>
       run({ reason: `step "${id}" failed: exit code 1`, vars: { github_repo: "acme/app", issue: i }, flowDef: flowDef([{ id, type: "shell", run: "x" }]), history: [rec({ id, type: type as never, ok: false, error: "exit code 1", output })] });
