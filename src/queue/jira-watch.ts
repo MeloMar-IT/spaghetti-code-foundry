@@ -466,7 +466,8 @@ async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps, nd: NoteDeps, budg
       if (!d.alive()) return;
       if (d.now() >= end) return;
       // an ignored comment has no record yet: once the run resumes, no later check looks at its ignored comments, so the answer waits.
-      // A delivery that failed with everything recorded ("failed") is reported there and tried again by the drain: the answer goes ahead.
+      // A record that could not be written yet is "later" too. A delivery that failed with everything recorded, or a record that can never
+      // fit ("failed"), is reported there and tried again by the drain: the answer goes ahead.
       if (noted === "later") continue;
       if (d.isLocked(jiraLockKey(d.repo, ref.ticketId))) continue;
       const pending = used.length === 0 ? pendingRef(run, ref.ticketId) : undefined;

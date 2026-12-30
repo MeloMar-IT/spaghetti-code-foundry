@@ -51,7 +51,8 @@ export const noteBudget = (end: number = Number.POSITIVE_INFINITY): NoteBudget =
 
 /**
  * "done": nothing is left that has no record. "later": at least one ignored comment has no record yet (the budget, the bytes, the time,
- * the check or the note lock did not allow it): the answer waits. "failed": everything is recorded, and a delivery failed (reported once).
+ * the check or the note lock did not allow it, or a record could not be written): the answer waits. "failed": everything is recorded (or a record can
+ * never fit), and a delivery failed (reported once).
  */
 export type NoteResult = "done" | "later" | "failed";
 
@@ -100,11 +101,11 @@ async function search(d: NoteDeps, r: NoteLog, runId: string, from: number, line
 }
 
 /** The record of a note moved to another place; undefined (reported once) when the post log cannot be written, so the old record stays. */
-function moveRecord(d: NoteDeps, runId: string, p: { key: string; commentId: string; kind: IgnoredKind }, at: number): string | undefined {
+async function moveRecord(d: NoteDeps, runId: string, p: { key: string; commentId: string; kind: IgnoredKind }, at: number): Promise<string | undefined> {
   const moved = noteKey(p.commentId, p.kind, at);
   if (moved === p.key) return moved;
-  if (!d.posts.replace(runId, d.posts.keys(runId).map((k) => (k === p.key ? moved : k)))) {
-    d.actOnce(`Jira: the record of the note of comment ${p.commentId} of run ${runId} could not be moved; the note is written at a later check`);
+  if ((await d.posts.replaceAsync(runId, d.posts.keys(runId).map((k) => (k === p.key ? moved : k)))) !== "saved") {
+    if (d.alive()) d.actOnce(`Jira: the record of the note of comment ${p.commentId} of run ${runId} could not be moved; the note is written at a later check`);
     return undefined;
   }
   return moved;
@@ -127,13 +128,17 @@ async function finishOneNow(d: NoteDeps, r: NoteLog, runId: string, p: Pending, 
     const found = await search(d, r, runId, p.offset, line, budget);
     if (halted(d, budget)) return "later";
     if (!found.found) {
-      if (!found.done) return moveRecord(d, runId, p, found.next) === undefined ? "failed" : "later";
+      if (!found.done) {
+        const moved = await moveRecord(d, runId, p, found.next);
+        if (!d.alive()) return "later";
+        return moved === undefined ? "failed" : "later";
+      }
       // the whole stretch from the recorded place to the end of the log holds no such line: it is absent
       const tail = await r.logTail(runId);
       if (halted(d, budget)) return "later";
       const start = lineStartOf(tail);
-      const key = moveRecord(d, runId, p, start);
-      if (key === undefined) return "failed";
+      const key = await moveRecord(d, runId, p, start);
+      if (key === undefined) return d.alive() ? "failed" : "later";
       at = { ...p, key };
       if (halted(d, budget)) return "later"; // the record names the place: the next check looks there first
       await r.liveLog(runId, tail.endsWithNewline ? line : `\n${line}`);
@@ -141,7 +146,11 @@ async function finishOneNow(d: NoteDeps, r: NoteLog, runId: string, p: Pending, 
       const check = await search(d, r, runId, start, line, budget);
       if (halted(d, budget)) return "later";
       if (!check.found) {
-        if (!check.done) return moveRecord(d, runId, at, check.next) === undefined ? "failed" : "later"; // never written again
+        if (!check.done) {
+          const moved = await moveRecord(d, runId, at, check.next); // never written again
+          if (!d.alive()) return "later";
+          return moved === undefined ? "failed" : "later";
+        }
         d.actOnce(`Jira: a note for run ${runId} was written but is not in its log; it is checked at a later check`);
         return "failed";
       }
@@ -152,7 +161,8 @@ async function finishOneNow(d: NoteDeps, r: NoteLog, runId: string, p: Pending, 
     return "failed";
   }
   if (halted(d, budget)) return "later";
-  if (!d.posts.replace(runId, d.posts.keys(runId).filter((k) => k !== at.key))) {
+  if ((await d.posts.replaceAsync(runId, d.posts.keys(runId).filter((k) => k !== at.key))) !== "saved") {
+    if (!d.alive()) return "later";
     d.actOnce(`Jira: the record of the note of comment ${p.commentId} of run ${runId} could not be cleared; it is checked at the next check`);
     return "failed";
   }
@@ -219,11 +229,16 @@ export async function drainNotes(d: NoteDeps, r: NoteLog, runIds: readonly strin
  *
  * "later" when an ignored comment above the watermark has no record yet (the budget, the bytes one search needs, the time, the check or
  * the note lock did not allow it, or a delivery failed before the others were recorded): once the run resumes no later check looks at
- * its ignored comments, so the answer waits. "failed" when everything that can be recorded is, and a delivery failed or a record cannot
- * be made at all (a full or unwritable post log): reported once, the drain tries again, and the answer goes ahead (a failure never
- * holds an answer back for good). "done" otherwise.
+ * its ignored comments, so the answer waits. "failed" when everything that can be recorded is, and a delivery failed or a record can never
+ * fit (a full post log): reported once, the drain tries again, and the answer goes ahead. A record that could not be written (a storage
+ * failure, an unreadable live log) is "later": the answer waits until it is saved. "done" otherwise.
  */
 export async function noteIgnored(d: NoteDeps, r: NoteLog, runId: string, ignored: { comment: WorkComment; kind: IgnoredKind }[], budget: NoteBudget): Promise<NoteResult> {
+  // an earlier check may still hold its record in memory only (its write is not finished): the answer waits for it
+  if (ignored.length > 0 && d.lock.busy) {
+    d.actOnce("Jira: notes wait: a note of an earlier check is still being written");
+    return "later";
+  }
   const kindOf = new Map(ignored.map((x) => [x.comment.id, x.kind]));
   const unrecorded = (): WorkComment[] => ignoredSince(ignored.map((x) => x.comment), ignoredWatermark(d.posts.keys(runId))).filter((c) => kindOf.has(c.id));
   const delivered = await finishPending(d, r, runId, budget);
@@ -239,13 +254,20 @@ export async function noteIgnored(d: NoteDeps, r: NoteLog, runId: string, ignore
         offset = lineStartOf(await r.logTail(runId));
       } catch (e) {
         if (!d.alive()) return "later";
-        d.actOnce(`Jira: the live log of run ${runId} cannot be read: ${failure(e)}; its ignored comments are noted at a later check, an answer still goes ahead`);
-        return "failed";
+        d.actOnce(`Jira: the live log of run ${runId} cannot be read: ${failure(e)}; its ignored comments are noted at a later check, the answer waits (answer on the run page to go on now)`);
+        return "later";
       }
       if (halted(d, budget)) return "later";
-      if (!d.posts.replace(runId, [...withoutIgnored(d.posts.keys(runId)), ignoredKey(c.id), noteKey(c.id, kind, offset)])) {
+      const saved = await d.posts.replaceAsync(runId, [...withoutIgnored(d.posts.keys(runId)), ignoredKey(c.id), noteKey(c.id, kind, offset)]);
+      if (!d.alive()) return "later";
+      if (saved === "refused") {
+        // the record can never fit: waiting cannot help, so the answer goes ahead
         d.actOnce(`Jira: ${d.posts.problem ?? "the Jira post log cannot be written"}; the note of comment ${c.id} of run ${runId} may be missing from its log, an answer still goes ahead`);
         return "failed";
+      }
+      if (saved === "failed") {
+        d.actOnce(`Jira: ${d.posts.problem ?? "the Jira post log cannot be written"}; the note of comment ${c.id} of run ${runId} is not recorded yet, the answer waits (answer on the run page to go on now)`);
+        return "later";
       }
       return "ok";
     });

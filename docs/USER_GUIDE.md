@@ -4747,9 +4747,10 @@ watchers:
   line, the next check finds the record and writes the line once, at the place it was meant for. A line that
   cannot be written yet (for example, the check has used up its note budget of 20 notes or 1 MiB of log reads,
   or its time) holds the answer back: the answer goes ahead only once every ignored comment of the run has its
-  line, so it is written at a later check first. If the line cannot be written at all (the post log is full or
-  cannot be written, or the live log cannot be read), the answer goes ahead anyway and the line is tried again at a
-  later check.
+  line, so it is written at a later check first. If the post log is full or cannot be used, so the line can never be recorded, the
+  answer goes ahead anyway and the line is tried again at a later check. If the post log or the live log cannot be
+  written or read at that moment (a storage error), the answer waits as well, until the line is recorded and written
+  at a later check.
   A check reads the replies of at most 20 waiting tickets. The place rotates from check to check, so a run
   that is 21st in line is reached at a later check.
 - **Status changes.** With `jira_transitions`, the ticket moves to `started` after the started comment, and
