@@ -10,6 +10,11 @@ import { faultFullText } from "../product-faults/stories.js";
 import { RedactionUnavailableError, recordAlert, recordVerifyHealthFailure } from "../product-faults/store.js";
 import { applyIntake, dropIntake, hotfixStage, listProductFaults, readProductFault, recordIntake } from "../product-faults/story-files.js";
 import { cleanValues, collectNames } from "../monitor/clean.js";
+import type { FaultSourceConfig } from "../config.js";
+import { BLOCKED, liveRedactor } from "../credentials/redact.js";
+import { faultSourceFor, MAX_SOURCE_BODY_BYTES } from "../fault-sources/contract.js";
+import { readFaultSourceEntry, safeLink } from "../product-faults/source-store.js";
+import { answerSourceWebhook } from "./fault-source-webhook.js";
 import { localGateway } from "./gateway.js";
 import { approvalRefusal } from "./four-eyes.js";
 import { HttpError, readJson, send } from "./http.js";
@@ -38,6 +43,7 @@ const BUSY = "the fault record is busy; try again in a moment";
 const FAILED = "the alert could not be recorded";
 const FULL = "the fault record is full; a new fault is not kept (known faults are still counted)";
 const BAD_JSON = "the body is not valid JSON";
+const SOURCE_TOO_LARGE = "the report is too large";
 const LIST_FAILED = "the faults cannot be read";
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const SEGMENT_RE = /^[\w.-]+$/;
@@ -163,7 +169,7 @@ function stateOf(ctx: ApiContext): State {
 const early = (status: number, text: string, extra: Record<string, string> = {}) => new HttpError(status, text, { connection: "close", ...extra });
 
 /** The token the setting names: the credential of that name and type `token` of the named account (default: the first admin). Undefined when there is none. */
-function secretFor(webhook: { secret: string; owner?: string | undefined }): string | undefined {
+export function secretFor(webhook: { secret: string; owner?: string | undefined }): string | undefined {
   const owner = webhook.owner !== undefined ? findUserByEmail(webhook.owner) : firstAdmin();
   if (!owner) return undefined;
   const c = listCredentials(owner.id).find((x) => x.name === webhook.secret && x.type === "token");
@@ -195,6 +201,34 @@ export function recordUnder(lock: LockFn, alert: FaultAlert, now: Date, log: ((m
   );
 }
 
+/**
+ * The fault-source path (#1801): the body is read up to its own limit, the stored signing secret is looked up (cached for a short time under
+ * a key of repository, source, credential name and owner) and handed to the plugin, which checks the signature and maps the body.
+ */
+async function handleSource(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, repo: string, cfg: FaultSourceConfig, now: number): Promise<void> {
+  const log = ctx.opts.log;
+  const declared = Number.parseInt(req.headers["content-length"] ?? "", 10);
+  if (!Number.isNaN(declared) && declared > MAX_SOURCE_BODY_BYTES) throw early(413, SOURCE_TOO_LARGE);
+  const raw = await readRawBody(req, MAX_SOURCE_BODY_BYTES, SOURCE_TOO_LARGE);
+  let secret: string | undefined;
+  try {
+    const key = JSON.stringify(["source", repo, cfg.source, cfg.webhook_secret, cfg.owner ?? ""]);
+    secret = stateOf(ctx).secrets.get(key, now, () => secretFor({ secret: cfg.webhook_secret, owner: cfg.owner }));
+  } catch (e) {
+    log?.(`product-signals: the secret of ${repo} cannot be read (${errorName(e)})`);
+    throw new HttpError(503, SECRET_DOWN);
+  }
+  if (secret === undefined) {
+    log?.(`product-signals: no token for ${repo}`);
+    throw new HttpError(401, SIGNATURE_REFUSED);
+  }
+  const body = await answerSourceWebhook({
+    repo, source: cfg.source, handle: faultSourceFor(cfg.source), headers: req.headers, raw, secret, settings: cfg.settings,
+    now: new Date(now), lock: withAuthLock, log,
+  });
+  send(res, 200, body);
+}
+
 async function handleAlert(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[]): Promise<void> {
   const log = ctx.opts.log;
   const st = stateOf(ctx);
@@ -210,11 +244,16 @@ async function handleAlert(ctx: ApiContext, req: IncomingMessage, res: ServerRes
   if (!SEGMENT_RE.test(owner) || !SEGMENT_RE.test(name)) throw early(401, SIGNATURE_REFUSED);
   const repo = `${owner}/${name}`.toLowerCase();
   const repos = ctx.config().product_signals.repositories;
-  const webhook = Object.hasOwn(repos, repo) ? repos[repo]?.webhook : undefined;
-  if (!webhook) throw early(401, SIGNATURE_REFUSED);
+  const repoConfig = Object.hasOwn(repos, repo) ? repos[repo] : undefined;
+  const webhook = repoConfig?.webhook;
+  const faultSource = repoConfig?.fault_source;
+  if (!webhook && !faultSource) throw early(401, SIGNATURE_REFUSED);
   const byRepo = st.repos.take(repo, now);
   if (!byRepo.ok) throw early(429, TOO_MANY, { "retry-after": String(byRepo.retryAfterS) });
   const header = req.headers["x-signature"];
+  // A request without X-Signature goes to the fault source of the repository (#1801): its plugin checks its own signature.
+  if (header === undefined && faultSource) return handleSource(ctx, req, res, repo, faultSource, now);
+  if (!webhook) throw early(401, SIGNATURE_REFUSED);
   if (typeof header !== "string" || !/^sha256=[0-9a-fA-F]{64}$/.test(header)) throw early(401, SIGNATURE_REFUSED);
   const declared = Number.parseInt(req.headers["content-length"] ?? "", 10);
   if (!Number.isNaN(declared) && declared > MAX_ALERT_BYTES) throw early(413, "the alert is too large");
@@ -370,11 +409,22 @@ async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: s
   const hotfixOff = policy && policy.state !== "on" ? HOTFIX_REASONS[policy.state] : undefined;
   const names = collectNames(fault.repo, config);
   const text = await faultFullText(fault.text, names, { guard: { patterns: config.help.sensitive_patterns ?? [] } });
-  const heads = await cleanValues([fault.title, fault.frame ?? ""], names);
+  // Where a fault from a fault source came from (#1801). A side file that cannot be read leaves the fault without it.
+  let origin: ReturnType<typeof readFaultSourceEntry>;
+  try {
+    origin = readFaultSourceEntry(id);
+  } catch {
+    origin = undefined;
+  }
+  const heads = await cleanValues([fault.title, fault.frame ?? "", origin?.culprit ?? ""], names);
   if (text === undefined || !heads) {
     ctx.opts.log?.("product-signals: the text of a fault could not be cleaned; nothing was sent");
     throw new HttpError(500, DETAIL_FAILED);
   }
+  // The stored link is checked again against the credentials stored now: one that changed (or a redactor that is down) is not sent.
+  const redactor = liveRedactor();
+  const link = origin?.link !== undefined && safeLink(origin.link) !== undefined && redactor !== BLOCKED && redactor.redact(origin.link) === origin.link ? origin.link : undefined;
+  const culprit = heads[2] ? heads[2] : undefined;
   // The stored title and frame are not sent: only their cleaned versions are.
   const shown = Object.fromEntries(Object.entries(item).filter(([k]) => k !== "title" && k !== "frame"));
   send(res, 200, {
@@ -382,6 +432,7 @@ async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: s
       ...shown,
       title: heads[0] ?? `Product fault ${id.slice(0, 12)}`,
       ...(heads[1] ? { frame: heads[1] } : {}),
+      ...(origin ? { source: { name: origin.source, ...(link !== undefined ? { link } : {}), ...(culprit !== undefined ? { culprit } : {}) } } : {}),
       text,
       ...(fault.investigation ? { investigation: fault.investigation } : {}),
       ...(refused !== undefined ? { approveRefused: refused } : {}),
