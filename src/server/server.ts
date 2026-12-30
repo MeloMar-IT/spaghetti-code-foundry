@@ -117,7 +117,7 @@ import { campaignRoutes, campaignSweepDeps } from "./api-campaigns.js";
 import { campaignControlRoutes, endedCampaignCleanup } from "./api-campaign-control.js";
 import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js";
 import { scimRoute } from "./api-scim.js";
-import { resumeWebhookWork, webhookAdminRoutes, webhookRoute, webhookTicketDone } from "./api-webhooks.js";
+import { resumeWebhookWork, retryWebhookWork, webhookAdminRoutes, webhookRoute, webhookTicketDone } from "./api-webhooks.js";
 import { recoverWebhooks } from "../webhooks/webhooks.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
@@ -667,6 +667,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
         reliabilityBudget: (repo, signal) => (budgetFor ??= budgetService(ctx))(repo, signal),
     onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),
     watcherStarted: (id) => resumeWebhookWork(ctx, id),
+    checkEnded: (id) => retryWebhookWork(ctx, id),
     ticketDone: (id, ticket) => webhookTicketDone(ctx, id, ticket),
     startedAt: new Date(), beforeSync: refreshStored, held: () => holding || importWaits() || !!ctx.exportHold?.active(),
     stopped: () => retired() || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),

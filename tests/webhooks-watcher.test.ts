@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -179,6 +179,31 @@ it("starts the check with the ticket after a stop between the saved reservation 
   await begin();
   expect((await deliver("w-stop", 100, ts)).status).toBe(409); // a repeat starts nothing twice, and nothing is lost:
   await vi.waitFor(() => expect(queued()).toContain("100"), { timeout: 15_000, interval: 20 });
+  await idle();
+  await finishAll();
+});
+
+it("takes up saved tickets at the end of a later check when they could not be read at start (#2045)", async () => {
+  gh.setBugIssues([rest(130)]);
+  const stop = vi.spyOn(ctx.watchers, "kickNow").mockImplementation(() => { throw new Error("stopped here"); });
+  expect((await deliver("w-unread", 130)).status).toBe(500);
+  stop.mockRestore();
+  expect(unfinished()).toEqual(["130"]);
+  close();
+  const path = join(home, DELIVERIES_FILE);
+  const kept = readFileSync(path, "utf8");
+  const mark = logs.length;
+  writeFileSync(path, "{");
+  try {
+    await begin();
+    await idle();
+    expect(logs.slice(mark).some((l) => l.includes("could not be taken up") && l.endsWith("tries again"))).toBe(true);
+    expect(queued()).not.toContain("130");
+  } finally {
+    writeFileSync(path, kept);
+  }
+  ctx.watchers.kickNow("web-w"); // no restart: the end of this check takes the ticket up
+  await vi.waitFor(() => expect(queued()).toContain("130"), { timeout: 15_000, interval: 20 });
   await idle();
   await finishAll();
 });

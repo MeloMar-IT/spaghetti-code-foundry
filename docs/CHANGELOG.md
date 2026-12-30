@@ -4,6 +4,14 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2045, follow-up of the reliability review of #1751): saved webhook tickets that could not be handed over when a watcher started are retried at the end of the watcher's next checks, without a restart.
+  - **Retry instead of waiting for a restart.** The server remembers a watcher whose hand-over did not finish and tries again at the end of each of its checks (`retryWebhookWork`, wired through `checkEnded` in `src/queue/watchers.ts`). The retry only does something for such a watcher, and it never throws.
+  - **Nothing handed over early.** A hand-over reads and checks everything first. Tickets of a deleted webhook are dropped and saved; if that save fails, they go back into memory and the next try drops and saves them again. The saved file is not changed before the read succeeds.
+  - **Refused tickets stay pending.** A ticket the watcher refuses (full or stopped) is kept and tried again at a later check. Tickets already accepted are not handed over again. A new start still hands over every saved ticket.
+  - **Limits, not done.** Points 1 to 3 of the review (a requested ticket outside the first 100 results, the deletion audit write after a failed save, and HTTP routing through the real watcher manager) are not changed by this entry. The delayed-body and delete-during-upload cases are not tested through the real watcher.
+  - Code: `src/server/api-webhooks.ts` (`WorkContext`, `takeUp`, `retryWebhookWork`), `src/queue/watchers.ts` (`checkEnded`), `src/server/server.ts` (wiring).
+  - Tests: `tests/webhooks-resume.test.ts` (new: retries, a failed save put back, refused tickets, no-op retries of other watchers), `tests/webhooks-watcher.test.ts` (an unreadable deliveries file at start is restored, and the next check queues the ticket without a restart), `tests/data-catalogue-fixtures.ts` (a folder where the deliveries file belongs, to make the save fail).
+
 ## 0.16.0 — 2026-12-30
 
 - Fixed (#2076, follow-up of the reliability review of #2075): an answer waits when an ignored-comment note cannot be recorded because of a storage failure, and note writes no longer block the event loop.
