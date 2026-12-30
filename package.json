@@ -39,6 +39,7 @@
     "plugins/saml",
     "plugins/docs-site",
     "plugins/github-issues",
+    "plugins/sentry",
     "evals",
     "docs/FLOW_AUTHORING.md",
     "docs/PLUGIN_API.md",

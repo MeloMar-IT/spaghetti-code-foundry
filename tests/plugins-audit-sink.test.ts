@@ -94,10 +94,10 @@ describe("api.auditSink", () => {
     expect(log.some((m) => m.startsWith('plugin p0.mjs: audit sink "fake": audit lines are not delivered'))).toBe(true);
     expect(JSON.stringify([log, pluginProblems(reg, reg.entries)])).not.toContain("private-name");
   });
-  it("reports the api version 0.15", async () => {
+  it("reports the api version 0.16", async () => {
     let version = "";
     await load([(api) => { version = api.version; }]);
-    expect(version).toBe("0.15");
-    expect(PLUGIN_API_VERSION).toBe("0.15");
+    expect(version).toBe("0.16");
+    expect(PLUGIN_API_VERSION).toBe("0.16");
   });
 });

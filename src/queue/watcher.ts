@@ -72,7 +72,7 @@ import { suppliedWorkSource } from "../work-sources/contract.js";
 import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
 import { fixSource } from "../review/pr-fix.js";
 import { PostResumeStarts, postResumesFile } from "./pr-review-resumes.js";
-import { RetryAsks, retryAsksFile, sweepRetryAsks } from "./retry-asks.js";
+import { RetryAsks, retryAsksFile, retryLabelsSay, sweepRetryAsks, type RetryLabels } from "./retry-asks.js";
 import { MAX_POST_RESUME_STARTS, POST_STEP, postResumeCountFate, pullsToLookUp, type CountedRun, type OpenHeads, budgetStoppedReview, failedRunsForHead, postAttempts, postRecovery, headNeedsRun, nextReviewPage, resumeKey, reviewCandidate, reviewLimitReason, reviewListComplete, reviewSource, reviewsToday, reviewsToResume, shouldReview, type ReviewHistoryEntry, type StoppedReview } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
 import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
@@ -1973,7 +1973,7 @@ export class Watcher {
    * `skipIf` is asked after the wait for the issue's order and, for a local story, under its lock with the story as it is then.
    * `fresh` reads the story again after that wait, right before `skipIf` and the write; false writes nothing.
    */
-  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[], o?: { timeoutMs?: number; alive?: () => void; fresh?: () => Promise<boolean>; skipIf?: (story?: LocalStoryFacts) => boolean }) {
+  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[], o?: { timeoutMs?: number; alive?: () => void; fresh?: () => Promise<boolean>; skipIf?: (story?: LocalStoryFacts) => boolean }): Promise<boolean> {
     const repair = { repo: this.repo, issue: n, label, runId, at: new Date().toISOString() };
     let givenUp = false;
     let skipped = false;
@@ -1999,8 +1999,9 @@ export class Watcher {
         throw e;
       }
     }
-    if (skipped) return; // nothing was written, so nothing is recorded as done
+    if (skipped) return false; // nothing was written, so nothing is recorded as done
     recordRepair(labelCorrected(repair, "done"));
+    return true;
   }
 
   /**
@@ -2572,13 +2573,19 @@ export class Watcher {
       const kept = !!askedFor && run?.runId === askedFor && !job && queuedId === undefined && run.status !== "running" && failedNow
         && (worn.length === 0 || (worn.length === 1 && status === this.L.queued));
       if (askedFor && !kept) {
-        // Started (a newer run or a job) → forgotten. Otherwise the list may lag: forgotten only when GitHub confirms the
-        // retry was cancelled; when that cannot be read or the story still waits, nothing changes in this check.
+        // Started (a newer run or a job) → forgotten. Otherwise the list may lag: forgotten only when GitHub shows it was
+        // withdrawn (closed, untriggered, another status label). The failed label back is no proof (an older watcher puts it
+        // back too): the retry is kept and the waiting label goes back. An unreadable answer changes nothing (#2071).
         const started = run?.runId !== askedFor || !!job || queuedId !== undefined || run?.status === "running";
         if (!started) {
-          if ((await this.retryCancelled(n)) !== true) continue;
+          const says = await this.retryCancelled(n);
           alive();
-          this.act(`#${n} is closed or has a status label again → its retry is taken back (remove the label to ask for it again)`);
+          if (says === undefined || says === "kept") continue;
+          if (says === "failed-back" && failedNow) {
+            await this.restoreRetry(n, askedFor, closedNow(n), alive);
+            continue;
+          }
+          this.act(`#${n} is closed, lost the ${this.cfg.label} label or has another status label → its retry is taken back (remove the label to ask for it again)`);
         }
         this.forgetRetry(n);
       }
@@ -3569,15 +3576,77 @@ export class Watcher {
    * Whether a remembered retry was cancelled, read from GitHub now (the issue list can lag): closed, or a status label other
    * than the waiting one is on it. undefined when the read fails or times out: then nothing is decided.
    */
-  private async retryCancelled(n: number): Promise<boolean | undefined> {
+  private async retryCancelled(n: number): Promise<RetryLabels | undefined> {
     try {
-      const fresh = await this.store.stateAndLabels(n, OVERRULE_GH_MS);
-      if (fresh.state.toUpperCase() !== "OPEN") return true;
-      // the waiting label of a held retry is the queued one (factory:waiting); the approval label is another status
-      return fresh.labels.some((l) => this.allStatus.includes(l.name) && l.name !== this.L.queued);
+      const fresh: unknown = await this.store.stateAndLabels(n, OVERRULE_GH_MS);
+      // an unchecked answer (an empty reply is read as []): anything but the expected shape is unknown, and keeps the retry
+      if (typeof fresh !== "object" || fresh === null) return undefined;
+      const { state, labels } = fresh as { state?: unknown; labels?: unknown };
+      if (typeof state !== "string" || !Array.isArray(labels)) return undefined;
+      const upper = state.toUpperCase();
+      if (upper !== "OPEN" && upper !== "CLOSED") return undefined; // any other state is unknown, not closed
+      const names: string[] = [];
+      for (const l of labels as unknown[]) {
+        const name = typeof l === "object" && l !== null ? (l as { name?: unknown }).name : undefined;
+        if (typeof name !== "string") return undefined;
+        names.push(name);
+      }
+      return retryLabelsSay({ open: upper === "OPEN", labels: names, trigger: this.cfg.label, status: this.allStatus, waiting: this.L.queued, failed: this.L.failed });
     } catch {
       return undefined;
     }
+  }
+
+  /** Issue → the saved retry (its time) whose waiting label was put back, and whether the "left alone" line was said. */
+  private retryRestored = new Map<number, { at: string; said: boolean }>();
+
+  /**
+   * The failed label is back on a story whose retry is saved. A person and an older watcher look the same, so the retry is
+   * kept and the waiting label goes back, once per saved retry. A failed read or write keeps the retry; the next check tries again.
+   */
+  private async restoreRetry(n: number, runId: string, closed: () => boolean, alive: () => void): Promise<void> {
+    const at = this.retryAsks().askedAt(n);
+    if (!at) return;
+    const was = this.retryRestored.get(n);
+    if (was?.at === at) {
+      if (!was.said) {
+        was.said = true;
+        this.act(`#${n} has the failed label again → its retry is kept and the label is left (remove the failed label to let it go ahead; close the issue or remove the ${this.cfg.label} label to take it back)`);
+      }
+      return;
+    }
+    const asked = this.retryAsks();
+    const newest = () => this.d.scheduler.briefs().find((b) => b.githubRepo === this.repo && b.issue === String(n))?.dirName;
+    const stillFailed = (): boolean => {
+      if (asked.askedAt(n) !== at || asked.get(n) !== runId || newest() !== runId) return false;
+      let run: RunSummary | undefined;
+      try {
+        run = this.d.scheduler.get(runId);
+      } catch {
+        return false;
+      }
+      return !!run && run.status !== "running" && labelFor(run, this.L) === this.L.failed && !this.issueHasWork(n, run);
+    };
+    try {
+      const wrote = await this.correctLabel(n, this.L.queued, runId, this.allStatus, {
+        alive,
+        timeoutMs: this.labelFixMs,
+        fresh: async () => {
+          const says = await this.retryCancelled(n);
+          alive(); // given up while the read was pending: no write (the GitHub store ignores the guard)
+          return says === "failed-back";
+        },
+        skipIf: (story) => closed() || !stillFailed()
+          || (!!story && retryLabelsSay({ open: String(story.state).toLowerCase() === "open", labels: story.labels, trigger: this.cfg.label, status: this.allStatus, waiting: this.L.queued, failed: this.L.failed }) !== "failed-back"),
+      });
+      if (!wrote) return;
+    } catch (e) {
+      alive(); // a check that was given up throws here
+      this.d.log(`[${this.cfg.id}] ! #${n}: the waiting label could not be put back, the retry is kept: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+    this.retryRestored.set(n, { at, said: false });
+    this.act(`#${n} has the failed label again → its retry is kept and the label is ${this.L.queued} again (close the issue or remove the ${this.cfg.label} label to take it back)`);
   }
 
   private retryStillThere = new Map<number, number>();
@@ -3626,6 +3695,7 @@ export class Watcher {
   }
 
   private forgetRetry(n: number): void {
+    this.retryRestored.delete(n);
     this.retryAsks().forget(n);
     this.reportRetryProblem();
   }

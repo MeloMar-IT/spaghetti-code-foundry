@@ -151,7 +151,7 @@ const backupName = (file: string, now: Date): string => `${file.replace(/\.json$
  * and then renamed to one, before it is written over. An earlier copy is never replaced; when the copy fails, this throws and
  * the damaged original stays where it is.
  */
-function loadProductFaults(file: string, now: Date): { file: ProductFaultFile; partial: boolean; broken: boolean } {
+export function loadProductFaults(file: string, now: Date): { file: ProductFaultFile; partial: boolean; broken: boolean } {
   const r = readProductFaults(file);
   // The mark comes first: a restart after the move and before the new write still leaves a trace of the loss. When it cannot be written, nothing is moved.
   if (r.broken || r.partial === true) noteLost(file, now);

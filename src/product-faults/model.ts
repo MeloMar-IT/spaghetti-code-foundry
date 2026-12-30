@@ -1,6 +1,7 @@
 // Faults a product reports through its signed alert webhook (#1799). Pure code: parse, fingerprint, check the signature, merge. No I/O.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { safeSentence } from "../failure.js";
+import type { FaultReport } from "../fault-sources/contract.js";
 
 export const MAX_ALERT_BYTES = 65_536;
 export const MAX_FAULT_TEXT = 8_000;
@@ -185,6 +186,40 @@ export function mergeAlert(
   };
   const out = have ? faults.map((f) => (f.id === id ? fault : { ...f })) : [...faults.map((f) => ({ ...f })), fault];
   return { faults: out, fault, created: have === undefined };
+}
+
+/** The key of a fault a fault source reported (#1801): SHA-256 (hex) of the word "source", the source, the repository and the source's own key. Apart from every alert and health key. */
+export function sourceFingerprint(repo: string, source: string, key: string): string {
+  return createHash("sha256").update(JSON.stringify(["source", source, repo, key])).digest("hex");
+}
+
+/**
+ * Adds a fault a fault source reported: a new id gives a fault with count 1 (title, frame and text redacted on the full value, then cut,
+ * as for an alert); a known id changes nothing (`changed` false), so a resend does not count up. At `max` records a NEW fault is
+ * refused with FaultsFullError. The link and culprit are not part of the record (see source-store.ts). Never changes its input.
+ */
+export function mergeSourceReport(
+  faults: readonly ProductFault[],
+  repo: string,
+  source: string,
+  report: FaultReport,
+  now: Date,
+  redact: (t: string) => string,
+  max: number = MAX_FAULTS,
+): { faults: ProductFault[]; fault: ProductFault; changed: boolean; created: boolean } {
+  const lower = repo.toLowerCase();
+  const id = sourceFingerprint(lower, source, report.key);
+  const have = faults.find((f) => f.id === id);
+  if (have) return { faults: faults.map((f) => ({ ...f })), fault: have, changed: false, created: false };
+  if (faults.length >= max) throw new FaultsFullError("the fault record is full");
+  const at = now.toISOString();
+  const title = safeSentence(redact(report.title), MAX_STORED_TITLE);
+  const frame = safeSentence(redact(report.frame ?? ""), MAX_STORED_FRAME);
+  const fault: ProductFault = {
+    id, repo: lower, title, ...(frame !== "" ? { frame } : {}), text: storedText(report.text, redact),
+    count: 1, firstSeen: at, lastSeen: at, kind: "alert", state: "open",
+  };
+  return { faults: [...faults.map((f) => ({ ...f })), fault], fault, changed: true, created: true };
 }
 
 /** A fault without its text. */
