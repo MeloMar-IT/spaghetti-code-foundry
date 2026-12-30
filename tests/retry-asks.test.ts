@@ -2,9 +2,30 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { RETRY_ASKS_MAX, RetryAsks, retryAsksFile } from "../src/queue/retry-asks.js";
+import { RETRY_ASKS_MAX, RetryAsks, retryAsksFile, retryLabelsSay } from "../src/queue/retry-asks.js";
 
 const AT = "2026-12-29T10:00:00.000Z";
+
+describe("retryLabelsSay (#2071)", () => {
+  const T = "claude-factory";
+  const status = ["factory:waiting", "factory:failed", "factory:done", "factory:working"];
+  const say = (labels: string[], open = true) => retryLabelsSay({ open, labels, trigger: T, status, waiting: "factory:waiting", failed: "factory:failed" });
+  it.each([
+    [[T], "kept"],
+    [[T, "factory:waiting"], "kept"],
+    [[T, "factory:failed"], "failed-back"],
+    [[T, "factory:failed", "factory:waiting"], "failed-back"],
+    [[T, "factory:failed", "bug"], "failed-back"],
+    [[T, "factory:done"], "withdrawn"],
+    [[T, "factory:failed", "factory:done"], "withdrawn"],
+    [["factory:failed"], "withdrawn"],
+  ] as const)("%j → %s", (labels, want) => {
+    expect(say([...labels])).toBe(want);
+  });
+  it("a closed issue is withdrawn", () => {
+    expect(say([T, "factory:failed"], false)).toBe("withdrawn");
+  });
+});
 
 describe("RetryAsks", () => {
   let tmp: string;
@@ -24,6 +45,13 @@ describe("RetryAsks", () => {
     expect(b.has(4, "r2")).toBe(false);
     b.forget(4);
     expect(new RetryAsks(file, "acme/app").get(4)).toBeUndefined();
+  });
+
+  it("askedAt gives the saved time over a restart, and undefined for an unknown issue", () => {
+    expect(new RetryAsks(file, "acme/app").remember(4, "r1", AT)).toBe(true);
+    const b = new RetryAsks(file, "acme/app");
+    expect(b.askedAt(4)).toBe(AT);
+    expect(b.askedAt(9)).toBeUndefined();
   });
 
   it("a missing file means nothing remembered, without a problem", () => {

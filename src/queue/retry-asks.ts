@@ -99,6 +99,20 @@ export async function sweepRetryAsks(o: RetrySweep): Promise<{ issue: number; wh
   return done;
 }
 
+export type RetryLabels = "withdrawn" | "failed-back" | "kept";
+
+/**
+ * What the state and labels of an issue say about its saved retry. "withdrawn": closed, no trigger label, or a status label
+ * other than the waiting or failed one. "failed-back": only the failed label (maybe with the waiting one) is on it; a person
+ * and an older watcher look the same, so this is no proof of withdrawal. "kept": nothing speaks against the retry.
+ */
+export function retryLabelsSay(o: { open: boolean; labels: readonly string[]; trigger: string; status: readonly string[]; waiting: string; failed: string }): RetryLabels {
+  if (!o.open || !o.labels.includes(o.trigger)) return "withdrawn";
+  const other = o.labels.filter((l) => o.status.includes(l) && l !== o.waiting);
+  if (other.length === 0) return "kept";
+  return other.every((l) => l === o.failed) ? "failed-back" : "withdrawn";
+}
+
 /** The file of a watcher: next to the runs folder. */
 export const retryAsksFile = (runsDir: string, watcherId: string): string => join(dirname(runsDir), "retry-asks", `${encodeURIComponent(watcherId)}.json`);
 
@@ -121,6 +135,12 @@ export class RetryAsks {
   get(issue: number): string | undefined {
     this.ensure();
     return this.asks.get(issue)?.runId;
+  }
+
+  /** The time the retry of this issue was saved. */
+  askedAt(issue: number): string | undefined {
+    this.ensure();
+    return this.asks.get(issue)?.at;
   }
 
   has(issue: number, runId: string): boolean {

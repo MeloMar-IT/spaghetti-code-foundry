@@ -127,18 +127,142 @@ describe("saved retries are cleared and kept correctly (#2069)", () => {
     expect(gh.ghLog()).not.toContain("issue edit 5");
   });
 
-  it("a failed label put back (an older watcher) takes the retry back and says how to ask again; removing it asks again", async () => {
+  it("a failed label put back (an older watcher) keeps the retry and puts the waiting label back, once per watcher (#2071)", async () => {
     const w = watcher({ max_per_tick: 1 });
     await holdRetry(w);
+    writeFileSync(join(gh.tmp, "gh.log"), "");
     issues([3, [TRIGGER]], [5, [TRIGGER, FAILED]]);
     fresh("OPEN", [TRIGGER, FAILED]);
     await w.tick();
+    expect(asks().get(5)).toBe("r2");
+    const count = () => gh.ghLog().split("\n").filter((l) => l.includes("issue edit 5") && l.includes(`--add-label ${WAITING}`)).length;
+    expect(count()).toBe(1);
+    expect(gh.ghLog()).not.toContain(`--add-label ${FAILED}`);
+    expect(w.status.lastActions.some((a) => a.includes("its retry is kept") && a.includes("take it back"))).toBe(true);
+    // the failed label comes back again: no second write, said once
+    await w.tick();
+    await w.tick();
+    expect(count()).toBe(1);
+    expect(asks().get(5)).toBe("r2");
+    expect(w.status.lastActions.filter((a) => a.includes("the label is left")).length).toBe(1);
+    // a restart may put it back once more
+    await watcher({ max_per_tick: 1 }).tick();
+    expect(count()).toBe(2);
+    expect(asks().get(5)).toBe("r2");
+  });
+
+  it.each([
+    ["closed", "CLOSED", [TRIGGER, FAILED]],
+    ["no trigger label", "OPEN", [FAILED]],
+    ["done label", "OPEN", [TRIGGER, "factory:done"]],
+    ["failed and done labels", "OPEN", [TRIGGER, FAILED, "factory:done"]],
+  ])("a retry is taken back when GitHub shows: %s", async (_name, state, labels) => {
+    const w = watcher({ max_per_tick: 1 });
+    await holdRetry(w);
+    writeFileSync(join(gh.tmp, "gh.log"), "");
+    issues([3, [TRIGGER]], [5, [TRIGGER, FAILED]]);
+    fresh(state, labels);
+    await w.tick();
     expect(asks().get(5)).toBeUndefined();
     expect(w.status.lastActions.some((a) => a.includes("taken back") && a.includes("ask for it again"))).toBe(true);
+    expect(gh.ghLog()).not.toContain("issue edit 5");
     expect(JSON.stringify(submit.mock.calls)).not.toContain("issue #5");
-    delete process.env.FAKE_GH_FRESH;
-    issues([3, [TRIGGER]], [5, [TRIGGER]]);
+  });
+
+  it("a malformed GitHub reply keeps the retry and writes no label", async () => {
+    const w = watcher({ max_per_tick: 1 });
+    await holdRetry(w);
+    writeFileSync(join(gh.tmp, "gh.log"), "");
+    issues([3, [TRIGGER]], [5, [TRIGGER, FAILED]]);
+    const store = (w as unknown as { store: { stateAndLabels: (n: number, ms?: number) => Promise<unknown> } }).store;
+    let answer: unknown;
+    vi.spyOn(store, "stateAndLabels").mockImplementation(async () => answer);
+    for (const bad of [[], undefined, "x", { state: "OPEN" }, { labels: [] }, { state: "OPEN", labels: [{}] }, { state: "", labels: [] }, { state: "OPENED", labels: [] }]) {
+      answer = bad;
+      await w.tick();
+      expect(asks().get(5)).toBe("r2");
+      expect(gh.ghLog()).not.toContain("issue edit 5");
+    }
+  });
+
+  it("a failed label write keeps the retry; the next check puts the waiting label back", async () => {
+    const w = watcher({ max_per_tick: 1 });
+    await holdRetry(w);
+    writeFileSync(join(gh.tmp, "gh.log"), "");
+    issues([3, [TRIGGER]], [5, [TRIGGER, FAILED]]);
+    fresh("OPEN", [TRIGGER, FAILED]);
+    process.env.FAKE_GH_FAIL = "issue edit";
     await w.tick();
+    delete process.env.FAKE_GH_FAIL;
+    expect(asks().get(5)).toBe("r2");
+    await w.tick();
+    expect(gh.ghLog()).toContain(`--add-label ${WAITING}`);
+    expect(asks().get(5)).toBe("r2");
+  });
+
+  it("a check given up while the fresh read is pending writes no waiting label (#2071)", async () => {
+    const w = watcher({ max_per_tick: 1 });
+    await holdRetry(w);
+    writeFileSync(join(gh.tmp, "gh.log"), "");
+    issues([3, [TRIGGER]], [5, [TRIGGER, FAILED]]);
+    const self = w as unknown as { retryCancelled: (n: number) => Promise<unknown>; tickToken: number };
+    const real = self.retryCancelled.bind(w);
+    let calls = 0;
+    vi.spyOn(self, "retryCancelled").mockImplementation(async (n: number) => {
+      // the first call is the check's own read; the second is the fresh read of the restore
+      if (n === 5 && ++calls === 2) self.tickToken++; // a newer check took over while this read was pending
+      return real(n);
+    });
+    await w.tick();
+    expect(calls).toBe(2);
+    expect(gh.ghLog().split("\n").some((l) => l.includes("issue edit 5"))).toBe(false);
+    expect(asks().get(5)).toBe("r2");
+  });
+
+  it("a retry restored after a failed label goes through the real persisted queue: one job, kept over a restart (#2071)", async () => {
+    const real = new Scheduler({ runsDir: runsDir(), queueFile, config: () => CONFIG, claudeBin });
+    real.drain();
+    const w = watcher({ max_per_tick: 1 }, real);
+    await holdRetry(w);
+    issues([3, [TRIGGER]], [5, [TRIGGER, FAILED]]);
+    process.env.FAKE_GH_FRESH = JSON.stringify([{ number: 5, state: "OPEN", labels: [{ name: TRIGGER }, { name: FAILED }] }]);
+    await w.tick();
+    delete process.env.FAKE_GH_FRESH;
+    const wroteWaiting = () => gh.ghLog().split("\n").some((l) => l.includes("issue edit 5") && l.includes(`--add-label ${WAITING}`));
+    expect(wroteWaiting()).toBe(true);
+    expect(asks().get(5)).toBe("r2");
+    // the restored label now releases the retry through the real queue: exactly one job for #5
+    issues([3, [TRIGGER]], [5, [TRIGGER, WAITING]]);
+    await w.tick();
+    expect(real.queue().pending.filter((p) => p.issue === "5")).toHaveLength(1);
+    expect(asks().get(5)).toBeUndefined();
+    const before = real.queue().pending.length;
+    const onFile = () => JSON.parse(readFileSync(queueFile, "utf8")) as unknown[];
+    expect(onFile()).toHaveLength(before);
+    // a restart: a new scheduler and watcher on the same files add no second job
+    const again = new Scheduler({ runsDir: runsDir(), queueFile, config: () => CONFIG, claudeBin });
+    again.drain();
+    await watcher({ max_per_tick: 1 }, again).tick();
+    expect(again.queue().pending.filter((p) => p.issue === "5")).toHaveLength(1);
+    expect(again.queue().pending.length).toBe(before);
+    expect(gh.ghLog().split("\n").some((l) => l.includes("issue edit 5") && l.includes(`--add-label ${FAILED}`))).toBe(false);
+  });
+
+  it("the second read says closed: nothing is written and the retry is not forgotten in that check", async () => {
+    const w = watcher({ max_per_tick: 1 });
+    await holdRetry(w);
+    writeFileSync(join(gh.tmp, "gh.log"), "");
+    issues([3, [TRIGGER]], [5, [TRIGGER, FAILED]]);
+    const store = (w as unknown as { store: { stateAndLabels: (n: number, ms?: number) => Promise<unknown> } }).store;
+    const real = store.stateAndLabels.bind(store);
+    let reads = 0;
+    vi.spyOn(store, "stateAndLabels").mockImplementation(async (n: number, ms?: number) => {
+      reads++;
+      return reads === 1 ? { state: "OPEN", labels: [{ name: TRIGGER }, { name: FAILED }] } : reads === 2 ? { state: "CLOSED", labels: [] } : real(n, ms);
+    });
+    await w.tick();
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(gh.ghLog()).not.toContain("issue edit 5");
     expect(asks().get(5)).toBe("r2");
   });
 
