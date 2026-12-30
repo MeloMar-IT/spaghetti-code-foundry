@@ -4,7 +4,7 @@ import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
 import { isHeldRunDir, writeHeldRun } from "./held-run.js";
 import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, lstatSync,mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { appendFile, lstat, open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import type { RunPlanCheck, RunSkillCarry } from "./plan-carry.js";
@@ -1070,16 +1070,74 @@ export function liveLogSearchLine(runDir: string, from: number, line: string, ma
       if (n === 0) break;
       got += n;
     }
-    const data = buf.subarray(0, got);
-    let i = data.indexOf(want, from - base);
-    while (i !== -1) {
-      if (base + i === 0 || data[i - 1] === 0x0a) return { found: true, at: base + i, read: got };
-      i = data.indexOf(want, i + 1);
-    }
-    const readEnd = base + got;
-    return { found: false, next: Math.max(from + 1, readEnd - want.length + 1), done: readEnd >= size, read: got };
+    return matchLine(buf.subarray(0, got), base, from, want, size);
   } finally {
     closeSync(fd);
+  }
+}
+
+/** The match step of the live log searches, on the bytes read from `base` on: shared by the sync and the async search. */
+function matchLine(data: Buffer, base: number, from: number, want: Buffer, size: number): LogLineSearch {
+  let i = data.indexOf(want, from - base);
+  while (i !== -1) {
+    if (base + i === 0 || data[i - 1] === 0x0a) return { found: true, at: base + i, read: data.length };
+    i = data.indexOf(want, i + 1);
+  }
+  const readEnd = base + data.length;
+  return { found: false, next: Math.max(from + 1, readEnd - want.length + 1), done: readEnd >= size, read: data.length };
+}
+
+/** Like `appendLiveLogChecked`, without blocking the event loop. A failed write rejects. */
+export async function appendLiveLogCheckedAsync(runDir: string, line: string): Promise<void> {
+  await appendFile(liveLogFile(runDir), line + "\n");
+}
+
+/** Like `liveLogTail`, without blocking the event loop. */
+export async function liveLogTailAsync(runDir: string): Promise<{ size: number; endsWithNewline: boolean }> {
+  let fh;
+  try {
+    fh = await open(liveLogFile(runDir), "r");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { size: 0, endsWithNewline: true };
+    throw e;
+  }
+  try {
+    const size = (await fh.stat()).size;
+    if (size === 0) return { size: 0, endsWithNewline: true };
+    const buf = Buffer.alloc(1);
+    const { bytesRead } = await fh.read(buf, 0, 1, size - 1);
+    return { size, endsWithNewline: bytesRead === 1 && buf[0] === 0x0a };
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Like `liveLogSearchLine`, without blocking the event loop: the same results. The file handle is closed on every path. */
+export async function liveLogSearchLineAsync(runDir: string, from: number, line: string, maxBytes: number = LIVE_LOG_FIND_MAX): Promise<LogLineSearch> {
+  const want = Buffer.from(`${line}\n`);
+  let fh;
+  try {
+    fh = await open(liveLogFile(runDir), "r");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { found: false, next: from, done: true, read: 0 };
+    throw e;
+  }
+  try {
+    const size = (await fh.stat()).size;
+    if (from < 0 || from >= size) return { found: false, next: from, done: true, read: 0 };
+    const window = Math.max(maxBytes, want.length + 1);
+    const base = from > 0 ? from - 1 : 0;
+    const len = Math.min(window + (from - base), size - base);
+    const buf = Buffer.alloc(len);
+    let got = 0;
+    while (got < len) {
+      const { bytesRead } = await fh.read(buf, got, len - got, base + got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+    }
+    return matchLine(buf.subarray(0, got), base, from, want, size);
+  } finally {
+    await fh.close();
   }
 }
 

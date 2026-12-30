@@ -11,6 +11,7 @@ import {
   type JiraPerson,
 } from "../src/queue/jira-replies.js";
 import { JIRA_REPLY_READS_PER_CHECK, JiraPostLog, checkJira, jiraMarker, type JiraCheckDeps, type JiraReplyDeps, type JiraRunRef } from "../src/queue/jira-watch.js";
+import { JIRA_NOTE_BYTES_PER_CHECK, noteLock } from "../src/queue/jira-notes.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { disposeWorkSources, suppliedWorkSource, supplyWorkSource, type WorkComment, type WorkSourceHandle } from "../src/work-sources/contract.js";
 import { fakeJira, type FakeComment, type FakeIssue } from "./fixtures/fake-jira.js";
@@ -251,6 +252,8 @@ describe("the reply phase of a check", () => {
       owners: undefined as undefined | Set<string>,
       /** When set, the answer is refused "too long" for a text longer than this. */
       maxLength: undefined as undefined | number,
+      /** The bytes the next search of a note log reports as read (once); the check's budget pays for them. */
+      firstSearchRead: 0,
     };
     const replies: JiraReplyDeps = {
       cursor: { value: 0 },
@@ -270,18 +273,21 @@ describe("the reply phase of a check", () => {
         st.replays.push(o);
         return st.replayResult;
       },
-      liveLog: (runId, line) => {
+      liveLog: async (runId, line) => {
         if (st.failLog) throw new Error("disk full");
         st.logged.push({ runId, line });
       },
       // the offset is the index of the line in the run's log (the real one is a byte offset)
-      logTail: (runId) => ({ size: st.logged.filter((x) => x.runId === runId).length, endsWithNewline: true }),
-      searchLogLine: (runId, from, line) => {
+      logTail: async (runId) => ({ size: st.logged.filter((x) => x.runId === runId).length, endsWithNewline: true }),
+      searchLogLine: async (runId, from, line) => {
+        const read = st.firstSearchRead;
+        st.firstSearchRead = 0;
         const own = st.logged.filter((x) => x.runId === runId);
-        for (let i = from; i < own.length; i++) if (own[i]!.line === line) return { found: true, at: i, read: 0 };
-        return { found: false, next: own.length, done: true, read: 0 };
+        for (let i = from; i < own.length; i++) if (own[i]!.line === line) return { found: true, at: i, read };
+        return { found: false, next: own.length, done: true, read };
       },
       noteCursor: {},
+      noteLock: noteLock(),
     };
     const posts = new JiraPostLog(join(dir, "posts.json"));
     const handle = suppliedWorkSource("jira")!;
@@ -520,7 +526,8 @@ describe("the reply phase of a check", () => {
     w.st.maxLength = 100;
     await checkJira(w.deps());
     const rejectedKeys = w.posts.keys("r1");
-    expect(rejectedKeys).toEqual(expect.arrayContaining(["rejected:160", "rejected:upto-160"]));
+    expect(rejectedKeys).toContain("rejected:range-11-160");
+    expect(rejectedKeys.some((k) => k.startsWith("rejected:upto-"))).toBe(false);
     expect(rejectedKeys.length).toBeLessThanOrEqual(100);
     const reopened = new JiraPostLog(join(dir, "posts.json"));
     expect(reopened.problem).toBeUndefined();
@@ -528,6 +535,80 @@ describe("the reply phase of a check", () => {
     w.comments().push(reply("200", "acct-ann", "short"));
     await checkJira(w.deps({ posts: reopened }));
     expect(w.st.answers.at(-1)!.comments).toEqual([jiraCommentRef(1, "200")]);
+  });
+
+  it("remap after compaction: 150 rejected replies are one range that keeps comment 11 out; once 11's author is mapped it is the answer", async () => {
+    const long = Array.from({ length: 149 }, (_, i) => reply(String(12 + i), "acct-ann", "x".repeat(20)));
+    const w = world([issue(1, [q("10"), reply("11", "acct-bob", "short"), ...long])]);
+    w.st.maxLength = 100;
+    await checkJira(w.deps());
+    const keys = w.posts.keys("r1");
+    expect(keys).toContain("rejected:range-12-160");
+    expect(keys.some((k) => k.startsWith("rejected:upto-"))).toBe(false);
+    expect(keys.length).toBeLessThanOrEqual(100);
+    expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
+    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: false });
+    w.st.answers.length = 0;
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "11")]);
+  });
+
+  it("the same over two checks (12-60, then 61-160) gives one range, and comment 11 stays open", async () => {
+    const first = Array.from({ length: 49 }, (_, i) => reply(String(12 + i), "acct-ann", "x".repeat(20)));
+    const w = world([issue(1, [q("10"), reply("11", "acct-bob", "short"), ...first])]);
+    w.st.maxLength = 100;
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1")).toContain("rejected:60");
+    w.comments().push(...Array.from({ length: 100 }, (_, i) => reply(String(61 + i), "acct-ann", "x".repeat(20))));
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1")).toContain("rejected:range-12-160");
+    expect(w.posts.keys("r1").length).toBeLessThanOrEqual(100);
+    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: false });
+    w.st.answers.length = 0;
+    await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "11")]);
+  });
+
+  it("when the ranges cannot fit (more open comments between the rejected ones than the record holds) nothing is over-rejected and the answer waits", async () => {
+    // 100 too-long replies, each followed by a comment of the Foundry itself that is never a reply (it stays open): no two can join
+    const mixed: FakeComment[] = [];
+    for (let i = 0; i < 100; i++) {
+      mixed.push(reply(String(100 + 2 * i), "acct-ann", "x".repeat(20)));
+      mixed.push({ ...reply(String(101 + 2 * i), "acct-me", "a note of the Foundry"), displayName: "Foundry" });
+    }
+    const w = world([issue(1, [q("10"), ...mixed])]);
+    w.st.maxLength = 100;
+    const before = w.posts.keys("r1");
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1")).toEqual(before); // nothing was added: no id is rejected that was not
+    expect(w.posts.keys("r1").some((k) => k.startsWith("rejected:"))).toBe(false);
+    expect(w.st.acts.some((a) => a.includes("the answer for run r1 waits"))).toBe(true);
+    // the same replies are offered again at the next check (and wait again), not answered
+    await checkJira(w.deps());
+    expect(w.posts.keys("r1")).toEqual(before);
+  });
+
+  it("holds the answer while the bytes left pay for less than one search; the next check writes every note once, then answers", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x"), reply("12", "acct-stranger", "x"), reply("13", "acct-stranger", "x"), reply("20", "acct-ann", "use B")])]);
+    w.st.firstSearchRead = JIRA_NOTE_BYTES_PER_CHECK - 10;
+    await checkJira(w.deps());
+    expect(w.st.answers).toEqual([]);
+    await checkJira(w.deps());
+    expect(w.st.answers).toHaveLength(1);
+    expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "20")]);
+    for (const id of ["11", "12", "13"]) expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", id))).toHaveLength(1);
+    expect(w.st.logged).toHaveLength(3);
+  });
+
+  it("answers nothing when the check is given up while the notes are written, even if the storage then fails", async () => {
+    const w = world([issue(1, [q("10"), reply("11", "acct-stranger", "x"), reply("12", "acct-ann", "use B")])]);
+    let alive = true;
+    const real = w.st; // the note write gives the check up and then fails
+    const deps = w.deps({ alive: () => alive, replies: { ...(w.deps().replies as JiraReplyDeps), liveLog: async () => { alive = false; throw new Error(`late failure ${real.answers.length}`); } } });
+    await checkJira(deps).catch(() => undefined);
+    expect(w.st.answers).toEqual([]);
+    expect(w.st.replays).toEqual([]);
   });
 
   it("keeps the ignored-comment key of a waiting run through the prune, and drops it for a finished one", async () => {
