@@ -4,6 +4,10 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Changed (#2025, follow-up of the reliability review of #1709): the SCIM end-to-end test checks that work queued before a deactivation is dropped.
+  - **Test only.** No code changed. `tests/scim-chain.test.ts` sets `one_per_repo: true` on the long flow, so a second job of that flow waits in the queue behind the running one. After the real HTTP `PATCH active: false`, the running job ends `cancelled`, and the queued job is no longer queued and gets no run folder.
+  - **Findings not changed by this step.** The review's points on the profile change order in `src/server/api-scim.ts`, the recreation of a deactivated account in `src/auth/scim-store.ts` (its block marker), the journal of pending SCIM events, and the `scim` field in `src/auth/users.ts` (the previous version's schema) are still open. This entry does not claim them as fixed.
+  - Tests: `tests/scim-chain.test.ts` (one test, run alone). The full `npm run build && npm test` was not run for this step.
 - Fixed (#2076, follow-up of the reliability review of #2075): an answer waits when an ignored-comment note cannot be recorded because of a storage failure, and note writes no longer block the event loop.
   - **The answer waits for a failed record.** `noteIgnored` returns `later` when the record of an ignored comment cannot be written (a failed write, or an unreadable live log) or when an earlier check still holds its record in memory. A record that can never fit (a full post log) still returns `failed`, so the answer goes ahead as before.
   - **Async note writes.** `JiraPostLog.replaceAsync` writes the post log through `fs/promises`, one write at a time per file, and answers `saved`, `refused` or `failed`. The note path (`src/queue/jira-notes.ts`) uses it for the first record, for moving a record and for clearing one. Each step checks that the check is still alive after the await, so a check given up by the watcher timeout writes nothing more.
