@@ -6967,7 +6967,7 @@ flowchart LR
 - **Size limit:** a plan over 15 files or about 800 lines of production code (tests and docs
   don't count) is split into smaller issues instead — automatically when the split risk is low
   (`max_files`, `max_code_lines`). A split part may be up to 25% over each limit and is built as one change
-  (see "Issues that are too big").
+  (see "Issues that are too big"). `scf size` gives the same verdict for a plan, without a story run (see "How big a story is").
 
 #### The human-in-the-loop pipeline
 
@@ -13082,6 +13082,31 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf policy restore <id> [--force]` | Put back the last-known-good copy of a mandatory policy overlay as `policies/<id>.json`. A valid file is only replaced with `--force`; the replaced file is kept as `<id>.json.replaced-<time>` ([Restore the last-known-good copy](#restore-the-last-known-good-copy)) |
 | `scf policy break-glass --reason "<text>" --for <n>m\|<n>h` | Start a time-limited, audited break-glass record in the data folder. The reason is required (up to 200 characters, no credential-like text) and so is the duration (1 minute to 4 hours). A start while one is active is refused. While it is active, a privileged step that a broken mandatory policy would stop goes on ([Break-glass](#break-glass)) |
 | `scf policy break-glass --end` | End the active break-glass now and write its audit line. Exit 1 when none is active. The steps it let go on are denied again ([Break-glass](#break-glass)) |
+| `scf size <issue-number \| run-id \| plan-file> [--repo owner/name] [--json]` | Say how big a story is from its plan: `small`, `normal`, `large` or `split` (see "How big a story is" below). Exit code 0 a size is given, 2 `unknown` (no plan yet, or no readable `SIZE:` line). Reads only; works when the server is not running |
+
+**How big a story is.** `scf size` reads the `SIZE:` line of a plan and prints one of four sizes.
+It needs no server and no network, and it prints no cost, price or model name.
+
+```
+$ scf size 1821
+small — 3 files, 120 lines (limits: small 3/150, normal 8/400, large 15/800)
+$ scf size 1821 --json
+{"size":"small","files":3,"lines":120,"mechanical":false,"source":"run 20261230-120000-ab12","limits":{"small":{"files":3,"lines":150},"normal":{"files":8,"lines":400},"large":{"files":15,"lines":800}}}
+```
+
+- The argument is an issue number (the newest run of the issue, or its plan comment when that run
+  has no plan), a run id, or the path of a plan file (up to 1 MB). `--repo` names the repository
+  for an issue that has runs in more than one.
+- `small` is at most `size.small_files` files and `size.small_lines` lines of production code (3 and
+  150 by default). `normal` is at most `size.normal_files` and `size.normal_lines` (8 and 400). `large` is
+  above normal and within `max_files` and `max_code_lines` of the flow (15 and 800). `split` is over
+  those limits: the Foundry splits the story instead of building it. These are the limits `size_gate`
+  uses, so `split` is true exactly when `size_gate` would split the plan.
+- A story takes the larger of its file and line sizes. A plan with `MECHANICAL: yes` keeps its size, and the
+  output says `mechanical`. A plan comment does not show a `MECHANICAL` line, so `mechanical` is `null` in
+  `--json` for it unless the plan says so.
+- `unknown` gives the reason and exit code 2 for a plan that does not exist yet, or a `SIZE:` line with no
+  readable numbers. The command never guesses and never starts a planner.
 
 **Plan records.** When `issue-plan` posts a plan, the Foundry saves a small plan record in
 `<data folder>/skill-plans/`. It holds the skill request, the plan comment ID and hash, the HEAD
@@ -15532,6 +15557,15 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | --- | --- | --- | --- | --- | --- |
 | `watchdog.pump_minutes` | **Queue stands still (minutes):** When a job could start but the queue has not moved for this long, the watchdog (scf watchdog install) restarts the server, at most once in 24 hours, and a second time it asks you. | `30` | whole number from 5 to 1440 | at once | Settings |
 | `watchdog.watcher_minutes` | **Watchers stand still (minutes):** When a job could start and no watcher has finished a check for this long (at least three of its intervals), the watchdog restarts the server, at most once in 24 hours. | `30` | whole number from 5 to 1440 | at once | Settings |
+
+### Settings: size
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `size.small_files` | **Small story: most files:** A plan that changes at most this many files, and at most the lines below, is small in scf size. | `3` | whole number from 1 to 100000 | at once | Settings |
+| `size.small_lines` | **Small story: most lines:** A plan with at most this many lines of production code, and at most the files above, is small in scf size. | `150` | whole number from 1 to 100000 | at once | Settings |
+| `size.normal_files` | **Normal story: most files:** A plan that changes at most this many files, and at most the lines below, is normal in scf size, and a story above it is large. | `8` | whole number from 1 to 100000 | at once | Settings |
+| `size.normal_lines` | **Normal story: most lines:** A plan with at most this many lines of production code, and at most the files above, is normal in scf size, and a story above it is large. | `400` | whole number from 1 to 100000 | at once | Settings |
 
 ### Settings: reliability
 

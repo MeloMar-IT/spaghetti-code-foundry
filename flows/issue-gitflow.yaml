@@ -1370,10 +1370,14 @@ steps:
       out="$FACTORY_OUT_PLAN"; notes=""
       if printf '%s\n' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_REVISE_PLAN"
       elif [ -n "$FACTORY_OUT_PLAN_REVIEW" ]; then notes="$FACTORY_OUT_PLAN_REVIEW"; fi
-      size=$(printf '%s\n' "$out" | sed -n 's/^SIZE: *//p' | tail -1)
-      files=$(printf '%s\n' "$size" | sed -n 's/^\([0-9][0-9]*\) *files.*/\1/p'); lines=$(printf '%s\n' "$size" | sed -n 's/.*[, ] *\([0-9][0-9]*\) *lines.*/\1/p')
+      sz=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/story-size.mjs" gate "$FACTORY_VAR_MAX_FILES" "$FACTORY_VAR_MAX_CODE_LINES" 2>&1) || { printf 'could not read the planned size: %s\n' "$sz"; exit 1; }
+      read -r files lines over <<EOF
+      $sz
+      EOF
+      [ "$files" = - ] && files=""; [ "$lines" = - ] && lines=""
+      case "$files$lines" in *[!0-9]*) echo "could not read the planned size: $sz"; exit 1 ;; esac
+      case "$over" in yes|no) ;; *) echo "could not read the planned size: $sz"; exit 1 ;; esac
       echo "planned size: ${files:-?} files, ${lines:-?} lines of production code (limit ${FACTORY_VAR_MAX_FILES} files, ${FACTORY_VAR_MAX_CODE_LINES} lines)"
-      over=no; if [ -n "$files" ] && [ "$files" -gt "$FACTORY_VAR_MAX_FILES" ] || { [ -n "$lines" ] && [ "$lines" -gt "$FACTORY_VAR_MAX_CODE_LINES" ]; }; then over=yes; fi
       [ "$over" = yes ] || { echo "SIZE: ok"; exit 0; }
       trusted_text() {
         ok=""; checked=""

@@ -1,4 +1,6 @@
+// test-budget: each case runs the real size_gate shell step (about 0.7 s each: node and gh start); the file has more than 30 of them.
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +9,7 @@ import { runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 import type { Flow, ShellStep } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
+import { isOver, parseSizeLine, storySize } from "../tools/story-size.mjs";
 import { flowPath } from "./helpers/fake-github.js";
 
 let home: string;
@@ -348,5 +351,46 @@ describe("the prompts", () => {
     expect(promptOf("force_split")).toContain("did not accept it");
     expect(promptOf("force_split")).toContain("{{steps.implement.too_big}}");
     expect(promptOf("plan", "issue-plan")).not.toContain("MECHANICAL");
+  });
+});
+
+// #1821: size_gate and `scf size` read the same numbers and make the same "over the limit" decision (one tool).
+describe("size_gate and scf size agree", () => {
+  const LIMITS = { smallFiles: 3, smallLines: 150, normalFiles: 8, normalLines: 400, maxFiles: 15, maxLines: 800 };
+  const TABLE = [
+    "SIZE: 15 files, 800 lines", "SIZE: 16 files, 800 lines", "SIZE: 15 files, 801 lines",
+    "SIZE: 16 files", "SIZE: 120 lines", "SIZE: 3 files,900 lines", "SIZE: 1 files, 1 lines\nSIZE: 20 files, 5 lines",
+  ];
+
+  it("gives split exactly when the gate says over, from the same numbers", async () => {
+    for (const line of TABLE) {
+      const parsed = parseSizeLine(line);
+      const r = await size(plan(line));
+      expect(storySize(parsed, LIMITS).size === "split", line).toBe(r.stdout.includes("SIZE: over"));
+      expect(r.stdout, line).toContain(`planned size: ${parsed.files ?? "?"} files, ${parsed.lines ?? "?"} lines`);
+    }
+  });
+
+  it("reads a limit like the shell comparison it replaced", async () => {
+    for (const max of ["+15", "-1"]) {
+      const sh = spawnSync("sh", ["-c", `[ 16 -gt "${max}" ]`]).status === 0;
+      const r = await size(plan("SIZE: 16 files, 10 lines"), { vars: { max_files: max } });
+      expect(isOver("16", max), max).toBe(sh);
+      expect(r.stdout.includes("SIZE: over"), max).toBe(sh);
+    }
+  });
+
+  it("stops with an error, and no SIZE: ok, when the size tool fails", async () => {
+    const tools = mkdtempSync(join(tmpdir(), "size-gate-tools-"));
+    try {
+      for (const f of readdirSync(resolve("tools"))) if (f !== "story-size.mjs") symlinkSync(resolve("tools", f), join(tools, f));
+      writeFileSync(join(tools, "story-size.mjs"), "#!/usr/bin/env node\nprocess.stderr.write('broken\\n');process.exit(1);\n", { mode: 0o755 });
+      const r = await size(plan("SIZE: 3 files, 100 lines"), { env: { FACTORY_TOOLS: tools } });
+      expect(r.status).not.toBe(0);
+      expect(r.stdout).toContain("could not read the planned size");
+      expect(r.stdout).not.toContain("SIZE: ok");
+    } finally {
+      rmSync(tools, { recursive: true, force: true });
+    }
   });
 });
