@@ -99,7 +99,7 @@ describe("a helper killed while its formatter runs on", () => {
       const r = await restart();
       expect(r.text).toContain("an interrupted formatter run was found");
       expect(story()).toBe(STORY);
-      expect(git(repo, "status", "--porcelain")).toBe("");
+      expect(git(repo, "status", "--porcelain")).toBe(" M src/a.js\n"); // only the story's own change is left
       expect(existsSync(join(runDir, "rule-fix-pending"))).toBe(false);
     } finally {
       if (formatterPid > 0 && groupAlive(formatterPid)) process.kill(-formatterPid, "SIGKILL");

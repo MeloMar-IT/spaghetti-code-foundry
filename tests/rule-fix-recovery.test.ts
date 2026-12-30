@@ -65,7 +65,8 @@ function setup() {
     ruleFix(env, runDir, repo, {
       detect: (kind) => (kind === "format" ? "fmt" : ""),
       hooks: opts.hooks,
-      groupAlive: opts.groupAlive,
+      // the fake formatter has no real process group: the liveness check is a fake too (the real check is tested in rule-fix-restart.test.ts)
+      groupAlive: opts.groupAlive ?? (() => false),
       run: async (cmd, o) => {
         if (cmd === "fmt" && (mode === "kill" || mode === "bad")) {
           o.onStart?.(FAKE_PID);
