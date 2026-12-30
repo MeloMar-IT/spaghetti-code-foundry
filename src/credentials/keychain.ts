@@ -21,6 +21,25 @@ export interface FileBackend {
   accounts(service: string): string[];
   /** Runs a sync file access under the auth lock, waiting for the lock without blocking the event loop. */
   lockAsync?<T>(access: () => T): Promise<T>;
+  /**
+   * Runs the whole operation (the wait for the lock, the read, the decryption, the write) off the main thread.
+   * When it is there, the async calls use it instead of `lockAsync`.
+   */
+  runAsync?<O extends FileOp>(op: O, o?: { timeoutMs?: number }): Promise<FileOpResult[O["op"]]>;
+}
+
+/** One operation on the secret file, as it travels to a worker. `value` goes only in the message of `add`. */
+export type FileOp =
+  | { op: "has"; service: string; account: string }
+  | { op: "find"; service: string; account: string }
+  | { op: "add"; service: string; account: string; value: string }
+  | { op: "remove"; service: string; account: string };
+
+export interface FileOpResult {
+  has: boolean;
+  find: string | undefined;
+  add: undefined;
+  remove: boolean;
 }
 
 let fileImpl: FileBackend | undefined;
@@ -34,9 +53,13 @@ function fileBackend(): FileBackend {
   return fileImpl;
 }
 
-/** A file access of the async calls: the wait for `auth.lock` does not block the event loop. */
-async function fileAsync<T>(access: (b: FileBackend) => T): Promise<T> {
+/**
+ * A file operation of the async calls. With `runAsync` the whole operation runs in a worker. Without it the wait for
+ * `auth.lock` does not block the event loop, and the access runs here.
+ */
+async function fileOp<O extends FileOp>(op: O, access: (b: FileBackend) => FileOpResult[O["op"]], opts?: { timeoutMs?: number }): Promise<FileOpResult[O["op"]]> {
   const b = fileBackend();
+  if (b.runAsync) return b.runAsync(op, opts?.timeoutMs === undefined ? undefined : { timeoutMs: opts.timeoutMs });
   return b.lockAsync ? b.lockAsync(() => access(b)) : access(b);
 }
 
@@ -378,7 +401,13 @@ function writeItem(service: string, account: string, value: string, problem: str
 }
 
 async function writeItemAsync(service: string, account: string, value: string, problem: string, opts?: SecurityOptions): Promise<void> {
-  if (secretBackend() === "file") return fileAsync((b) => b.add(service, account, value));
+  if (secretBackend() === "file") {
+    await fileOp({ op: "add", service, account, value }, (b) => {
+      b.add(service, account, value);
+      return undefined;
+    }, opts);
+    return;
+  }
   let r: SecurityResult;
   try {
     r = await securityAsync(addArgs(service, account), { ...opts, input: addInput(value) });
@@ -421,7 +450,7 @@ function hasOutcome(r: SecurityResult): boolean {
 
 /** Like `hasItem`, but the call to the tool does not block the event loop. */
 export async function hasItemAsync(service: string, account: string, opts?: SecurityOptions): Promise<boolean> {
-  if (secretBackend() === "file") return fileAsync((b) => b.has(service, account));
+  if (secretBackend() === "file") return fileOp({ op: "has", service, account }, (b) => b.has(service, account), opts);
   return hasOutcome(await securityAsync(hasArgs(service, account), opts));
 }
 
@@ -432,9 +461,12 @@ export function findItem(service: string, account: string): string | undefined {
 
 /** Like `findItem`, but the call to the tool does not block the event loop (the encrypted file is read at once). */
 export async function findItemAsync(service: string, account: string, opts?: SecurityOptions): Promise<string | undefined> {
-  if (secretBackend() === "file") return itemValue(await fileAsync(() => readFileItem(service, account)));
+  if (secretBackend() === "file") return itemValue(withNewline(await fileOp({ op: "find", service, account }, (b) => b.find(service, account), opts)));
   return itemValue(itemOutput(await securityAsync(findArgs(service, account), opts), UNREADABLE));
 }
+
+/** A file value in the form the tool prints it. */
+const withNewline = (value: string | undefined): string | undefined => (value === undefined ? undefined : `${value}\n`);
 
 function itemValue(out: string | undefined): string | undefined {
   if (out === undefined) return undefined;
@@ -505,7 +537,7 @@ export function deleteItem(service: string, account: string): boolean {
 
 /** Like `deleteItem`, but the call to the tool does not block the event loop. */
 export async function deleteItemAsync(service: string, account: string, opts?: SecurityOptions): Promise<boolean> {
-  if (secretBackend() === "file") return fileAsync((b) => b.remove(service, account));
+  if (secretBackend() === "file") return fileOp({ op: "remove", service, account }, (b) => b.remove(service, account), opts);
   let r: SecurityResult;
   try {
     r = await securityAsync(deleteArgs(service, account), opts);
@@ -531,7 +563,11 @@ export function findKey(keyId: string): string | undefined {
 
 /** Like `findKey`, but the call to the tool does not block the event loop (the encrypted file is read at once). */
 export async function findKeyAsync(keyId: string, opts?: SecurityOptions): Promise<string | undefined> {
-  if (secretBackend() === "file") return checkedKey(readFileItem(KEYCHAIN_SERVICE, keyId));
+  if (secretBackend() === "file") {
+    const b = fileBackend();
+    if (!b.runAsync) return checkedKey(readFileItem(KEYCHAIN_SERVICE, keyId));
+    return checkedKey(withNewline(await fileOp({ op: "find", service: KEYCHAIN_SERVICE, account: keyId }, (x) => x.find(KEYCHAIN_SERVICE, keyId), opts)));
+  }
   return checkedKey(itemOutput(await securityAsync(findArgs(KEYCHAIN_SERVICE, keyId), opts), KEY_PROBLEM));
 }
 

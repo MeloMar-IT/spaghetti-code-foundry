@@ -4,6 +4,15 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Changed (#2040, part 2 of 2 of #2012, after #2039): on systems without the macOS Keychain, the stored secrets in `secrets.json` are read and written without blocking the server.
+  - **Whole operation in a worker.** `hasItemAsync`, `findItemAsync`, `addItemAsync`, `deleteItemAsync` and `findKeyAsync` run the wait for `auth.lock`, the read, the decryption and the write in a worker thread from the built code. Slow storage or a large `secrets.json` no longer holds up requests or timers. Under vitest (source files) the older in-process path stays.
+  - **One at a time, with a limit.** Operations run one after another. Each has a 30 s limit (or the caller's `timeoutMs`) that covers the queue wait, the lock wait and the work. A write or removal that times out while it runs is reported as unconfirmed (`KeyWriteUnconfirmed` / `KeyRemoveUnconfirmed`); a read reports `failed`.
+  - **Lock after a dead worker.** When a worker exits without an answer, `auth.lock` is removed only if its pid file names this process (`releaseLockIfOurs`).
+  - **Errors and values.** Errors come back as their kind, code and fixed text. A secret value travels only in the message to the worker, never in an error, a log line or the worker data.
+  - Code: `src/credentials/secret-file-runner.ts` (new: queue, limit, error codec), `src/credentials/secret-file-worker.ts` (new: the worker entry), `src/credentials/keychain.ts` (`FileOp`, `FileBackend.runAsync`), `src/credentials/secret-file.ts`, `src/home-migrate.ts` (`releaseLockIfOurs`), `src/auth/store.ts` (`authLockPath`).
+  - Tests: `tests/secret-file-runner.test.ts` (new, unit), `tests/secret-file-worker.test.ts` and `tests/fixtures/secret-file-worker-driver.mjs` (new, run from `dist/`: round trip, error codes, add and remove timeouts, queue order, a FIFO `secrets.json` while the main thread keeps ticking).
+  - Design: `docs/DESIGN.md` ("Secret file worker (#2040)") describes the worker and how lock ownership works across threads.
+  - **Not covered by a test:** a write that times out after its rename, where the change may already be committed.
 - Fixed (#2069, follow-up of the reliability review of #2063): the saved retries of held stories are cleaned up, and a forgetting is not lost.
   - **A forgetting survives a failed write.** When saving a removed retry fails, the forgetting stays pending in memory. The next check writes it again, and so does any later successful save. Before, a cancelled retry could come back after a restart.
   - **Closed and untriggered issues.** The check reads saved retries of issues outside its list from GitHub, at most 5 per check, the least recently read first. A retry is forgotten only when the answer is well formed and says the issue is closed or has lost the trigger label. A failed read, a malformed answer or an unknown state keeps it. An "open and triggered" answer is not read again for 10 minutes. Before, such entries stayed until the 1,000-entry cap was reached.
