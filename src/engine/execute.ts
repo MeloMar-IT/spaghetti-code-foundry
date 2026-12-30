@@ -194,6 +194,8 @@ export interface ApprovalDecision {
   approved: boolean;
   by?: string;
   note?: string;
+  /** The approval wait this decision was read for (approvalWaitKey); another wait refuses it. Older versions ignore it. */
+  wait?: string;
 }
 
 export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "continuesSwitch" |"tools" | "contextTokens" | "agentTime" | "skills" | "connectors" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {

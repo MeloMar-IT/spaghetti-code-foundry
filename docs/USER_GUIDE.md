@@ -4747,6 +4747,7 @@ watchers:
   - **started**, when the run starts, with a link to the run;
   - **the plan**, once per planning round (its `PLAN_STATUS` and `ROUTE` lines are left out);
   - **needs more information**, with the questions. Answer them in a comment on the ticket, or on the run page;
+  - **waits for approval**, with the approval message and the commands to use (see below);
   - **finished**, with the pull request link and the summary of the work;
   - **could not finish**, with the reason of the failure.
 
@@ -4776,6 +4777,37 @@ watchers:
   at a later check.
   A check reads the replies of at most 20 waiting tickets. The place rotates from check to check, so a run
   that is 21st in line is reached at a later check.
+- **Approving on the ticket (#1949).** A run that waits at an approval step posts "waits for approval" with
+  its message, once for each wait. Then a person can decide on the ticket with `/approve note` or
+  `/reject note` (the note is optional; it is cut to 2,000 characters). The run goes on at the next check,
+  and the decision is written in the run log and in the step's output as `approved by <account id>: note`
+  or `rejected by <account id>: note`.
+  - **Who may approve.** The comment's author must have a Jira account mapped to a Foundry account (an admin
+    maps it with `PUT /api/users/:id/jira-account`). That account must be active and not a service account,
+    a member of the run's workspace or an admin, and have the `approve` permission on the run's repository
+    (a role or a grant). With `approvals.four_eyes` on, the person who started the run cannot approve it. When
+    platform access is on, the account must also have write access to the repository. Any error while
+    checking means no.
+  - **Only commands after the approval comment.** Only `/approve` and `/reject` comments written after the
+    run's "waits for approval" comment count, and only for that wait. A later wait needs a new comment.
+    Comments by the Foundry, comments with a Foundry marker and `/overrule` never count.
+  - **A command that is not allowed.** A mapped person who may not approve gets one comment, "did not use
+    this /approve or /reject: its author may not approve this run", which names neither the person nor the
+    reason. The run keeps waiting. That command never counts later, even if the person gets the right
+    afterwards or the comment is deleted. The first allowed command decides the run; an earlier refused one
+    is still answered.
+  - **People who are not mapped.** A comment by a person without a mapped Foundry account, or by a mapped
+    account that is blocked, gets nothing on the ticket and never counts later. The run log gets the line
+    `· Jira: a comment by a person who is not mapped to a Foundry account was ignored (comment 10042)` once
+    for each comment. The comment's text is never written.
+  - **Decisions are checked again.** A decision is used only if the run is still waiting at the same wait.
+    A run that moved on before the decision is used gets no decision, and the log says so.
+  - **Which watchers.** This works for any flow of a Jira watcher with an approval step. The built-in
+    `jira-story` flow has none yet.
+- **Downgrade.** Before you go back to an older version, wait until no approval decision is queued (each run
+  that waited has moved on). An older version does not check the wait of a decision, so it could apply a
+  queued one to a later wait of the same run. The ticket markers still prevent a second comment after a
+  downgrade.
 - **Status changes.** With `jira_transitions`, the ticket moves to `started` after the started comment, and
   to `done` after the finished comment. The names are the status names of your Jira workflow. If Jira has no
   such status, the ticket does not move: the watcher says so in the log and tries again at later checks.

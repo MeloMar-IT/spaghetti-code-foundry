@@ -511,6 +511,10 @@ export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
 async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSummary): Promise<RunSummary> {
   if (!summary.flowDef || !summary.state) throw new Error("this run was created by an older version of Spaghetti Code Foundry and can't be resumed");
   if (opts.decision && summary.status !== "waiting") throw new Error(`run ${opts.runId} is not waiting for approval`);
+  // a decision read for one approval wait is not used for another: refused before anything is written
+  if (opts.decision?.wait !== undefined && approvalWaitKey(summary) !== opts.decision.wait) {
+    throw new Error(`run ${opts.runId} moved on since the approval was read; the decision is not used`);
+  }
   if (summary.status === "waiting" && !opts.decision && !opts.from) throw new Error("run is waiting for approval: approve or reject it");
   if (summary.status === "succeeded" && !opts.from) throw new Error("run already succeeded (pass a step to re-run from)");
   // The clean-up removes the workspace folder of an old run: make it again (empty, or a worktree on the kept branch).
@@ -1072,6 +1076,11 @@ export function cancelStoppedRun(runsDir: string, runId: string, config: Config 
   appendLiveLog(s.runDir, "■ cancelled while stopped");
   void notifyRun(config, s).catch(() => {});
   return s;
+}
+
+/** The approval wait of a waiting run (its resumes, step and start): a decision read for one wait is refused in another. Undefined when the run does not wait. */
+export function approvalWaitKey(s: Pick<RunSummary, "resumes" | "waiting">): string | undefined {
+  return s.waiting ? `${s.resumes ?? 0}@${s.waiting.stepId}@${s.waiting.since}` : undefined;
 }
 
 export class AnswerRefused extends Error {

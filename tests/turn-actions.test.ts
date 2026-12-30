@@ -3,7 +3,7 @@ import type { Comment } from "../src/github.js";
 import { isBot } from "../src/github.js";
 import { DECIDED_HEADING } from "../src/next-step.js";
 import { acceptedComment } from "../src/queue/overrule.js";
-import { composeComment, findComment, parseProposal, parseQuestions, visibleText } from "../src/turn-actions.js";
+import { APPROVE_RE, composeComment, findComment, parseDecision, parseProposal, parseQuestions, visibleText } from "../src/turn-actions.js";
 
 const c = (body: string, i = 0): Comment => ({ author: { login: "bot" }, body, createdAt: `2026-10-01T0${i}:00:00Z` });
 
@@ -183,5 +183,32 @@ describe("composeComment", () => {
     const t = composeComment("approve", { name, text: "a\nb" });
     expect(/^\s*\/(approve|reject)\b[ \t]*(.*)$/im.exec(t)![2]).toBe("a b");
     expect(composeComment("approve", { name }).split("\n")[0]).toBe("/approve");
+  });
+});
+
+describe("APPROVE_RE and parseDecision", () => {
+  it("keeps the pattern the GitHub watcher always used", () => {
+    expect(APPROVE_RE.source).toBe("^[^\\S\\r\\n\\u2028\\u2029]*\\/(approve|reject)\\b[ \\t]*(?![ \\t])(.*)$");
+    expect(APPROVE_RE.flags).toBe("im");
+  });
+
+  it("reads the decision and its note", () => {
+    expect(parseDecision("/approve looks fine")).toEqual({ approved: true, note: "looks fine" });
+    expect(parseDecision("/REJECT")).toEqual({ approved: false });
+    expect(parseDecision("  /approve")).toEqual({ approved: true });
+    expect(parseDecision("hello\n/reject x")).toEqual({ approved: false, note: "x" });
+  });
+
+  it("finds no decision in text before the command, or in another word", () => {
+    expect(parseDecision("please /approve")).toBeUndefined();
+    expect(parseDecision("/approved")).toBeUndefined();
+    expect(parseDecision("no command here")).toBeUndefined();
+  });
+
+  it("stays fast on long input", () => {
+    const started = Date.now();
+    expect(parseDecision(`${" ".repeat(100_000)}x`)).toBeUndefined();
+    expect(parseDecision("a".repeat(100_000))).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });
