@@ -1348,13 +1348,26 @@ const APPROVAL_TIP_OK = (tip) => `[ "$appr_on" = no ] || { [ -n "${tip}" ] && [ 
 // #2014: the outside gate was asked about a change on top of the develop tip its facts name (the base). A develop that moved since is
 // not that base, even when the push would be a fast-forward (a rewind): it merges again, and is tested and asked about again. Only with
 // merge_approval_gate set. The remote tip is asked directly (ls-remote): a fetch cannot move a rewound remote-tracking ref.
-const APPROVAL_BASE_OK = [
+// #2088: a develop that already has the approved commit `tip` (a push that landed before a restart) is delivered: the step goes on, the push is a
+// no-op and the usual cleanup runs. The ls-remote read is tried 3 times (waits w, 2w; w = FACTORY_PUSH_RETRY_SEC, default 30, normalized);
+// every error line is printed with a "  git: " prefix, so none can equal a route marker. All tries failing: nothing is pushed.
+const APPROVAL_BASE_OK = (tip) => [
   'if [ "$appr_on" = yes ]; then',
-  '  rtip=$(git ls-remote origin "refs/heads/$dev" 2>/dev/null | cut -f1 | head -n 1)',
+  `  lsw=$(printf '%s' "\${FACTORY_PUSH_RETRY_SEC:-30}" | sed 's/^0*//'); lsw=\${lsw:-0}`,
+  '  case "$lsw" in *[!0-9]*|?????*) lsw=30 ;; esac',
+  '  lstry=1',
+  '  while :; do',
+  '    lsout=$(git ls-remote origin "refs/heads/$dev" 2>&1) && break',
+  '    printf \'%s\\n\' "$lsout" | tail -n 5 | while IFS= read -r l; do echo "  git: $l"; done',
+  '    [ "$lstry" -lt 3 ] || { echo "cannot read $dev on GitHub before the push, after 3 tries (see above) — nothing was pushed"; exit 1; }',
+  '    echo "reading $dev on GitHub failed — trying again in $((lsw * lstry)) seconds (try $((lstry + 1)) of 3)"; sleep "$((lsw * lstry))"; lstry=$((lstry + 1))',
+  '  done',
+  `  rtip=$(printf '%s\\n' "$lsout" | awk -F '\\t' -v r="refs/heads/$dev" '$2 == r { print $1; exit }')`,
   '  [ -n "$rtip" ] || { echo "cannot read $dev on GitHub before the push — nothing was pushed"; exit 1; }',
   '  fbase=$(node "$FACTORY_TOOLS/merge-approval.mjs" base "{{run.dir}}" 2>/dev/null)',
   '  [ -n "$fbase" ] || { echo "the facts of the outside approval are missing — nothing was pushed to $dev"; exit 1; }',
-  '  if [ "$fbase" != "$rtip" ]; then echo "$dev moved after the outside gate was asked — merging again"; echo "MOVED"; exit 0; fi',
+  `  if [ "$rtip" = "${tip}" ]; then echo "$dev already has the approved commit ${tip} — it was pushed before; finishing the delivery"`,
+  '  elif [ "$fbase" != "$rtip" ]; then echo "$dev moved after the outside gate was asked — merging again"; echo "MOVED"; exit 0; fi',
   'fi',
 ].join("\n");
 const APPROVAL_STEP_SEC = 86400;
@@ -3445,7 +3458,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '# With merge_approval_gate set (#1722), only the commit the outside gate said yes to is pushed (backmerge_approval).',
       APPROVAL_ON,
       `${APPROVAL_TIP_OK("$tested")} || behind "the outside approval did not say yes to commit \${tested:-?} (merge_approval_gate is set), so nothing was pushed"`,
-      APPROVAL_BASE_OK,
+      APPROVAL_BASE_OK("$tested"),
       '[ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"',
       '# A repair of the merge after the reliability approval is checked again (risky_gate_back sends it back; this is for a resumed run).',
       'out=$(' + RISKY_APPROVAL + ' check "{{run.dir}}" stale); rcode=$?; [ "$rcode" -eq 0 ] || { printf \'%s\\n\' "$out"; behind "the reliability approval is out of date after a repair of the merge, so nothing was pushed"; }',
@@ -4335,7 +4348,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '[ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$tested" || refuse "$f has commits that are not in $dev"',
       '# The commit pushed is the one the outside gate said yes to: the tested merge commit (merge_approval, right before this step).',
       `${APPROVAL_TIP_OK("$tested")} || refuse "the outside approval did not say yes to commit \${tested:-?} (merge_approval_gate is set)"`,
-      APPROVAL_BASE_OK,
+      APPROVAL_BASE_OK("$tested"),
       '# A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop',
       '# sends it back; this is for a run that was resumed at this step).',
       'out=$(' + RISKY_APPROVAL + ' check "{{run.dir}}" events); rcode=$?; [ "$rcode" -eq 0 ] || { printf \'%s\\n\' "$out"; refuse "the reliability approval is missing or out of date"; }',

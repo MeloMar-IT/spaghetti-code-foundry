@@ -4461,11 +4461,21 @@ steps:
       # The commit pushed is the one the outside gate said yes to: the tested merge commit (merge_approval, right before this step).
       [ "$appr_on" = no ] || { [ -n "$tested" ] && [ "$(cat "${FACTORY_MERGE_APPROVAL_FILE:-{{run.dir}}/merge-approval-commit}" 2>/dev/null)" = "$tested" ]; } || refuse "the outside approval did not say yes to commit ${tested:-?} (merge_approval_gate is set)"
       if [ "$appr_on" = yes ]; then
-        rtip=$(git ls-remote origin "refs/heads/$dev" 2>/dev/null | cut -f1 | head -n 1)
+        lsw=$(printf '%s' "${FACTORY_PUSH_RETRY_SEC:-30}" | sed 's/^0*//'); lsw=${lsw:-0}
+        case "$lsw" in *[!0-9]*|?????*) lsw=30 ;; esac
+        lstry=1
+        while :; do
+          lsout=$(git ls-remote origin "refs/heads/$dev" 2>&1) && break
+          printf '%s\n' "$lsout" | tail -n 5 | while IFS= read -r l; do echo "  git: $l"; done
+          [ "$lstry" -lt 3 ] || { echo "cannot read $dev on GitHub before the push, after 3 tries (see above) — nothing was pushed"; exit 1; }
+          echo "reading $dev on GitHub failed — trying again in $((lsw * lstry)) seconds (try $((lstry + 1)) of 3)"; sleep "$((lsw * lstry))"; lstry=$((lstry + 1))
+        done
+        rtip=$(printf '%s\n' "$lsout" | awk -F '\t' -v r="refs/heads/$dev" '$2 == r { print $1; exit }')
         [ -n "$rtip" ] || { echo "cannot read $dev on GitHub before the push — nothing was pushed"; exit 1; }
         fbase=$(node "$FACTORY_TOOLS/merge-approval.mjs" base "{{run.dir}}" 2>/dev/null)
         [ -n "$fbase" ] || { echo "the facts of the outside approval are missing — nothing was pushed to $dev"; exit 1; }
-        if [ "$fbase" != "$rtip" ]; then echo "$dev moved after the outside gate was asked — merging again"; echo "MOVED"; exit 0; fi
+        if [ "$rtip" = "$tested" ]; then echo "$dev already has the approved commit $tested — it was pushed before; finishing the delivery"
+        elif [ "$fbase" != "$rtip" ]; then echo "$dev moved after the outside gate was asked — merging again"; echo "MOVED"; exit 0; fi
       fi
       # A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop
       # sends it back; this is for a run that was resumed at this step).
@@ -5321,11 +5331,21 @@ steps:
       appr_on=yes; [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_APPROVAL_GATE" | tr -d ' \t\r\n')" ] || appr_on=no
       [ "$appr_on" = no ] || { [ -n "$tested" ] && [ "$(cat "${FACTORY_MERGE_APPROVAL_FILE:-{{run.dir}}/merge-approval-commit}" 2>/dev/null)" = "$tested" ]; } || behind "the outside approval did not say yes to commit ${tested:-?} (merge_approval_gate is set), so nothing was pushed"
       if [ "$appr_on" = yes ]; then
-        rtip=$(git ls-remote origin "refs/heads/$dev" 2>/dev/null | cut -f1 | head -n 1)
+        lsw=$(printf '%s' "${FACTORY_PUSH_RETRY_SEC:-30}" | sed 's/^0*//'); lsw=${lsw:-0}
+        case "$lsw" in *[!0-9]*|?????*) lsw=30 ;; esac
+        lstry=1
+        while :; do
+          lsout=$(git ls-remote origin "refs/heads/$dev" 2>&1) && break
+          printf '%s\n' "$lsout" | tail -n 5 | while IFS= read -r l; do echo "  git: $l"; done
+          [ "$lstry" -lt 3 ] || { echo "cannot read $dev on GitHub before the push, after 3 tries (see above) — nothing was pushed"; exit 1; }
+          echo "reading $dev on GitHub failed — trying again in $((lsw * lstry)) seconds (try $((lstry + 1)) of 3)"; sleep "$((lsw * lstry))"; lstry=$((lstry + 1))
+        done
+        rtip=$(printf '%s\n' "$lsout" | awk -F '\t' -v r="refs/heads/$dev" '$2 == r { print $1; exit }')
         [ -n "$rtip" ] || { echo "cannot read $dev on GitHub before the push — nothing was pushed"; exit 1; }
         fbase=$(node "$FACTORY_TOOLS/merge-approval.mjs" base "{{run.dir}}" 2>/dev/null)
         [ -n "$fbase" ] || { echo "the facts of the outside approval are missing — nothing was pushed to $dev"; exit 1; }
-        if [ "$fbase" != "$rtip" ]; then echo "$dev moved after the outside gate was asked — merging again"; echo "MOVED"; exit 0; fi
+        if [ "$rtip" = "$tested" ]; then echo "$dev already has the approved commit $tested — it was pushed before; finishing the delivery"
+        elif [ "$fbase" != "$rtip" ]; then echo "$dev moved after the outside gate was asked — merging again"; echo "MOVED"; exit 0; fi
       fi
       [ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"
       # A repair of the merge after the reliability approval is checked again (risky_gate_back sends it back; this is for a resumed run).

@@ -9,6 +9,7 @@ import type { Flow } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { APPROVED_FILE } from "../src/merge-approval.js";
 
+// test-budget: every case runs a real step against a real area-lock and a bare git remote (about 0.7 s each); the retry cases use a fake sleep.
 // The merge turn of develop is given up while the outside gate is asked and taken again after the yes (#2014).
 // The steps run one by one against the real area-lock and a local git repository.
 const load = (name: string): Flow => parseFlow(readFileSync(resolve("flows", `${name}.yaml`), "utf8"));
@@ -206,6 +207,13 @@ describe("the push after the approval checks the develop tip the facts name", ()
     running.push(p);
     return p;
   };
+  const lock = (...a: string[]) =>
+    spawnSync(resolve("tools/area-lock"), a, { encoding: "utf8", env: { ...process.env, FACTORY_LOCK_DIR: lockDir, FACTORY_VAR_GITHUB_REPO: "acme/app" } });
+  const approved = async () => {
+    const r0 = await step(gitflow, "merge_approval_facts");
+    expect(r0.exitCode, r0.output).toBe(0);
+    writeFileSync(join(runDir, APPROVED_FILE), `${git("rev-parse", "HEAD")}\n`);
+  };
 
   beforeEach(() => {
     tmp = mkdtempSync(join(tmpdir(), "approval-base-"));
@@ -277,5 +285,65 @@ describe("the push after the approval checks the develop tip the facts name", ()
     expect(r.exitCode, r.output).toBe(0);
     expect(r.output).toMatch(/^MOVED$/m);
     expect(remoteRef("refs/heads/develop")).toBe(older);
+  });
+
+  it("a push that already landed finishes on a rerun", async () => {
+    await approved();
+    const r1 = await step(gitflow, "push_develop");
+    expect(r1.exitCode, r1.output).toBe(0);
+    expect(r1.output).toContain("PUSHED: develop");
+    const l = lock("acquire", "r1", runDir, "@develop", "--wait-sec", "0");
+    expect(l.status, l.stdout + l.stderr).toBe(0);
+    const head = git("rev-parse", "HEAD");
+    const r2 = await step(gitflow, "push_develop");
+    expect(r2.exitCode, r2.output).toBe(0);
+    expect(r2.output).not.toMatch(/^MOVED$/m);
+    expect(r2.output).toContain("already has the approved commit");
+    expect(r2.output).toContain("PUSHED: develop");
+    expect(r2.output).toContain(`COMMIT: ${head}`);
+    expect(lock("list").stdout).not.toContain("@develop");
+    expect(remoteRef("refs/heads/develop")).toBe(head);
+  });
+
+  it("the back-merge push finishes the same way on a rerun", async () => {
+    const r0 = await step(gitflow, "backmerge_approval_facts");
+    expect(r0.exitCode, r0.output).toBe(0);
+    writeFileSync(join(runDir, APPROVED_FILE), `${git("rev-parse", "HEAD")}\n`);
+    writeFileSync(join(runDir, "back-tested"), `${git("rev-parse", "HEAD")}\n`);
+    const r1 = await step(gitflow, "push_back");
+    expect(r1.exitCode, r1.output).toBe(0);
+    const r2 = await step(gitflow, "push_back");
+    expect(r2.exitCode, r2.output).toBe(0);
+    expect(r2.output).not.toMatch(/^MOVED$/m);
+    expect(r2.output).not.toMatch(/^DEVELOP_BEHIND:/m);
+    expect(r2.output).toContain("PUSHED:");
+    expect(remoteRef("refs/heads/develop")).toBe(git("rev-parse", "HEAD"));
+  });
+
+  it("a remote tip past the approved commit still merges again", async () => {
+    await approved();
+    const r1 = await step(gitflow, "push_develop");
+    expect(r1.exitCode, r1.output).toBe(0);
+    const head = git("rev-parse", "HEAD");
+    const tree = git("rev-parse", "HEAD^{tree}");
+    const past = spawnSync("git", ["--git-dir", remote, "commit-tree", tree, "-p", head, "-m", "later"], {
+      encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" },
+    }).stdout.trim();
+    expect(past).not.toBe("");
+    spawnSync("git", ["--git-dir", remote, "update-ref", "refs/heads/develop", past]);
+    const r2 = await step(gitflow, "push_develop");
+    expect(r2.exitCode, r2.output).toBe(0);
+    expect(r2.output).toMatch(/^MOVED$/m);
+    expect(remoteRef("refs/heads/develop")).toBe(past);
+  });
+
+});
+
+// The snippet's wiring in release-daily only reads the flow file: no repository or process, so no fixture.
+describe("release-daily's push steps carry the approval snippet", () => {
+  it.each(["version_push", "sonar_deliver_push"])("%s checks the develop tip and retries the read", (id) => {
+    const run = stepOf(release, id).run ?? "";
+    expect(run, id).toContain("already has the approved commit");
+    expect(run, id).toContain("after 3 tries");
   });
 });
