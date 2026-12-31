@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  DEFAULT_ACCEPTANCE, DROPPABLE_KINDS, MAX_FEEDBACK_OUTCOMES, MAX_FEEDBACK_PEOPLE, PROTECTED_KINDS, REVIEW_KINDS, kindFromBody, kindMarker, kindOf, kindRates, observedOutcomes, outcomesOfPeople, parseDropKinds, stripKindMarker,
+  DEFAULT_ACCEPTANCE, DROPPABLE_KINDS, MAX_FEEDBACK_OUTCOMES, MAX_FEEDBACK_PEOPLE, PROTECTED_KINDS, REVIEW_KINDS, feedbackLogins, kindFromBody, kindMarker, kindOf, kindRates, observedOutcomes, outcomesOfPeople, parseDropKinds, stripKindMarker,
   threadOutcome, withoutDropped, type ThreadSignals,
 } from "../src/review/acceptance.js";
 import {
@@ -108,6 +108,24 @@ describe("observedOutcomes", () => {
     const got = observedOutcomes([t("A"), t("B", { author: "alice" }), t("C", { reviewId: 2 }), t("D", { body: "no marker" })], ME, new Set([1]));
     expect(got).toEqual([{ thread: "A", kind: "style", outcome: "accepted" }]);
     expect(observedOutcomes([t("A")], "", new Set([1]))).toEqual([]);
+  });
+  it("with no login (a GitHub App) counts the threads GitHub marks as mine, and no other", () => {
+    const got = observedOutcomes([t("A", { mine: true, author: "app[bot]", up: ["alice"] }), t("B", { mine: false }), t("C"), t("D", { mine: true, reviewId: 2 })], "", new Set([1]));
+    expect(got).toEqual([{ thread: "A", kind: "style", outcome: "accepted" }]);
+  });
+  it("with no login does not count a resolution, by anybody", () => {
+    expect(threadOutcome(open({ isResolved: true, resolvedBy: "alice" }), "")).toBeUndefined();
+    expect(threadOutcome(open({ isResolved: true, resolvedBy: "alice", down: ["bob"] }), "")).toBe("rejected");
+    expect(observedOutcomes([t("A", { mine: true, up: [], isResolved: true, resolvedBy: "alice" })], "", new Set([1]))).toEqual([]);
+  });
+});
+
+describe("feedbackLogins", () => {
+  const t = (id: string, o: Record<string, unknown> = {}) => ({ id, author: ME, body: `x\n\n${kindMarker("style")}`, reviewId: 1, isResolved: false, isOutdated: false, up: ["alice"], ...o });
+  it("with no login leaves out whoever resolved the thread, and keeps reactors and repliers of the threads marked mine", () => {
+    const threads = [t("A", { mine: true, up: ["alice"], down: ["bob"], replies: [{ author: "carol", body: "ok" }], resolvedBy: "dave" }), t("B", { up: ["erin"] })];
+    expect(feedbackLogins(threads, "", new Set([1])).logins.sort((a, b) => a.localeCompare(b))).toEqual(["alice", "bob", "carol"]);
+    expect(feedbackLogins(threads, ME, new Set([1])).logins.sort((a, b) => a.localeCompare(b))).toEqual(["alice", "bob", "carol", "dave", "erin"]);
   });
 });
 

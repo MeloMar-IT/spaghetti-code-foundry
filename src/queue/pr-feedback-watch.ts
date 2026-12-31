@@ -3,10 +3,13 @@
 // watcher calls checkReviewFeedback at the end of each check: a few reviewed pull requests, oldest attempt first, each open one every few
 // hours, and one last complete read when it has closed. The outcomes are counted by the same rule as in a review run (outcomesOfPeople).
 // What the sweep has read is kept in memory only: after a restart each pull request is read once more, and the fold is idempotent.
-import { kindFromBody, outcomesOfPeople, type ObservedOutcome } from "../review/acceptance.js";
+// A GitHub App sign-in has no login (#2096): the Foundry's reviews and comments are then told by GitHub's own marks (ownReviewIds, `mine`).
+// A big pull request is read in bounded batches over several checks (pr-feedback-progress.ts) and folded once, when the read is complete.
+import { kindFromBody, type ObservedOutcome } from "../review/acceptance.js";
 import { trustedReviewIds } from "../review/pull-request.js";
 import { readPostedReceipt, writePostedKinds, type FoldResult } from "../repos/review-acceptance.js";
 import type { StoryStore } from "../stories/store.js";
+import { advanceFeedback, FEEDBACK_PROGRESS_MS, newProgress, type FeedbackProgress } from "./pr-feedback-progress.js";
 import { parseReviewSource, type OpenHeads, type ReviewHistoryEntry } from "./pr-review-watch.js";
 
 /** At most this many pull requests are read by one check. */
@@ -17,8 +20,10 @@ export const FEEDBACK_INTERVAL_MS = 6 * 3600_000;
 export const FEEDBACK_CALL_MS = 60_000;
 /** The most the whole sweep of one check may take. */
 export const FEEDBACK_DEADLINE_MS = 90_000;
-/** The store reads at most this many review threads of a pull request; a pull request with that many is never read complete. */
+/** `reviewThreads` reads at most this many review threads of a pull request; a read of that many is cut, so it is never taken as complete. */
 export const MAX_REVIEW_THREADS = 1000;
+/** The receipt scan of one check looks at most at this many history entries (local files only). */
+export const RECOVER_SCAN_WINDOW = 200;
 
 /**
  * What the sweep knows of one pull request. `at`: the last complete, folded read (0: never). `tried`: the last attempt, whether or not it
@@ -58,7 +63,28 @@ export function feedbackDue(prs: readonly number[], marks: ReadonlyMap<number, F
 }
 
 /** What the sweep uses of the store (bound by the caller). */
-export type FeedbackStore = Required<Pick<StoryStore, "reviewThreads" | "stepLogin">> & Pick<StoryStore, "changeReviews" | "permission" | "changeForFix">;
+export type FeedbackStore = Required<Pick<StoryStore, "reviewThreads" | "stepLogin">> &
+  Pick<StoryStore, "changeReviews" | "permission" | "changeForFix" | "ownReviewIds" | "reviewThreadPage">;
+
+type OwnedStore = Pick<StoryStore, "changeReviews" | "ownReviewIds">;
+
+/**
+ * The reviews of a pull request. With a login they are as `changeReviews` gives them. With none (a GitHub App), each is marked `mine` when
+ * GitHub says the account wrote it (`ownReviewIds`, read second, so a review missing from it counts as not ours); `alive()` is checked
+ * between the two requests. Returns undefined when the watcher stopped. Throws when a read fails, or when there is no login and the store
+ * cannot tell its own reviews.
+ */
+export async function readOwnedReviews(
+  store: OwnedStore, pr: number, login: string, left: () => number, alive: () => boolean,
+): Promise<Awaited<ReturnType<StoryStore["changeReviews"]>> | undefined> {
+  const reviews = await store.changeReviews(pr, left());
+  if (!alive()) return undefined;
+  if (login) return reviews;
+  if (!store.ownReviewIds) throw new Error("this store cannot tell its own reviews without a login");
+  const own = new Set(await store.ownReviewIds(pr, left()));
+  if (!alive()) return undefined;
+  return reviews.map((r) => ({ ...r, mine: typeof r.id === "number" && own.has(r.id) }));
+}
 
 export interface FeedbackCheckDeps {
   watcherId: string;
@@ -68,6 +94,8 @@ export interface FeedbackCheckDeps {
   hasReceipt(runId: string): boolean;
   open: OpenHeads;
   marks: Map<number, FeedbackMark>;
+  /** The batches read so far of the pull requests being read (memory only; dropped when a pull request is folded). */
+  progress: Map<number, FeedbackProgress>;
   /** A review or fix run is queued or running for this pull request: it is left alone. */
   busy(pr: number): boolean;
   stopped(): boolean;
@@ -98,6 +126,7 @@ export async function checkReviewFeedback(d: FeedbackCheckDeps): Promise<Feedbac
       else if (m.final && d.open.heads.has(pr)) d.marks.set(pr, { at: 0, tried: m.tried, final: false }); // reopened
       else if (!m.final && !d.open.heads.has(pr) && d.open.complete) m.at = 0; // closed since the last read: the last read is due now
     }
+    for (const pr of d.progress.keys()) if (!tracked.has(pr)) d.progress.delete(pr);
     const due = feedbackDue(prs.filter((pr) => !d.busy(pr)), d.marks, now);
     if (due.length === 0) return result;
     let login = "";
@@ -108,15 +137,8 @@ export async function checkReviewFeedback(d: FeedbackCheckDeps): Promise<Feedbac
       return result;
     }
     if (!alive()) return result;
-    if (!login) return { ...result, skipped: "no-login" };
-    const permissions = new Map<string, string>();
-    const permissionOf = async (who: string): Promise<string> => {
-      const known = permissions.get(who);
-      if (known !== undefined) return known;
-      const level = await d.store.permission(who, left());
-      permissions.set(who, level);
-      return level;
-    };
+    // no login is fine when the store can tell its own reviews (a GitHub App): `mine` and ownReviewIds stand in for it
+    if (!login && !d.store.ownReviewIds) return { ...result, skipped: "no-login" };
     /** Reads, counts and folds one pull request. "final": a closed one was read completely and folded. */
     const readOne = async (pr: number): Promise<"final" | "open" | "dropped"> => {
       let closed = false;
@@ -131,21 +153,43 @@ export async function checkReviewFeedback(d: FeedbackCheckDeps): Promise<Feedbac
           else if (state !== "OPEN") return "dropped";
         }
       }
-      const reviews = await d.store.changeReviews(pr, left());
-      if (!alive()) return "dropped";
-      const trusted = trustedReviewIds(reviews, login);
-      const threads = await d.store.reviewThreads(pr, left());
-      if (!alive()) return "dropped";
-      // the store stops at this many threads: the rest is not seen, so the read is not complete
-      if (threads.length >= MAX_REVIEW_THREADS) return "dropped";
-      const seen = await outcomesOfPeople(threads, login, trusted, permissionOf, alive);
-      if (!alive() || !seen.complete) return "dropped";
+      let progress = d.progress.get(pr);
+      // a read is dropped when it is too old, or when it began with the pull request in another state (a read begun while it was open
+      // may have counted pages that changed before it closed, so a closed pull request is read again from its first page)
+      if (progress && (now - progress.startedAt > FEEDBACK_PROGRESS_MS || progress.closed !== closed)) {
+        d.progress.delete(pr);
+        progress = undefined;
+      }
+      if (!progress) {
+        const reviews = await readOwnedReviews(d.store, pr, login, left, alive);
+        if (!reviews || !alive()) return "dropped";
+        const trusted = trustedReviewIds(reviews, login || undefined);
+        // no login and none of the reviews found as ours: the read of the ownership is not trusted, so nothing is counted or made final
+        if (!login && trusted.size === 0) return "dropped";
+        progress = newProgress(now, trusted, closed);
+        d.progress.set(pr, progress);
+      }
+      const step = await advanceFeedback(progress, {
+        login,
+        at: new Date(now).toISOString(),
+        alive,
+        permission: (who) => d.store.permission(who, left()),
+        readPage: async (after) => {
+          if (d.store.reviewThreadPage) return d.store.reviewThreadPage(pr, after, left());
+          const threads = await d.store.reviewThreads(pr, left());
+          // the store stops at this many threads: the rest is not seen, so the read is not complete
+          if (threads.length >= MAX_REVIEW_THREADS) throw new Error("the thread list was cut");
+          return { threads };
+        },
+      });
+      if (step !== "done" || !alive()) return "dropped"; // "more": the next check goes on with the next batch
       const at = new Date(now).toISOString();
-      if (!alive()) return "dropped"; // right before the fold: a late answer is dropped
-      const folded = d.fold(pr, seen.outcomes.map((o) => ({ ...o, at })), at);
-      if (folded === "pending") return "dropped";
+      // each outcome keeps the time its page was read; `at` is only the fallback of the fold
+      const folded = d.fold(pr, progress.outcomes, at);
+      if (folded === "pending") return "dropped"; // the read is kept: the next check tries the fold again
+      d.progress.delete(pr);
       d.marks.set(pr, { at: now, tried: now, final: closed });
-      if (seen.outcomes.length > 0) d.log(`[feedback] #${pr}: ${seen.outcomes.length} comments accepted or rejected`);
+      if (progress.outcomes.length > 0) d.log(`[feedback] #${pr}: ${progress.outcomes.length} comments accepted or rejected`);
       return closed ? "final" : "open";
     };
     for (const pr of due) {
@@ -176,7 +220,11 @@ export interface PostedKindsDeps {
   runDir(runId: string): string | undefined;
   busy(pr: number): boolean;
   stopped(): boolean;
-  store: Pick<FeedbackStore, "reviewThreads" | "stepLogin"> & Pick<StoryStore, "changeReviews">;
+  store: Pick<FeedbackStore, "reviewThreads" | "stepLogin"> & OwnedStore;
+  /** Run id → when its kinds were last tried (ms; memory only). The ones tried longest ago go first. */
+  tried: Map<string, number>;
+  /** Where the next scan of the history starts (memory only); the scan wraps around. */
+  scan: { at: number };
   /** Folds a run's accounting into the data file, after its kinds were written. */
   fold(runId: string): FoldResult;
   log(m: string): void;
@@ -185,8 +233,11 @@ export interface PostedKindsDeps {
 /**
  * Reads again the kinds of a review that is on GitHub but whose receipt has none: the thread read failed when the step wrote the receipt,
  * and no later run of that head would read it (#2016). The receipt stays on disk until its kinds are read, so this is retried at each
- * check, at most FEEDBACK_PRS_PER_CHECK receipts a check. A read that is incomplete writes nothing. Returns how many receipts were
- * completed. Never throws; the logs name no thread text, login or path.
+ * check, at most FEEDBACK_PRS_PER_CHECK receipts a check: those tried longest ago first, so receipts that keep failing do not keep the
+ * others from being read. One check scans a window of RECOVER_SCAN_WINDOW history entries that moves on at each check and wraps around.
+ * A read that is incomplete writes nothing; with no login (a GitHub App) that includes a head where none of the reviews is found as ours,
+ * since an empty list would be kept for good. Returns how many receipts were completed. Never throws; the logs name no thread text,
+ * login or path.
  */
 export async function recoverPostedKinds(d: PostedKindsDeps): Promise<number> {
   let recovered = 0;
@@ -196,8 +247,12 @@ export async function recoverPostedKinds(d: PostedKindsDeps): Promise<number> {
     const left = (): number => Math.max(1000, Math.min(FEEDBACK_CALL_MS, deadline - d.clock()));
     const wanted: { runId: string; pr: number; head: string; dir: string; receipt: NonNullable<ReturnType<typeof readPostedReceipt>> }[] = [];
     const seen = new Set<string>();
-    for (const h of d.history) {
-      if (wanted.length >= FEEDBACK_PRS_PER_CHECK) break;
+    const total = d.history.length;
+    const first = total === 0 ? 0 : d.scan.at % total;
+    const count = Math.min(RECOVER_SCAN_WINDOW, total);
+    d.scan.at = total === 0 ? 0 : (first + count) % total;
+    for (let i = 0; i < count; i++) {
+      const h = d.history[(first + i) % total]!;
       if (seen.has(h.runId)) continue;
       seen.add(h.runId);
       const src = parseReviewSource(h.source, d.watcherId);
@@ -208,14 +263,24 @@ export async function recoverPostedKinds(d: PostedKindsDeps): Promise<number> {
       wanted.push({ runId: h.runId, pr: src.pr, head: src.head, dir, receipt });
     }
     if (wanted.length === 0 || !alive()) return 0;
-    // no login is fine here: a GitHub App token has none, and the thread's `mine` flag says which comments are the Foundry's
+    const lastTried = (runId: string): number => d.tried.get(runId) ?? 0;
+    wanted.sort((a, b) => lastTried(a.runId) - lastTried(b.runId)); // stable: ties stay in history order
+    wanted.length = Math.min(wanted.length, FEEDBACK_PRS_PER_CHECK);
+    // no login is fine here: a GitHub App token has none, and the review ids GitHub marks as ours and the thread's `mine` flag stand in
     const login = (await d.store.stepLogin(left())).trim();
+    if (!alive() || (!login && !d.store.ownReviewIds)) return 0;
     for (const w of wanted) {
       if (!alive()) break;
+      // stamped right before the attempt: a receipt the deadline stopped before it was reached keeps its place at the front
+      d.tried.set(w.runId, Math.max(1, d.clock()));
       try {
-        const reviews = await d.store.changeReviews(w.pr, left());
-        if (!alive()) break;
+        const reviews = await readOwnedReviews(d.store, w.pr, login, left, alive);
+        if (!reviews || !alive()) break;
         const ids = trustedReviewIds(reviews.filter((r) => r.commitId === w.head), login || undefined);
+        if (!login && ids.size === 0) {
+          d.log(`[feedback] #${w.pr}: the posted review was not found as our own; tried again later`);
+          continue;
+        }
         const threads = await d.store.reviewThreads(w.pr, left());
         if (!alive()) break;
         // the store stops at MAX_REVIEW_THREADS: a count from a cut list would be wrong, so nothing is written
@@ -229,6 +294,7 @@ export async function recoverPostedKinds(d: PostedKindsDeps): Promise<number> {
         if (!alive()) break;
         if (writePostedKinds(w.dir, w.receipt, kinds)) {
           recovered++;
+          d.tried.delete(w.runId);
           d.fold(w.runId);
         }
       } catch {

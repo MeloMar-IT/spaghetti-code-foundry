@@ -171,7 +171,7 @@ async function setStatus(store, dir, head, status, counts) {
  */
 async function readFeedback(store, reviews, login, at) {
   const none = { comments: [], outcomes: [] };
-  // With no login (a GitHub App token) the open comments are still read (by `mine`); outcomes need a login and stay empty.
+  // With no login (a GitHub App token) the open comments and the outcomes are counted by `mine` too; a resolved thread is not counted then.
   if (!reviews) return none;
   if (typeof store.reviewThreads !== "function") {
     console.log("This store cannot read review threads: no earlier comments are offered.");

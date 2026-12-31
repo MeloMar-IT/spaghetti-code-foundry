@@ -122,7 +122,8 @@ all="$*"
 # $FAKE_GH_FAIL_API=review-lost: kept, then the call fails (the answer got lost). "api user" with $FAKE_GH_NO_USER=1 models a token without a login.
 # The review list also gives each review an "id" (its 1-based place in the list). "api graphql --paginate … reviewThreads …" prints the threads of
 # $FAKE_GH_LOG.pr-threads.json (already flat: id, isResolved, isOutdated, path, line, comments, author, body, reviewId), one per line;
-# $FAKE_GH_FAIL_API=threads makes it fail; each printed thread carries "mine" (as planted; default: its author is $FAKE_GH_LOGIN). "api graphql
+# "api graphql … reviewThreads …" without --paginate (one page) prints {"next": cursor or null}, then $FAKE_GH_PAGE_SIZE (default 100) threads from
+# "-f endCursor=<n>" (the cursor is the place in the list). $FAKE_GH_FAIL_API=threads makes it fail; each printed thread carries "mine" (as planted; default: its author is $FAKE_GH_LOGIN). "api graphql
 # --paginate … reviews(first: …" (the own-reviews query, viewerDidAuthor) prints the ids of the reviews by $FAKE_GH_LOGIN, one per line ("null" for a
 # planted id null); $FAKE_GH_FAIL_API=own-reviews makes it fail. "api graphql … resolveReviewThread … -f id=<id>" logs "--- resolve thread <id>", sets isResolved in that
 # file and prints true; $FAKE_GH_FAIL_API=resolve fails it (nothing changes), =resolve-after-one lets the first resolve work and fails the rest,
@@ -140,6 +141,8 @@ if(what==="status"){const s=fs.readFileSync(0,"utf8");if(e.FAKE_GH_FAIL_API==="s
  if(e.FAKE_GH_BREAK_TMP){fs.mkdirSync(e.FAKE_GH_BREAK_TMP)}console.log("{\"id\":1}")}
 if(what==="threads"){if(e.FAKE_GH_FAIL_API==="threads"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}const tp=e.FAKE_GH_LOG+".pr-threads.json";const all=read(tp,[]);for(const t of all)console.log(JSON.stringify({...t,mine:t.mine??t.author===(e.FAKE_GH_LOGIN||"foundry-owner")}));
  if(e.FAKE_GH_REPLY_AFTER_READ){const t=all.find((x)=>x.id===e.FAKE_GH_REPLY_AFTER_READ);if(t){t.comments=2;fs.writeFileSync(tp,JSON.stringify(all))}}}
+if(what==="threadpage"){if(e.FAKE_GH_FAIL_API==="threads"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}const a=process.argv.slice(2);let from=0;a.forEach((x,i)=>{if(a[i-1]==="-f"&&x.startsWith("endCursor="))from=Number(x.slice(10))});
+ const all=read(e.FAKE_GH_LOG+".pr-threads.json",[]);const to=from+Number(e.FAKE_GH_PAGE_SIZE||100);console.log(JSON.stringify({next:to<all.length?String(to):null}));for(const t of all.slice(from,to))console.log(JSON.stringify({...t,mine:t.mine??t.author===(e.FAKE_GH_LOGIN||"foundry-owner")}))}
 if(what==="resolve"){const a=process.argv.slice(2);let id="";a.forEach((x,i)=>{if(a[i-1]==="-f"&&x.startsWith("id="))id=x.slice(3)});const mode=e.FAKE_GH_FAIL_API;const cf=e.FAKE_GH_LOG+".resolves";const n=fs.existsSync(cf)?Number(fs.readFileSync(cf,"utf8")):0;
  if(mode==="resolve"||(mode==="resolve-after-one"&&n>=1)){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
  const p=e.FAKE_GH_LOG+".pr-threads.json";const l=read(p,[]);const t=l.find((x)=>x.id===id);if(!t){console.error("Could not resolve to a node with the global id of \x27"+id+"\x27");process.exit(1)}
@@ -182,6 +185,7 @@ case "$all" in
   "api -X POST repos/"*"/pulls/"*"/reviews --input -") node -e "$PRV_JS" post; exit $? ;;
   "api graphql --paginate "*"reviews(first:"*) node -e "$PRV_JS" own; exit $? ;;
   "api graphql --paginate "*reviewThreads*) node -e "$PRV_JS" threads; exit $? ;;
+  "api graphql "*reviewThreads*) node -e "$PRV_JS" threadpage "$@"; exit $? ;;
   "api graphql "*resolveReviewThread*) node -e "$PRV_JS" resolve "$@"; exit $? ;;
   "api -X POST repos/"*"/statuses/"*" --input -") sha=${all##*/statuses/}; sha=${sha%% *}; node -e "$PRV_JS" status "$sha"; exit $? ;;
 esac

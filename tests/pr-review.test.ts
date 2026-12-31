@@ -416,6 +416,30 @@ describe("the thread calls", () => {
     await expect(store().reviewThreads(7, 30_000)).rejects.toThrow();
     await expect(store().reviewThreads(0, 30_000)).rejects.toThrow("pull request number");
   });
+  it("reads one page of threads from a cursor and gives the cursor of the next page", async () => {
+    gh.setPrThreads([fakeThread("T1"), fakeThread("T2", { mine: false }), fakeThread("T3")]);
+    process.env.FAKE_GH_PAGE_SIZE = "2";
+    try {
+      const first = await store().reviewThreadPage(7, undefined, 30_000);
+      expect(first.threads.map((t) => t.id)).toEqual(["T1", "T2"]);
+      expect(first.threads.map((t) => t.mine)).toEqual([true, false]);
+      expect(first.next).toBe("2");
+      const second = await store().reviewThreadPage(7, first.next, 30_000);
+      expect(second.threads.map((t) => t.id)).toEqual(["T3"]);
+      expect(second.next).toBeUndefined();
+    } finally {
+      delete process.env.FAKE_GH_PAGE_SIZE;
+    }
+  });
+  it("fails a page read when gh fails, and for a bad cursor or pull request number before gh runs", async () => {
+    process.env.FAKE_GH_FAIL_API = "threads";
+    await expect(store().reviewThreadPage(7, undefined, 30_000)).rejects.toThrow();
+    delete process.env.FAKE_GH_FAIL_API;
+    const before = gh.ghLog().length;
+    await expect(store().reviewThreadPage(7, "a b;c", 30_000)).rejects.toThrow("cursor");
+    await expect(store().reviewThreadPage(0, undefined, 30_000)).rejects.toThrow("pull request number");
+    expect(gh.ghLog().length).toBe(before);
+  });
   it("asks for viewerDidAuthor and gives mine on each thread", async () => {
     gh.setPrThreads([fakeThread("T1", { mine: true }), fakeThread("T2", { author: "alice", mine: false })]);
     const list = await store().reviewThreads(7, 30_000);
