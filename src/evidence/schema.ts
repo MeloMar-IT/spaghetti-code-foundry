@@ -88,6 +88,34 @@ export const StepReliabilitySchema = z
   .strict();
 export type StepReliability = z.infer<typeof StepReliabilitySchema>;
 
+/** A value a run could not read is this word (run.provenance). */
+const UNKNOWN = "unknown";
+const orUnknown = <T extends z.ZodType>(schema: T) => z.union([schema, z.literal(UNKNOWN)]);
+/** A bare release number such as 2.1.0 or 0.46.0-alpha.1. */
+export const VersionNumberSchema = z.string().regex(/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,40})?$/, "must be a version number such as 2.1.0");
+/** The lock files a run's provenance can name: the run's own and the install's. */
+export const PROVENANCE_SKILL_LOCK_FILES = ["skill-lock.json", "skills.lock.json"] as const;
+/** The id of a block: its file name without the extension. */
+export const BLOCK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const hashed = <S extends z.ZodRawShape>(shape: S, max: number) => orUnknown(z.array(z.object({ ...shape, sha256: orUnknown(Sha256Schema) }).strict()).max(max));
+
+/**
+ * The setup a run used (#2108): versions, the flow, and the hashes of blocks, skill locks and policy packs. Only version numbers,
+ * commit ids, hashes, ids and the word "unknown" (a value that could not be read in time, or at all).
+ */
+export const ProvenanceFieldsSchema = z
+  .object({
+    foundry: z.object({ version: orUnknown(VersionNumberSchema), commit: orUnknown(CommitSchema) }).strict(),
+    node: orUnknown(VersionNumberSchema),
+    agents: z.object({ claude: orUnknown(VersionNumberSchema), codex: orUnknown(VersionNumberSchema) }).strict(),
+    flow: z.object({ name: FlowIdentitySchema.shape.name, sha256: orUnknown(Sha256Schema) }).strict(),
+    blocks: hashed({ id: z.string().regex(BLOCK_ID_RE, "must be a block id") }, 200),
+    skillLocks: hashed({ file: z.enum(PROVENANCE_SKILL_LOCK_FILES) }, 2),
+    policyPacks: hashed({ id: z.string().regex(/^[!-~]{1,100}$/, "must be a policy id: 1 to 100 printable characters, no space") }, 100),
+  })
+  .strict();
+export type ProvenanceFields = z.infer<typeof ProvenanceFieldsSchema>;
+
 const step = StepIdentitySchema;
 /** What a finished step leaves behind. `artifacts` are its log and transcript; `durationMs` is the time the step took. */
 const stepEnd = {
@@ -130,12 +158,17 @@ const EventUnion = z.discriminatedUnion("type", [
   event("run.stopped", { at: StepIdSchema.optional() }),
   /** A paused, waiting or failed run goes on. `from` is the step it restarts at. `healer` is who started it again: "owner" (a person) or "rule"; absent on older evidence (#1753). */
   event("run.resumed", { from: StepIdSchema, by: ActorSchema, healer: z.enum(["rule", "owner"]).optional() }),
-  /** The run was ended on request and will not go on. */
-  event("run.cancelled", { by: ActorSchema }),
+  /**
+   * The setup of this start of the run: written right after `run.started` and after every `run.resumed` (#2108). A run resumed
+   * after an update has one for each Foundry it ran on.
+   */
+  event("run.provenance", ProvenanceFieldsSchema.shape),
+  /** The run was ended on request and will not go on. On the three end events `base` (#2108) is the commit the run's work began from, when there is one. */
+  event("run.cancelled", { by: ActorSchema, base: GitIdentitySchema.optional() }),
   /** The run ended without success. `step` is the step that failed, when one did. */
-  event("run.failed", { step: step.optional() }),
+  event("run.failed", { step: step.optional(), base: GitIdentitySchema.optional() }),
   /** The run ended with success. `final` is the last commit of its work; `pullRequest` the pull request it made or changed. */
-  event("run.completed", { final: GitIdentitySchema.optional(), pullRequest: PullRequestIdentitySchema.optional() }),
+  event("run.completed", { final: GitIdentitySchema.optional(), pullRequest: PullRequestIdentitySchema.optional(), base: GitIdentitySchema.optional() }),
 
   /** A visit of a step begins. */
   event("step.started", { step }),
@@ -298,7 +331,7 @@ export const EvidenceEventSchema = EventUnion.superRefine((e, ctx) => {
 export type EvidenceEvent = z.infer<typeof EvidenceEventSchema>;
 export type EvidenceEventType = EvidenceEvent["type"];
 
-export const RUN_EVENT_TYPES = ["run.created", "run.autonomy", "run.queued", "run.started", "run.stopped", "run.resumed", "run.cancelled", "run.failed", "run.completed"] as const satisfies readonly EvidenceEventType[];
+export const RUN_EVENT_TYPES = ["run.created", "run.autonomy", "run.queued", "run.started", "run.stopped", "run.resumed", "run.provenance", "run.cancelled", "run.failed", "run.completed"] as const satisfies readonly EvidenceEventType[];
 export const STEP_EVENT_TYPES = ["step.started", "step.routed", "step.profiled", "step.retried", "step.denied", "step.approved", "step.failed", "step.completed"] as const satisfies readonly EvidenceEventType[];
 export const POLICY_EVENT_TYPES = ["policy.decided"] as const satisfies readonly EvidenceEventType[];
 export const REPO_EVENT_TYPES = ["repo.operation"] as const satisfies readonly EvidenceEventType[];

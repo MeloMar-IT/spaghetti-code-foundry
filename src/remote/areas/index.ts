@@ -23,6 +23,8 @@ export const API_ONLY: Record<string, string> = {
   "PUT users/:id/platform-login": "links, changes or removes the GitHub login of an account (#1711), for the Users page; `scf api PUT users/<id>/platform-login --data '{\"login\":\"<login>\"}'` makes the call",
   "GET users/jira-accounts": "the Jira accounts mapped to person accounts (#1947), so Jira comments can be matched to people; `scf api GET users/jira-accounts` makes the call",
   "PUT users/:id/jira-account": "maps or removes the Jira account id of a person account (#1947); `scf api PUT users/<id>/jira-account --data '{\"accountId\":\"<id>\"}'` makes the call",
+  "GET users/linear-users": "the Linear users mapped to person accounts (#2100), so Linear comments can be matched to people; `scf api GET users/linear-users` makes the call",
+  "PUT users/:id/linear-user": "maps or removes the Linear user id of a person account (#2100); `scf api PUT users/<id>/linear-user --data '{\"linearUserId\":\"<id>\"}'` makes the call",
   "GET access-report": "the Access report page (#1712); `scf api GET access-report` makes the call",
   "GET access-report/export": "the CSV or JSON download of the Access report page (#1712); `scf api GET access-report/export?format=json` makes the call",
   "GET scim/v2/Users": "SCIM (#1709): the company directory lists its users here, with a SCIM token and no session; the command line has no command for it, and `scf user scim token` makes the token on the server's computer",

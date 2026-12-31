@@ -2845,6 +2845,20 @@ can be found.
   Version 14 adds the event `connector.called` (see "Connector calls (#1742)"). Versions 1 to 13 are read as
   before, and the migration 13 → 14 only sets the version. A delivery validator that only knows version 13
   refuses version 14 lines, so the validator is 1.5.0 from this change on: update the pin first.
+  Version 16 adds the event `run.provenance` and `base` on `run.completed`, `run.failed` and `run.cancelled`
+  (#2108). Versions 1 to 15 are read as before; the migration 15 → 16 only sets the version. A delivery
+  validator that only knows version 15 refuses version 16 lines, so the validator is 1.7.0 from this change
+  on: update the pin first.
+- **Provenance of a run (#2108).** `run.provenance` is written right after `run.started` and right after every
+  `run.resumed`. It records which Foundry ran the step: the version from `package.json` and its commit, the Node
+  version, the Claude Code and Codex CLI versions, the flow name and hash, and the SHA-256 of each block, skill
+  lock and policy pack the run uses. A value that cannot be read is `unknown`; reading it never delays or fails
+  a run. So a run that was resumed after an update has two `run.provenance` events with different versions.
+  A run whose skill lock changed (a new skill was locked) gets one more `run.provenance` after that write.
+  Only versions, commit ids, hashes and names go in. Telemetry does not send this event.
+- **The base commit of every run.** The end events carry `base` when the run has a workspace with a commit at
+  its start, so the manifest's `git.base` is set for a finished run on the host and in a container, and
+  `git.final` is set when the run succeeded. A run in an empty workspace takes no base from a parent repository.
 - **It never stops a run.** If the file cannot be written, the live log says so once
   (`! evidence: …`) and the run goes on without more evidence. The run folder then gets the empty
   file `evidence.incomplete`: the record of this run is not whole, it is not continued, and the run
@@ -5654,7 +5668,7 @@ replaced at the next check by `factory:waiting`, so the issue looks like every o
 waits for its turn. When the release pull request holds it, the thing to do (merge it) is on that
 pull request. A run that is answered and starts again shows `factory:working` once it runs, and
 `factory:waiting` while it is queued. The needs-info label comes back only for new, unanswered
-questions. A waiting label on an issue that has no run, or next to another status label, is not changed; the
+questions. When the Foundry asks questions, it removes the other status labels (working, waiting, failed, done) in the same change, so only needs-info is left. An issue that has needs-info and waiting, and nothing else, and no run that is active or waits: the watcher removes `factory:waiting` (`correct-labels`), and the story starts when it is answered. A waiting label on an issue that has no run, or next to another status label, is not changed; the
 issue is listed under **Needs you** on **Today** as waiting for you. Remove the label to start it.
 
 A failed story whose `factory:failed` (`Factory_ERROR`) label you remove to start it over keeps its retry while the start is held (for example by the base check, the limit of new stories per check, a lock or a free slot). It shows `factory:waiting` and starts when the hold ends, also after a server restart. The retry is dropped when the run starts, when another status label is on the issue, or when the issue is closed or loses the trigger label; to take it back, close the issue or remove the trigger label. When the failed label comes back while the run is still failed, the retry is kept and `factory:waiting` is put back.
@@ -8971,6 +8985,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/users/platform-logins` | yes | no | secret | the GitHub login linked to each account that has one (`logins`: id, name, login, and `from`: `admin` or `provider`); used by `platform_access.enabled`; never grantable |
 | `GET /api/users/jira-accounts` | yes | no | secret | the Jira account id mapped to each person account that has one (`accounts`: id, name, accountId); never grantable |
 | `PUT /api/users/:id/jira-account` | yes | no | secret | map a Jira account id to a person account (`accountId`: a Jira account id, or `null` to remove it; no other key); 400 for a bad id or body, 404 for an unknown account, 409 for a service account or an id mapped to another account; the same value writes nothing (`changed: false`); writes the audit line `edit` |
+| `GET /api/users/linear-users` | yes | no | secret | the Linear user id mapped to each person account that has one (`users`: id, name, linearUserId); never grantable |
+| `PUT /api/users/:id/linear-user` | yes | no | secret | map a Linear user id to a person account (`linearUserId`: a Linear user id, or `null` to remove it; no other key); 400 for a bad id or body, 404 for an unknown account, 409 for a service account or an id mapped to another account; the same value writes nothing (`changed: false`); writes the audit line `edit` |
 | `PUT /api/users/:id/platform-login` | yes | no | secret | link a GitHub login to an account (`login`: a GitHub login, or `null` to remove the link; no other key); 404 for an unknown account, 409 for a provider account (its login comes from the identity provider) or while an earlier change waits for its audit line, 400 for a bad login; the same value writes nothing; writes the audit line `platform-login-change` with the account id and `set`, `changed` or `removed`, never the login; the login is not in the answer |
 | `GET /api/service-accounts` | yes | no | secret | list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token |
 | `POST /api/service-accounts` | yes | no | secret | add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400 |
@@ -9217,11 +9233,13 @@ How a grant applies:
 2. Do not unblock the blocked accounts on the older version: it does not know their grants and would give them the full role.
 3. Once you are back on this version, run `scf user downgrade-undo`. It puts the fields back on the accounts that are still person accounts and have none of them. It never changes a status, so each account that is still blocked is listed: check it, then unblock it with `scf user unblock <e-mail>`. An entry it cannot restore (the account is gone, is now an admin or a service account, or has grants again) is skipped and stays in `users-downgrade.json`; the command exits 1. Fix the account by hand, or give the entry up with `scf user downgrade-undo --discard <id>` (the id is printed).
 
-`scf user downgrade` refuses to run again while `users-downgrade.json` exists, while a role or grant change still waits for its audit line, and when `config.yaml` has an `identity` section (the older version rejects that section too: copy it aside, remove it, and put it back after `downgrade-undo`). While `users-downgrade.json` exists and no `downgrade-undo` has put the fields back, this version refuses to write a grant, group access, hand grant or Jira account, and `scf serve` and `scf ui` print a reminder to run `downgrade-undo`. This also holds while an undo that has put the fields back has not finished saving. Once `downgrade-undo` has finished, these writes work again, even if some entries stay in `users-downgrade.json`, and they keep working when the last grant, group access or Jira account is removed later: the finished undo is recorded in `users-downgrade-undone.json` in the data folder. Service requests and other account changes are not blocked by those entries. The reminder then names the entries that are still kept and the `scf user downgrade-undo --discard <id>` command. Custom roles in `roles.json` are ignored by the older version.
+`scf user downgrade` refuses to run again while `users-downgrade.json` exists, while a role or grant change still waits for its audit line, and when `config.yaml` has an `identity` section (the older version rejects that section too: copy it aside, remove it, and put it back after `downgrade-undo`). While `users-downgrade.json` exists and no `downgrade-undo` has put the fields back, this version refuses to write a grant, group access, hand grant, Jira account or Linear user, and `scf serve` and `scf ui` print a reminder to run `downgrade-undo`. This also holds while an undo that has put the fields back has not finished saving. Once `downgrade-undo` has finished, these writes work again, even if some entries stay in `users-downgrade.json`, and they keep working when the last grant, group access, Jira account or Linear user is removed later: the finished undo is recorded in `users-downgrade-undone.json` in the data folder. Service requests and other account changes are not blocked by those entries. The reminder then names the entries that are still kept and the `scf user downgrade-undo --discard <id>` command. Custom roles in `roles.json` are ignored by the older version.
 
 **Jira accounts (#1947, part 1 of 3 of #1746).** An admin maps a Jira account id to a person account, so that later steps can tell who a Jira commenter is. `PUT /api/users/:id/jira-account` with `{"accountId":"<id>"}` maps it; `{"accountId":null}` removes the mapping. `GET /api/users/jira-accounts` lists the mapped accounts (`accounts`: id, name and `accountId`). Both are admin only. An id is 1 to 128 letters, digits, colons, dashes or underscores. The answers are 400 for a bad id or body, 404 for an unknown account, and 409 for a service account or an id that another account already has; the same value answers `changed: false` and writes nothing. A real change writes one `edit` audit line, which never holds the id. The mapping is stored as `jiraAccountId` in `users.json`; a file without it loads unchanged. The Jira plugin reads each comment's author id into `authorId`, so the id is there for a later step to use.
 
 **Going back to an older version (Jira accounts).** An older version cannot read `users.json` while any account has a Jira mapping. Before you go back, remove every mapping: list them with `GET /api/users/jira-accounts` and send `{"accountId":null}` to each `PUT /api/users/:id/jira-account`. Check that the list is empty before you start the older version.
+
+**Linear users (#2100).** An admin maps a Linear user id to a person account, as for Jira, so that later steps can tell who a Linear commenter is. `PUT /api/users/:id/linear-user` with `{"linearUserId":"<id>"}` maps it; `{"linearUserId":null}` removes the mapping. `GET /api/users/linear-users` lists the mapped accounts (`users`: id, name and `linearUserId`). Both are admin only. A Linear user id is 1 to 128 letters, digits, colons, dashes or underscores (Linear ids are UUIDs). The answers are 400 for a bad id or body, 404 for an unknown account, 409 for a service account or an id that another account already has; the same value answers `changed: false` and writes nothing. A real change writes one `edit` audit line, which never holds the id. The mapping is stored as `linearUserId` in `users.json`, for person accounts only; a file without it loads unchanged. An older version cannot read a file with a Linear mapping either, so the same rule applies: remove every mapping with `GET /api/users/linear-users` and `{"linearUserId":null}` before you go back, and check that the list is empty. A Linear mapping written while `users-downgrade.json` is pending is refused until `downgrade-undo` has put the saved fields back.
 
 
 ### SonarQube
@@ -9839,13 +9857,13 @@ The `skill-write` flow turns an issue of a skill library into a skill on `main`:
    - In the Markdown of the skill (`SKILL.md`, `references/`), a dangerous command, a system path or an install is a note, not a problem: a runbook has to say when `DROP TABLE` is wrong. The reviewer judges these notes. In scripts, data files and fixtures they stay problems, and so do secrets, prompt injection, skipping a safety check and a download run in a shell.
    - An https link in the prose of the Markdown is fine; in code, and in any other file, an address must be local, under `example.com`, or an internal name (`otel-collector`, `*.svc`, `*.internal`).
 4. **Screen.** Each sample task runs once without the skill. A task that passes is too easy and goes back to the writer, at most twice.
-5. **Measure.** The sample tasks run with and without the skill (see [Measure the effect of a skill](#measure-the-effect-of-a-skill)). The first result without effect sends the tasks back to the writer once; the second asks the owner on the issue.
+5. **Measure.** The sample tasks run with and without the skill (see [Measure the effect of a skill](#measure-the-effect-of-a-skill)). The first result without effect sends the tasks back to the writer once; the second asks the owner on the issue. The screen and measure steps start agents, so they get the sign-in an agent step gets: the owner's AI account, else the token stored with `scf auth set-token`. No other shell step gets it.
 6. **Review.** A reviewer sorts its points under **Blocking**, **Worth fixing later** and **For a person**. It approves when nothing blocks. The first review with blocking points goes back to the writer; the second asks the owner.
 7. **Publish.** The measured folder is committed to `main`, and the issue gets the scores and the review notes that did not block, then is closed.
 
 A reply on the issue resumes the run at the start, and the run keeps the draft it wrote: the writer builds on it with the answer instead of starting over. The agent runs of the screen and the measurement count toward the run's cost; the flow's budget is $40.
 
-Not yet in the Foundry: an improve signal for a gate that blocks an automatic update of a library skill. It waits for the automatic update part of the skill library (#775).
+A skill that fails a gate in an automatic update of a library source (#775) gets one issue, `Skill <id> failed the <gate> gate`, in the source's repository. The issue has the label `skills.authoring.label`, so the `skill-write` flow picks it up. See [Skill library sources](#skill-library-sources).
 
 #### Write a skill
 
@@ -12073,6 +12091,53 @@ background and the result cannot be checked.
 **Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
 `code platform "gitlab": mergeChange() failed`. Nothing from GitLab's answer or from the token is shown. A
 malformed answer is reported as `GitLab gave an answer that is not valid`.
+
+#### Linear work source
+
+The Linear plugin lets the Foundry use one Linear team as a source of work items. It is in the repository at
+`plugins/linear/`, with no dependencies, so you load it by its path. It talks to `api.linear.app` over https.
+
+**What it does in this release.** It checks its settings, signs in with a Linear API key, and supplies a work
+source named `linear`. **No watcher reads Linear yet, so nothing starts a run from a Linear issue in this release.**
+A plugin that reads Linear for the Foundry comes in a later release.
+
+1. **Create a personal API key** in your Linear account. Use a key for an account that may read and write
+   the team's issues.
+2. **Store the key** as an admin, as a `token` credential, with the credentials API. Choose a name, such as
+   `linear-api-key`:
+
+   ```
+   POST /api/credentials
+   {"type": "token", "name": "linear-api-key", "secret": "<your key>"}
+   ```
+
+   The key is not written to `config.yaml`, logs or responses. If no key is stored under the name, the plugin
+   warns at start and its calls fail until one is.
+3. **List the plugin in `config.yaml`** with the absolute path of `linear-plugin.mjs`. The key is not an option:
+   `token_secret` names the stored token.
+
+   ```yaml
+   plugins:
+     - module: /opt/scf/plugins/linear/linear-plugin.mjs
+       options:
+         token_secret: linear-api-key                # the name from step 2, not the key
+         team: ENG                                   # one Linear team key, in capital letters
+         # api_url: https://api.linear.app/graphql   # the default; https only
+         # status_in_progress: In Progress           # optional: the state a started run moves the issue to
+         # status_done: Done                         # optional: the state a finished run moves it to
+   ```
+
+4. **Restart the server**, because a change to `plugins` is read at start. Then run `scf plugins`: the Linear
+   plugin is listed with its version and with the work source `linear`.
+
+**What the Foundry sees.** An issue's id is its number in the team, and its title starts with `ENG-123: `.
+Its statuses are its labels, its workflow state name, and `assignee:<user id>`. The Foundry can add or remove
+a label and move an issue to a state; a state name that is not one of the team's states becomes a label. It
+never changes the assignee. Comments are read oldest first, and the comments a run posted are marked as its own.
+
+**Limits.** An issue scan reads at most 10 pages, and a scan that would need more fails rather than returning
+part of the list. A write that fails with its answer lost may have happened in Linear: check the issue before
+you retry it. The key is never shown in an error, a log or an answer.
 
 ### Directory sign-in (LDAP and Active Directory)
 

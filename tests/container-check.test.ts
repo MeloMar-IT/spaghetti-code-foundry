@@ -259,3 +259,10 @@ describe("the container-run job", () => {
     expect(text).toContain("container-check.mjs cleanup");
   });
 });
+
+describe("the run of the check", () => {
+  // the script is plain JavaScript, so nothing else notices a required run option that is left out
+  it("gives runFlow a runs folder", () => {
+    expect(read("scripts/container-check.mjs")).toContain('runsDir: join(home, "runs")');
+  });
+});

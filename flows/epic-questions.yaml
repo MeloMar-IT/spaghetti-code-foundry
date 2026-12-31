@@ -18,6 +18,7 @@ vars:
   github_repo: owner/repo
   issues: ""
   needs_info_label: Factory_needs_info
+  status_label_names: "[]"
   forbidden_paths: ""
   develop_branch: ""
 var_info:
@@ -25,6 +26,7 @@ var_info:
     set_by_run: true
   issues: *a1
   needs_info_label: *a1
+  status_label_names: *a1
   forbidden_paths:
     label: Forbidden paths
     help: Paths the agents must not change. Separate paths with spaces.

@@ -3,9 +3,9 @@ import { randomBytes } from "node:crypto";
 import { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { storedFlowDef, recordFlowDef } from "../agents/role-target.js";
-import { ranInContainer,recordedBase, recordedCommitPatch } from "../containers/workspace-record-read.js";
+import { ranInContainer, recordedCommitPatch } from "../containers/workspace-record-read.js";
 import { redactText, secretRedactor, type Redactor } from "../credentials/redact.js";
-import { cleanEnv, pathsBaseOf, SAFE_OPTIONS } from "../engine/diff.js";
+import { cleanEnv, SAFE_OPTIONS } from "../engine/diff.js";
 import { appendLiveLog, type RunSummary } from "../engine/state.js";
 import { canonicalHash, canonicalJson } from "./canonical.js";
 import { readEvidenceChain, splitEvidenceLines } from "./chain.js";
@@ -56,15 +56,17 @@ function once<T>(values: T[]): T[] {
  * `terminalHash`: the hash of the last event; `diff`: the stored diff, when one was made.
  * Throws NotFinalizable when the events are not those of a whole run that ended.
  */
-export function buildRunEvidence(events: readonly EvidenceEvent[], o: { terminalHash: string; flowSha256: string; finalizedAt: string; diff?: ArtifactRef; base?: string }): RunEvidence {
+export function buildRunEvidence(events: readonly EvidenceEvent[], o: { terminalHash: string; flowSha256: string; finalizedAt: string; diff?: ArtifactRef }): RunEvidence {
   const last = events.at(-1);
   const status = terminalStatus(events);
   if (!last || !status) throw new NotFinalizable("the events do not end with the end of the run");
   const created = events.find((e) => e.type !== "run.queued");
   if (created?.type !== "run.created") throw new NotFinalizable("the events do not begin with the start of the run: it was made before evidence existed", true);
   const started = events.find((e) => e.type === "run.started");
-  // a run in a run container starts with an empty workspace, so its `run.started` has no base: the caller passes the base the record holds (#1473)
-  const base: { commit: string; repository?: string; branch?: string } | undefined = o.base ? { commit: o.base } : started?.type === "run.started" ? started.base : undefined;
+  // The end event names the base (#2108): an empty workspace, on the host or in a run container, has no checkout when the run starts.
+  // Only the events say it, so the verifier builds the same manifest. `run.started` has it for a workspace that began as a checkout.
+  const endBase = last.type === "run.completed" || last.type === "run.failed" || last.type === "run.cancelled" ? last.base : undefined;
+  const base: { commit: string; repository?: string; branch?: string } | undefined = endBase ?? (started?.type === "run.started" ? started.base : undefined);
   const final = last.type === "run.completed" ? last.final : undefined;
   const pullRequest = last.type === "run.completed" ? last.pullRequest : undefined;
   const where = final ?? base;
@@ -124,7 +126,7 @@ export function flowDefinitionHash(flowDef: unknown): string {
  * The hash of the flow definition run.json holds for this run. That is the saved form (roles written out, #1422), or,
  * for a record an older version saved and nothing has saved since, the flow as it is in memory.
  */
-function storedFlowHash(run: RunSummary): string {
+export function storedFlowHash(run: Pick<RunSummary, "flowDef" | "runDir" | "roles" | "rolePins">): string {
   const plain = flowDefinitionHash(run.flowDef);
   const saved = flowDefinitionHash(storedFlowDef(run).flowDef);
   if (plain === saved) return saved;
@@ -243,9 +245,7 @@ export function finalizeRunEvidence(run: RunSummary, o: FinalizeOptions = {}): F
     // a stream that stopped after a failed write has no end event: such a run has no manifest
     if (!status || !chain.terminalHash) throw new NotFinalizable("the events do not end with the end of the run");
     if (status !== run.status) throw new NotFinalizable("the events end in another status than the run");
-    // the base of a run in a container is the one the record was made from (validated there), else the run's own
-    const containerBase = ranInContainer(run) ? recordedBase(run.runDir, pathsBaseOf(run)) : undefined;
-    const first = buildRunEvidence(chain.events, { terminalHash: chain.terminalHash, flowSha256: storedFlowHash(run), finalizedAt: chain.events.at(-1)!.time, ...(containerBase ? { base: containerBase } : {}) });
+    const first = buildRunEvidence(chain.events, { terminalHash: chain.terminalHash, flowSha256: storedFlowHash(run), finalizedAt: chain.events.at(-1)!.time });
     const diff = storeRunDiff(run, first.git.base, first.git.final, o.gitBin);
     // never before the end of the run, also when the clock was set back in between
     const now = (o.now ?? (() => new Date()))().getTime();

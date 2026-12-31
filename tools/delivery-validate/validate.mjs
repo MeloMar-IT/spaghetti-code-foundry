@@ -32,7 +32,7 @@ const execFileAsync = promisify(execFile);
 const NAMESPACE = "scf-delivery-contract";
 // Raise this when a verdict, an option or the output changes. The release files are named after it
 // (scf-delivery-validate-<version>.mjs). It is not the `version` of the --json output.
-const VALIDATOR_VERSION = "1.6.0";
+const VALIDATOR_VERSION = "1.7.0";
 const STOP_CONDITIONS = ["commit-changed", "lock-changed", "workflow-changed", "required-check-failed", "evidence-unverified", "signature-unverified", "superseded"];
 const WORKFLOWS_DIR = ".github/workflows/";
 const EVIDENCE_EVENTS_FILE = "evidence.jsonl";
@@ -368,7 +368,7 @@ function checkContract(text, sigText, key) {
 // same commit. tests/delivery-validate-events.test.ts builds a valid event for every type and enum value and fails if not.
 
 /** The newest event version this script reads. A higher version is refused, so a validator that falls behind stops delivery. */
-const EVIDENCE_EVENT_VERSION = 15;
+const EVIDENCE_EVENT_VERSION = 16;
 const EVENTS_MAX = 256 * 1024 * 1024;
 const ARTIFACT_KINDS = ["log", "transcript", "diff", "flow", "skill-lock", "test-report", "other"];
 const STEP_TYPES = ["claude", "shell", "approval", "parallel", "flow"];
@@ -425,6 +425,8 @@ const RUN_CONTEXT_CODES = [
   "repository-no-git", "repository-not-a-repository", "repository-no-commit", "repository-too-large", "repository-timeout", "repository-bad-listing", "repository-read-failed",
   "store-no-folder", "store-exists", "store-texts-do-not-match", "store-write-failed",
 ];
+const PROVENANCE_SKILL_LOCK_FILES = ["skill-lock.json", "skills.lock.json"];
+const BLOCK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const REPO_REFUSALS = ["invalid-request", "no-target", "not-in-profile", "approval-required", "deploy-key", "no-credential", "unsafe-git-settings", "policy", "not-empty", "other-repository"];
 
 // The patterns of zod's z.uuid() (no version) and z.iso.datetime() (no options), copied from node_modules/zod/v4/core/regexes.js (zod 4.6.5).
@@ -470,6 +472,19 @@ const testResult = obj({ suite: lbl(200), outcome: oneOf(TEST_OUTCOMES), passed:
 const gitIdentity = obj({ commit: isCommit, branch: opt(isBranch), repository: opt(isRepository) });
 const pullRequest = obj({ repository: isRepository, number: int(1), url: isPlainHttpsUrl, head: opt(isCommit) });
 const flowIdentity = obj({ name: lbl(200), version: opt(int(1)) });
+/** run.provenance (#2108): every value is what it should be, or the word "unknown". */
+const orUnknown = (t) => (v) => v === "unknown" || t(v);
+const versionNumber = orUnknown(re(/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,40})?$/));
+const hashed = (shape, max) => orUnknown(arr(obj({ ...shape, sha256: orUnknown(isSha256) }), max));
+const provenanceFields = {
+  foundry: obj({ version: versionNumber, commit: orUnknown(isCommit) }),
+  node: versionNumber,
+  agents: obj({ claude: versionNumber, codex: versionNumber }),
+  flow: obj({ name: lbl(200), sha256: orUnknown(isSha256) }),
+  blocks: hashed({ id: re(BLOCK_ID_RE) }, 200),
+  skillLocks: hashed({ file: oneOf(PROVENANCE_SKILL_LOCK_FILES) }, 2),
+  policyPacks: hashed({ id: re(/^[!-~]{1,100}$/) }, 100),
+};
 const toolProfileRef = obj({ id: slug, version: re(/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/), sha256: isSha256 });
 const contextBudget = obj({ maxSources: (v) => int(1)(v) && v <= 1000, maxSourceBytes: int(1), maxTotalBytes: int(1) });
 const denial = union("kind", {
@@ -516,9 +531,10 @@ const EVENT_TYPES = {
   "run.started": event({ base: opt(gitIdentity) }),
   "run.stopped": event({ at: opt(stepId) }),
   "run.resumed": event({ from: stepId, by: actor }),
-  "run.cancelled": event({ by: actor }),
-  "run.failed": event({ step: opt(step) }),
-  "run.completed": event({ final: opt(gitIdentity), pullRequest: opt(pullRequest) }),
+  "run.provenance": event(provenanceFields),
+  "run.cancelled": event({ by: actor, base: opt(gitIdentity) }),
+  "run.failed": event({ step: opt(step), base: opt(gitIdentity) }),
+  "run.completed": event({ final: opt(gitIdentity), pullRequest: opt(pullRequest), base: opt(gitIdentity) }),
   "step.started": event({ step }),
   "step.routed": event({ step, model, fallbackFrom: opt(model) }),
   "step.profiled": event({
@@ -619,7 +635,7 @@ function eventRules(e) {
 }
 const isEvent = both(union("type", EVENT_TYPES), eventRules);
 
-/** parseEvidenceEvent: the version is read and upgraded (EVENT_MIGRATIONS 1→2→…→15 only set the version), then the schema holds. */
+/** parseEvidenceEvent: the version is read and upgraded (EVENT_MIGRATIONS 1→2→…→16 only set the version), then the schema holds. */
 function readEvent(raw) {
   const v = raw.version;
   if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > EVIDENCE_EVENT_VERSION) return false;
