@@ -7,7 +7,10 @@ const STATES = {
   awaiting_approval: ["Waits for approval", "waiting"],
   running: ["Running", "running"],
   cap_reached: ["Cap reached", "warning"],
+  paused: ["Paused", "waiting"],
+  stopped: ["Stopped", "disabled"],
   finished: ["Finished", "success"],
+  taken_back: ["Taken back", "disabled"],
 };
 export const CAMPAIGN_STATES = Object.keys(STATES);
 
@@ -108,6 +111,86 @@ export function repoRows(view) {
 /** The approve form is shown only where the server accepts an approval. */
 export const approveFormShown = (state) => state === "awaiting_approval" || state === "cap_reached";
 export const startShown = (state) => state === "draft";
+
+export const CONTROLS = ["pause", "resume", "stop", "take-back"];
+const STARTED = ["dry_run", "awaiting_approval", "running", "cap_reached", "paused"];
+const CONTROL_STATES = {
+  pause: ["running", "cap_reached"],
+  resume: ["paused"],
+  stop: STARTED,
+  "take-back": [...STARTED, "stopped", "finished"],
+};
+
+/** The control buttons shown for a state: the actions the server accepts there, in a fixed order. */
+export function controlsShown(state) {
+  return CONTROLS.filter((c) => CONTROL_STATES[c].includes(state));
+}
+
+const NOT_REVERTED = "Merged pull requests are listed, not reverted.";
+const list = (v) => (Array.isArray(v) ? v : []);
+const count = (v) => list(v).length;
+
+/** The take-back preview as items for the dialog. Links only for checked GitHub addresses. */
+export function takeBackItems(preview) {
+  return {
+    stories: list(preview?.stories).map((s) => ({
+      name: String(s?.name ?? ""),
+      story: storyLink({ issue: s?.issue, url: s?.url }),
+      pullRequests: list(s?.pullRequests).map((p) => pullRequestLink({ pullRequest: p?.url })).filter((p) => p !== null),
+      cancel: count(s?.cancel),
+      running: count(s?.running),
+    })),
+    unknown: list(preview?.unknown).map((n) => String(n)),
+    notFiled: list(preview?.notFiled).map((n) => String(n)),
+    notReverted: typeof preview?.notReverted === "string" && preview.notReverted ? preview.notReverted : NOT_REVERTED,
+  };
+}
+
+/** Plain words for a call that got no answer (a timeout or no connection). "" for any other error. */
+export function noAnswerText(e) {
+  if (e?.name === "TimeoutError" || e?.name === "AbortError") return "The server did not answer in time. It may still have done it, so the page reads the state again.";
+  if (e?.name === "TypeError") return "The server could not be reached. The page reads the state again.";
+  return "";
+}
+
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+/** "2 stories were skipped and left alone: a/b (reason); c/d." The reasons come from the server, shown as text only. */
+function skippedSentence(items, how) {
+  const names = items.map((s) => `${String(s?.name ?? "")}${typeof s?.reason === "string" && s.reason ? ` (${s.reason})` : ""}`);
+  return `${plural(items.length, "story was", "stories were")} skipped and ${how}: ${names.join("; ")}.`;
+}
+
+/** The status line after a control call, with the partial failures next to the successes. */
+export function controlDoneText(action, answer) {
+  if (action === "pause") return "The campaign is paused. Stories already filed go on.";
+  if (action === "resume") return "The campaign runs again.";
+  const stories = list(answer?.stories);
+  if (action === "stop") {
+    const removed = stories.filter((s) => s?.label === "removed").length;
+    const failed = stories.filter((s) => s?.label === "failed").length;
+    const parts = [`The campaign is stopped. ${plural(removed, "trigger label", "trigger labels")} removed.`];
+    if (failed) parts.push(`${plural(failed, "label", "labels")} could not be changed now; the server tries again.`);
+    const skippedLabels = stories.filter((s) => s?.label === "skipped");
+    if (skippedLabels.length) parts.push(skippedSentence(skippedLabels, "left as they are"));
+    if (count(answer?.unknown)) parts.push(`${plural(count(answer.unknown), "repository is", "repositories are")} still checked; their filing is not known yet.`);
+    return parts.join(" ");
+  }
+  const prs = stories.flatMap((s) => list(s?.pullRequests));
+  const closed = stories.filter((s) => s?.story === "closed").length;
+  const prClosed = prs.filter((p) => p?.state === "closed").length;
+  const runs = stories.reduce((n, s) => n + count(s?.cancelled), 0);
+  const parts = [`Taken back: ${plural(closed, "story", "stories")} closed, ${plural(prClosed, "pull request", "pull requests")} closed, ${plural(runs, "run", "runs")} cancelled.`];
+  const merged = count(answer?.merged);
+  if (merged) parts.push(`${plural(merged, "merged pull request is", "merged pull requests are")} left as they are.`);
+  const skipped = stories.filter((s) => s?.story === "skipped");
+  if (skipped.length) parts.push(skippedSentence(skipped, "left alone"));
+  const failed = stories.filter((s) => s?.story === "failed").length + prs.filter((p) => p?.state === "failed").length;
+  if (failed) parts.push(`${plural(failed, "item", "items")} could not be closed; the server tries again.`);
+  const unknown = stories.filter((s) => s?.story === "unknown").length || count(answer?.unknown);
+  if (unknown) parts.push(`${plural(unknown, "repository is", "repositories are")} still checked; their filing is not known yet.`);
+  return parts.join(" ");
+}
 
 const WHOLE = /^\d+$/;
 
