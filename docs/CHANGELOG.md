@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tests (#2095, gap of postmortem #2093): two unit tests show that the tests before any change (`baseline_tests`) run a failing suite once more, and stop after the second failure, with no third run. The existing test in `tests/env-restart.test.ts` covers the exhausted usage-limit retries (label and comment), not a red base branch. No behaviour change.
+
 - Fixed (#2086, follow-up of the reliability review of #2028): an upgrade of a saved issue-gitflow run keeps a customized step, and the outage retries of a handler step are covered by a test that drives the engine.
   - **Shape check before a step set is replaced.** A saved step set is replaced only when its script digest is a shipped one and its other fields (`pass_if`, routes, `on_success`, flags) match a shipped version of those scripts or the current flow. A customized copy keeps its steps, so a resumed run cannot skip its own checks. `src/engine/gitflow-shapes.ts` (new) holds the shipped shapes, mined from the history of `flows/issue-gitflow.yaml`.
   - **Pre-signing copies refused.** A kept copy of the develop or main merge steps from before signing would merge unsigned, so the run is refused on resume with a message to start a new run. The unchecked-push refusal is still checked first and keeps its message. A customized pre-signing copy that resumed before is now refused: its owner starts a new run.
