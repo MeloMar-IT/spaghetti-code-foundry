@@ -20,6 +20,7 @@ import type { SelfTests } from "../self-tests.js";
 import type { Evidence, Finding, FindingInput, Severity } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import type { RepairClass } from "./repairs.js";
+import type { RunStop } from "./red-stops.js";
 import type { RepairSubject } from "./repair-state.js";
 import type { EvidenceState, MeasuredRun } from "./slo-input.js";
 import type { TestTimeSample } from "./test-times.js";
@@ -56,6 +57,8 @@ export interface DetectorInput {
   runs: RunSummary[];
   watchers: { cfg: WatcherConfig; status: WatcherStatus; issues?: TrackedIssue[] }[];
   log: LogLine[];
+  /** Baseline stop records of the failed runs (baseline-stop.json); undefined: not read. */
+  baseStops?: RunStop[];
   rate?: RateReading;
   /** The queue as it is now. */
   queue: ReturnType<Scheduler["queue"]>;

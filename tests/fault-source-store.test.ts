@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { addCredential } from "../src/credentials/store.js";
 import type { FaultReport } from "../src/fault-sources/contract.js";
 import { FaultsFullError, mergeSourceReport, sourceFingerprint, type FaultAlert } from "../src/product-faults/model.js";
-import { readFaultSourceEntry, readFaultSources, recordSourceFault, safeLink, SourceDetailsError, sourcesFile } from "../src/product-faults/source-store.js";
+import { readFaultResolutions, readFaultResolved, readFaultSourceEntry, readFaultSources, recordSourceFault, recordSourceResolved, resolvedFile, safeLink, SourceDetailsError, sourcesFile } from "../src/product-faults/source-store.js";
 import { readProductFaults, RedactionUnavailableError, recordAlert } from "../src/product-faults/store.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 
@@ -212,6 +212,110 @@ describe("the side file on read", () => {
   it("safeLink accepts https only, without credentials and at most 500 characters", () => {
     expect(safeLink("https://example.invalid/a")).toBe("https://example.invalid/a");
     for (const v of ["http://example.invalid", "ftp://x", "", "not a url", `https://example.invalid/${"a".repeat(500)}`, "https://u@example.invalid", 5, undefined]) expect(safeLink(v)).toBeUndefined();
+  });
+});
+
+describe("resolved notes (#1802)", () => {
+  const resolve = (f: string, key = "4501234567", now = AT) => recordSourceResolved({ repo: "acme/shop", source: "sentry", key, now }, f);
+  const noted = (f: string) => [...readFaultResolutions(f).map.keys()].sort((x, y) => x.localeCompare(y));
+  it("says unknown for a key with no fault in a whole fault file, and writes no file", () => {
+    const f = fresh();
+    rec(f, { key: "other" });
+    expect(resolve(f)).toEqual({ id: idOf("4501234567"), state: "unknown" });
+    expect(existsSync(resolvedFile(f))).toBe(false);
+  });
+  it("says unreadable for an absent key in a partly damaged fault file, and writes no file", () => {
+    const f = fresh();
+    writeFileSync(f, JSON.stringify({ version: 1, faults: [{ id: "nope" }] }));
+    expect(resolve(f).state).toBe("unreadable");
+    expect(existsSync(resolvedFile(f))).toBe(false);
+  });
+  it("says unreadable for a broken fault file and leaves it alone", () => {
+    const f = fresh();
+    writeFileSync(f, "{ not json");
+    expect(resolve(f).state).toBe("unreadable");
+    expect(readFileSync(f, "utf8")).toBe("{ not json");
+    expect(existsSync(resolvedFile(f))).toBe(false);
+  });
+  it("notes a recorded fault without changing the fault file, and a replay writes nothing", () => {
+    const f = fresh();
+    const id = rec(f).fault.id;
+    const faultBytes = readFileSync(f, "utf8");
+    expect(resolve(f)).toEqual({ id, state: "noted", at: AT.toISOString() });
+    expect(JSON.parse(readFileSync(resolvedFile(f), "utf8"))).toEqual({ version: 1, resolved: { [id]: { source: "sentry", at: AT.toISOString() } } });
+    expect(readFileSync(f, "utf8")).toBe(faultBytes);
+    const noteBytes = readFileSync(resolvedFile(f), "utf8");
+    expect(resolve(f, "4501234567", LATER)).toEqual({ id, state: "already", at: AT.toISOString() });
+    expect(readFileSync(resolvedFile(f), "utf8")).toBe(noteBytes);
+    expect(readFaultResolved(id, f)).toEqual({ source: "sentry", at: AT.toISOString() });
+  });
+  it("loses a resolve that comes before its triggered event, and a later trigger does not restore it", () => {
+    const f = fresh();
+    expect(resolve(f).state).toBe("unknown");
+    const id = rec(f).fault.id;
+    expect(readFaultResolved(id, f)).toBeUndefined();
+    expect(existsSync(resolvedFile(f))).toBe(false);
+  });
+  it("keeps a damaged note file as a copy before it writes", () => {
+    const f = fresh();
+    rec(f);
+    writeFileSync(resolvedFile(f), "not json");
+    expect(resolve(f).state).toBe("noted");
+    const [copy, ...more] = backups(resolvedFile(f));
+    expect(more).toEqual([]);
+    expect(readFileSync(join(dirname(f), copy!), "utf8")).toBe("not json");
+    expect(readFaultResolutions(f)).toMatchObject({ broken: false, partial: false });
+  });
+  it("leaves out a malformed entry (partial), keeps a copy on the next write, and treats another version as broken", () => {
+    const f = fresh();
+    const id = rec(f).fault.id;
+    const raw = JSON.stringify({ version: 1, resolved: { [idOf("zz")]: { source: "Bad Name", at: AT.toISOString() }, nope: { source: "sentry", at: AT.toISOString() }, [idOf("yy")]: { source: "sentry", at: "not a time" } } });
+    writeFileSync(resolvedFile(f), raw);
+    expect(readFaultResolutions(f)).toMatchObject({ partial: true, broken: false });
+    expect(resolve(f).state).toBe("noted");
+    const [copy] = backups(resolvedFile(f));
+    expect(readFileSync(join(dirname(f), copy!), "utf8")).toBe(raw);
+    expect(noted(f)).toEqual([id]);
+    writeFileSync(resolvedFile(f), JSON.stringify({ version: 2, resolved: {} }));
+    expect(readFaultResolutions(f)).toMatchObject({ broken: true });
+  });
+  it("prunes the note of a fault that is gone when the fault file was read whole", () => {
+    const f = fresh();
+    rec(f, { key: "A" });
+    resolve(f, "A");
+    const b = rec(f, { key: "B" }).fault.id;
+    const faults = (JSON.parse(readFileSync(f, "utf8")) as { faults: { id: string }[] }).faults;
+    writeFileSync(f, JSON.stringify({ version: 1, faults: faults.filter((x) => x.id === b) }));
+    expect(resolve(f, "B").state).toBe("noted");
+    expect(noted(f)).toEqual([b]);
+  });
+  it("keeps the note of a fault that is not listed when the fault file was partly damaged", () => {
+    const f = fresh();
+    const a = rec(f, { key: "A" }).fault.id;
+    resolve(f, "A");
+    const b = rec(f, { key: "B" }).fault.id;
+    const faults = (JSON.parse(readFileSync(f, "utf8")) as { faults: { id: string }[] }).faults;
+    writeFileSync(f, JSON.stringify({ version: 1, faults: [...faults.filter((x) => x.id === b), { id: "nope" }] }));
+    expect(resolve(f, "B").state).toBe("noted");
+    expect(noted(f)).toEqual([a, b].sort((x, y) => x.localeCompare(y)));
+  });
+  it("is left intact by an older writer of the fault and side files", () => {
+    const f = fresh();
+    const id = rec(f).fault.id;
+    resolve(f);
+    const before = readFileSync(resolvedFile(f), "utf8");
+    recordAlert(alertOf(), LATER, f);
+    rec(f, { key: "second" }, LATER);
+    expect(readFileSync(resolvedFile(f), "utf8")).toBe(before);
+    expect(readFaultResolved(id, f)?.source).toBe("sentry");
+  });
+  it("throws on a read error that is not 'missing' and writes nothing", () => {
+    const f = fresh();
+    rec(f);
+    const before = readFileSync(f, "utf8");
+    mkdirSync(resolvedFile(f), { recursive: true });
+    expect(() => resolve(f)).toThrow();
+    expect(readFileSync(f, "utf8")).toBe(before);
   });
 });
 

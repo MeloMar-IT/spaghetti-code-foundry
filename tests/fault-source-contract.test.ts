@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import {
-  checkFaultAnswer, checkPollAnswer, disposeFaultSources, FaultSourceError, faultSourceFor, faultSourceProblem, readFaultSource, supplyFaultSource,
+  checkFaultAnswer, checkPollAnswer, disposeFaultSources, FAULT_WEBHOOK_ANSWERS, FaultSourceError, faultSourceFor, faultSourceProblem, readFaultSource, supplyFaultSource,
   type FaultPollAnswer, type FaultPollRequest, type FaultSource, type FaultWebhookAnswer, type FaultWebhookRequest,
 } from "../src/fault-sources/contract.js";
 
@@ -136,6 +136,18 @@ describe("the guarded call", () => {
     expect(Object.isFrozen(seen!.headers)).toBe(true);
     expect(Object.isFrozen(seen!.settings)).toBe(true);
   });
+  it("hands the plugin the core's frozen list of answer kinds, never the caller's (#1802)", async () => {
+    let seen: FaultWebhookRequest | undefined;
+    supply((r) => {
+      seen = r;
+      return { kind: "ignored" };
+    });
+    await faultSourceFor("fake")!.webhook(request({ answers: ["refused"] }));
+    expect(seen!.answers).toEqual(FAULT_WEBHOOK_ANSWERS);
+    expect(seen!.answers).toContain("resolved");
+    expect(Object.isFrozen(seen!.answers)).toBe(true);
+    expect(() => (seen!.answers as string[]).push("x")).toThrow(TypeError);
+  });
   it("passes full values on unchanged: a 1500-character title is not cut", async () => {
     supply(() => fault({ title: "t".repeat(1500) }));
     const a = await faultSourceFor("fake")!.webhook(request());
@@ -148,6 +160,11 @@ describe("checkFaultAnswer", () => {
     const a = checkFaultAnswer({ kind: "fault", extra: 1, fault: { key: "k", title: "T", text: "x\ny", frame: "at f (a.js)", culprit: "c", link: "https://example.invalid/i/1", more: true } });
     expect(a).toEqual({ kind: "fault", fault: { key: "k", title: "T", text: "x\ny", frame: "at f (a.js)", culprit: "c", link: "https://example.invalid/i/1" } });
     expect(checkFaultAnswer({ kind: "ignored", x: 1 })).toEqual({ kind: "ignored" });
+  });
+  it("accepts a resolved answer with a key, drops extra fields, and refuses a bad key (#1802)", () => {
+    expect(checkFaultAnswer({ kind: "resolved", key: "k", extra: 1 })).toEqual({ kind: "resolved", key: "k" });
+    for (const key of [undefined, "", "k".repeat(201), "a\u0000b", "a\nb", 7]) expect(checkFaultAnswer({ kind: "resolved", key })).toBeUndefined();
+    expect(checkFaultAnswer({ kind: "resolved", key: "k".repeat(200) })).toBeDefined();
   });
   it("refuses a control character in the key, a long title and an unknown kind", () => {
     expect(checkFaultAnswer(fault({ key: "a\u0000b" }))).toBeUndefined();
