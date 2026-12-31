@@ -9676,7 +9676,7 @@ A granted connector is loaded into the step's agent session, and no other MCP se
 - **Codex** gets an `mcp_servers.<id>` entry for each granted connector only, in place of an empty list. A grant that takes only some tools of a connector is refused, because Codex cannot limit a server to some of its tools. Grant every tool of the connector, or run the step on Claude Code.
 - **Copilot** does not yet keep to the granted connectors, so a step that names a connector is refused on Copilot.
 
-A step that names no connector starts exactly as before. A refused step stops before any agent starts, with `[connector-…]` and the reason in the log; it is not retried. Other refusals: a stdio connector, the API runner or a run container, a connector with no granted tool, Claude in `bypassPermissions` or `auto` mode, an allow rule of the agent's own that names an MCP server or tool, and two names that would become the same Claude name. A Codex step that does not run in a clean folder is refused too, because your personal MCP servers would load. Each session logs the connector ids it loads.
+A step that names no connector starts exactly as before. A refused step stops before any agent starts, with `[connector-…]` and the reason in the log; it is not retried. Other refusals: a stdio connector, the API runner, Codex or a plugin connector in a run container (see "Connectors in a run container" below), a connector with no granted tool, Claude in `bypassPermissions` or `auto` mode, an allow rule of the agent's own that names an MCP server or tool, and two names that would become the same Claude name. A Codex step that does not run in a clean folder is refused too, because your personal MCP servers would load. Each session logs the connector ids it loads.
 
 #### Who may use a connector (#1739)
 
@@ -9701,8 +9701,20 @@ A run container reaches only the hosts on its proxy's list: GitHub, the package 
 - A connector's hosts are added after the rest of the list. A wildcard host (`*.example.com`), a private or loopback address, `localhost` and an IPv6 address cannot be listed. Such a connector is not listed, and its reason is shown; its other hosts are still added.
 - A step that is granted a connector that cannot be reached is refused before any agent starts, with `[connector-host]` and the reason in the log.
 - The step log has one `network: connector hosts: …` line with the hosts added, and one `network: connector <id> cannot be reached from the run container: <reason>` line for each connector with a gap.
-- A run container still does not load connectors (`[connector-container]`), so the list is in place for later work and does not yet let a step use a connector in a container.
+- A Claude Code step in a run container uses these connectors through the server's broker (see "Connectors in a run container" below).
 - A running proxy keeps the list it was started with. A later start of a step that asks for a different list is refused with "stop the run to apply it"; the retained step's result is kept.
+
+#### Connectors in a run container (#2126)
+
+A Claude Code step in a run container can call its granted connectors, with the same grants, limits and log lines as outside a container.
+
+- The agent's MCP address is on `127.0.0.1` inside the container. The connector's secret and the broker's address and token stay on the server. The container gets no secret, and it still cannot reach the server or any host off its list.
+- Each call is checked against the step's grant and written to the run log and the `connector.called` record, as outside a container.
+- An `http` connector's upstream must be a public address. A host name that resolves to a loopback, private, link-local or host address is refused (`EADDRBLOCKED`) and the call answers "connector unreachable".
+- A connector's hosts must still be on the run's list (see above), or the step is refused with `[connector-host]`.
+- Refused with the reason in the log: a Codex step (`[connector-container-codex]`, run it on Claude Code), a plugin connector (`[connector-container-plugin]`), and a run container that cannot carry connector calls (`[connector-container-route]`). The last one happens when the container was kept from before a server restart: start the step in a new run container.
+- A Claude step with connectors is not kept through a server restart; it runs again.
+- The step log shows the relay and the connector ids, and one `connector.called` line for each call.
 
 #### Connector credentials (#1741)
 

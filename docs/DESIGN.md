@@ -848,6 +848,21 @@ API). Its network is therefore not Docker's default.
   reason and the connector is not listed; the rest of its hosts still count. The list is written to
   `container/proxy-hosts.json` (`src/containers/proxy-hosts.ts`) before the proxy is made, and a later start against a running
   proxy with another list is refused (`sameHostList`). The file is not mounted into the run container.
+- **Connectors in a run container (#2126).** A Claude Code step that is granted connectors loads them through a relay in its
+  container, not through the proxy. `tools/containers/connector-relay.mjs` (started by `step-runner.mjs` for that step only)
+  listens on `127.0.0.1:<port>` and serves only `/<random path>/<connector id>`. It holds no secret and no broker token, and
+  it writes each POST or DELETE as `<rid>.json` into `connector-<dir>/` in the results folder, then waits for the answer file in
+  the requests folder (read-only to the container), and writes `<rid>.done` so the server removes the answer. The server side is
+  `src/connectors/container-bridge.ts`: it reads only plain files of the exact name shape below its pinned folder (a link or a
+  swapped folder is refused), checks each field, and sends the call to the run's broker route (`openSessionRoutes`), so the
+  grant check, the secret and `onCall` are the broker's. Limits: a 4 MiB request, a 32 MiB answer, 8 calls in flight, 16
+  waiting, 4096 ids per session, and a 6-minute deadline per call. `close()` cuts the calls still running before the routes
+  close. The relay's address is on the container's no-proxy list for that step only (`stepRequest`). The session's MCP config
+  is written to the request folder and passed by its container path, so the container cannot change it. A `publicOnly`
+  route (every `http` route of a container session) refuses a loopback, private or host address, as a literal or after the
+  lookup (`publicLookup`, `EADDRBLOCKED`), and uses no pooled socket. Refused: Codex, plugin connectors, an unknown or
+  partial host list (`[connector-host]`), and a container that is not `relayCapable` (kept from before a restart, and
+  `[connector-container-route]`). A Claude step with connectors is not kept through a server restart (`keepsThroughRestart`).
 - **Start order** (`start` in `src/containers/service.ts`): ensure the egress network; ensure the run network and
   check it with `checkNetworkInspect` (`internal`, `bridge`, this install, this run, `inhibit_ipv4`); create the proxy,
   connect it to the egress network and start it; wait up to `PROXY_READY_MS` (10 s, polled every `PROXY_POLL_MS`)

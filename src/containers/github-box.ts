@@ -212,7 +212,7 @@ export async function inGithubContainer<T>(run: StepContainer, d: GithubBoxDeps,
       if (Date.now() >= until) throw new Error("the step runner in the GitHub container did not start in time");
       await sleep(run.pollMs?.step ?? POLL_MS);
     }
-    const { codexHome: _codex, restart: _restart, ...rest } = run; // `credentialRefs` stays: it names the values to leave out
+    const { codexHome: _codex, restart: _restart, connectorRelay: _relay, ...rest } = run; // `credentialRefs` stays: it names the values to leave out
     result = await fn({ ...rest, requestsDir, resultsDir, docker: false, github: true });
   } finally {
     try {
