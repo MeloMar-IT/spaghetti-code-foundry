@@ -54,7 +54,7 @@ function makeCtx(o: { slack?: boolean; command?: string; saved?: () => boolean }
   return { ctx, logs, notices };
 }
 
-/** What the released build before #1913 does with the main file: it keeps the newest 300 keys that are not dependency keys. */
+/** What a build before plugin alerts (#1774) does with the main file: it keeps the newest 300 keys that are not dependency keys. */
 function olderWriter(claim: string, at: Date): void {
   const j = JSON.parse(readFileSync(file, "utf8")) as { sent: Record<string, string> };
   const entries = Object.entries({ ...j.sent, [claim]: at.toISOString() });
@@ -66,7 +66,10 @@ describe("plugin keys in their own file", () => {
   it("moves plugin keys that a current build wrote into the main file, and loses none", () => {
     writeFileSync(file, JSON.stringify({ version: 1, sent: { "incident|x": NOW.toISOString(), "plugin|f|a": sec(5).toISOString() } }));
     expect(queueAlerts(file, [mk("plugin|f|b")], NOW)).toEqual(["plugin|f|b"]);
-    expect(Object.keys((JSON.parse(readFileSync(file, "utf8")) as { sent: object }).sent)).toEqual(["incident|x"]);
+    // the main file keeps a copy of the plugin keys, with placeholder times in the first second after 1970
+    const main = (JSON.parse(readFileSync(file, "utf8")) as { sent: Record<string, string> }).sent;
+    expect(Object.keys(main).filter((k) => !k.startsWith("plugin|"))).toEqual(["incident|x"]);
+    expect(Object.keys(main).filter((k) => k.startsWith("plugin|")).every((k) => Date.parse(main[k]!) < 1000)).toBe(true);
     expect(Object.keys((JSON.parse(readFileSync(pluginFile(file), "utf8")) as { sent: object }).sent)).toEqual(["plugin|f|a"]);
     expect(queueAlerts(file, [mk("plugin|f|a")], sec(9))).toEqual([]);
   });
@@ -84,6 +87,18 @@ describe("plugin keys in their own file", () => {
     expect(main["budget|new|s"]).toBeDefined();
     expect(Object.keys(main).filter((k) => k.startsWith("plugin|"))).toEqual([]);
     // the current build still knows every plugin key
+    expect(queueAlerts(file, plugins, sec(2000))).toEqual([]);
+  });
+
+  it("a build from before plugin alerts keeps the built-in keys next to the copy of the plugin keys", () => {
+    const plugins = Array.from({ length: 1000 }, (_, i) => mk(`plugin|f|k${i}`));
+    claimAlerts(file, plugins, NOW);
+    for (let i = 0; i < 300; i++) claimAlerts(file, [mk(`budget|r${i}|s`, "budget")], sec(i + 1));
+    olderWriter("budget|new|s", sec(1000));
+    const main = Object.keys((JSON.parse(readFileSync(file, "utf8")) as { sent: object }).sent);
+    expect(main).toContain("budget|new|s");
+    for (let i = 1; i < 300; i++) expect(main).toContain(`budget|r${i}|s`);
+    expect(main.some((k) => k.startsWith("plugin|"))).toBe(false);
     expect(queueAlerts(file, plugins, sec(2000))).toEqual([]);
   });
 

@@ -61,7 +61,10 @@ describe("urgent alerts through the server", () => {
       await first.close();
     }
     expect(Object.keys(json(files().plugin).sent!)).toEqual(["plugin|fixture|a1"]);
-    expect(Object.keys(json(files().main).sent!).filter((k) => k.startsWith("plugin|"))).toEqual([]);
+    // the main file holds a copy with a time in 1970, which 0.14.0 reads as sent (#2032)
+    const copy = json(files().main).sent as Record<string, string>;
+    expect(Object.keys(copy).filter((k) => k.startsWith("plugin|"))).toEqual(["plugin|fixture|a1"]);
+    expect(Date.parse(copy["plugin|fixture|a1"]!)).toBeLessThan(1000);
     // a new start: the source fires the same alert on every poll, and nothing is sent again
     const before = polls();
     const second = await start(true);
