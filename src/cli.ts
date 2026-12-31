@@ -159,7 +159,8 @@ Usage:
   scf policy break-glass --reason "<text>" --for <n>m|<n>h   Start a time-limited, audited break-glass (no effect on runs yet)
   scf policy break-glass --end                 End the break-glass
   scf size <issue | run-id | plan-file> [--repo owner/name] [--json]   How big a story is from its plan: small, normal, large or split (read-only; exit 2: unknown)
-  scf evidence verify <run-id> [--json]          Check the evidence of a run: manifest, chain of events, named files
+  scf size downgrade                             Take the size settings out of config.yaml for the version before scf size
+  scf evidence verify <run-id> [--json]        Check the evidence of a run: manifest, chain of events, named files
   scf delivery validate --contract f --signature f --public-key k …   Check a delivery contract against the checked-out commit (for CI)
   scf delivery verify <run-id> [--json] [--public-key f]   Check the delivery contracts of a run against the trusted key (offline)
   scf delivery public-key                        Print the configured signing key as an allowed_signers line
@@ -1107,6 +1108,13 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "size": {
+      if (positionals[1] === "downgrade") {
+        // Writes config.yaml (only the size section goes); takes no option.
+        const { sizeDowngradeCommand, SIZE_DOWNGRADE_USAGE } = await import("./story-size-downgrade.js");
+        if (values.repo !== undefined || values.json || values["runs-dir"] !== undefined) throw new Error(SIZE_DOWNGRADE_USAGE);
+        const { CONFIG_PATH, readConfigText, writeConfigFile } = await import("./config.js");
+        return sizeDowngradeCommand(positionals.slice(2), { read: () => readConfigText(), write: (t) => writeConfigFile(CONFIG_PATH(), t) }, (line) => void process.stdout.write(line + "\n"));
+      }
       // Reads only: the run files, a plan file and (for an issue without a run) the plan comment. No run, no agent, nothing written.
       const { sizeCommand, MAX_PLAN_FILE_BYTES, briefsOfRuns } = await import("./story-size.js");
       const { buildLimitsOf } = await import("./refinement/build-limits.js");

@@ -168,7 +168,8 @@ export async function askAccessDecider(question: AccessQuestion, options?: { tim
     }
     return a;
   } catch {
-    problem(s, REASON_DECIDER_THREW);
+    // a decider that stops because the request went away is not failing
+    if (!o.signal?.aborted) problem(s, REASON_DECIDER_THREW);
     return "error";
   } finally {
     clearTimeout(timer);

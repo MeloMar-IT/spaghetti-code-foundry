@@ -4675,7 +4675,7 @@ Each line comment that the review posts has a kind: security, correctness, error
 - **Accepted** when a later push resolves the thread with a fix, when someone with write access gives the comment a 👍, or when they reply with thanks, agreement or a `/fix` request.
 - **Rejected** when someone with write access resolves the thread without a change, gives it a 👎, hides it, or replies that it is not a bug, a false positive or by design.
 
-Only people with write access count; anyone else's reaction or reply is ignored. The outcomes are read at the start of a later review run and saved when that run ends. A failed save is tried again at the next start of the Foundry.
+Only people with write access count; anyone else's reaction or reply is ignored. The outcomes are read at the start of a later review run and saved when that run ends. The Foundry also reads them on its own, after each review check: a few reviewed pull requests per check, each open one about every 6 hours, and a closed one once more when it closes. So a 👍 or a reply after the last push still counts. A failed save is tried again at the next start of the Foundry.
 
 - **Rates.** The rate of a kind is accepted ÷ (accepted + rejected), in percent. Comments that nobody has decided yet count as posted only.
 - **Dropping (on by default).** A kind stops being posted for that repository when it has at least **minComments** decided comments (default 20) and its rate is below **minRate** (default 20 %). Security, correctness, error handling and data loss are never dropped, whatever their rate. The review body says how many findings were left out and of which kinds; those findings are not counted in the merge check. A dropped kind gets no new comments, so it stays dropped until you change the settings.
@@ -8084,7 +8084,7 @@ A repository can be closed to service accounts: in its Run settings, tick **Clos
 
 If the person is blocked, removed, or cannot sign in under the current sign-in mode, the account's requests get 403 with the reason, and an open stream ends. Health shows the same reason for a running managed service. The check runs on every request, so a block takes effect at once.
 
-**Audit lines and the client label.** Every request of a service account is in the audit log as one `service-request` line: the account, the method and route, the status and, with `actsFor`, the person. A change (`POST`, `PUT`, `PATCH`, `DELETE`) gets its one line when its response is done, with the status `ok` or `failed`. A read (`GET`) gets its line before it runs. A refusal keeps its line. Bodies, answer texts and tokens are never written to a line.
+**Audit lines and the client label.** Every request of a service account is in the audit log as one `service-request` line: the account, the method and route, the status and, with `actsFor`, the person. A change (`POST`, `PUT`, `PATCH`, `DELETE`) gets its one line when its response is done, with the status `ok` or `failed`. A read (`GET`) gets its line before it runs. A refusal keeps its line. A request whose client disconnects during its checks gets a `failed` line with the detail "the connection closed early". Bodies, answer texts and tokens are never written to a line.
 
 A program may send the optional header `X-SCF-Client: <label>` to say which of its devices or clients made the request, such as `X-SCF-Client: kiosk-2`. The label is written at the end of the line as `client <label>`. It is a label the program chooses, not proof of which device sent the request. Control characters are removed, surrounding spaces are trimmed, and a label longer than 64 characters is cut to 64; a label is never refused. A request without the header writes no `client` part. The label shows as the Client field of an entry on the Audit page and in `GET /api/audit`, and the Client filter and the `client` filter of `GET /api/audit` and `GET /api/audit/export` find lines by it.
 
@@ -13086,6 +13086,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf policy break-glass --reason "<text>" --for <n>m\|<n>h` | Start a time-limited, audited break-glass record in the data folder. The reason is required (up to 200 characters, no credential-like text) and so is the duration (1 minute to 4 hours). A start while one is active is refused. While it is active, a privileged step that a broken mandatory policy would stop goes on ([Break-glass](#break-glass)) |
 | `scf policy break-glass --end` | End the active break-glass now and write its audit line. Exit 1 when none is active. The steps it let go on are denied again ([Break-glass](#break-glass)) |
 | `scf size <issue-number \| run-id \| plan-file> [--repo owner/name] [--json]` | Say how big a story is from its plan: `small`, `normal`, `large` or `split` (see "How big a story is" below). Exit code 0 a size is given, 2 `unknown` (no plan yet, or no readable `SIZE:` line). Reads only; works when the server is not running |
+| `scf size downgrade` | Take the `size` section out of `config.yaml` so the version before `scf size` can read the file, and keep its values as a comment at the end (see "Going back to an older version" under "How big a story is"). Writes nothing when there is no `size` section. Stop the server first |
 
 **How big a story is.** `scf size` reads the `SIZE:` line of a plan and prints one of four sizes.
 It needs no server and no network, and it prints no cost, price or model name.
@@ -13110,6 +13111,19 @@ $ scf size 1821 --json
   `--json` for it unless the plan says so.
 - `unknown` gives the reason and exit code 2 for a plan that does not exist yet, or a `SIZE:` line with no
   readable numbers. The command never guesses and never starts a planner.
+
+**Going back to an older version.** The version before `scf size` refuses the whole `config.yaml` when it has a `size`
+section, so the server would not start. Before you go back, run `scf size downgrade` on this version, then stop the server
+and start the older one:
+
+1. Stop the server, so nothing writes `config.yaml` while the command runs. A settings save made while the server runs is overwritten.
+2. Run `scf size downgrade`. It removes the `size:` section and writes its values as a last line, `# size: {…}`, with a note above it.
+   If the file has no `size` section, it writes nothing and says so. If it cannot change the file safely (for example a layout it
+   cannot check), it changes nothing and says "edit the file by hand".
+3. Start the older version. Other settings are unchanged.
+
+To use `scf size` again on this version, remove the `# ` from the last line of `config.yaml` (or set the sizes on the Settings
+page), then start the server.
 
 **Plan records.** When `issue-plan` posts a plan, the Foundry saves a small plan record in
 `<data folder>/skill-plans/`. It holds the skill request, the plan comment ID and hash, the HEAD
