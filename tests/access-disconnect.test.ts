@@ -1,4 +1,6 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { auditPath } from "../src/auth/audit.js";
+import { createServiceAccount } from "../src/auth/service-accounts.js";
 import { tmpdir } from "node:os";
 import { ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
@@ -25,6 +27,7 @@ let home: string;
 let saved: string | undefined;
 
 const WATCHED = "/api/plugins/ui";
+const WATCHED_LIST = "/api/runs";
 type Listener = (...args: unknown[]) => void;
 let closed: Promise<void>;
 let done: Promise<void>;
@@ -46,13 +49,13 @@ function watchWatchedResponse(): void {
     if (event !== "close") return Reflect.apply(realOn, this, [event, fn]);
     const wrapper: Listener = (...args) => {
       Reflect.apply(fn, this, args);
-      if (this.req.url === WATCHED) markClosed();
+      if (this.req.url === WATCHED || this.req.url === WATCHED_LIST) markClosed();
     };
     wrappers.set(fn, wrapper);
     return Reflect.apply(realOn, this, [event, wrapper]);
   });
   vi.spyOn(ServerResponse.prototype, "off").mockImplementation(function (this: ServerResponse, event, fn) {
-    if (event === "close" && this.req.url === WATCHED) markDone();
+    if (event === "close" && (this.req.url === WATCHED || this.req.url === WATCHED_LIST)) markDone();
     return Reflect.apply(realOff, this, [event, wrappers.get(fn) ?? fn]);
   });
 }
@@ -140,6 +143,61 @@ describe("a request that disconnects", () => {
       expect(decided[0]!.signal.aborted).toBe(true);
       for (const r of release) r();
       await done; // the request has left its handler: no further decider call came from it
+      expect(decided).toHaveLength(1);
+    });
+  });
+});
+
+/** The service-request lines of the audit log. */
+const serviceLines = (): { result: string; target: string; detail?: string }[] =>
+  existsSync(auditPath())
+    ? readFileSync(auditPath(), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.action === "service-request")
+    : [];
+
+describe("a service request that disconnects", () => {
+  it("writes one closed-early audit line when it goes during the platform step", async () => {
+    await withServer(async (base) => {
+      const { token } = createServiceAccount({ name: "Robot", scope: ["GET runs"] });
+      let open!: () => void;
+      prep.wait = new Promise<void>((r) => (open = r));
+      release.push(open);
+      const gone = new AbortController();
+      const call = fetch(`${base}${WATCHED_LIST}`, { headers: { authorization: `Bearer ${token}` }, signal: gone.signal }).catch(() => undefined);
+      await vi.waitFor(() => expect(prep.entered).toBe(1));
+      gone.abort();
+      await call;
+      await closed;
+      open();
+      await done;
+      await vi.waitFor(() => expect(serviceLines()).toHaveLength(1));
+      expect(serviceLines()[0]).toMatchObject({ result: "failed", target: "GET runs", detail: expect.stringMatching(/^the connection closed early/) });
+    });
+  });
+
+  it("writes one closed-early line and goes no further when it goes during authorization", async () => {
+    supplyAccessDecider({
+      owner: "t",
+      plugin: "p",
+      decider: {
+        decide: (_q, signal) => {
+          decided.push({ signal });
+          return new Promise((resolveAnswer) => release.push(() => resolveAnswer({ decision: "allow" as const })));
+        },
+      },
+      report: () => undefined,
+    });
+    await withServer(async (base) => {
+      const { token } = createServiceAccount({ name: "Robot", scope: ["GET runs"] });
+      const gone = new AbortController();
+      const call = fetch(`${base}${WATCHED_LIST}`, { headers: { authorization: `Bearer ${token}` }, signal: gone.signal }).catch(() => undefined);
+      await vi.waitFor(() => expect(decided).toHaveLength(1));
+      gone.abort();
+      await call;
+      await closed;
+      for (const r of release) r();
+      await done;
+      await vi.waitFor(() => expect(serviceLines()).toHaveLength(1));
+      expect(serviceLines()[0]).toMatchObject({ result: "failed", target: "GET runs", detail: expect.stringMatching(/^the connection closed early/) });
       expect(decided).toHaveLength(1);
     });
   });
