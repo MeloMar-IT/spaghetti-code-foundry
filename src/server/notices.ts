@@ -1,5 +1,5 @@
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { chmodSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { redactText } from "../credentials/redact.js";
 import { factoryHome } from "../home.js";
 import { FeedQueryError, parseFeedQuery } from "../feed.js";
@@ -45,6 +45,8 @@ export class NoticeLog {
   private waiters = new Set<Waiter>();
   private dirty = false;
   private readOnly = false;
+  /** Notices are only in memory (the file could not be read or set aside): `record` then says so, so an alert is not settled. */
+  private unsaved = false;
   private stopped = false;
   private retry?: NodeJS.Timeout;
 
@@ -60,7 +62,15 @@ export class NoticeLog {
     let raw: string | undefined;
     try {
       raw = readFileSync(noticesFile(), "utf8");
-    } catch {
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") {
+        // Never replace a file that cannot be read: keep notices in memory only.
+        this.readOnly = true;
+        this.unsaved = true;
+        this.o.log?.(`notices: notices.json cannot be read (${code ?? "unknown error"}); it is left as it is and notices are kept in memory only until the server restarts`);
+        return;
+      }
       raw = undefined;
     }
     const parsed = raw === undefined ? undefined : parseNotices(raw);
@@ -71,10 +81,39 @@ export class NoticeLog {
       this.state = parsed;
       if (pruneNotices(this.state, this.now())) this.dirty = true;
     } else {
+      if (raw !== undefined) {
+        const kept = this.setAside(noticesFile());
+        if (kept === undefined) return;
+        this.o.log?.(`notices: notices.json was damaged; it is kept as ${kept} and a new one was started`);
+      }
       this.state = emptyNotices(this.now());
       this.dirty = true;
     }
     if (this.dirty) this.save();
+  }
+
+  /** Keeps a damaged file as notices.json.broken-<ms>-<n> without replacing an existing backup. Undefined (and memory-only mode) when that fails. */
+  private setAside(file: string): string | undefined {
+    const stamp = this.now();
+    try {
+      for (let n = 0; ; n++) {
+        const to = `${file}.broken-${stamp}-${n}`;
+        try {
+          linkSync(file, to);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code === "EEXIST") continue;
+          throw e;
+        }
+        chmodSync(to, 0o600);
+        unlinkSync(file);
+        return basename(to);
+      }
+    } catch (e) {
+      this.readOnly = true;
+      this.unsaved = true;
+      this.o.log?.(`notices: notices.json is damaged and could not be set aside (${(e as Error).message}); it is left as it is and notices are kept in memory only`);
+      return undefined;
+    }
   }
 
   /** Flushes, releases every waiter and refuses new waits. */
@@ -86,7 +125,10 @@ export class NoticeLog {
     this.wakeAll();
   }
 
-  /** Stores the notices (redacted). True when they are on disk (or already were); false when the save failed. */
+  /**
+   * Stores the notices (redacted). True when they are on disk (or already were); false when the save failed, or when the file could not
+   * be read and the notices are only in memory (a caller then keeps its alert pending: it is tried again, and a restart would lose it).
+   */
   record(raised: readonly RaisedNotice[]): boolean {
     const at = this.now();
     const cut = pruneNotices(this.state, at);
@@ -94,7 +136,7 @@ export class NoticeLog {
     if (n > 0 || cut) this.dirty = true;
     const ok = this.dirty ? this.save() : true;
     if (n > 0) this.wakeAll();
-    return ok;
+    return ok && !this.unsaved;
   }
 
   /** Removes the `turn` notices of runs that succeeded (run id → finish time). True when nothing is left to write or it was written. */
