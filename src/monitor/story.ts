@@ -364,7 +364,7 @@ const TEMPLATES: Record<string, Template> = {
   },
   "same-step-failing-baseline": {
     title: "The tests fail before any change, story after story",
-    happened: "Runs of several different issues stopped at the tests before any change (`baseline_failed`), because the tests of the base branch failed before the story changed anything. A base branch already known to be red is not counted, since it has its own fix story.",
+    happened: "Runs of several different issues stopped at the tests before any change (`baseline_failed`), because the tests of the base branch failed before the story changed anything. A base branch already known to be red, and stops that named their failing tests on a commit the Foundry judged red, are not counted, since the red branch has its own fix story.",
     effect: "Every new story of the repository stops before it starts its work until the tests of the base branch pass again.",
     expected: "The tests pass on the base branch, or the failing tests are named so the Foundry records the red branch and makes one fix story.",
     reproduce: ["Check out the newest commit of the base branch of the repository on the Problems page.", "Run the watcher's test command the way `baseline_tests` does.", "Read the `baseline_failed` output of a failed run: it names the failing tests or says why they could not be named."],
