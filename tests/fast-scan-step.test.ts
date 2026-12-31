@@ -8,7 +8,7 @@ import { runShellStepAlone } from "../src/flow/step-harness.js";
 
 // The fast scanners inside the generated run_tests step (#1717), run through the step harness with a fake `vitest` and fake scanners.
 // No server, no agent. The repository and the fake tools are made once for the file; each case resets only what it changes.
-// test-budget: each case runs the real generated run_tests step (shell and two git commands) in a temporary folder, about 1 s a case; the time is that work, not waiting.
+// test-budget: each case runs the real generated run_tests step (shell and two git commands) in a temporary folder, about 1 s a case; the time is that work, not waiting (one case takes about 5 s because it waits out the shared scan limit).
 const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
 const SARIF = (file: string) =>
   `{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"fk"}},"results":[{"ruleId":"fx/r","level":"error","message":{"text":"bad thing"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"${file}"},"region":{"startLine":1}}}]}]}]}`;
@@ -165,7 +165,8 @@ describe("the fast scanners in run_tests", () => {
   });
 
   it("all scanners share one time limit: the one that does not fit is skipped", async () => {
-    const r = await step({ scan_cmds: "scan-hang\nscan-a" }, { FACTORY_SCAN_TOTAL_MS: "1500" });
+    // 5 s covers the module loads and git calls before scanner 1 on a busy machine; scanner 1 still uses all that is left.
+    const r = await step({ scan_cmds: "scan-hang\nscan-a" }, { FACTORY_SCAN_TOTAL_MS: "5000" });
     expect(r.status, r.out).toBe(0);
     expect(r.out).toContain("scanner 1: skipped");
     expect(r.out).toContain("scanner 2: skipped — no time left for the scan");

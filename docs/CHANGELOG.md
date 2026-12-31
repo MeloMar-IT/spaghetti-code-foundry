@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tests (#2118, partly done): two tests had time margins that were too tight for a busy machine. The fast-scan shared-limit case now uses a 5 s scan limit, and the heavy container wait case uses a 2 s step limit with a 2.2 s hold. The red-branch fix chain case has its own 3-minute timeout, but it still fails: its `fixed_tests` step prints nothing, so the cause is in the flow chain, not in timing, and is not fixed here. No product change.
 - Fixed (#2096, follow-up of the reliability review of #2016): the pull-request feedback sweep and the receipt recovery of the review watcher no longer lose work to a big or failing pull request.
   - **Attempts are stamped when made.** The sweep sets a pull request's `tried` time right before it is read, so one that the deadline stops before its turn keeps its place at the front. Receipt recovery does the same for each receipt.
   - **Big pull requests are read in batches.** Each check reads one page of 100 review threads and looks up at most 50 people. The outcomes are folded once, when every page is read and counted. A read that goes past 50 pages, 500 people or 1,000 outcomes is never taken as complete, so a closed pull request is not finalized with missing feedback. A read older than 6 hours starts again. Progress is kept in memory only.
