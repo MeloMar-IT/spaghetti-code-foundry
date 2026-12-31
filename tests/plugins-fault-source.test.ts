@@ -39,10 +39,10 @@ describe("api.faultSource", () => {
     reg.dispose!();
     expect(faultSourceFor("fake")).toBeUndefined();
   });
-  it("reports the api version 0.16", async () => {
+  it("reports the api version 0.17", async () => {
     let version = "";
     await load([(api) => { version = api.version; }]);
-    expect(version).toBe("0.16");
+    expect(version).toBe("0.17");
   });
   it("refuses a source without webhook, naming it", async () => {
     const err = await failure(load([(api) => api.faultSource(invalid({ name: "fake" }))]));

@@ -10,6 +10,11 @@ import { z } from "zod";
 
 export const FAULT_SOURCE_TIMEOUT_MS = 5_000;
 export const MAX_WAITING_WEBHOOKS = 4;
+/** The poll() of a source (#2038): a longer deadline, as it calls an outside API, and fewer calls waiting. */
+export const FAULT_POLL_TIMEOUT_MS = 30_000;
+export const MAX_POLL_REPORTS = 500;
+export const MAX_POLL_CURSOR = 200;
+export const MAX_WAITING_POLLS = 2;
 export const MAX_SOURCE_BODY_BYTES = 262_144;
 export const FAULT_SOURCE_NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
 export const MAX_REPORT_KEY = 200;
@@ -46,10 +51,31 @@ export type FaultWebhookAnswer =
   | { kind: "settings" }
   | { kind: "fault"; fault: FaultReport };
 
-/** What a plugin gives `api.faultSource`. `webhook` may be synchronous or return a promise. */
+/**
+ * What a polling plugin gets (#2038): a frozen request. `token` is the stored credential named by `fault_source.credential`, in memory
+ * only. `cursor` is what the plugin answered last time (undefined before the first answer); `started` is the time polling began for this
+ * repository (the first poll reads from there); `now` is the current time. Both times are ISO times.
+ */
+export interface FaultPollRequest {
+  readonly repo: string;
+  readonly token: string;
+  readonly settings: Readonly<Record<string, string>>;
+  readonly cursor: string | undefined;
+  readonly started: string;
+  readonly now: string;
+}
+
+/**
+ * What a poll answers. `reports` holds the faults oldest first and the cursor the core keeps once all of them are recorded; the core
+ * does not read the cursor. `truncated`: more is left to read, so the core polls again soon.
+ */
+export type FaultPollAnswer = { kind: "refused" } | { kind: "settings" } | { kind: "reports"; faults: FaultReport[]; cursor: string; truncated?: true };
+
+/** What a plugin gives `api.faultSource`. `webhook` may be synchronous or return a promise. `poll` is optional (plugin API 0.17). */
 export interface FaultSource {
   readonly name: string;
   webhook(request: FaultWebhookRequest, signal: AbortSignal): FaultWebhookAnswer | PromiseLike<FaultWebhookAnswer>;
+  poll?(request: FaultPollRequest, signal: AbortSignal): FaultPollAnswer | PromiseLike<FaultPollAnswer>;
 }
 
 /** What the Foundry calls. Rejects with FaultSourceError. */
@@ -57,6 +83,8 @@ export interface FaultSourceHandle {
   readonly name: string;
   readonly plugin: string;
   webhook(request: FaultWebhookRequest): Promise<FaultWebhookAnswer>;
+  /** Undefined when the plugin does not poll. `signal`: the caller's stop (the shutdown); it aborts the plugin's own signal. */
+  readonly poll: ((request: FaultPollRequest, signal?: AbortSignal) => Promise<FaultPollAnswer>) | undefined;
 }
 
 export class FaultSourceError extends Error {
@@ -81,6 +109,7 @@ export function faultSourceProblem(source: unknown): string | undefined {
   if (typeof name !== "string" || !FAULT_SOURCE_NAME_RE.test(name)) return "the name must be 1 to 40 lower-case letters, digits or dashes, starting with a letter";
   if (s.webhook === undefined) return "webhook() is missing";
   if (typeof s.webhook !== "function") return "webhook must be a function";
+  if (s.poll !== undefined && typeof s.poll !== "function") return "poll must be a function";
   return undefined;
 }
 
@@ -90,18 +119,25 @@ export function readFaultSource(source: unknown): { source: FaultSource } | { pr
   const s = source as Record<string, unknown>;
   let name: unknown;
   let webhook: unknown;
+  let poll: unknown;
   try {
     name = s.name;
     webhook = s.webhook;
+    poll = s.poll;
   } catch {
     return { problem: "the source could not be read" };
   }
-  // webhook is read once, then called on the plugin's own object: `this` and private fields of a class keep working
+  // webhook and poll are read once, then called on the plugin's own object: `this` and private fields of a class keep working
   const fn = webhook as FaultSource["webhook"] | undefined;
-  const copy = { name, webhook: typeof fn === "function" ? (request: FaultWebhookRequest, signal: AbortSignal) => fn.call(s, request, signal) : webhook };
+  const pollFn = poll as FaultSource["poll"];
+  const copy = {
+    name,
+    webhook: typeof fn === "function" ? (request: FaultWebhookRequest, signal: AbortSignal) => fn.call(s, request, signal) : webhook,
+    ...(poll === undefined ? {} : { poll: typeof pollFn === "function" ? (request: FaultPollRequest, signal: AbortSignal) => pollFn.call(s, request, signal) : poll }),
+  };
   const problem = faultSourceProblem(copy);
   if (problem) return { problem };
-  // faultSourceProblem has just checked the name and webhook of this copy
+  // faultSourceProblem has just checked the name, webhook and poll of this copy
   return { source: copy as unknown as FaultSource };
 }
 
@@ -146,15 +182,50 @@ export function checkFaultAnswer(v: unknown): FaultWebhookAnswer | undefined {
   }
 }
 
+const PollSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("refused") }),
+  z.object({ kind: z.literal("settings") }),
+  z.object({
+    kind: z.literal("reports"),
+    faults: z.array(ReportSchema).max(MAX_POLL_REPORTS),
+    cursor: z.string().min(1).max(MAX_POLL_CURSOR).refine(noControl, "has a control character"),
+    truncated: z.literal(true).optional(),
+  }),
+]);
+
+/** A copy of a valid poll answer (extra fields dropped, keys unique); undefined when `v` is not one. Never throws. */
+export function checkPollAnswer(v: unknown): FaultPollAnswer | undefined {
+  try {
+    const p = PollSchema.safeParse(v);
+    if (!p.success) return undefined;
+    const d = p.data;
+    if (d.kind !== "reports") return { kind: d.kind };
+    if (new Set(d.faults.map((f) => f.key)).size !== d.faults.length) return undefined;
+    const faults = d.faults.map((f) => ({
+      key: f.key,
+      title: f.title,
+      text: f.text,
+      ...(f.frame !== undefined ? { frame: f.frame } : {}),
+      ...(f.culprit !== undefined ? { culprit: f.culprit } : {}),
+      ...(f.link !== undefined ? { link: f.link } : {}),
+    }));
+    return { kind: "reports", faults, cursor: d.cursor, ...(d.truncated ? { truncated: true as const } : {}) };
+  } catch {
+    return undefined;
+  }
+}
+
 // ---- the registry ----
 interface Registration {
   owner: string;
   plugin: string;
   name: string;
   webhook: FaultSource["webhook"];
+  poll: FaultSource["poll"];
   report: (reason: string) => void;
   reported: Set<string>;
   waiting: number;
+  pollsWaiting: number;
   disposed: boolean;
 }
 const registry = new Map<string, Registration>();
@@ -166,7 +237,8 @@ export function supplyFaultSource(s: { owner: string; plugin: string; source: Fa
   if (held) return { taken: held.plugin };
   // webhook is bound now: a plugin that changes its object later has no effect
   const webhook = s.source.webhook.bind(s.source);
-  registry.set(name, { owner: s.owner, plugin: s.plugin, name, webhook, report: s.report, reported: new Set(), waiting: 0, disposed: false });
+  const poll = s.source.poll?.bind(s.source);
+  registry.set(name, { owner: s.owner, plugin: s.plugin, name, webhook, poll, report: s.report, reported: new Set(), waiting: 0, pollsWaiting: 0, disposed: false });
   return "ok";
 }
 
@@ -205,60 +277,99 @@ function frozenRequest(r: FaultWebhookRequest): FaultWebhookRequest {
   });
 }
 
-async function callGuarded(reg: Registration, request: FaultWebhookRequest, timeoutMs: number): Promise<FaultWebhookAnswer> {
+/** The request of a poll the plugin gets: frozen. The token is in memory only. */
+function frozenPoll(r: FaultPollRequest): FaultPollRequest {
+  return Object.freeze({ repo: r.repo, token: r.token, settings: Object.freeze({ ...r.settings }), cursor: r.cursor, started: r.started, now: r.now });
+}
+
+/** What one guarded call needs: which call it is, its limits, how to run it and how to check its answer. */
+interface Guard<T> {
+  what: "webhook()" | "poll()";
+  timeoutMs: number;
+  maxWaiting: number;
+  counter: "waiting" | "pollsWaiting";
+  /** The caller's stop: it aborts the plugin's signal. */
+  caller?: AbortSignal | undefined;
+  run: (signal: AbortSignal) => unknown;
+  check: (v: unknown) => T | undefined;
+}
+
+/**
+ * The deadline, the abort, the limit on waiting calls and the answer check, shared by webhook() and poll(). A call keeps counting as
+ * waiting until it settles, even after the deadline. The timer and the listener on the caller's signal are removed on every path.
+ */
+async function guarded<T>(reg: Registration, g: Guard<T>): Promise<T> {
   if (reg.disposed) throw new FaultSourceError(`fault source "${reg.name}" is no longer supplied`);
-  if (reg.waiting >= MAX_WAITING_WEBHOOKS) throw fail(reg, "webhook() is still running");
+  if (reg[g.counter] >= g.maxWaiting) throw fail(reg, `${g.what} is still running`);
   const controller = new AbortController();
-  reg.waiting++;
+  reg[g.counter]++;
   let timer: NodeJS.Timeout | undefined;
+  let onStop: (() => void) | undefined;
   const started = performance.now();
-  const limit = new Promise<"timeout">((resolve) => {
+  const limit = new Promise<"timeout" | "stopped">((resolve) => {
     timer = setTimeout(() => {
       controller.abort();
       resolve("timeout");
-    }, timeoutMs);
+    }, g.timeoutMs);
     timer.unref();
+    const caller = g.caller;
+    if (!caller) return;
+    onStop = () => {
+      controller.abort();
+      resolve("stopped");
+    };
+    if (caller.aborted) onStop();
+    else caller.addEventListener("abort", onStop, { once: true });
   });
   let pending: Promise<unknown>;
   try {
-    pending = Promise.resolve(reg.webhook(frozenRequest(request), controller.signal));
+    pending = Promise.resolve(g.run(controller.signal));
   } catch (e) {
     pending = Promise.reject(e);
   }
   // the call keeps counting as waiting until it settles, even after the deadline; the handlers also mark a late rejection as handled
   void pending.then(
-    () => void reg.waiting--,
-    () => void reg.waiting--,
+    () => void reg[g.counter]--,
+    () => void reg[g.counter]--,
   );
   let threw = false;
-  let r: { v: unknown } | "timeout" = "timeout";
+  let r: { v: unknown } | "timeout" | "stopped" = "timeout";
   try {
     r = await Promise.race([pending.then((v) => ({ v })), limit]);
   } catch {
     threw = true;
   } finally {
     clearTimeout(timer);
+    if (onStop) g.caller?.removeEventListener("abort", onStop);
   }
-  if (threw) throw fail(reg, "webhook() failed");
-  if (r === "timeout" || performance.now() - started > timeoutMs) {
+  if (r === "stopped") throw new FaultSourceError(`fault source "${reg.name}": ${g.what} was stopped`);
+  if (threw) throw fail(reg, `${g.what} failed`);
+  if (r === "timeout" || performance.now() - started > g.timeoutMs) {
     controller.abort();
-    throw fail(reg, `webhook() did not answer within ${limitText(timeoutMs)}`);
+    throw fail(reg, `${g.what} did not answer within ${limitText(g.timeoutMs)}`);
   }
   // the source may have been removed while the call ran
   if (reg.disposed) throw new FaultSourceError(`fault source "${reg.name}" is no longer supplied`);
-  const checked = checkFaultAnswer(r.v);
-  if (!checked) throw fail(reg, "webhook() gave an answer that is not valid");
+  const checked = g.check(r.v);
+  if (!checked) throw fail(reg, `${g.what} gave an answer that is not valid`);
   return checked;
 }
 
 /** The handle of a supplied source; undefined when none has this name. */
-export function faultSourceFor(name: string, o?: { timeoutMs?: number }): FaultSourceHandle | undefined {
+export function faultSourceFor(name: string, o?: { timeoutMs?: number; pollTimeoutMs?: number }): FaultSourceHandle | undefined {
   const reg = registry.get(name);
   if (!reg) return undefined;
   const t = o?.timeoutMs ?? FAULT_SOURCE_TIMEOUT_MS;
+  const pt = o?.pollTimeoutMs ?? FAULT_POLL_TIMEOUT_MS;
+  const poll = reg.poll;
   return Object.freeze({
     name: reg.name,
     plugin: reg.plugin,
-    webhook: (request: FaultWebhookRequest) => callGuarded(reg, request, t),
+    webhook: (request: FaultWebhookRequest) =>
+      guarded(reg, { what: "webhook()", timeoutMs: t, maxWaiting: MAX_WAITING_WEBHOOKS, counter: "waiting", run: (signal) => reg.webhook(frozenRequest(request), signal), check: checkFaultAnswer }),
+    poll: poll
+      ? (request: FaultPollRequest, signal?: AbortSignal) =>
+          guarded(reg, { what: "poll()", timeoutMs: pt, maxWaiting: MAX_WAITING_POLLS, counter: "pollsWaiting", caller: signal, run: (s) => poll(frozenPoll(request), s), check: checkPollAnswer })
+      : undefined,
   });
 }

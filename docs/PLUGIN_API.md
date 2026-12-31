@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.16`):
+The public names are (plugin API `0.17`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.16"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.17"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -84,7 +84,8 @@ Version `0.13` added `api.connector(server)`, a read-only connector a
 plugin supplies (see [Connectors](#connectors)). Version `0.14` added `api.auditSink(sink)` (see
 [Audit sinks](#audit-sinks)). Version `0.15` added the optional `finish()` of an identity provider (see
 [Posted sign-in answer](#posted-sign-in-answer-finish)). Version `0.16` added `api.faultSource(source)`, a
-source of product faults (#1801; the built-in `plugins/sentry` uses it).
+source of product faults (#1801; the built-in `plugins/sentry` uses it). Version `0.17` added the optional
+`poll(request, signal)` of such a source (#2038; see [Fault sources](#fault-sources)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -1280,6 +1281,20 @@ export function register(api) {
 - **Stored result.** The core writes the report as an `alert` record of the fault store, with the source's
   name, key, link and culprit kept in `product-faults.sources.json` (see `docs/USER_GUIDE.md`,
   "Faults in your product").
+- **Polling (plugin API 0.17, #2038).** A source may also have `poll(request, signal)`. A repository whose
+  `fault_source` sets `poll_minutes` (1 to 1440) is asked for new faults at that interval, with the stored
+  `credential` as `request.token` (in memory only). The request holds `repo`, `token`, `settings`, `cursor`
+  (what you answered last time; undefined before the first answer), `started` (the time polling began for the
+  repository; the first poll reads from there) and `now`. Both times are ISO times.
+  - **The answer.** `refused` (the token is wrong: the poll stops until the next look, and nothing is stored),
+    `settings` (the settings are not usable), or `reports` with `faults` (oldest first, at most 500, keys
+    unique, each report as in `webhook`), a `cursor` (1 to 200 characters, no control characters) and, when
+    more is left to read, `truncated: true`. The core does not read the cursor; it saves it only after every
+    report is recorded, so the same faults may come again. Keys make that a no-op.
+  - **Deadline.** Each poll has 30 seconds, and at most 2 polls wait at once; a third is refused and answered
+    as a failure. The `signal` is aborted at the deadline and when the server stops.
+  - **Stored.** The core keeps the cursor in `product-fault-polls.json` (see `docs/USER_GUIDE.md`, "Faults in
+    your product"). Do not put the token in the cursor: a cursor that holds the stored token is not saved.
 - **No contract tests yet.** Test your source against a fake of the vendor on this computer, and send
   no request to the real service from a test.
 
