@@ -9,6 +9,7 @@ import { errorState, explainError } from "./states.js";
 const KEEPS = ["none", "7d", "30d", "90d", "all"];
 const KEEP_LABELS = { none: "None", "7d": "Last 7 days", "30d": "Last 30 days", "90d": "Last 90 days", all: "All" };
 
+export const EXPORT_GUIDE_HREF = "https://spaghetti-code-foundry.com/guide/9-command-line/#choose-what-a-move-or-backup-takes-along";
 export const keepLabel = (keep) => KEEP_LABELS[keep] ?? String(keep);
 
 export function sizeText(bytes) {
@@ -183,5 +184,7 @@ export function dataSelectionPanel({ readOnly = false } = {}) {
   };
   void load();
   return h("div", { class: "card mb-14" }, h("h3", {}, "Move or back up"),
-    h("p", { class: "muted flush" }, "Choose what a move or backup takes along. Nothing is exported yet: that comes in a later version."), body);
+    h("p", { class: "muted flush" }, "Choose what a move or backup takes along. On the server's computer, ",
+      h("code", {}, "scf data export --out <file>"), " writes the bundle and ", h("code", {}, "scf data import"), " reads it in. ",
+      h("a", { href: EXPORT_GUIDE_HREF, target: "_blank", rel: "noopener noreferrer" }, "How to move or back up (user guide)"), "."), body);
 }
