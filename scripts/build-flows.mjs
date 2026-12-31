@@ -1234,8 +1234,10 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         '      out=$(printf \'%s\\n\' "$out" | sed -E \'/^[[:space:]]*WAITS_FOR(_REASON)?:/d\'); park="$q"; extra="$q" ;;',
         // force_split (the only route to here with READY) could not split the issue and kept its plan over the size limit: the
         // comment says so and the run stops for the owner; a reply resumes it from pull_ticket.
-        '    READY) head="could not split this issue into parts, and its plan is still over the size limit; the plan is not built:"',
-        '      park="Reply with the change you want (in the issue text or in the parts), and the Foundry plans this issue again."; extra="$park" ;;',
+        // Only an answer of force_split of this round counts (FRESH_PLAN blanks an older one): READY from the planner itself is no reason to stop.
+        '    READY) [ -n "$FACTORY_OUT_FORCE_SPLIT" ] || { echo "planning failed: no PLAN_STATUS line"; exit 1; }',
+        '      head="could not split this issue into parts, and its plan is still over the size limit; the plan is not built:"',
+        '      park="Change the issue text or its parts, and the Foundry plans this issue again."; extra="$park" ;;',
         '    *) echo "planning failed: no PLAN_STATUS line"; exit 1 ;;',
         "  esac",
         // A watcher with auto_defaults answers these itself, except "not a coding task": that one always asks the person.
@@ -3058,7 +3060,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     ]),
     // READY means the plan could not be split and is not fitted: send_back stops the run for the owner. The plan never goes on to
     // risk_gate and implement, which would build it over the size limit (risk_gate reads only the plan, not this output).
-    routes: [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }, { if: "^PLAN_STATUS: (NEEDS_INFO|READY)\\s*$", goto: "send_back" }],
+    routes: [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }, { if: "^PLAN_STATUS: NEEDS_INFO\\s*$", goto: "send_back" }, { if: "^PLAN_STATUS: READY\\s*$", goto: "send_back" }],
     on_success: "send_back",
     on_failure: "send_back",
   };

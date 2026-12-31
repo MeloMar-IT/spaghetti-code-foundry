@@ -402,8 +402,9 @@ steps:
             [ -n "$q" ] || { echo "planning failed: WAITS_FOR, but the wait was not checked"; exit 1; }
             head="wanted this issue to wait for another story, but could not record it:"
             out=$(printf '%s\n' "$out" | sed -E '/^[[:space:]]*WAITS_FOR(_REASON)?:/d'); park="$q"; extra="$q" ;;
-          READY) head="could not split this issue into parts, and its plan is still over the size limit; the plan is not built:"
-            park="Reply with the change you want (in the issue text or in the parts), and the Foundry plans this issue again."; extra="$park" ;;
+          READY) [ -n "$FACTORY_OUT_FORCE_SPLIT" ] || { echo "planning failed: no PLAN_STATUS line"; exit 1; }
+            head="could not split this issue into parts, and its plan is still over the size limit; the plan is not built:"
+            park="Change the issue text or its parts, and the Foundry plans this issue again."; extra="$park" ;;
           *) echo "planning failed: no PLAN_STATUS line"; exit 1 ;;
         esac
         first="$FACTORY_FIRST_PLANNER_QUESTIONS"; next="$FACTORY_NEXT_PLANNER_QUESTIONS"
