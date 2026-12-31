@@ -42,6 +42,13 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
   - **Disconnect stops the checks.** The disconnect listener is attached before the session check and removed on every path. A request that is gone before the platform step or before authorization does not call the access decider. The 32 decider slots are no longer held by requests nobody waits for.
   - **Bounded queue.** At most 64 questions wait for one of the 16 turns (`src/server/access-scope.ts`). A question beyond that is refused at once. A waiting question leaves the queue when its request disconnects or after 5 s, and the 5 s includes the time in the queue. A question that is aborted while it waits is never sent to the decider.
   - **Reasons in problems.** The two new refusals (queue full, queue timeout) are listed once in `scf plugins` and `GET /api/plugins`, in fixed words.
+- Fixed (#2087, follow-up of the reliability review of #2017): a service request that disconnects during its checks gets its audit line, and a gone request does not start the next check.
+  - **Closed early.** A service request whose client disconnects before its response is done, during the access checks, gets one `service-request` line with the status `failed` and the detail "the connection closed early". Before, it had no line. The line is written at most once; a refusal line that is already written is not replaced. If the audit log is busy, the line is written later, as with the other lines.
+  - **Gone before the list step.** A request that disconnects during the authorization is not sent on to the list step (`prepareSight`).
+  - **Decider after an abort.** When the request's own signal is aborted, a decider that throws or rejects is not reported as `REASON_DECIDER_THREW` in problems. A timeout and a bad answer are still reported.
+  - **Not changed.** The access queue in `src/server/access-scope.ts` (64 waiting questions, the 5 s deadline that includes the queue time, and removal of aborted waiters) was reviewed and is not changed by this entry.
+  - Code: `src/server/service-requests.ts` (`auditClosedEarly`, the shared `writeFailed`), `src/server/server.ts` (`api()` and `answerRequest`), `src/auth/access-decider.ts` (`askAccessDecider`).
+  - Tests: `tests/service-late-line.test.ts` (`auditClosedEarly`: one line, no second line, no line after `ok`, never throws), `tests/access-decider.test.ts` (no report after an abort, a timeout is still reported), `tests/access-disconnect.test.ts` (a disconnect during the platform step or the authorization leaves one closed-early line).
 
 ## 0.16.0 — 2026-12-30
 

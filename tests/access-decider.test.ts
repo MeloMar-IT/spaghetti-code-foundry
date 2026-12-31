@@ -124,6 +124,45 @@ describe("askAccessDecider", () => {
     expect(reports).toEqual([REASON_DECIDER_THREW, REASON_DECIDER_THREW]);
     expect(JSON.stringify(reports)).not.toContain("SECRET");
   });
+  it("does not report a decider that stops because the request went away", async () => {
+    const request = new AbortController();
+    let waitForAbort = true;
+    supply((_q, signal) => {
+      if (!waitForAbort) return Promise.reject(new Error("x"));
+      return new Promise((_ok, fail) => signal.addEventListener("abort", () => fail(new Error("aborted"))));
+    });
+    const asked = askAccessDecider(QUESTION, { signal: request.signal, timeoutMs: 5_000 });
+    request.abort();
+    expect(await asked).toBe("error");
+    expect(reports).toEqual([]);
+    waitForAbort = false;
+    expect(await askAccessDecider(QUESTION)).toBe("error");
+    expect(await askAccessDecider(QUESTION)).toBe("error");
+    expect(reports).toEqual([REASON_DECIDER_THREW]);
+  });
+  it("does not report a synchronous throw when the request is already gone", async () => {
+    const request = new AbortController();
+    request.abort();
+    supply(() => {
+      throw new Error("x");
+    });
+    expect(await askAccessDecider(QUESTION, { signal: request.signal })).toBe("error");
+    expect(reports).toEqual([]);
+  });
+  it("still reports a timeout after the request went away", async () => {
+    const request = new AbortController();
+    supply(() => never());
+    vi.useFakeTimers();
+    try {
+      const asked = askAccessDecider(QUESTION, { signal: request.signal, timeoutMs: 10 });
+      request.abort();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await asked).toBe("error");
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(reports).toEqual([REASON_DECIDER_TIMEOUT]);
+  });
   it("refuses every answer that is not valid and reports it once per decider", async () => {
     const bad: unknown[] = [undefined, null, "allow", true, {}, { decision: "maybe" }, { decision: "allow", reason: "x" }, { get decision(): string { throw new Error("no"); } }];
     let i = 0;

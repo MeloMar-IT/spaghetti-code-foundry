@@ -160,7 +160,7 @@ import { roleRoutes } from "./api-roles.js";
 import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.js";
 import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.js";
 import { watchServiceConfig } from "../services/watch.js";
-import { auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
+import { auditClosedEarly, auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
 import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
 import { diskIsLow, diskWatch, readFreeSpace, type FreeSpace } from "../disk.js";
 import { runContainersOn, socketClient } from "../containers/run-steps.js";
@@ -902,6 +902,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       auditRefused(ctx, call, e);
       throw e;
     }
+    // A request that returns without a line left during its checks (its client disconnected): it still gets its one line.
+    if (!call.written) auditClosedEarly(ctx, call);
   }
 
   /**
@@ -958,6 +960,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
         await preparePlatformAccess(user);
         if (gone.signal.aborted) return;
         await authorizeAsking(ctx, user, rule, seg, gone.signal);
+        if (gone.signal.aborted) return;
         // the answers that the filters of a list need are asked here too, so that they can stay synchronous
         await prepareSight(ctx, user, rule, seg, gone.signal);
       } finally {
