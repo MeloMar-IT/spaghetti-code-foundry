@@ -158,12 +158,12 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 /** "2 stories were skipped and left alone: a/b (reason); c/d." The reasons come from the server, shown as text only. */
 function skippedSentence(items, how) {
   const names = items.map((s) => `${String(s?.name ?? "")}${typeof s?.reason === "string" && s.reason ? ` (${s.reason})` : ""}`);
-  return `${plural(items.length, "story was", "stories were")} skipped and ${how}: ${names.join("; ")}.`;
+  return `${plural(items.length, "change was", "changes were")} skipped and ${how}: ${names.join("; ")}.`;
 }
 
 /** The status line after a control call, with the partial failures next to the successes. */
 export function controlDoneText(action, answer) {
-  if (action === "pause") return "The campaign is paused. Stories already filed go on.";
+  if (action === "pause") return "The campaign is paused. Changes already filed go on.";
   if (action === "resume") return "The campaign runs again.";
   const stories = list(answer?.stories);
   if (action === "stop") {
@@ -180,7 +180,7 @@ export function controlDoneText(action, answer) {
   const closed = stories.filter((s) => s?.story === "closed").length;
   const prClosed = prs.filter((p) => p?.state === "closed").length;
   const runs = stories.reduce((n, s) => n + count(s?.cancelled), 0);
-  const parts = [`Taken back: ${plural(closed, "story", "stories")} closed, ${plural(prClosed, "pull request", "pull requests")} closed, ${plural(runs, "run", "runs")} cancelled.`];
+  const parts = [`Taken back: ${plural(closed, "change", "changes")} closed, ${plural(prClosed, "pull request", "pull requests")} closed, ${plural(runs, "run", "runs")} cancelled.`];
   const merged = count(answer?.merged);
   if (merged) parts.push(`${plural(merged, "merged pull request is", "merged pull requests are")} left as they are.`);
   const skipped = stories.filter((s) => s?.story === "skipped");

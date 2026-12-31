@@ -185,7 +185,7 @@ export async function renderCampaign(box, opts) {
   const WHAT = { pause: "Could not pause the campaign.", resume: "Could not resume the campaign.", stop: "Could not stop the campaign.", "take-back": "Could not take the campaign back." };
 
   const controlSection = () => section("control", "Control",
-    h("p", { class: "muted" }, "Pause stops filing new stories. Stop ends the campaign for good. Take back closes what it filed."),
+    h("p", { class: "muted" }, "Pause stops filing new changes. Stop ends the campaign for good. Take back closes what it filed."),
     h("div", { class: "row" }, controlsShown(view.state).map((action) => h("button", {
       type: "button",
       class: action === "stop" || action === "take-back" ? "danger" : "",
@@ -204,7 +204,7 @@ export async function renderCampaign(box, opts) {
           s.story ? (s.story.href ? external(s.story.href, s.story.text) : s.story.text) : "",
           s.pullRequests.map((p) => h("span", {}, " ", external(p.href, `pull request ${p.text}`))),
           h("div", { class: "muted" }, `${s.cancel} waiting ${s.cancel === 1 ? "run is" : "runs are"} cancelled, ${s.running} running ${s.running === 1 ? "run is" : "runs are"} left running.`))))
-        : h("p", {}, "No filed stories are known yet."),
+        : h("p", {}, "No filed changes are known yet."),
       items.unknown.length ? h("p", {}, `Not known yet: ${items.unknown.join(", ")}. ${unknownText}`) : null,
       items.notFiled.length ? h("p", { class: "muted" }, `Never filed: ${items.notFiled.join(", ")}.`) : null,
       h("p", {}, items.notReverted));
@@ -222,7 +222,7 @@ export async function renderCampaign(box, opts) {
       if (action === "pause") answer = await a.pauseCampaign(id);
       else if (action === "resume") answer = await a.resumeCampaign(id);
       else if (action === "stop") {
-        const yes = await ask({ title: "Stop this campaign?", text: "No more stories are filed and the trigger labels come off the filed ones. This cannot be undone.", confirm: "Stop campaign", cancel: "Cancel" });
+        const yes = await ask({ title: "Stop this campaign?", text: "No more changes are filed and the trigger labels come off the filed ones. This cannot be undone.", confirm: "Stop campaign", cancel: "Cancel" });
         if (closed) return;
         if (!yes) {
           ctl.busy = false;

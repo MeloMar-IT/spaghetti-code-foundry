@@ -154,7 +154,7 @@ describe("take back", () => {
     expect(seen?.body?.textContent).toContain("acme/app");
     expect(seen?.body?.textContent).toContain("not reverted");
     expect(seen?.body?.all("a").map((x) => x.getAttribute("href"))).toContain("https://github.com/acme/app/pull/9");
-    await vi.waitFor(() => expect(b.textContent).toContain("Taken back: 1 story closed, 1 pull request closed, 1 run cancelled."));
+    await vi.waitFor(() => expect(b.textContent).toContain("Taken back: 1 change closed, 1 pull request closed, 1 run cancelled."));
   });
   it("sends no confirm when the dialog is cancelled", async () => {
     const b = box();
@@ -199,7 +199,7 @@ describe("take back", () => {
     }));
     await cp.renderCampaign(b, { id: "c1", a: api("finished", { takeBackPreview: fn(async () => preview()), takeBackCampaign }), ask: async () => true });
     button(b, "Take back")?.click();
-    await vi.waitFor(() => expect(b.textContent).toContain("1 story closed"));
+    await vi.waitFor(() => expect(b.textContent).toContain("1 change closed"));
     expect(b.textContent).toContain("1 item could not be closed");
     expect(b.textContent).toContain("1 repository is still checked");
   });
@@ -284,7 +284,7 @@ describe("the page, the dialog and the api together (real ui/dom.js dialog and u
     expect(modalRoot().all("a").map((x) => x.getAttribute("href"))).toContain("https://github.com/acme/app/pull/9");
     expect(calls).toEqual(["GET /api/campaigns/c1", "POST /api/campaigns/c1/take-back {\"dryRun\":true}"]);
     await answerDialog(true);
-    await vi.waitFor(() => expect(b.textContent).toContain("Taken back: 1 story closed, 1 pull request closed, 1 run cancelled."));
+    await vi.waitFor(() => expect(b.textContent).toContain("Taken back: 1 change closed, 1 pull request closed, 1 run cancelled."));
     expect(modalRoot().children).toHaveLength(0);
     expect(calls).toEqual([
       "GET /api/campaigns/c1",

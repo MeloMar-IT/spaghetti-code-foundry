@@ -204,15 +204,15 @@ describe("control", () => {
       ],
       merged: ["https://github.com/a/b/pull/1"],
     });
-    expect(back).toContain("1 story closed, 1 pull request closed, 2 runs cancelled");
+    expect(back).toContain("1 change closed, 1 pull request closed, 2 runs cancelled");
     expect(back).toContain("1 merged pull request is left");
     expect(back).toContain("2 items could not be closed");
     expect(back).toContain("1 repository is still checked");
     const skippedBack = m.controlDoneText("take-back", { stories: [{ name: "a/s", story: "skipped", reason: "the owner changed", pullRequests: [], cancelled: [] }] });
-    expect(skippedBack).toContain("1 story was skipped and left alone: a/s (the owner changed).");
-    expect(skippedBack).toContain("Taken back: 0 stories closed");
+    expect(skippedBack).toContain("1 change was skipped and left alone: a/s (the owner changed).");
+    expect(skippedBack).toContain("Taken back: 0 changes closed");
     const skippedStop = m.controlDoneText("stop", { stories: [{ name: "a/t", label: "skipped", reason: "not labelled" }] });
-    expect(skippedStop).toContain("1 story was skipped and left as they are: a/t (not labelled).");
+    expect(skippedStop).toContain("1 change was skipped and left as they are: a/t (not labelled).");
     expect(m.controlDoneText("take-back", {})).toContain("Taken back");
     expect(m.controlDoneText("stop")).toContain("stopped");
   });
