@@ -1,11 +1,11 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { afterEach, beforeAll, afterAll, describe, expect, it } from "vitest";
 import { StoreError } from "../src/auth/store.js";
 import type { FaultSourceHandle, FaultWebhookAnswer, FaultWebhookRequest } from "../src/fault-sources/contract.js";
 import { FaultSourceError } from "../src/fault-sources/contract.js";
 import { sourceFingerprint } from "../src/product-faults/model.js";
 import { productFaultsFile, readProductFaults } from "../src/product-faults/store.js";
-import { sourcesFile } from "../src/product-faults/source-store.js";
+import { readFaultResolved, resolvedFile, sourcesFile } from "../src/product-faults/source-store.js";
 import type { LockFn } from "../src/server/api-product-faults.js";
 import { answerSourceWebhook, pluginHeaders, SOURCE_REFUSED, type SourceWebhookInput } from "../src/server/fault-source-webhook.js";
 import { HttpError } from "../src/server/http.js";
@@ -23,7 +23,7 @@ beforeAll(() => {
 });
 afterAll(() => kc.remove());
 afterEach(() => {
-  for (const f of [productFaultsFile(), sourcesFile(productFaultsFile())]) rmSync(f, { recursive: true, force: true });
+  for (const f of [productFaultsFile(), sourcesFile(productFaultsFile()), resolvedFile(productFaultsFile())]) rmSync(f, { recursive: true, force: true });
 });
 
 const handleOf = (answer: () => FaultWebhookAnswer | Promise<FaultWebhookAnswer>, seen: FaultWebhookRequest[] = []): FaultSourceHandle => ({
@@ -127,6 +127,62 @@ describe("answerSourceWebhook", () => {
     const e = await refusal(answerSourceWebhook(input()));
     expect([e.status, e.message]).toEqual([503, "the fault was recorded, but its details were not saved; send it again"]);
     expect(readProductFaults().file.faults).toHaveLength(1);
+  });
+  describe("a resolved answer (#1802)", () => {
+    const resolved = (key = "k1"): FaultWebhookAnswer => ({ kind: "resolved", key });
+    const resolve = (over: Partial<SourceWebhookInput> = {}) => answerSourceWebhook(input({ handle: handleOf(() => resolved()), ...over }));
+    const id = sourceFingerprint("acme/shop", "fake", "k1");
+    it("notes a recorded fault, and a second answer says it was noted already", async () => {
+      await answerSourceWebhook(input());
+      expect(await resolve()).toEqual({ ok: true, id, resolved: true, noted: true });
+      expect(readFaultResolved(id)).toEqual({ source: "fake", at: NOW.toISOString() });
+      expect(await resolve()).toEqual({ ok: true, id, resolved: true, noted: false });
+      expect(readProductFaults().file.faults).toMatchObject([{ id, count: 1, state: "open" }]);
+    });
+    it("answers ignored for an unknown key and writes nothing", async () => {
+      expect(await resolve()).toEqual({ ok: true, ignored: true });
+      expect(existsSync(resolvedFile(productFaultsFile()))).toBe(false);
+    });
+    it("notes nothing when the data folder moved or the Foundry was retired", async () => {
+      await answerSourceWebhook(input());
+      expect((await refusal(resolve({ liveness: () => "moved" }))).status).toBe(503);
+      expect((await refusal(resolve({ liveness: () => "retired" }))).status).toBe(409);
+      expect(existsSync(resolvedFile(productFaultsFile()))).toBe(false);
+    });
+    it("answers 503 busy when the lock cannot be taken", async () => {
+      const lock: LockFn = () => {
+        throw new StoreError("locked", "auth.lock", "is locked");
+      };
+      const e = await refusal(resolve({ lock }));
+      expect([e.status, e.message]).toEqual([503, "the fault record is busy; try again in a moment"]);
+    });
+    it("keeps a 200 when the lock cannot be released after the write", async () => {
+      await answerSourceWebhook(input());
+      const logs: string[] = [];
+      const lock: LockFn = (fn, _wait, onUnlockFailed) => {
+        const v = fn();
+        onUnlockFailed?.(new StoreError("cannot-write", "auth.lock", "cannot unlock"));
+        return v;
+      };
+      expect(await resolve({ lock, log: (m) => void logs.push(m) })).toMatchObject({ ok: true, resolved: true, noted: true });
+      expect(logs.join("\n")).toContain("the lock was not released");
+    });
+    it("answers 500 with fixed text for an unexpected error, without logging its detail", async () => {
+      const lock: LockFn = () => {
+        throw new Error("DISK-PATH-DETAIL");
+      };
+      const logs: string[] = [];
+      const e = await refusal(resolve({ lock, log: (m) => void logs.push(m) }));
+      expect([e.status, e.message]).toEqual([500, "the report could not be recorded"]);
+      expect(logs.join("\n")).not.toContain("DISK-PATH-DETAIL");
+    });
+    it("answers 503 busy for a broken fault file, and for a partly damaged one without the key, and writes nothing", async () => {
+      writeFileSync(productFaultsFile(), "{ not json");
+      expect((await refusal(resolve())).status).toBe(503);
+      writeFileSync(productFaultsFile(), JSON.stringify({ version: 1, faults: [{ id: "nope" }] }));
+      expect((await refusal(resolve())).status).toBe(503);
+      expect(existsSync(resolvedFile(productFaultsFile()))).toBe(false);
+    });
   });
   it("never logs the secret or the settings", async () => {
     const logs: string[] = [];

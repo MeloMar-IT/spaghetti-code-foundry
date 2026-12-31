@@ -300,6 +300,8 @@ const JOBS: CatalogueItem[] = [
   item("state", "product-faults.investigations.json", "what the read-only investigation found for each product fault (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-faults.sources.json", "where each product fault from a fault source came from: its link and culprit (kept apart so an older version cannot drop them)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-faults.sources.broken-*.json", "copies of a fault source file that could not be read or was partly damaged, one per recovery", PERSONAL),
+  item("state", "product-faults.resolved.json", "when a fault source said a product fault was resolved, such as a resolved PagerDuty incident (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-faults.resolved.broken-*.json", "copies of a resolved-note file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.hotfix.json", "the urgent state of each product fault and the urgent alerts not yet applied: approvals and decisions of people (kept apart so an older version cannot drop them)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-faults.stories.json", "the bug story made for each product fault, and why there is none (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-faults.verify.json", "the check of each product fault after its fix was released, the counts seen before, and the failed health checks (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),

@@ -1,3 +1,4 @@
+// test-budget: the cases take about 10 s; the rest of the run is vitest transforming the modules this file imports (75% of the measured run), which the machine does on every cold start.
 import { readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -608,7 +609,7 @@ describe("package and boundary", () => {
     expect(pkg).toMatchObject({ private: true, type: "module" });
     expect(pkg.dependencies).toBeUndefined();
     const root = JSON.parse(readFileSync("package.json", "utf8")) as { files: string[] };
-    expect(root.files.some((f) => (f.startsWith("plugins") && f !== "plugins/oidc" && f !== "plugins/saml" && f !== "plugins/docs-site" && f !== "plugins/github-issues" && f !== "plugins/sentry") || f.includes("jira")) /* the built-in OIDC (#1706), docs-site (#1942), github-issues (#1938) and sentry (#1801) plugins ship with the core */).toBe(false);
+    expect(root.files.some((f) => (f.startsWith("plugins") && f !== "plugins/oidc" && f !== "plugins/saml" && f !== "plugins/docs-site" && f !== "plugins/github-issues" && f !== "plugins/sentry" && f !== "plugins/pagerduty") || f.includes("jira")) /* the built-in OIDC (#1706), docs-site (#1942), github-issues (#1938), sentry (#1801) and pagerduty (#1802) plugins ship with the core */).toBe(false);
     const ts = JSON.parse(readFileSync("tsconfig.build.json", "utf8")) as { include: string[] };
     expect(ts.include).toEqual(["src"]);
   });
