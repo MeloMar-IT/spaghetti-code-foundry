@@ -2196,9 +2196,9 @@ library only: only types, schemas and pure functions. Nothing in a run writes a 
     `<!-- claude-factory delivery-contract digest=<64 hex> evidence=<64 hex> -->` (CRLF allowed). Part 2
     of #667 writes this marker, so the format is fixed.
   - **No writes.** The script never writes a file, and never fixes or regenerates a contract.
-  - **Not yet.** No run writes the comment yet, so the validator is used only where a CI job runs it.
+  - **Comment.** The `handoff` step of `release-daily` (#698) writes the comment with this marker. CI enforcement requires a job that invokes the validator. It can also be run locally with `scf delivery validate`.
 - **PR comment (`src/delivery/comment.ts`, #697).** A library that builds
-  and reads the comment that carries a signed contract on a pull request. Nothing posts it yet.
+  and reads the comment that carries a signed contract on a pull request. The `handoff` step of `release-daily` posts and updates it (`src/delivery/handoff.ts`, #698).
   - **Layout.** A first line (`reportFirst("info")` for `ok` and `unsigned`; a "what you need to do" line
     for `stop`), a `### Delivery contract` heading, a status line (`**Verified.**`, `**Not verified.**`
     for an unsigned contract, or ``**Stopped:** `<condition>` — <reason>``), bullets for the run, sequence,
@@ -2269,8 +2269,9 @@ library only: only types, schemas and pure functions. Nothing in a run writes a 
   Events after the last contract are allowed. `deliveryCommand` handles `verify` and `public-key`; the key comes
   from `--public-key` (`readPublicKeyFile`) or from the configured signing key (`readConfiguredSigningKey`).
   Nothing in the server, the UI or CI calls it yet.
-- **Not yet.** No server or UI reads a contract. Making CI stop on a missing contract, and the stop
-  conditions in a run, are the next part of #162.
+- **Readers.** The `handoff` step (#698, `checkHandoff` in `src/delivery/handoff.ts`) reads the run's
+  latest contract and applies the stop conditions before the release pull request is marked ready.
+  No server or UI reads a contract. Making CI stop on a missing contract is still to come (#162).
 - **Tests.** `tests/delivery-contract.test.ts` (order, golden text, every byte of the text, the order
   of faults, the head check) and `tests/delivery-sshsig.test.ts` (round trips, every character of the
   signature, refused keys, the real `ssh-keygen`). Both are unit tests: no server, no git, no run.

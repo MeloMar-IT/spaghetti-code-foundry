@@ -81,6 +81,68 @@ describe("post-questions", () => {
     expect(q[0]!.recommendation).not.toContain("Decided");
   });
 
+  describe("other status labels (#2106)", () => {
+    const NAMES = '["factory:working","factory:waiting","needs","factory:done"]';
+    const issuesJson = () => readFileSync(`${log}.issues.json`, "utf8");
+    const labelsOf = (n: number) => (JSON.parse(issuesJson()) as { number: number; labels: { name: string }[] }[]).find((i) => i.number === n)!.labels.map((l) => l.name);
+    beforeEach(() => {
+      writeFileSync(`${log}.issues.json`, JSON.stringify([
+        { number: 75, labels: [{ name: "factory:waiting" }] }, { number: 76, labels: [{ name: "factory:waiting" }] },
+      ]));
+    });
+
+    it("decide off: needs-info is added and the waiting label goes", () => {
+      const r = run({ 75: PRODUCT }, { FACTORY_DECIDE_TECHNICAL: "0", FACTORY_VAR_STATUS_LABEL_NAMES: NAMES });
+      expect(r.status).toBe(0);
+      expect(labelsOf(75)).toEqual(["needs"]);
+      expect(logText()).toContain("--remove-label factory:waiting");
+      expect(logText()).not.toContain("--remove-label needs");
+    });
+
+    it("decide on, asked: the same", () => {
+      const r = run({ 75: `${TECH}\n\n${PRODUCT}` }, { FACTORY_VAR_STATUS_LABEL_NAMES: NAMES });
+      expect(r.status).toBe(0);
+      expect(labelsOf(75)).toEqual(["needs"]);
+      expect(logText()).not.toContain("--remove-label needs");
+    });
+
+    it("decide on, the issue already has needs-info: only the other label goes, a second run changes nothing", () => {
+      writeFileSync(`${log}.issues.json`, JSON.stringify([{ number: 75, labels: [{ name: "factory:waiting" }, { name: "needs" }] }, { number: 76, labels: [] }]));
+      expect(run({ 75: PRODUCT }, { FACTORY_VAR_STATUS_LABEL_NAMES: NAMES }).status).toBe(0);
+      expect(logText()).not.toContain("--add-label");
+      expect(logText().match(/--remove-label factory:waiting/g)).toHaveLength(1);
+      expect(labelsOf(75)).toEqual(["needs"]);
+      const edits = (logText().match(/issue edit/g) ?? []).length;
+      expect(run({ 75: PRODUCT }, { FACTORY_VAR_STATUS_LABEL_NAMES: NAMES }).status).toBe(0);
+      expect((logText().match(/issue edit/g) ?? []).length).toBe(edits);
+    });
+
+    it("everything decided, or no questions: the labels stay", () => {
+      expect(run({ 75: TECH, 76: "NO_QUESTIONS" }, { FACTORY_VAR_STATUS_LABEL_NAMES: NAMES }).status).toBe(0);
+      expect(logText()).not.toContain("--add-label");
+      expect(logText()).not.toContain("--remove-label");
+      expect(labelsOf(75)).toEqual(["factory:waiting"]);
+      expect(labelsOf(76)).toEqual(["factory:waiting"]);
+    });
+
+    it("variable unset (an older watcher): needs-info is added, nothing is removed", () => {
+      expect(run({ 75: PRODUCT }, { FACTORY_DECIDE_TECHNICAL: "0" }).status).toBe(0);
+      expect(logText()).toContain("--add-label needs");
+      expect(logText()).not.toContain("--remove-label");
+      expect(labelsOf(75)).toContain("factory:waiting");
+    });
+
+    for (const bad of ["nope", "[1]", '{"a":1}']) {
+      it(`invalid value ${bad}: a note, needs-info added, nothing removed`, () => {
+        const r = run({ 75: PRODUCT }, { FACTORY_VAR_STATUS_LABEL_NAMES: bad });
+        expect(r.status).toBe(0);
+        expect(r.stdout).toContain("status_label_names is not a list of label names");
+        expect(logText()).toContain("--add-label needs");
+        expect(logText()).not.toContain("--remove-label");
+      });
+    }
+  });
+
   it("setting off or no run folder: exactly today's comment, no reading, no files", () => {
     const body = `${TECH}\n\n${PRODUCT}`;
     const today = [env.FACTORY_FIRST_QUESTIONS, "", "🤖 **Spaghetti Code Foundry** has questions before it builds this issue (asked up front for all issues in this batch):", "", body, "", `_${env.FACTORY_NEXT_QUESTIONS}_`, "", MARKER_Q].join("\n");

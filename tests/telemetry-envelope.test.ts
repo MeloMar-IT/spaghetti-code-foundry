@@ -42,9 +42,10 @@ const SAMPLES: Record<EvidenceEventType, unknown> = {
   "run.autonomy": { type: "run.autonomy", level: "observe", repository: "observe", flow: "delivery-handoff" },
   "governance.decided": { type: "governance.decided", outcome: "refused", components: [{ kind: "flow", id: "deploy", version: "3", status: "retired", refused: true }] },
   "connector.called": { type: "connector.called", step, connector: "jira", tool: "search", access: "read", source: "broker", durationMs: 42, outcome: "ok", answerBytes: 120, answerSha256: "2".repeat(64) },
+  "run.provenance": { type: "run.provenance", foundry: { version: "0.17.0", commit: "unknown" }, node: "22.11.0", agents: { claude: "unknown", codex: "unknown" }, flow: { name: "f", sha256: "unknown" }, blocks: [], skillLocks: [], policyPacks: [] },
 };
-/** Types that send no telemetry: Claude's live `tool.called` already covers a connector call. */
-const NO_TELEMETRY: readonly EvidenceEventType[] = ["connector.called"];
+/** Types that send no telemetry: Claude's live `tool.called` already covers a connector call; versions and hashes are evidence only. */
+const NO_TELEMETRY: readonly EvidenceEventType[] = ["connector.called", "run.provenance"];
 const NAME_OF: Partial<Record<EvidenceEventType, string>> = { "step.routed": "model.routed", "repo.operation": "tool.called" };
 const made = (type: EvidenceEventType, written?: Pick<EvidenceEvent, "id" | "seq">, repo?: string) =>
   telemetryFromEvidence("r1", SAMPLES[type] as EvidenceEventBody, written as EvidenceEvent | undefined, TIME, repo);
@@ -58,6 +59,11 @@ describe("telemetry envelope", () => {
     for (const [kind, names] of Object.entries(TELEMETRY_NAMES)) {
       for (const name of names) expect(TelemetryEventSchema.safeParse({ ...valid, kind, name, ...(name === "run.measured" ? { measures: {} } : {}) }).success, name).toBe(true);
     }
+  });
+
+  it("lists no telemetry name for run.provenance (#2108)", () => {
+    expect((TELEMETRY_NAMES.run as readonly string[]).includes("run.provenance")).toBe(false);
+    expect(telemetryFromEvidence("r1", SAMPLES["run.provenance"] as EvidenceEventBody, undefined, TIME)).toEqual([]);
   });
 
   describe("run.measured", () => {

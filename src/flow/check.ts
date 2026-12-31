@@ -13,7 +13,7 @@ export interface FlowWarning {
  * (src/refinement) and the evals (src/evals.ts, src/skill-eval).
  */
 export const RUN_VARS: readonly string[] = [
-  "github_repo", "issue", "issues", "pr", "ref", "trigger_label", "needs_info_label", "auto_defaults",
+  "github_repo", "issue", "issues", "pr", "ref", "trigger_label", "needs_info_label", "status_label_names", "auto_defaults",
   "ci_run", "ci_workflow", "ci_sha", "ci_url", "chore_watcher", "chore_day",
   "release_build_watcher", "release_build_submission", "ask", "words", "field", "pictures", "items",
   "eval_repo", "eval_fixture", "eval_check",

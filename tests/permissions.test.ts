@@ -300,6 +300,8 @@ const EXAMPLES: Record<string, Example> = {
   "PUT users/:id/grants": no(`users/${UNKNOWN}/grants`, 404, { grants: [] }),
   "GET users/jira-accounts": no("users/jira-accounts", 200),
   "PUT users/:id/jira-account": no(`users/${UNKNOWN}/jira-account`, 404, { accountId: null }),
+  "GET users/linear-users": no("users/linear-users", 200),
+  "PUT users/:id/linear-user": no(`users/${UNKNOWN}/linear-user`, 404, { linearUserId: null }),
   "GET users/platform-logins": no("users/platform-logins", 200),
   "PUT users/:id/platform-login": no(`users/${UNKNOWN}/platform-login`, 404, { login: null }),
   "GET service-accounts": no("service-accounts", 200),

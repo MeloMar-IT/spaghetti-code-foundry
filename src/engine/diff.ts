@@ -447,7 +447,7 @@ export async function checkoutRoot(s: RunSummary, opts: PathsOptions = {}): Prom
 }
 
 /** Where the changes of the run start: the recorded base, or in an empty workspace the HEAD read once after the first checkout. */
-export const pathsBaseOf = (s: RunSummary): string | undefined => (s.flowDef?.workspace === "empty" ? s.pathsBaseSha : s.baseSha);
+export const pathsBaseOf = (s: Pick<RunSummary, "flowDef" | "pathsBaseSha" | "baseSha">): string | undefined => (s.flowDef?.workspace === "empty" ? s.pathsBaseSha : s.baseSha);
 
 const baseReads = new WeakMap<RunSummary, Promise<void>>();
 

@@ -76,7 +76,7 @@ const HOME_AFTER = 'node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/
 const RUN_SET = { set_by_run: true };
 const pct = { kind: "number", min: 0, max: 100 };
 const VAR_INFO = {
-  github_repo: RUN_SET, issue: RUN_SET, issues: RUN_SET, needs_info_label: RUN_SET, ask: RUN_SET, field: RUN_SET, items: RUN_SET, words: RUN_SET, pictures: RUN_SET,
+  github_repo: RUN_SET, issue: RUN_SET, issues: RUN_SET, needs_info_label: RUN_SET, status_label_names: RUN_SET, ask: RUN_SET, field: RUN_SET, items: RUN_SET, words: RUN_SET, pictures: RUN_SET,
   risk_threshold: { label: "Risk threshold", help: "A plan with a risk score above this number waits for a person to approve it. 0 to 100.", ...pct },
   auto_split_max_risk: { label: "Auto-split risk limit", help: "A plan above the threshold but not above this score is split into smaller issues instead of waiting for a person. 0 to 100.", ...pct },
   split_family_gate: { label: "Splits of earlier splits", help: "ask: a split of an issue that is itself a part of an earlier split, or that has open parts, waits for a person. split: it is created without asking, within the auto-split risk limit.", kind: "text" },
@@ -7157,7 +7157,7 @@ write("epic-questions", {
   workspace: "empty",
   defaults: { timeout_sec: 2400 },
   limits: { max_cost_usd: 10 },
-  vars: { github_repo: "owner/repo", issues: "", needs_info_label: "Factory_needs_info", forbidden_paths: "", develop_branch: "" },
+  vars: { github_repo: "owner/repo", issues: "", needs_info_label: "Factory_needs_info", status_label_names: "[]", forbidden_paths: "", develop_branch: "" },
   steps: [
     {
       ...clone,
