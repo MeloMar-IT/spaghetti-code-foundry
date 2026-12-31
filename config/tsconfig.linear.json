@@ -1,0 +1,5 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "noEmit": true, "rootDir": ".." },
+  "include": ["../tests/fixtures/fake-linear.ts", "../tests/linear-plugin.test.ts", "../tests/linear-plugin-chain.test.ts","../plugins/linear/*.d.mts"]
+}

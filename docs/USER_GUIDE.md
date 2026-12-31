@@ -12051,6 +12051,53 @@ background and the result cannot be checked.
 `code platform "gitlab": mergeChange() failed`. Nothing from GitLab's answer or from the token is shown. A
 malformed answer is reported as `GitLab gave an answer that is not valid`.
 
+#### Linear work source
+
+The Linear plugin lets the Foundry use one Linear team as a source of work items. It is in the repository at
+`plugins/linear/`, with no dependencies, so you load it by its path. It talks to `api.linear.app` over https.
+
+**What it does in this release.** It checks its settings, signs in with a Linear API key, and supplies a work
+source named `linear`. **No watcher reads Linear yet, so nothing starts a run from a Linear issue in this release.**
+A plugin that reads Linear for the Foundry comes in a later release.
+
+1. **Create a personal API key** in your Linear account. Use a key for an account that may read and write
+   the team's issues.
+2. **Store the key** as an admin, as a `token` credential, with the credentials API. Choose a name, such as
+   `linear-api-key`:
+
+   ```
+   POST /api/credentials
+   {"type": "token", "name": "linear-api-key", "secret": "<your key>"}
+   ```
+
+   The key is not written to `config.yaml`, logs or responses. If no key is stored under the name, the plugin
+   warns at start and its calls fail until one is.
+3. **List the plugin in `config.yaml`** with the absolute path of `linear-plugin.mjs`. The key is not an option:
+   `token_secret` names the stored token.
+
+   ```yaml
+   plugins:
+     - module: /opt/scf/plugins/linear/linear-plugin.mjs
+       options:
+         token_secret: linear-api-key                # the name from step 2, not the key
+         team: ENG                                   # one Linear team key, in capital letters
+         # api_url: https://api.linear.app/graphql   # the default; https only
+         # status_in_progress: In Progress           # optional: the state a started run moves the issue to
+         # status_done: Done                         # optional: the state a finished run moves it to
+   ```
+
+4. **Restart the server**, because a change to `plugins` is read at start. Then run `scf plugins`: the Linear
+   plugin is listed with its version and with the work source `linear`.
+
+**What the Foundry sees.** An issue's id is its number in the team, and its title starts with `ENG-123: `.
+Its statuses are its labels, its workflow state name, and `assignee:<user id>`. The Foundry can add or remove
+a label and move an issue to a state; a state name that is not one of the team's states becomes a label. It
+never changes the assignee. Comments are read oldest first, and the comments a run posted are marked as its own.
+
+**Limits.** An issue scan reads at most 10 pages, and a scan that would need more fails rather than returning
+part of the list. A write that fails with its answer lost may have happened in Linear: check the issue before
+you retry it. The key is never shown in an error, a log or an answer.
+
 ### Directory sign-in (LDAP and Active Directory)
 
 The LDAP plugin (`plugins/ldap/`, #1708) checks passwords against an LDAP or Active Directory server and
