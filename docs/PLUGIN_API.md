@@ -646,7 +646,7 @@ The source has seven functions. Each may return a value or a promise.
   `"closed"`; `listOpen` only accepts `"open"`), and optional `createdAt` and `updatedAt` (dates).
 - **Comment.** `id` (a string, up to 100 characters), `author`, `body`, `createdAt` (a date) and
   `mine` (`true` for a comment the Foundry wrote through this source). A `read` answer has at most 5000 comments.
-  Optional `authorId` (#1947): the source's id of the author, such as a Jira account id. It is 1 to 128 letters, digits, `:`, `_` or `-`; a value outside that is an invalid answer. The Jira plugin fills it from `author.accountId` and leaves it out when the id does not fit.
+  Optional `authorId` (#1947): the source's id of the author, such as a Jira account id. It is 1 to 128 letters, digits, `:`, `_` or `-`; a value outside that is an invalid answer. The Jira plugin fills it from `author.accountId` and leaves it out when the id does not fit. The Linear plugin fills it from the user id of the author (a UUID), and leaves it out when the id does not fit.
 - **Ids are numbers.** A comment id is a string. Names are text up to 100 characters with no control
   characters.
 - **Limits.** Each call has 30 seconds. The `signal` is aborted at the deadline; stop your work when it
@@ -872,6 +872,30 @@ contract suites (`workSourceContract` and `codePlatformContract`) against its ow
 
 Its options, the start rules and the user steps are in the user guide under "GitLab work source and code
 platform".
+
+### The Linear plugin
+
+`plugins/linear/` supplies a work source named `linear`. Its tests run the work-source contract suite
+against its own fake, `tests/fixtures/fake-linear.ts`, which answers Linear's GraphQL requests over a
+loopback server in the chain test. Its mapping of Linear to the Foundry's terms:
+
+| Foundry | Linear |
+|---|---|
+| work item | issue; id is the issue `number`, title `ENG-123: <title>` |
+| `statuses` | labels, the workflow state name, and `assignee:<user id>` (read only) |
+| `authorId` | the user id of the comment's author |
+| `mine` | a comment the plugin's own key wrote |
+| `addStatus` / `removeStatus` | a known state name moves the issue; any other name is a label |
+
+- **Options.** `token_secret` (the stored token), `team` (one team key), `api_url` (https only), and the
+  optional `status_in_progress` and `status_done` names. A key is refused as an option.
+- **Paging.** `listOpen` reads at most 10 pages, and fails past that rather than returning a partial list.
+  Label lookups are capped the same way.
+- **Writes.** A write is sent once. If its answer is lost or partly failed, the caller gets "outcome unknown".
+- **Token.** Sent only in the `authorization` header to the configured address; never in an error, a log
+  or the returned data.
+
+The user steps are in the user guide under "Linear work source".
 
 ## Secrets
 
