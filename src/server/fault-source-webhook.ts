@@ -5,7 +5,7 @@ import { factoryHome, homeMoved } from "../home.js";
 import type { FaultSourceHandle } from "../fault-sources/contract.js";
 import { FaultsFullError } from "../product-faults/model.js";
 import { RedactionUnavailableError } from "../product-faults/store.js";
-import { recordSourceFault, SourceDetailsError } from "../product-faults/source-store.js";
+import { recordSourceFault, recordSourceResolved, SourceDetailsError } from "../product-faults/source-store.js";
 import { HttpError } from "./http.js";
 import type { LockFn } from "./api-product-faults.js";
 
@@ -68,7 +68,40 @@ export interface SourceWebhookInput {
 }
 
 /** What the route sends on success. */
-export type SourceWebhookBody = { ok: true; ignored: true } | { ok: true; id: string; count: number; created: boolean; partial?: true; reset?: true };
+export type SourceWebhookBody =
+  | { ok: true; ignored: true }
+  | { ok: true; id: string; count: number; created: boolean; partial?: true; reset?: true }
+  | { ok: true; id: string; resolved: true; noted: boolean };
+
+/** A `resolved` answer (#1802): notes it for the fault it names. An unknown fault is ignored; a fault record that cannot be read is a 503, so the sender retries. */
+function noteResolved(i: SourceWebhookInput, key: string): SourceWebhookBody {
+  const log = i.log;
+  let out;
+  try {
+    out = i.lock(
+      () => recordSourceResolved({ repo: i.repo, source: i.source, key, now: i.now }),
+      LOCK_WAIT_MS,
+      (e) => log?.(`product-signals: the resolved note was written, but the lock was not released (${e.kind})`),
+    );
+  } catch (e) {
+    if (e instanceof StoreError) {
+      log?.(`product-signals: the fault record of ${i.repo} is not available (${e.kind})`);
+      throw new HttpError(503, BUSY);
+    }
+    log?.(`product-signals: the resolved note of ${i.repo} could not be written (${errorName(e)})`);
+    throw new HttpError(500, FAILED);
+  }
+  if (out.state === "unreadable") {
+    log?.(`product-signals: the fault record of ${i.repo} cannot be read`);
+    throw new HttpError(503, BUSY);
+  }
+  if (out.state === "unknown") {
+    log?.(`product-signals: a resolved report of ${i.repo} from ${i.source} is not a known fault`);
+    return { ok: true, ignored: true };
+  }
+  log?.(`product-signals: fault ${out.id.slice(0, 12)} of ${i.repo} from ${i.source} is resolved`);
+  return { ok: true, id: out.id, resolved: true, noted: out.state === "noted" };
+}
 
 /** Asks the plugin, then records the fault it reports. Throws HttpError (fixed text) for every failure. */
 export async function answerSourceWebhook(i: SourceWebhookInput): Promise<SourceWebhookBody> {
@@ -95,6 +128,7 @@ export async function answerSourceWebhook(i: SourceWebhookInput): Promise<Source
     case "ignored":
       return { ok: true, ignored: true };
     case "fault":
+    case "resolved":
       break;
     default: {
       const never: never = answer;
@@ -102,11 +136,12 @@ export async function answerSourceWebhook(i: SourceWebhookInput): Promise<Source
       throw new HttpError(500, FAILED);
     }
   }
-  const report = answer.fault;
   // the plugin may have taken seconds: the data folder may have moved or the Foundry been retired meanwhile
   const dead = (i.liveness ?? defaultLiveness)();
   if (dead === "moved") throw new HttpError(503, MOVED);
   if (dead === "retired") throw new HttpError(409, RETIRED);
+  if (answer.kind === "resolved") return noteResolved(i, answer.key);
+  const report = answer.fault;
   let out;
   try {
     out = i.lock(

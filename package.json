@@ -40,6 +40,7 @@
     "plugins/docs-site",
     "plugins/github-issues",
     "plugins/sentry",
+    "plugins/pagerduty",
     "evals",
     "docs/FLOW_AUTHORING.md",
     "docs/PLUGIN_API.md",

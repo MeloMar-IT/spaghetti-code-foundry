@@ -1259,6 +1259,13 @@ export function register(api) {
   `ignored` (an event that is not a fault: `{ ok, ignored }`), `invalid` (a body that is not a usable
   report: 400), `settings` (the repository's settings are not usable: 503), or `fault` with a report.
   Anything else counts as a failure (503). It may return a promise.
+- **Resolved (#1802).** `{ kind: "resolved", key }` says that the fault with that source key is resolved. The
+  core notes it (`{ ok, id, resolved: true, noted }`) and does not change the fault; a key the core does not
+  know is answered `{ ok, ignored }`. The core fills `request.answers` with the kinds it accepts
+  (`FAULT_WEBHOOK_ANSWERS` in `src/fault-sources/contract.ts`), so answer `resolved` only when that list
+  includes it; on an older core, answer `ignored`. A `resolved` answer for a fault that was never reported
+  is lost, because nothing is stored for it. Notes are kept in `product-faults.resolved.json`. The bundled
+  `plugins/pagerduty` plugin is the example: `incident.triggered` is a `fault`, `incident.resolved` a `resolved`.
 - **The report.** `key` is the source's own id of the fault (the same key is the same fault; at most 200
   characters and no control characters). `title` (up to 2000 characters) and `text` (up to 8000) are
   required; `frame` (1000), `culprit` (1000) and `link` (2000) are optional. The core redacts every text
