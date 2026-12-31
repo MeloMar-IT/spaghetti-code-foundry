@@ -6286,6 +6286,13 @@ therefore holds the other stories of the repository and makes one fix story.
 A held run is stopped at `baseline_failed` before the test command runs, so it does not change
 anything. A false red holds the whole repository until the tests pass again on a new commit.
 
+**Stops that the red base covers.** A stop at `baseline_failed` that names its failing tests, on the
+commit the Foundry has recorded as red, is not counted by the `same-step-failing` finding. The red base
+handling already holds the repository and makes the one fix story, so the finding would only repeat it.
+A stop is covered only when the red base state names the same repository, branch and commit and lists
+every failing test of the stop. Gate stops and stops with more failing tests than the state lists are
+still counted.
+
 #### Labels the Foundry sets
 
 | Label | Means | What you do |
@@ -14049,7 +14056,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `watcher-silent` | fixes alone | an enabled watcher finished no check (critical) |
 | `unexplained-failure` | fixes alone | a run failed with an error no rule explains (minor) |
 | `stuck-run` | fixes alone | a running run wrote nothing to its log for too long (major) |
-| `same-step-failing` | fixes alone | the same step ended runs as failed for different issues; runs that waited too long for the merge turn of develop are not counted, `develop-turn-held` reports them (major); a `findings_confirm` stop by the story's own blocking findings (its last line `FINDINGS_STOP: story — …`) is not counted either, while a check stop (`FINDINGS_STOP: check — …`) is |
+| `same-step-failing` | fixes alone | the same step ended runs as failed for different issues; runs that waited too long for the merge turn of develop are not counted, `develop-turn-held` reports them (major); a `findings_confirm` stop by the story's own blocking findings (its last line `FINDINGS_STOP: story — …`) is not counted either, while a check stop (`FINDINGS_STOP: check — …`) is; a `baseline_failed` stop is not counted when the red base state names its commit and every failing test it names (see [A red base branch](#a-red-base-branch)) |
 | `develop-turn-held` | asks you first | a story failed waiting for the merge turn of develop while another run held it; the finding names the holder's issue, flow and step (major) |
 | `label-mismatch` | fixes alone | an issue's status label does not match its newest run (major) |
 | `waiting-unlisted` | fixes alone | an open issue has a waiting label, but Needs you does not list it (minor) |

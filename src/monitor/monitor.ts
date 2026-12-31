@@ -36,6 +36,7 @@ import { CALL_BUDGET, type Reporter, type StoryNowResult } from "./report.js";
 import { MAX_INVESTIGATIONS_PER_CHECK } from "./investigate.js";
 import { withStory } from "./state.js";
 import { errorBudgetResolved, keptSeverity } from "./slo-detectors.js";
+import { baseStopsOf } from "./red-stops.js";
 import { SloInputCache, sloLookbackHours } from "./slo-input.js";
 import { markerHash } from "./story.js";
 import { adoptUpdateStories } from "./update-story.js";
@@ -403,7 +404,7 @@ export class Monitor {
     const ciReds = this.readReds("GitHub CI state", this.d.incidents?.ciReds);
     const fixRuns = redStoryRuns({ baseReds, ciReds }, briefs, queue, (dir) => this.d.scheduler.get(dir), (since) => this.d.scheduler.unreadableRunSince?.(since) === true);
     const input: DetectorInput = {
-      now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
+      now: start, asleep, config, runs: seen.runs, baseStops: baseStopsOf(seen.runs), watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
       queue: noStories(queue), liveQueue: queue, holders: { runs: allRuns, active: allActive }, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       unreadableRunSince: (since) => this.d.scheduler.unreadableRunSince?.(since) === true,

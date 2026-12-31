@@ -1,5 +1,6 @@
 import type { MonitorConfig } from "../config.js";
 import type { RepairClass } from "./repairs.js";
+import { redStopRuns } from "./red-stops.js";
 import { cleanLine, outputErrorLines } from "../errors.js";
 import { stepVisits } from "../estimate.js";
 import { baselineVerdict, baselineReason, isKnownRedStop, isStoryFindingsStop } from "../failure.js";
@@ -108,9 +109,10 @@ const stuckRun: Detector = {
 const sameStepFailing: Detector = {
   name: "same-step-failing",
   repair: "auto",
-  description: "The same step failed the run for several different issues in a short time, so the cause is probably the step or the project. A stop for a known red base, a held develop turn or the story's own findings is not counted.",
-  run({ now, config, runs }) {
+  description: "The same step failed the run for several different issues in a short time, so the cause is probably the step or the project. A red base (known, or judged from named tests), a held develop turn or the story's own findings is not counted.",
+  run({ now, config, runs, baseStops, baseReds }) {
     const { issues, within_hours } = config.same_step_failing;
+    const redRuns = redStopRuns(baseStops ?? [], baseReds);
     const from = now.getTime() - within_hours * HOUR;
     const groups = new Map<string, { flow: string; step: string; repo: string; issues: Set<string>; runs: number; times: number[]; firstOf: Map<string, number>; line: string; more: string[]; newest: number }>();
     for (const run of runs) {
@@ -120,6 +122,8 @@ const sameStepFailing: Detector = {
       if (/interrupted/.test(reason) || /^run budget of /.test(reason) || /^rejected\b/.test(failure(run).error)) continue;
       // The base branch is already known to be red: the red-base fix story and `branch-red` report it.
       if (isKnownRedStop(run.history)) continue;
+      // It named its failing tests on a commit judged red: the red-base handling took it over (#2107).
+      if (redRuns.has(run.runId)) continue;
       const issue = run.vars?.issue;
       if (!issue) continue;
       const { step, error, type, output } = rootFailure(run);
