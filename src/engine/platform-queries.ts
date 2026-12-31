@@ -432,7 +432,9 @@ async function watchChecks(ctx: QueryContext, ref: string, target: string, handl
     if (verdict === "failed") return failed(text);
     last = text;
     if (watchEnd - performance.now() <= 0) return failed(`${text}${endText}\n`);
-    await pause(Math.min(ctx.pollMs ?? CHECKS_POLL_MS, watchEnd - performance.now()), ctx.signal);
+    // A timer can fire a little before its time: when the pause is cut by the watch bound it runs 1 ms past it, so the loop sees the bound
+    // as passed and starts no further call.
+    await pause(Math.min(ctx.pollMs ?? CHECKS_POLL_MS, watchEnd - performance.now() + 1), ctx.signal);
   }
   return failed(QUERY_TEXT.cancelled);
 }
