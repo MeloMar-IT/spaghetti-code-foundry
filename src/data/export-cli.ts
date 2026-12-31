@@ -26,7 +26,7 @@ import {
   type DataChoices, type Keep, type Selection, type Sizes,
 } from "./selection.js";
 
-export const NOT_EXPORTED = "Nothing was exported: writing the export comes in a later version.";
+export const NOT_EXPORTED = "Nothing was exported: add --out <file> to write the bundle.";
 
 export interface ExportOptions {
   home: string;
