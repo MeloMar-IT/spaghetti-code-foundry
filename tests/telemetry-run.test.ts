@@ -68,7 +68,8 @@ describe("telemetry of a run", () => {
     expect(all.filter((e) => e.name !== "policy.decided" && e.name !== "governance.decided" && e.name !== "run.autonomy").map((e) => e.name)).toEqual(["run.created", "run.started", "step.started", "model.routed", "step.profiled", "tool.called", "step.completed", "step.started", "step.completed", "run.completed", "run.measured"]);
     expect(all.every((e) => e.repository === "owner/name")).toBe(true);
     const t = all.filter((e) => e.evidence);
-    const ev = evidence(s);
+    // run.provenance is evidence only (#2108): it has no telemetry
+    const ev = evidence(s).filter((e) => e.type !== "run.provenance");
     expect(t).toHaveLength(ev.length);
     t.forEach((e, i) => {
       expect(e.evidence).toEqual({ id: ev[i]!.id, seq: ev[i]!.seq });

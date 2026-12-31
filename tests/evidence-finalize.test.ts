@@ -8,7 +8,10 @@ import { cancelWaitingRun, resumeRun, runFlow, type RunSummary } from "../src/en
 import { loadRun } from "../src/engine/state.js";
 import { canonicalHash } from "../src/evidence/canonical.js";
 import { readEvidenceChain, splitEvidenceLines } from "../src/evidence/chain.js";
-import { finalizeRunEvidence, storeRunDiff } from "../src/evidence/finalize.js";
+import { buildRunEvidence, finalizeRunEvidence, storeRunDiff } from "../src/evidence/finalize.js";
+import { evidenceBaseCommit, RunRecorder } from "../src/evidence/record.js";
+import { EvidenceStream } from "../src/evidence/stream.js";
+import { verifyRunEvidence } from "../src/evidence/verify.js";
 import { sha256Hex } from "../src/evidence/identity.js";
 import { readRunEvidence } from "../src/evidence/parse.js";
 import type { RunEvidence } from "../src/evidence/schema.js";
@@ -131,7 +134,7 @@ describe("finalizing a run", () => {
 
   it("finalizes a failed and a cancelled run, and not a run that waits or stopped", async () => {
     const failed = await start("name: f\nworkspace: inplace\nsteps:\n  - {id: a, type: shell, run: exit 3}\n");
-    expect(manifest(failed)).toMatchObject({ status: "failed", events: { count: 11 } }); // 6 events of the run (with run.autonomy) and 5 decisions of the baseline
+    expect(manifest(failed)).toMatchObject({ status: "failed", events: { count: 12 } }); // 7 events of the run (with run.autonomy and run.provenance) and 5 decisions of the baseline
 
     const waiting = await start(APPROVE);
     expect(waiting.status).toBe("waiting");
@@ -192,7 +195,7 @@ describe("finalizing a run", () => {
         expect(said[0]).not.toContain(tmp);
       };
     };
-    check(/not an unbroken chain \(line 6: /)(good.replace('"id":"write"', '"id":"wrote"'));
+    check(/not an unbroken chain \(line 7: /)(good.replace('"id":"write"', '"id":"wrote"'));
     check(/not an unbroken chain \(line 2: /)([lines[0], ...lines.slice(2)].join("\n"));
     check(/do not end with the end of the run/)(lines.slice(0, -2).join("\n") + "\n");
     check(/cut off/)(good.slice(0, -1));
@@ -241,5 +244,82 @@ describe("finalizing a run", () => {
     expect(hasManifest(r)).toBe(false);
     expect(liveLog(r)).toMatch(/· evidence: no manifest \(the events do not begin with the start of the run/);
     expect(liveLog(r)).not.toContain("! evidence");
+  });
+});
+
+describe("the base of a run in the end events (#2108)", () => {
+  const COMMITS = { base: "a".repeat(40), final: "b".repeat(40) };
+  const GIT_STEP = (msg: string) => `git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m ${msg}`;
+  const EMPTY = (second: string) => `
+name: empty
+workspace: empty
+steps:
+  - {id: first, type: shell, run: "git init -q && ${GIT_STEP("base")}"}
+  - {id: second, type: shell, run: "${second}"}
+`;
+
+  it("says which commit is the base: the base of the changes, when it is a full commit", () => {
+    const empty = { flowDef: { workspace: "empty" } as RunSummary["flowDef"], baseSha: "f".repeat(40) };
+    // an empty workspace takes its base only from its own checkout, never from the repository around the run folder
+    expect(evidenceBaseCommit(empty)).toBeUndefined();
+    expect(evidenceBaseCommit({ ...empty, pathsBaseSha: COMMITS.base })).toBe(COMMITS.base);
+    expect(evidenceBaseCommit({ ...empty, pathsBaseSha: "abc123" })).toBeUndefined();
+    expect(evidenceBaseCommit({ flowDef: { workspace: "inplace" } as RunSummary["flowDef"], baseSha: COMMITS.final })).toBe(COMMITS.final);
+  });
+
+  it("gives a run in a run container its base and final from its events alone", () => {
+    const runDir = join(tmp, "container-run");
+    mkdirSync(runDir);
+    // the record the server wrote while the run was going: the HEAD of the workspace in the container
+    writeFileSync(join(runDir, "workspace-record.json"), JSON.stringify({ version: 1, at: "2026-01-31T12:00:00.000Z", step: "x", head: COMMITS.final }));
+    const rec = new RunRecorder(new EvidenceStream(runDir, "run-c"), runDir);
+    rec.created({ flow: "c", flowDef: undefined, localTest: undefined }, { kind: "cli" });
+    rec.started({ baseSha: undefined, branch: "", vars: {} });
+    const run = {
+      status: "succeeded" as const, state: undefined, workdir: "", flowDef: { workspace: "empty" } as RunSummary["flowDef"], pathsBaseSha: COMMITS.base, baseSha: undefined,
+      branch: "", vars: {}, containerStarts: [{ at: "2026-01-31T12:00:00.000Z", ms: 5 }], runDir,
+    };
+    rec.ended(run);
+    const built = () => {
+      const read = readEvidenceChain(splitEvidenceLines(readFileSync(join(runDir, "evidence.jsonl"), "utf8")).lines, "run-c");
+      if (!read.ok || !read.terminalHash) throw new Error("the chain is not whole");
+      return buildRunEvidence(read.events, { terminalHash: read.terminalHash, flowSha256: "f".repeat(64), finalizedAt: read.events.at(-1)!.time });
+    };
+    expect(built().git).toEqual(COMMITS);
+    // the same run ended in failure has the base and no final
+    rmSync(join(runDir, "evidence.jsonl"));
+    const again = new RunRecorder(new EvidenceStream(runDir, "run-c"), runDir);
+    again.created({ flow: "c", flowDef: undefined, localTest: undefined }, { kind: "cli" });
+    again.started({ baseSha: undefined, branch: "", vars: {} });
+    again.ended({ ...run, status: "failed" as const });
+    expect(built().git).toEqual({ base: COMMITS.base });
+  });
+
+  it("has base and final for a run in an empty workspace that makes a checkout and a commit, and verifies", () => {
+    return start(EMPTY(GIT_STEP("second"))).then((s) => {
+      expect(s.status).toBe("succeeded");
+      const m = manifest(s);
+      expect(m.git.final).toBe(git(s.workdir, "rev-parse", "HEAD"));
+      expect(m.git.base).toBe(git(s.workdir, "rev-parse", "HEAD~1"));
+      expect(verifyRunEvidence(s.runDir, s.runId)).toMatchObject({ status: "verified" });
+    });
+  });
+
+  it("has the base and no final for an empty-workspace run that fails", async () => {
+    const s = await start(EMPTY("exit 3"));
+    expect(s.status).toBe("failed");
+    const m = manifest(s);
+    expect(m.git.base).toBe(git(s.workdir, "rev-parse", "HEAD"));
+    expect(m.git.final).toBeUndefined();
+  });
+
+  it("takes no base from a repository that holds the run folder when the workspace is empty", async () => {
+    git(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "file.txt"), "first\n");
+    git(repo, "add", "file.txt");
+    git(repo, "commit", "-qm", "first");
+    const s = await start("name: e\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: echo hi}\n", { runsDir: join(repo, "runs-inside") });
+    expect(s.status).toBe("succeeded");
+    expect(manifest(s).git).toEqual({});
   });
 });

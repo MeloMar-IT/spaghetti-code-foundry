@@ -109,7 +109,7 @@ describe("policy hooks at the boundaries of a run", () => {
   it("keeps the order of the events around a step", async () => {
     const s = await start(SHELL);
     expect(events(s).map((e) => (e.type === "policy.decided" ? `policy:${e.decision.boundary}` : e.type))).toEqual([
-      "run.created", "run.autonomy", "policy:run.start", "policy:repository.access", "run.started", "step.started", "policy:step.before", "policy:repository.access", "policy:step.after", "step.completed", "policy:run.complete", "run.completed",
+      "run.created", "run.autonomy", "policy:run.start", "policy:repository.access", "run.started", "run.provenance", "step.started", "policy:step.before", "policy:repository.access", "policy:step.after", "step.completed", "policy:run.complete", "run.completed",
     ]);
   });
 

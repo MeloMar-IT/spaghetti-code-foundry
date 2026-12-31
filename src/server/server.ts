@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig, parseConfigTextStrict, readConfigText, updateEveryMs, type Config } from "../config.js";
 import { metricsPusher, type MetricsPusher } from "../metrics-share/pusher.js";
 import { buildShareReport, defaultShareDeps, foundryVersion, sharingAccounts } from "../metrics-share/sources.js";
+import { startProvenanceProbes } from "../evidence/provenance.js";
 import { SKILL_UPDATE_TICK_MS, skillUpdateSweeper } from "./skill-update-sweep.js";
 import { GAP_RUN_LIMIT, GAP_TICK_MS, skillGapSweeper, type SkillGapSweeper } from "./skill-gap-sweep.js";
 import { discoverSkills } from "../skills/registry.js";
@@ -387,6 +388,8 @@ export async function startServer(given: ServerOptions): Promise<StartedServer> 
 }
 
 async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; runIndex?: RunIndex }):Promise<StartedServer> {
+  // the versions a run records (`run.provenance`) are asked for now, in the background, so the first run does not meet "unknown" (#2108)
+  startProvenanceProbes();
   // every free-form server, watcher and notifier log line passes the redaction (fail closed)
   const sink = given.log ?? (() => {});
   const ring = logRing(); // the newest redacted lines, for the monitor
