@@ -1,5 +1,6 @@
 // runProcess with a container, at a restart of the server (#1467): the detach (what is flushed and recorded) and the attach (no new
 // request, no `exec`). The container service is a stand-in; the step runner and the relay are the real ones.
+// test-budget: each case starts the real step runner and relay and waits on real timers (the heavy-wait case holds a place for 2.2 s on purpose, so the wait is not counted against the 2 s step limit); the file runs about 17 s alone, and longer on a busy machine.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -310,10 +311,10 @@ describe("a heavy container step waits for a place (#1571)", () => {
     const b = boxOf();
     const slots = new HeavySlots();
     const held = slots.takeNow();
-    const run = runProcess("/bin/sh", ["-c", "echo hi"], { ...base(b, { timeoutMs: 100 }), heavy: { slots, limit: 1 } });
+    const run = runProcess("/bin/sh", ["-c", "echo hi"], { ...base(b, { timeoutMs: 2_000 }), heavy: { slots, limit: 1 } });
     await vi.waitFor(() => expect(logHas(b.log, "waiting for a place")).toBe(true));
     expect(jsons(b.requestsDir)).toEqual([]);
-    await new Promise((r) => setTimeout(r, 250)); // longer than the step's time limit
+    await new Promise((r) => setTimeout(r, 2_200)); // longer than the step's time limit (which leaves room for the relay to run "echo hi" on a busy machine)
     held.release();
     const r = await run;
     expect(r.timedOut).toBe(false);
