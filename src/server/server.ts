@@ -27,6 +27,8 @@ import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js"
 import { environmentsPurgeKeeperLocked } from "../environments/config.js";
 import { startDependencySweep } from "./dependency-sweep.js";
 import { startHealthSweep } from "./health-sweep.js";
+import { faultPollTargets, startFaultPollSweep } from "./fault-poll-sweep.js";
+import { faultSourceFor } from "../fault-sources/contract.js";
 import { healthChecksOf, repoChecksPaused } from "../product-faults/health.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
 import { factoryHome } from "../home.js";
@@ -115,9 +117,9 @@ import { epicRoutes } from "./api-epics.js";
 import { startCampaignSweep } from "../campaigns/sweep.js";
 import { campaignRoutes, campaignSweepDeps } from "./api-campaigns.js";
 import { campaignControlRoutes, endedCampaignCleanup } from "./api-campaign-control.js";
-import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js";
+import { productFaultRoutes, productSignalRoute, secretFor } from "./api-product-faults.js";
 import { scimRoute } from "./api-scim.js";
-import { resumeWebhookWork, webhookAdminRoutes, webhookRoute, webhookTicketDone } from "./api-webhooks.js";
+import { resumeWebhookWork, retryWebhookWork, webhookAdminRoutes, webhookRoute, webhookTicketDone } from "./api-webhooks.js";
 import { recoverWebhooks } from "../webhooks/webhooks.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
@@ -160,7 +162,7 @@ import { roleRoutes } from "./api-roles.js";
 import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.js";
 import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.js";
 import { watchServiceConfig } from "../services/watch.js";
-import { auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
+import { auditClosedEarly, auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
 import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
 import { diskIsLow, diskWatch, readFreeSpace, type FreeSpace } from "../disk.js";
 import { runContainersOn, socketClient } from "../containers/run-steps.js";
@@ -581,7 +583,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // A new succeeded run is a new sample: the next estimate must see it.
       if (s.status === "succeeded") forgetHistory(ctx);
       // The kinds of line comments people accepted or rejected (#1737): folded into the data file; never throws, a failed fold is retried at start-up.
-      if (s.flow === "pr-review") foldAcceptanceRun({ flow: s.flow, githubRepo: s.vars?.github_repo, runDir: s.runDir }, log);
+      if (s.flow === "pr-review") foldAcceptanceRun({ flow: s.flow, githubRepo: s.vars?.github_repo, runDir: s.runDir, startedAt: s.startedAt }, log);
       ctx.feed?.kick();
       // while something is down, every finished run is a chance to see it came back
       if (s.status === "failed" || repairs?.hasOpen()) checkHealth();
@@ -667,6 +669,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
         reliabilityBudget: (repo, signal) => (budgetFor ??= budgetService(ctx))(repo, signal),
     onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),
     watcherStarted: (id) => resumeWebhookWork(ctx, id),
+    checkEnded: (id) => retryWebhookWork(ctx, id),
     ticketDone: (id, ticket) => webhookTicketDone(ctx, id, ticket),
     startedAt: new Date(), beforeSync: refreshStored, held: () => holding || importWaits() || !!ctx.exportHold?.active(),
     stopped: () => retired() || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
@@ -742,6 +745,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
   let stopHealthSweep: () => void = () => {};
+  let stopFaultPollSweep: () => void = () => {};
   let stopAlertSourceSweep: () => Promise<void> = () => Promise.resolve();
   let stopAlertRetrySweep: () => Promise<void> = () => Promise.resolve();
   let stopCopilotRecovery: () => void = () => {};
@@ -818,6 +822,15 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       paused: (r) => repoChecksPaused(r, ctx.config().watchers, ctx.blockedWatchers()) || !!ctx.exportHold?.active(),
       log: sink,
       // a held start (a new version not yet confirmed) holds the watchers too: no call and no write until it is confirmed
+      off: () => retired() || importWaits() || !!ctx.startHeld || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
+    }).stop;
+    // Fault sources with `poll_minutes` are asked for new faults through their plugin (#2038); the token is read for each poll.
+    stopFaultPollSweep = startFaultPollSweep({
+      targets: () => faultPollTargets(ctx.config().product_signals),
+      handle: (source) => faultSourceFor(source),
+      token: (t) => secretFor({ secret: t.credential, owner: t.owner }),
+      paused: (r) => repoChecksPaused(r, ctx.config().watchers, ctx.blockedWatchers()) || !!ctx.exportHold?.active() || !!homeMoved(),
+      log: sink,
       off: () => retired() || importWaits() || !!ctx.startHeld || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
     }).stop;
     // (the alert sweeps start in live(), once the notice log exists: an alert sent before it would skip that channel)
@@ -901,6 +914,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       auditRefused(ctx, call, e);
       throw e;
     }
+    // A request that returns without a line left during its checks (its client disconnected): it still gets its one line.
+    if (!call.written) auditClosedEarly(ctx, call);
   }
 
   /**
@@ -930,7 +945,17 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (!call && plain && (await scimRoute(ctx, req, res, seg, method))) return;
     // a signed webhook that starts a watcher's check (#1751): no session, the signature is the check
     if (!call && plain && (await webhookRoute(ctx, req, res, seg, method))) return;
-    const caller = call ? serviceCaller(ctx, req, call, as) : await requireSession(ctx, req, method);
+    // a request that disconnects stops its checks and its route (#1710, #2017): the listener is attached before the first wait
+    const gone = new AbortController();
+    const onClose = (): void => gone.abort();
+    res.on("close", onClose);
+    let caller: User;
+    try {
+      caller = call ? serviceCaller(ctx, req, call, as) : await requireSession(ctx, req, method);
+    } catch (e) {
+      res.off("close", onClose);
+      throw e;
+    }
     // in a view an unexpected error gets the fixed sentence of a user
     const admin = as === undefined && caller.role === "admin";
     let user = caller;
@@ -942,13 +967,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (!rule) throw new HttpError(404, "not found");
       where = rule.path;
       // the GitHub reads for platform access (#1711) happen here, so that authorize() and the list filters stay synchronous
-      await preparePlatformAccess(user);
-      // a request that disconnects aborts the call to the access decider (#1710)
-      const gone = new AbortController();
-      const onClose = (): void => gone.abort();
-      res.on("close", onClose);
       try {
+        if (gone.signal.aborted) return;
+        await preparePlatformAccess(user);
+        if (gone.signal.aborted) return;
         await authorizeAsking(ctx, user, rule, seg, gone.signal);
+        if (gone.signal.aborted) return;
         // the answers that the filters of a list need are asked here too, so that they can stay synchronous
         await prepareSight(ctx, user, rule, seg, gone.signal);
       } finally {
@@ -970,6 +994,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (admin || e instanceof HttpError) throw e;
       log(`api ${method} ${where}: ${(e as Error).message}`);
       throw new HttpError(500, USER_ERROR);
+    } finally {
+      // every path, also the ones before the checks and the ones after the route
+      res.off("close", onClose);
     }
   }
 
@@ -1191,7 +1218,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
           recoverPendingFolds(scheduler.newestWhere((b) => b.flow === "pr-review", Number.MAX_SAFE_INTEGER), {
             load: (id) => {
               const s = scheduler.get(id);
-              return s && { githubRepo: s.vars?.github_repo, runDir: s.runDir };
+              return s && { githubRepo: s.vars?.github_repo, runDir: s.runDir, startedAt: s.startedAt };
             },
             busy: (id) => scheduler.isActive(id) || scheduler.isQueued(id),
             stopped: () => closed,
@@ -1375,6 +1402,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopSignInSweep();
       stopDependencySweep();
       stopHealthSweep();
+      stopFaultPollSweep();
       // deliveries in progress are cancelled; the close waits (at most 5 s) until they gave back their attempt
       const alertsIdle = Promise.race([Promise.all([stopAlertSourceSweep(), stopAlertRetrySweep()]), new Promise<void>((resolve) => setTimeout(resolve, 5000).unref())]);
       stopCopilotRecovery();

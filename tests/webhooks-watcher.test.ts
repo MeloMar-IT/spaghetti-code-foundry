@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -99,6 +99,18 @@ it("queues the ticket's story although the label list is cut before it", async (
   await finishAll();
 });
 
+it("queues a ticket whose issue state comes back in capitals, and refuses a closed one (#2085)", async () => {
+  const id = `${Math.trunc(performance.now())}`;
+  gh.setBugIssues([rest(140, { state: "OPEN" }), rest(141, { state: "closed" })]);
+  expect((await deliver(`w-caps-${id}`, 140)).status).toBe(202);
+  await vi.waitFor(() => expect(queued()).toContain("140"), { timeout: 15_000, interval: 20 });
+  expect((await deliver(`w-caps-closed-${id}`, 141)).status).toBe(202);
+  await vi.waitFor(() => expect(logs.some((l) => l.includes("webhook ticket #141 is not ready"))).toBe(true), { timeout: 15_000, interval: 20 });
+  await idle();
+  expect(queued()).not.toContain("141");
+  await finishAll();
+});
+
 it("starts nothing for a ticket without the label, for a pull request and for an unknown number", async () => {
   gh.setBugIssues([rest(50), rest(60, { labels: [] }), rest(61, { pull_request: {} })]);
   for (const n of [60, 61, 62]) {
@@ -179,6 +191,31 @@ it("starts the check with the ticket after a stop between the saved reservation 
   await begin();
   expect((await deliver("w-stop", 100, ts)).status).toBe(409); // a repeat starts nothing twice, and nothing is lost:
   await vi.waitFor(() => expect(queued()).toContain("100"), { timeout: 15_000, interval: 20 });
+  await idle();
+  await finishAll();
+});
+
+it("takes up saved tickets at the end of a later check when they could not be read at start (#2045)", async () => {
+  gh.setBugIssues([rest(130)]);
+  const stop = vi.spyOn(ctx.watchers, "kickNow").mockImplementation(() => { throw new Error("stopped here"); });
+  expect((await deliver("w-unread", 130)).status).toBe(500);
+  stop.mockRestore();
+  expect(unfinished()).toEqual(["130"]);
+  close();
+  const path = join(home, DELIVERIES_FILE);
+  const kept = readFileSync(path, "utf8");
+  const mark = logs.length;
+  writeFileSync(path, "{");
+  try {
+    await begin();
+    await idle();
+    expect(logs.slice(mark).some((l) => l.includes("could not be taken up") && l.endsWith("tries again"))).toBe(true);
+    expect(queued()).not.toContain("130");
+  } finally {
+    writeFileSync(path, kept);
+  }
+  ctx.watchers.kickNow("web-w"); // no restart: the end of this check takes the ticket up
+  await vi.waitFor(() => expect(queued()).toContain("130"), { timeout: 15_000, interval: 20 });
   await idle();
   await finishAll();
 });

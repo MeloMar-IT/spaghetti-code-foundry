@@ -45,7 +45,7 @@ const isStr = (v: unknown): v is string => typeof v === "string";
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** Reads the file's text. `undefined`: broken (start fresh). `"newer"`: written by a newer version (leave it alone). */
+/** Reads the file's text. `undefined`: broken (set aside, then start fresh). `"newer"`: written by a newer version (leave it alone). */
 export function parseNotices(raw: string): NoticeState | "newer" | undefined {
   let d: unknown;
   try {

@@ -290,6 +290,7 @@ const HISTORY: CatalogueItem[] = [
 
 const JOBS: CatalogueItem[] = [
   item("state", "*.lost", "empty marks that history of a record was lost, for the reliability targets and the product fault lists"),
+  item("state", "notices.json.broken-*", "a notices file that could not be read as notices, kept as it was (it may hold text that was not redacted)", PERSONAL),
   item("state", "monitor-findings.json.broken", "a findings file that could not be read"),
   item("state", "monitor-incidents.json.broken", "an incident file that could not be read"),
   item("state", "monitor-incidents.product-faults.json.broken", "a file of product fault incidents that could not be read", PERSONAL),
@@ -297,6 +298,10 @@ const JOBS: CatalogueItem[] = [
   item("state", "monitor-incidents.recovery.json.broken", "a recovery file of the incident record that could not be read", PERSONAL),
   item("state", "product-faults.json", "faults the products of watched repositories reported, with their redacted alert text", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-faults.investigations.json", "what the read-only investigation found for each product fault (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-faults.sources.json", "where each product fault from a fault source came from: its link and culprit (kept apart so an older version cannot drop them)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-faults.sources.broken-*.json", "copies of a fault source file that could not be read or was partly damaged, one per recovery", PERSONAL),
+  item("state", "product-faults.resolved.json", "when a fault source said a product fault was resolved, such as a resolved PagerDuty incident (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-faults.resolved.broken-*.json", "copies of a resolved-note file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.hotfix.json", "the urgent state of each product fault and the urgent alerts not yet applied: approvals and decisions of people (kept apart so an older version cannot drop them)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-faults.stories.json", "the bug story made for each product fault, and why there is none (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-faults.verify.json", "the check of each product fault after its fix was released, the counts seen before, and the failed health checks (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
@@ -304,6 +309,8 @@ const JOBS: CatalogueItem[] = [
   item("state", "product-faults.stories.broken-*.json", "copies of a fault story file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.investigations.broken-*.json", "copies of an investigation file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.broken-*.json", "copies of a fault file that could not be read or was partly damaged, one per recovery", PERSONAL),
+  item("state", "product-fault-polls.json", "where polling of each fault source stopped: an opaque mark of the plugin and the time polling began (no token)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-fault-polls.broken-*.json", "copies of a fault poll file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-health.json", "health faults the Foundry found in the products of watched repositories (a check's address and a fixed reason)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-health-pending.json", "health faults that must open but are not written yet (an address and a fixed reason)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-health.broken-*.json", "copies of a health fault file that could not be read or was partly damaged, one per recovery", PERSONAL),

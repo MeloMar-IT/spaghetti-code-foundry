@@ -747,9 +747,11 @@ A run that stops waits as needs you, and the reason names the command, for examp
 A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
 stops the parent run too.
 
-A built-in shell step that stops a run on purpose, such as a failed baseline, a refused push or an input check, is marked
-`on_failure: "fail"`. Such a step is not retried after a short outage or by the watcher's time-limit retry, because a
-wait would not change its answer.
+A shell step whose `on_failure` names another step is tried again twice after a brief outage (a `503`, a reset connection;
+after 1 and 3 minutes, logged with `↻`) before that step runs. Its other failures go to the handler at once. A built-in
+shell step that stops a run on purpose, such as a failed baseline, a refused push or an input check, is marked
+`on_failure: "fail"`. Such a step, and a step whose `on_failure` is `next`, `end` or `stop`, is not retried after a short
+outage or by the watcher's time-limit retry, because a wait would not change its answer.
 
 When the story itself asks for the refused command, the reason says so (#1088). The Foundry reads the "Done when",
 "Acceptance criteria" and "Tests" lines of the story the run read (`issue-body.md`) and looks for one that asks for
@@ -1512,7 +1514,7 @@ The rules are in the permission table of section 7 (`/api/campaigns`).
 
 ### Faults in your product
 
-A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry can also call the product's health addresses itself (#1800). The Foundry then looks at each new fault once with a read-only agent, keeps the result on the fault, and makes one bug story for a fault the agent judges a bug. The faults of a repository are listed on the page `#/product-faults?repo=owner/name`, and each fault has its own page. It is parts 1, 2, 5, 6, 7, 8, 9 and 10 of the self-repair work (#1799, #1800, #1803, #1804, #1805, #1806, #1807, #1808, #1638).
+A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry can also call the product's health addresses itself (#1800). The Foundry then looks at each new fault once with a read-only agent, keeps the result on the fault, and makes one bug story for a fault the agent judges a bug. The faults of a repository are listed on the page `#/product-faults?repo=owner/name`, and each fault has its own page. It is parts 1, 2, 3, 5, 6, 7, 8, 9 and 10 of the self-repair work (#1799, #1800, #1801, #1803, #1804, #1805, #1806, #1807, #1808, #1638).
 
 - **Set it up:** in `config.yaml`, under the repository (`owner/name`, lower case), name the webhook. `secret` is the name of a stored token credential. The value never goes into the config file, an answer or a log. `owner` is optional: the e-mail of the account that holds the credential; by default it is the first admin.
 
@@ -1526,7 +1528,45 @@ A product can tell the Foundry about a fault in the running product, so the faul
 
 - **Send an alert:** `POST /api/product-signals/<owner>/<repo>` needs no session. The body is JSON with a `title` (up to 500 characters) and optionally `text`, `stack` and `severity` (`critical`, `high`, `medium` or `low`; `critical` makes the fault urgent, see **Urgent faults** below). The header `X-Signature: sha256=<hex>` is the HMAC-SHA256 of the raw body, made with the token. The answer is 200 with `ok`, the fault `id`, its `count` and `created`, and `urgent: true` when the alert made the fault urgent.
 - **Refused alerts:** a bad or missing signature, or a repository with no webhook, answers 401 with the same text for all three. A body over 64 KB answers 413, a body that is not JSON 415, a body without a usable `title` or with a `severity` other than the four above 400, and more than 60 alerts a minute for one sender or one repository answers 429 with `retry-after`. An urgent alert that cannot be recorded or whose urgent mark cannot be saved answers 503; the sender should send it again.
+- **Sentry issues (#1801):** a repository can take new Sentry issues as faults, so no alert has to be forwarded by hand. The built-in `sentry` plugin (`plugins/sentry`) must be listed under `plugins:` in `config.yaml`. Then, under the repository, name the source, the webhook secret, a credential and the Sentry organization and project:
+
+  ```yaml
+  plugins:
+    - module: /absolute/path/to/plugins/sentry/sentry-plugin.mjs
+  product_signals:
+    repositories:
+      owner/name:
+        fault_source:
+          source: sentry
+          webhook_secret: sentry-client-secret   # the stored credential of the Sentry integration's client secret
+          credential: sentry-token               # a stored credential; the token that polling uses
+          poll_minutes: 5                        # optional: ask Sentry for new issues every 5 minutes (1 to 1440)
+          settings:
+            organization: my-org
+            project: my-project
+  ```
+
+  In Sentry, point an internal integration's webhook at the same address as an alert (`/api/product-signals/<owner>/<repo>`) and subscribe to issue events. Sentry signs each request in `Sentry-Hook-Signature` (HMAC-SHA256 of the body, keyed with the client secret); a request with a bad or missing signature answers 401. Only a newly created issue (`issue` / `created`) of the configured project and organization becomes a fault; other events answer `{ ok, ignored }`. Each Sentry issue is one fault, keyed by its Sentry issue id, so a repeat of the same issue adds to `count` and does not make a new record. The fault keeps the issue's permalink (shown as the link on the fault), its culprit and its top frame. Only `https` links without a user or password are kept. The client secret and token are never shown in a response, a log or an agent's environment. 
+
+  **Polling (#2038).** With `poll_minutes` set, the Foundry also asks the Sentry issues API for the project's new issues at that interval, so a new issue becomes a fault when Sentry cannot reach the Foundry with its webhook. The token is the stored `credential`; it goes only as a bearer header, over https, to Sentry. The settings may give `api_url` (https only; default sentry.io) for another Sentry host. Each issue gets the same key and mapping as the webhook, so a polled issue and a webhooked issue make one record. The first look reads from the time polling started for the repository; each later look goes on where the last one ended. That place is kept in the data folder's `product-fault-polls.json`, so polling goes on after a restart. A failed look is tried again at the next interval. Each look reads at most 5 pages of 100 issues, and a longer list is read on the next look, at once. While the Foundry is paused or the switch is off, nothing is polled.
 - **Same fault, one record:** the fault is keyed by the repository, the title and the first stack frame. A second alert with the same key adds to `count` and moves `last seen` on; it does not make a new record. The record starts in state `open`.
+- **PagerDuty incidents (#1802):** a repository can also take PagerDuty incidents as faults. The built-in `pagerduty` plugin (`plugins/pagerduty`) must be listed under `plugins:` in `config.yaml`, like the Sentry plugin. Under the repository, name the source, the webhook's signing secret, a credential and the PagerDuty service:
+
+  ```yaml
+  plugins:
+    - module: /absolute/path/to/plugins/pagerduty/pagerduty-plugin.mjs
+  product_signals:
+    repositories:
+      owner/name:
+        fault_source:
+          source: pagerduty
+          webhook_secret: pagerduty-signing-secret   # the stored credential of the webhook's signing secret
+          credential: pagerduty-token                # a stored credential; required by the configuration, not sent anywhere by this plugin
+          settings:
+            service_id: PABC123                      # the PagerDuty service whose incidents are faults
+  ```
+
+  In PagerDuty, add a v3 webhook subscription for the service at the same address as an alert (`/api/product-signals/<owner>/<repo>`). PagerDuty signs each request in `X-PagerDuty-Signature`; a bad or missing signature answers 401. `incident.triggered` of the service opens a fault keyed by the incident id, and a repeat of the same incident adds to its count. `incident.resolved` of the service notes the fault as resolved: the fault itself stays as it is, and its detail shows `resolvedAt` under `source`. A resolve that arrives before its triggered event is not kept. Only `https` links are kept. The signing secret and token are never shown in a response, a log or an agent's environment.
 - **Look at the fault:** at a normal monitor check, the Foundry looks at up to 3 open faults of the configured repositories, one after another, with a read-only agent. The agent reads the fault text and a clean copy of the default branch with its 20 newest commits, and may only read files. It does not change code, and it gets no token of the product, GitHub, Sentry or PagerDuty. Its answer is one of three verdicts: `bug` (the code is wrong; the likely commit is named), `one-off` (a one-time hiccup that needs no change) or `person` (only a person can fix it; the answer says what to do). Each answer lists the cause, the evidence (marked `observed`, `inferred` or `unknown`) and the files involved. A check does not look at a fault again when the answer is `bug` or `person`. A `one-off` waits 24 hours, and then only a newer alert brings it back. An attempt that gives no usable answer (a limit, a failed checkout or call, an unclear answer) is tried again after 1 hour. The answer is stored on the fault record in `product-faults.json`. The spend limits of the monitor's own investigations apply (`monitor.investigate` in the settings), and nothing is looked at while that switch is off.
 - **Bug story:** a fault judged `bug` gets one bug story in its own repository (`owner/name`), made with the owner's GitHub sign-in and the build label of the flow. The story title starts with `Product fault:`, and its body has the cause, the suspected commit, the files and the evidence. A hidden marker in the body finds the story again, open or closed, so a fault never gets a second one, even when a create answer was lost. `one-off` faults get no story. A `person` fault gets none either, and is shown as `forPerson`. No story is made, and the reason is kept on the fault as `problem` (shown in the list), when the autonomy level of the flow does not let a story push, when no issues watcher follows the repository, when the monitor is not allowed to make stories (off, quiet time or the circuit breaker is open), or when the daily or per-check limit of stories is used up. Fault stories count in the same limits as the Reporter's stories, in the same count file (`monitor-stories.json`, keyed by repository and issue number, so #101 of two repositories counts twice). A story that was made but could not be counted is kept as pending: the next check counts it without making a second one, and the other faults' stories wait until it is counted. When the count cannot be read, no fault story is made and the reason says so (`problem`). A check tries at most 3 faults: those with a pending story first, then the faults never tried, then the one tried longest ago, so a fault whose story keeps failing does not block the others. A failed GitHub call waits for the next check. A check spends at most 6 GitHub calls on faults; the listing's extra page (read to learn whether there is a next page) is counted in them, so a candidate needs 5 calls to start.
 - **Urgent faults (#1805):** a fault is urgent when an alert carries `severity` `critical`, or when a person clicks **Mark urgent** on the fault's page while the fault has no story yet. An urgent fault judged `bug` gets its story with no labels, so the watcher does not start it. The story waits until a person decides, and the fault page and Your turn say so:
@@ -2224,6 +2264,8 @@ in a service account's scope).
 - Notices are recorded whether or not a macOS or Slack channel is set. With `FACTORY_NO_NOTIFY=1` the
   notifier is off and nothing is recorded.
 - Known secret values are redacted from `title`, `text` and `link`.
+- A `notices.json` that cannot be read (a disk or permission error) is left as it is; the notices stay in memory until the
+  next restart. A file that reads but is not a valid record is kept as `notices.json.broken-<ms>-<n>` before a new one starts.
 - Notices are kept for 7 days. A `since` older than that, or newer than `seq`, answers `reset: true`
   with no notices: read the current state through the normal routes, then keep the new `seq`.
 
@@ -2467,7 +2509,7 @@ content, or ask for approval. It never gives access that a rule denied.
   same note, in the same try. A reviewer step that ran out of time starts a new session, with the
   note. A step that stopped for any other reason works as before.
 - **A story that ran out of time is tried again by itself.** In a story run of a watcher, a Claude or shell step that ends on its time limit does not fail the run. The run stops, with no `Factory_ERROR`, no failure comment and no model call; the watcher resumes it, and the issue gets one comment per retry, such as ``ran out of time in `implement`; trying again (1 of 2)``. The label stays working while the retry waits for a free slot (and while a helper's cap holds it back). A retry that is cancelled while it waits ends the run and is not counted. The limit is `auto_retry.timeouts` (default 2), counted per story over all its runs. After the last retry the run fails and goes to Needs you as before. A time-out is not retried when the step has its own `on_failure` path, when it is inside a sub-flow or a parallel step, when a person stopped the run, a budget stopped it, the baseline failed, or the run is from the UI or the command line. A retry claims its code areas again before it codes; if another run holds them, it waits and keeps its workspace and session.
-- **A failed shell step is tried again by itself.** When a shell step fails, the Foundry waits 1 minute and runs the step again; if it fails again, it waits 3 minutes and tries once more. A failure that says a service was briefly unavailable or busy (for example `503 Service Unavailable`) always gets these 2 retries. Any other failure gets the number of retries set by `FACTORY_SHELL_FAILURE_RETRIES` (0 to 5; default 2; `0` turns the retry off for other failures). The log shows each try as a line that starts with `↻`, with the failure text and the number of the retry. After the last try, a step that still fails logs "no retry left" and the run stops as before. A test step whose own test run did not start, because `tools/test-slot` could not record it, is tried again with the same count, also when it has an `on_failure` path; its log line says `the tests did not start`. Auth errors, time-outs, other steps with their own `on_failure` path (including `on_failure: fail`, which opts a step out), and failed checks on a command that ran fine are not retried. Steps that run in a sub-flow or in parallel are not retried this way. A cancel while the Foundry waits ends the run as cancelled. The count is saved with the run, so a restart during the wait does not give the step more retries.
+- **A failed shell step is tried again by itself.** When a shell step fails, the Foundry waits 1 minute and runs the step again; if it fails again, it waits 3 minutes and tries once more. A failure that says a service was briefly unavailable or busy (for example `503 Service Unavailable`) always gets these 2 retries. Any other failure gets the number of retries set by `FACTORY_SHELL_FAILURE_RETRIES` (0 to 5; default 2; `0` turns the retry off for other failures). The log shows each try as a line that starts with `↻`, with the failure text and the number of the retry. After the last try, a step that still fails logs "no retry left" and the run stops as before. A test step whose own test run did not start, because `tools/test-slot` could not record it, is tried again with the same count, also when it has an `on_failure` path; its log line says `the tests did not start`. Auth errors, time-outs, a step whose `on_failure` names another step gets the same 2 outage retries before that handler runs, and its other failures go to the handler at once, with no retry. `on_failure: fail` (and `next`, `end` or `stop`) opts a step out of the outage retry too. Auth errors, time-outs, and failed checks on a command that ran fine are not retried. Steps that run in a sub-flow or in parallel are not retried this way. A cancel while the Foundry waits ends the run as cancelled. The count is saved with the run, so a restart during the wait does not give the step more retries.
 - **A crashed agent step is tried again by itself.** A top-level agent step of a run that ends with no result, or whose Codex or Copilot session exits with an error, or whose Claude result is `error_during_execution`, is run again after 1 minute, and after 3 minutes if it crashes again. The limit is `FACTORY_AGENT_FAILURE_RETRIES` (0 to 5; default 2; `0` turns it off). Each try is logged with a line that starts with `↻`. A time-out, a cancel, a sign-in or limit error, a step with its own `on_failure` or `on_no_result` path, and a step that makes repository changes (pushes, pull requests or comments) is retried only when it crashed before the Foundry carried out any of its repository requests and the step has no connectors, because a repeat could repeat a push, pull request, comment or connector write that already ran. Nor is a step inside a sub-flow or in parallel, or a step whose access or environment check failed. After the last try the step fails as before.
 - **An agent step that cannot reach its AI service is tried again by itself.** An overloaded, "at capacity" or briefly unreachable service (not a sign-in error) is tried again in the same step after 1 minute, and after 3 minutes if it is still unavailable. Each try is logged as a line that starts with `↻` and ends with `(retry 1 of 2)` or `(retry 2 of 2)`. When no retry is left, the log says `still unavailable — no retry left, the run pauses`, and the run pauses as before.
 - **A story that keeps timing out goes to the planner to be split.** When `implement` has used its automatic retries and times out again, the run does not fail. The story goes to the planner with the reason "too big for one coding turn: timed out N times" (in `issue-gitflow` and `issue-code-daily`). The planner reads the unfinished work in the run's folder (`git status`, `git diff --stat`) and changes nothing. The unfinished work stays in the run's folder and is not pushed. A proposed split goes through the usual split gate. A split the planner advises against, or a question it asks, goes to Needs you. If the planner gives neither a split nor a question, or fails, the run fails and does not build. A time-out in another step, and runs of older or custom flows, fail as before.
@@ -3780,11 +3822,14 @@ too.
 and merge the pull request: `story pr-open` and `story pr-merge` ask the server, which calls the plugin and
 prints its answer; the step never gets the plugin's secret. `story pr-merge <branch>` merges only the pull
 request that the same run opened for that repository and branch. `story pr-checks`, `pr-reviews`,
-`pr-comment` (without `--marker`) and `ci-last` work the same way, so the review, checks and comment steps
-of the built-in flows can run there. `ci-last` reads the commit of `origin/<branch>` in the checkout, so the
-branch must be fetched first. `ci-failed-run`, `ci-run` and `ci-failed-log` exit with an error, because the
-platform has no CI run ids. Every other `pr-` and `ci-` command of `story` exits with "not available on code
-platform <name> yet". A step that asks for repository access on a platform
+`pr-comment` (without `--marker`), `pr-edit` (`--title`, with the text on stdin) and `ci-last` work the same way,
+so the checks and comment steps of the built-in flows can run there. `ci-last` reads the commit of `origin/<branch>`
+in the checkout, so the branch must be fetched first. `pr-checks` ends before the step's time limit: when the checks
+have not finished by then (one minute before the step ends), it exits with an error that says so and prints the last
+checks list. `ci-failed-run`, `ci-run` and `ci-failed-log` exit with an error, because the platform has no CI run ids.
+`pr-review` (`info`, `post` and `status`) exits with "pr-review is not available on code platform <name> yet" and
+does not call `gh`, because the plugin contract cannot read or review a pull request yet. Every other `pr-` and `ci-`
+command of `story` exits with "not available on code platform <name> yet". A step that asks for repository access on a platform
 no plugin supplies is refused with a clear message. On GitHub nothing changes. A call whose outcome the
 server could not record is not repeated: check the platform before you rerun the step.
 
@@ -4650,7 +4695,11 @@ Each line comment that the review posts has a kind: security, correctness, error
 - **Accepted** when a later push resolves the thread with a fix, when someone with write access gives the comment a 👍, or when they reply with thanks, agreement or a `/fix` request.
 - **Rejected** when someone with write access resolves the thread without a change, gives it a 👎, hides it, or replies that it is not a bug, a false positive or by design.
 
-Only people with write access count; anyone else's reaction or reply is ignored. The outcomes are read at the start of a later review run and saved when that run ends. A failed save is tried again at the next start of the Foundry.
+Only people with write access count; anyone else's reaction or reply is ignored. The outcomes are read at the start of a later review run and saved when that run ends. The Foundry also reads them on its own, after each review check: a few reviewed pull requests per check, each open one about every 6 hours, and a closed one once more when it closes. So a 👍 or a reply after the last push still counts. A failed save is tried again at the next start of the Foundry.
+
+A big pull request is read a page at a time over several checks (one page of 100 threads and up to 50 people per check). Its counts are saved only when the whole pull request has been read. A read that is too big to finish (more than 50 pages of threads, 500 people or 1,000 outcomes) is never saved as complete, so a closed pull request does not get a partial count. A read that is older than 6 hours starts again from its first page.
+
+With a GitHub App token there is no login of the Foundry's own. The Foundry then counts as its own the reviews and comments that GitHub marks as written by the account the token acts as, as a review run does. Without a login, a resolved thread counts neither as accepted nor as rejected, since the Foundry cannot tell its own name in the resolver field. Thumbs and replies still count. If GitHub marks none of the reviews as the Foundry's, the pull request's counts are not changed.
 
 - **Rates.** The rate of a kind is accepted ÷ (accepted + rejected), in percent. Comments that nobody has decided yet count as posted only.
 - **Dropping (on by default).** A kind stops being posted for that repository when it has at least **minComments** decided comments (default 20) and its rate is below **minRate** (default 20 %). Security, correctness, error handling and data loss are never dropped, whatever their rate. The review body says how many findings were left out and of which kinds; those findings are not counted in the merge check. A dropped kind gets no new comments, so it stays dropped until you change the settings.
@@ -4724,6 +4773,7 @@ watchers:
   - **started**, when the run starts, with a link to the run;
   - **the plan**, once per planning round (its `PLAN_STATUS` and `ROUTE` lines are left out);
   - **needs more information**, with the questions. Answer them in a comment on the ticket, or on the run page;
+  - **waits for approval**, with the approval message and the commands to use (see below);
   - **finished**, with the pull request link and the summary of the work;
   - **could not finish**, with the reason of the failure.
 
@@ -4753,6 +4803,37 @@ watchers:
   at a later check.
   A check reads the replies of at most 20 waiting tickets. The place rotates from check to check, so a run
   that is 21st in line is reached at a later check.
+- **Approving on the ticket (#1949).** A run that waits at an approval step posts "waits for approval" with
+  its message, once for each wait. Then a person can decide on the ticket with `/approve note` or
+  `/reject note` (the note is optional; it is cut to 2,000 characters). The run goes on at the next check,
+  and the decision is written in the run log and in the step's output as `approved by <account id>: note`
+  or `rejected by <account id>: note`.
+  - **Who may approve.** The comment's author must have a Jira account mapped to a Foundry account (an admin
+    maps it with `PUT /api/users/:id/jira-account`). That account must be active and not a service account,
+    a member of the run's workspace or an admin, and have the `approve` permission on the run's repository
+    (a role or a grant). With `approvals.four_eyes` on, the person who started the run cannot approve it. When
+    platform access is on, the account must also have write access to the repository. Any error while
+    checking means no.
+  - **Only commands after the approval comment.** Only `/approve` and `/reject` comments written after the
+    run's "waits for approval" comment count, and only for that wait. A later wait needs a new comment.
+    Comments by the Foundry, comments with a Foundry marker and `/overrule` never count.
+  - **A command that is not allowed.** A mapped person who may not approve gets one comment, "did not use
+    this /approve or /reject: its author may not approve this run", which names neither the person nor the
+    reason. The run keeps waiting. That command never counts later, even if the person gets the right
+    afterwards or the comment is deleted. The first allowed command decides the run; an earlier refused one
+    is still answered.
+  - **People who are not mapped.** A comment by a person without a mapped Foundry account, or by a mapped
+    account that is blocked, gets nothing on the ticket and never counts later. The run log gets the line
+    `· Jira: a comment by a person who is not mapped to a Foundry account was ignored (comment 10042)` once
+    for each comment. The comment's text is never written.
+  - **Decisions are checked again.** A decision is used only if the run is still waiting at the same wait.
+    A run that moved on before the decision is used gets no decision, and the log says so.
+  - **Which watchers.** This works for any flow of a Jira watcher with an approval step. The built-in
+    `jira-story` flow has none yet.
+- **Downgrade.** Before you go back to an older version, wait until no approval decision is queued (each run
+  that waited has moved on). An older version does not check the wait of a decision, so it could apply a
+  queued one to a later wait of the same run. The ticket markers still prevent a second comment after a
+  downgrade.
 - **Status changes.** With `jira_transitions`, the ticket moves to `started` after the started comment, and
   to `done` after the finished comment. The names are the status names of your Jira workflow. If Jira has no
   such status, the ticket does not move: the watcher says so in the log and tries again at later checks.
@@ -5560,7 +5641,9 @@ watcher says so (see [Why is nothing happening?](#why-is-nothing-happening)) and
 whether to cancel the run. A GitHub label command that does not answer is stopped after 30 seconds: the check's log shows it as failed, and the next label change for that issue goes ahead. Every label change is in the card's **Recent activity**. Next to the
 repository the card shows **last successful check …**, also when the newest check failed.
 
-**A retry asked for by removing the failed label.** If you remove `factory:failed` to retry a story and the start is held (by the base check, the run limit, a lock or a slot), the watcher keeps the retry and starts the run when the hold ends. The retry is taken back, and the card's **Recent activity** says so, when the run has started, when the failed label or another status label is back on the issue, or when the issue is closed or loses the trigger label. To ask again after a retry was taken back, remove the label. A saved retry of an issue outside the watcher's current list is checked on GitHub, a few per check; it is dropped only when GitHub says the issue is closed or no longer has the trigger label. If GitHub cannot be read, the retry is kept.
+**A retry asked for by removing the failed label.** If you remove `factory:failed` to retry a story and the start is held (by the base check, the run limit, a lock or a slot), the watcher keeps the retry and starts the run when the hold ends. If the failed label comes back on the issue while its run is still the failed one, the retry is kept: the watcher puts `factory:waiting` back and the card's **Recent activity** says so. This happens once for each saved retry until the watcher restarts; a second put-back keeps the retry and the activity says how to let it go ahead (remove the failed label) or take it back (close the issue or remove the trigger label). The retry is taken back, and the activity says so, when the run has started, when the issue is closed, loses the trigger label, or has another status label on it. To ask again after a retry was taken back, remove the label.
+
+**Going back to an older version.** An older version puts `factory:failed` back on a held story, and this version then keeps the retry as described above. Before you go back, stop the server and keep the `retry-asks` folder in the data folder as it is. Install the older version and start it. When you come forward again, start this version and check the activity of each held story before you resume the watchers' normal work: a story whose failed label was put back should show `factory:waiting` again, and its run should start when the hold ends. If a retry was taken back instead, remove the label to ask again. A saved retry of an issue outside the watcher's current list is checked on GitHub, a few per check; it is dropped only when GitHub says the issue is closed or no longer has the trigger label. If GitHub cannot be read, the retry is kept.
 
 The labels follow the end of a run whoever drives it: the service, the interface, or `scf resume` in a terminal. When such a run ends, the next check sets the label of its outcome: `factory:done` for a run that succeeded, which also removes the working and trigger labels (the labels in `remove_on_done`), and `factory:failed` for a run that failed. While another process drives a run, the issue shows `factory:working`; the watcher does not resume that run or start a second one beside it. An issue that is closed on GitHub gets the same outcome label when its run succeeded or failed (a split gets none); a stopped or cancelled run only loses its status labels. If GitHub does not take a label write (for example, `gh` does not answer in time), the watcher logs the failure on its own line, and the run's finished line says `label → … not written`; the next check sets the label.
 
@@ -5574,7 +5657,7 @@ pull request. A run that is answered and starts again shows `factory:working` on
 questions. A waiting label on an issue that has no run, or next to another status label, is not changed; the
 issue is listed under **Needs you** on **Today** as waiting for you. Remove the label to start it.
 
-A failed story whose `factory:failed` (`Factory_ERROR`) label you remove to start it over keeps its retry while the start is held (for example by the base check, the limit of new stories per check, a lock or a free slot). It shows `factory:waiting` and starts when the hold ends, also after a server restart. The retry is dropped when the run starts, when the failed label or another status label is back, or when the issue is closed; to take it back, put the failed label on again or close the issue.
+A failed story whose `factory:failed` (`Factory_ERROR`) label you remove to start it over keeps its retry while the start is held (for example by the base check, the limit of new stories per check, a lock or a free slot). It shows `factory:waiting` and starts when the hold ends, also after a server restart. The retry is dropped when the run starts, when another status label is on the issue, or when the issue is closed or loses the trigger label; to take it back, close the issue or remove the trigger label. When the failed label comes back while the run is still failed, the retry is kept and `factory:waiting` is put back.
 
 **Something to do.** A question that needs something only you can do keeps the needs-info label, and `/defaults` does not answer it. The story waits with no run, no cost and no comment until someone answers on the issue, or the file the question names is on the develop branch (the default branch without gitflow). The Foundry checks for that file at each check: when it is there, it posts one note ("Nothing needed from you — …, so the Foundry goes on.") and resumes the story. It does this at most twice for one issue; after that the story waits for a person. A file path that is not a plain repository path is not checked. While every open question waits for a file, an answer that only takes the recommendation ("Go with the recommendation." or `/defaults`, with nothing else) does not resume the story: the run would only ask again. The story keeps waiting for the file, and the Your turn item says that going with the recommendation cannot do it. Any other answer, or an answer to a question that is not an owner action, resumes it as usual.
 
@@ -6038,6 +6121,7 @@ Before `fix_findings`, a shell step (`rule_fix`) fixes the findings that a fixed
 
 - **Formatting.** A finding that only the static check raised is fixed by the repository's own formatter, but only when the repository has one: a formatter pinned for the repository, or else one that `tools/detect-commands` finds (a `format` script in `package.json`, `gofmt`, `cargo fmt`, Spotless, or a `format:` target in a Makefile). The formatter may change only the story's files. Every other file goes back as it was, and the static check runs again. A passing check takes the finding off the list.
 - **Version bumps.** A review finding that names one manifest (`package.json`, `Cargo.toml`, `pyproject.toml` or `gradle.properties`) and one higher version (`x.y.z`) is applied by rule, in the form "bump the version in <file> to <x.y.z>". The repository's test command must pass with the bump, or the bump is undone and the finding goes to the fix step. A bumped finding stays on the list, marked as applied, until the review confirms it. If the manifest already has the asked version (a restart after the write), it is not written again: the tests check it, and the finding is marked as applied only when they pass. A finding that asks for something else, or names two files, is left to the fix step.
+- **A stopped formatter.** Before the formatter runs, the step saves the story's files in `rule-fix-pending/` of the run folder. If the run stops while the formatter writes, the next run puts those files back before it reads the findings. The record is removed when the files are back at HEAD. If the record does not match the run (the HEAD or the `findings.json` differs, or the record is damaged), the step stops with an error that names `rule-fix-pending/` and changes nothing, so the record can be checked by hand.
 - **What is left.** Findings that were not fixed this way go to `fix_findings`, unchanged. When none is left, no fix agent runs and the story goes on to the docs step. A run that has risky collect in it skips this step.
 
 The fixes are checked again by the same checks. A static check that still fails leaves its finding on the list. The log says which findings were fixed by rule and why any were not.
@@ -6600,9 +6684,11 @@ flowchart LR
     approval. With a name set, the Foundry asks the gate before a story merge, a hotfix, a back-merge, a
     version commit or a conflict resolution is pushed to `develop` or `main`. The request holds the
     repository, the exact commit SHA, a summary of the diff (file and line counts, never paths or code)
-    and the security gate's findings. The step waits up to 24 hours, and while it waits it can hold the
-    `develop` turn of other runs. Only a yes for that exact commit lets the push go on; a new commit
-    needs a new yes. No answer, a timeout, a refusal or an error stops the run, and nothing is pushed.
+    and the security gate's findings. The step waits up to 24 hours. Only a yes for that exact commit
+    lets the push go on; a new commit needs a new yes. While it waits, the run does not hold the
+    `develop` turn (#2014): it takes the turn again after the yes, and checks that develop is still the
+    base that was asked about. If develop already has the approved commit (a push that landed before a restart), the run goes on to its cleanup and does not ask again (#2088). A read of develop before the push is tried up to 3 times, waiting 30 s and then 60 s (`FACTORY_PUSH_RETRY_SEC` sets the first wait); if all tries fail, nothing is pushed. If it cannot take the turn again in time, the story fails and nothing is
+    pushed. No answer, a timeout, a refusal or an error stops the run, and nothing is pushed.
     The answer is recorded in the run evidence (`merge-approval/` records). A batch of stories is not
     pushed while the setting is set, `release-daily` skips its SonarQube fixes and a local release does
     not update `main` while it is set, and the release pull request into `main` has no approval step yet.
@@ -6907,7 +6993,7 @@ flowchart LR
 - **Size limit:** a plan over 15 files or about 800 lines of production code (tests and docs
   don't count) is split into smaller issues instead — automatically when the split risk is low
   (`max_files`, `max_code_lines`). A split part may be up to 25% over each limit and is built as one change
-  (see "Issues that are too big").
+  (see "Issues that are too big"). `scf size` gives the same verdict for a plan, without a story run (see "How big a story is").
 
 #### The human-in-the-loop pipeline
 
@@ -7690,6 +7776,7 @@ What happens then:
 - **Updates and old images.** A self-update builds the new version's run image before it switches; if that fails, the update stops and the old version keeps running. `scf containers` then removes old run images that no run needs. It keeps its own version, the two before it, every newer one, the version the update replaced, and every image a run still holds. Several installs on one computer share these images: each marks the ones it uses with a tag `scf-run-claim:<version>_<install>`, and removes only an image it marked itself and that no other install marks. An image nobody marked (for example from before this version) is never removed; remove it by hand with `docker image rm`.
 - If the server or the machine crashes, a container can be left running. `scf containers` checks at its start and then every 5 minutes, and removes each of this Foundry's containers whose run is no longer active. A container of a run that is still active, and containers of other installs, are never touched.
 - A run refuses at once, before its first step, when it cannot run in a container: a team's run, a flow whose workspace is not `empty`, or the default image when its local run image `scf-run:<version>` is missing (the message says to run `scf images build`). It fails with the reason; set `containers.runs` to `off` to run it as before. The same goes for a run on a private repository that has no GitHub token for its container (its repository does not sign in with the GitHub App, for example it uses a personal token, a deploy key or the machine's `gh` login): the message says to connect the repository with the GitHub App on its page, or to switch run containers off. A public repository runs without a token, and so does a repository whose visibility the Foundry cannot tell.
+- **A run whose GitHub steps cannot sign in stops before its first step (#2078).** A fresh run stops at once, with no container started, when its flow (or a sub-flow) has a step that signs in to the repository and the repository's record for the run's owner has neither the GitHub App (with an installation) nor a stored token. That covers a repository that is not connected, one that uses a deploy key, and a run with no owner. The message says to connect the repository with the GitHub App on its page, or to switch run containers off (Settings, Run containers). The check reads no secret. A resumed run is not stopped by it, and neither is a flow with no such step.
 - **Tools.** Before the first step, the server checks that the run image has the tools the flow needs: `git` and `gh` always, and `claude` and/or `codex` when an agent step uses them. A run whose image lacks one fails at once, before its first step, with "the run image has no <tool>" (the run log and the run page show it), and its container is removed. Set `containers.image` to an image that has the tool, or build the local run image with `scf images build`. The run log says "the run image has …" when the check passes.
 - A shell step with its own Docker image (`sandbox.docker_image` in the flow) fails at once with a message, because a container cannot start another container. Remove the image from the step, or turn `containers.runs` off.
 - **Context files.** An agent step can read the context files its prompt names, read only. Before the step, the server copies each file of the run's `context/` into the run's request folder, which the container sees as `/scf/requests/context/<id>`. The copies follow the same size check, and a link is never followed. A step picked up after a server restart keeps the copies it already has. If a named file is missing or changed, the step stops at once with "CONTEXT_UNUSABLE container-copy" and names the file without a host path, so an agent does not ask you for facts that are in the issue.
@@ -8021,7 +8108,7 @@ A repository can be closed to service accounts: in its Run settings, tick **Clos
 
 If the person is blocked, removed, or cannot sign in under the current sign-in mode, the account's requests get 403 with the reason, and an open stream ends. Health shows the same reason for a running managed service. The check runs on every request, so a block takes effect at once.
 
-**Audit lines and the client label.** Every request of a service account is in the audit log as one `service-request` line: the account, the method and route, the status and, with `actsFor`, the person. A change (`POST`, `PUT`, `PATCH`, `DELETE`) gets its one line when its response is done, with the status `ok` or `failed`. A read (`GET`) gets its line before it runs. A refusal keeps its line. Bodies, answer texts and tokens are never written to a line.
+**Audit lines and the client label.** Every request of a service account is in the audit log as one `service-request` line: the account, the method and route, the status and, with `actsFor`, the person. A change (`POST`, `PUT`, `PATCH`, `DELETE`) gets its one line when its response is done, with the status `ok` or `failed`. A read (`GET`) gets its line before it runs. A refusal keeps its line. A request whose client disconnects during its checks gets a `failed` line with the detail "the connection closed early". Bodies, answer texts and tokens are never written to a line.
 
 A program may send the optional header `X-SCF-Client: <label>` to say which of its devices or clients made the request, such as `X-SCF-Client: kiosk-2`. The label is written at the end of the line as `client <label>`. It is a label the program chooses, not proof of which device sent the request. Control characters are removed, surrounding spaces are trimmed, and a label longer than 64 characters is cut to 64; a label is never refused. A request without the header writes no `client` part. The label shows as the Client field of an entry on the Audit page and in `GET /api/audit`, and the Client filter and the `client` filter of `GET /api/audit` and `GET /api/audit/export` find lines by it.
 
@@ -8793,7 +8880,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/identity/callback` | yes | yes | summary | finish an identity provider sign-in (#1706): the provider sends the browser back here; needs no session; 404 without a provider that redirects; 503 when the provider fails; a service token is refused |
 | `POST /api/identity/finish` | yes | yes | summary | take the sign-in answer that the identity provider's site posts (#2055): needs no session and is open to a POST from another site; only application/x-www-form-urlencoded, at most 64 KiB and 20 fields (413, 415); 303 to the provider's location; 404 without a provider that takes posted answers; 503 when the provider fails; a service token is refused |
 | `POST /api/forgot-password` | yes | yes | summary | ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused |
-| `POST /api/product-signals/:owner/:name` | yes | yes | summary | a product's signed alert for the repository `owner/name` (#1799): needs no session; JSON with `title` (and optional `text`, `stack`), or a health result `{ "kind": "health", "ok": false }` (#1806; a failed one is noted, `ok: true` stores nothing; 200 `{ ok, health }`), and the header `X-Signature: sha256=<hex>`, the HMAC-SHA256 of the body with the token the repository's `product_signals` setting names; 200 `{ ok, id, count, created }`; 400 for a body that is not an object with a `title`; 401 for a bad or missing signature or a repository without the setting (one text for all); 413 over 64 KB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret or the data folder cannot be used; 507 when the fault record is full (a new fault is refused, known faults still count); a service token is refused |
+| `POST /api/product-signals/:owner/:name` | yes | yes | summary | a product's signed alert for the repository `owner/name` (#1799): needs no session; JSON with `title` (and optional `text`, `stack`), or a health result `{ "kind": "health", "ok": false }` (#1806; a failed one is noted, `ok: true` stores nothing; 200 `{ ok, health }`), and the header `X-Signature: sha256=<hex>`, the HMAC-SHA256 of the body with the token the repository's `product_signals` setting names; 200 `{ ok, id, count, created }`; 400 for a body that is not an object with a `title`; 401 for a bad or missing signature or a repository without the setting (one text for all); 413 over 64 KB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret or the data folder cannot be used; 507 when the fault record is full (a new fault is refused, known faults still count); a service token is refused. A request without `X-Signature` to a repository with a `fault_source` (#1801) goes to the plugin that supplies the source: it checks its own signature (for Sentry `Sentry-Hook-Signature`), up to 256 KB; 200 `{ ok, id, count, created }`, or `{ ok, ignored }` for an event that is not a fault; `{ ok, id, resolved: true, noted }` for a resolved report (#1802; `noted` is false when it was noted before); 401 as above; 400 for a body that is not a usable report; 503 when the plugin is missing, slow or fails, or the fault record cannot be read for a resolved report |
 | `GET /api/scim/v2/Users` | yes | yes | secret | SCIM 2.0 (#1709): list the accounts the directory manages (`filter=userName eq "…"` or `externalId eq`, `startIndex`, `count`); needs no session, a SCIM bearer token (`scf_scim_…`, made by `scf user scim token`) and HTTPS (or this computer); 401 for a missing or wrong token or when SCIM is not set up; a service token is refused |
 | `POST /api/scim/v2/Users` | yes | yes | secret | SCIM: create an identity-provider account (`externalId` is the provider's account id, a UUID; `userName`, `displayName`, `active`); 201; 409 when the id, the user name or the e-mail is taken; needs a SCIM bearer token and HTTPS |
 | `GET /api/scim/v2/Users/:id` | yes | yes | secret | SCIM: one managed account; 404 for any other, also a local account; needs a SCIM bearer token |
@@ -9047,7 +9134,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 **Tickets of signed webhooks (#1751).** A watcher reads a list of at most 100 open issues with its label. When a
 webhook names an issue that this list does not show, the watcher keeps the ticket, also across a restart, and looks
 at the issue in every check until it is closed, loses the label, gets an excluded label or is done. So a story that
-waits (a dependency, a limit, an answer) or could not be read is not lost. At most 20 tickets wait per watcher; a call
+waits (a dependency, a limit, an answer) or could not be read is not lost. If the saved tickets cannot be read when the watcher starts, the watcher tries again at the end of its next checks, so it does not wait for a restart. At most 20 tickets wait per watcher; a call
 for one more is answered 409, and its delivery id is not used up.
 
 **Signed webhooks (#1751): how to call one.** An admin creates a webhook for a repository watcher with `POST /api/admin/webhooks` (`{ "watcher": "<watcher id>" }`). The answer holds the webhook `id` and its `secret`. The secret is shown once only; the Foundry keeps it encrypted and never shows it again. To start the check, send the body (empty, `{}` or `{ "ticket": "<issue number>" }`) with these headers:
@@ -12387,7 +12474,8 @@ alert in `FACTORY_MESSAGE`):
 
 Each alert says what happened and what the Foundry already does about it (for example that it went back to the working version, or
 builds reliability work first, and that it writes a postmortem). An alert is sent at most once for each incident (for the budget: once for each
-period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. An alert that a channel did not get
+period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. Its main file also
+keeps the keys of the plugin alerts, so a rollback to an older version does not send them again. An alert that a channel did not get
 (Slack or the desktop failed, or the notify command ended with an error) is tried again on that channel only, after 1 and then 5 minutes,
 3 attempts in all. Then it is kept as failed: `scf alerts list` shows it and `scf alerts retry <key>|all` sends it again. Only one server
 at a time sends an alert; another one on the same data folder takes over when that server's process is gone. In rare cases, such as a
@@ -13021,6 +13109,45 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf policy restore <id> [--force]` | Put back the last-known-good copy of a mandatory policy overlay as `policies/<id>.json`. A valid file is only replaced with `--force`; the replaced file is kept as `<id>.json.replaced-<time>` ([Restore the last-known-good copy](#restore-the-last-known-good-copy)) |
 | `scf policy break-glass --reason "<text>" --for <n>m\|<n>h` | Start a time-limited, audited break-glass record in the data folder. The reason is required (up to 200 characters, no credential-like text) and so is the duration (1 minute to 4 hours). A start while one is active is refused. While it is active, a privileged step that a broken mandatory policy would stop goes on ([Break-glass](#break-glass)) |
 | `scf policy break-glass --end` | End the active break-glass now and write its audit line. Exit 1 when none is active. The steps it let go on are denied again ([Break-glass](#break-glass)) |
+| `scf size <issue-number \| run-id \| plan-file> [--repo owner/name] [--json]` | Say how big a story is from its plan: `small`, `normal`, `large` or `split` (see "How big a story is" below). Exit code 0 a size is given, 2 `unknown` (no plan yet, or no readable `SIZE:` line). Reads only; works when the server is not running |
+| `scf size downgrade` | Take the `size` section out of `config.yaml` so the version before `scf size` can read the file, and keep its values as a comment at the end (see "Going back to an older version" under "How big a story is"). Writes nothing when there is no `size` section. Stop the server first |
+
+**How big a story is.** `scf size` reads the `SIZE:` line of a plan and prints one of four sizes.
+It needs no server and no network, and it prints no cost, price or model name.
+
+```
+$ scf size 1821
+small — 3 files, 120 lines (limits: small 3/150, normal 8/400, large 15/800)
+$ scf size 1821 --json
+{"size":"small","files":3,"lines":120,"mechanical":false,"source":"run 20261230-120000-ab12","limits":{"small":{"files":3,"lines":150},"normal":{"files":8,"lines":400},"large":{"files":15,"lines":800}}}
+```
+
+- The argument is an issue number (the newest run of the issue, or its plan comment when that run
+  has no plan), a run id, or the path of a plan file (up to 1 MB). `--repo` names the repository
+  for an issue that has runs in more than one.
+- `small` is at most `size.small_files` files and `size.small_lines` lines of production code (3 and
+  150 by default). `normal` is at most `size.normal_files` and `size.normal_lines` (8 and 400). `large` is
+  above normal and within `max_files` and `max_code_lines` of the flow (15 and 800). `split` is over
+  those limits: the Foundry splits the story instead of building it. These are the limits `size_gate`
+  uses, so `split` is true exactly when `size_gate` would split the plan.
+- A story takes the larger of its file and line sizes. A plan with `MECHANICAL: yes` keeps its size, and the
+  output says `mechanical`. A plan comment does not show a `MECHANICAL` line, so `mechanical` is `null` in
+  `--json` for it unless the plan says so.
+- `unknown` gives the reason and exit code 2 for a plan that does not exist yet, or a `SIZE:` line with no
+  readable numbers. The command never guesses and never starts a planner.
+
+**Going back to an older version.** The version before `scf size` refuses the whole `config.yaml` when it has a `size`
+section, so the server would not start. Before you go back, run `scf size downgrade` on this version, then stop the server
+and start the older one:
+
+1. Stop the server, so nothing writes `config.yaml` while the command runs. A settings save made while the server runs is overwritten.
+2. Run `scf size downgrade`. It removes the `size:` section and writes its values as a last line, `# size: {…}`, with a note above it.
+   If the file has no `size` section, it writes nothing and says so. If it cannot change the file safely (for example a layout it
+   cannot check), it changes nothing and says "edit the file by hand".
+3. Start the older version. Other settings are unchanged.
+
+To use `scf size` again on this version, remove the `# ` from the last line of `config.yaml` (or set the sizes on the Settings
+page), then start the server.
 
 **Plan records.** When `issue-plan` posts a plan, the Foundry saves a small plan record in
 `<data folder>/skill-plans/`. It holds the skill request, the plan comment ID and hash, the HEAD
@@ -15472,6 +15599,15 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `watchdog.pump_minutes` | **Queue stands still (minutes):** When a job could start but the queue has not moved for this long, the watchdog (scf watchdog install) restarts the server, at most once in 24 hours, and a second time it asks you. | `30` | whole number from 5 to 1440 | at once | Settings |
 | `watchdog.watcher_minutes` | **Watchers stand still (minutes):** When a job could start and no watcher has finished a check for this long (at least three of its intervals), the watchdog restarts the server, at most once in 24 hours. | `30` | whole number from 5 to 1440 | at once | Settings |
 
+### Settings: size
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `size.small_files` | **Small story: most files:** A plan that changes at most this many files, and at most the lines below, is small in scf size. | `3` | whole number from 1 to 100000 | at once | Settings |
+| `size.small_lines` | **Small story: most lines:** A plan with at most this many lines of production code, and at most the files above, is small in scf size. | `150` | whole number from 1 to 100000 | at once | Settings |
+| `size.normal_files` | **Normal story: most files:** A plan that changes at most this many files, and at most the lines below, is normal in scf size, and a story above it is large. | `8` | whole number from 1 to 100000 | at once | Settings |
+| `size.normal_lines` | **Normal story: most lines:** A plan with at most this many lines of production code, and at most the files above, is normal in scf size, and a story above it is large. | `400` | whole number from 1 to 100000 | at once | Settings |
+
 ### Settings: reliability
 
 | Setting | What it does | Default | Values | Takes effect | Where |
@@ -15831,6 +15967,12 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `delivery.repositories.*.provenance` | Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163. |
 | `product_signals.repositories.*.webhook.secret` | Alert webhooks name a stored credential and are set in config.yaml by an admin (#1799); a Settings control is a follow-up. |
 | `product_signals.repositories.*.webhook.owner` | Alert webhooks name a stored credential and are set in config.yaml by an admin (#1799); a Settings control is a follow-up. |
+| `product_signals.repositories.*.fault_source.source` | Fault sources come from plugins and name stored credentials; set in config.yaml by an admin (#1801); a Settings control is a follow-up. |
+| `product_signals.repositories.*.fault_source.webhook_secret` | Fault sources come from plugins and name stored credentials; set in config.yaml by an admin (#1801); a Settings control is a follow-up. |
+| `product_signals.repositories.*.fault_source.credential` | Fault sources come from plugins and name stored credentials; set in config.yaml by an admin (#1801); a Settings control is a follow-up. |
+| `product_signals.repositories.*.fault_source.owner` | Fault sources come from plugins and name stored credentials; set in config.yaml by an admin (#1801); a Settings control is a follow-up. |
+| `product_signals.repositories.*.fault_source.poll_minutes` | Fault sources come from plugins and name stored credentials; set in config.yaml by an admin (#1801); a Settings control is a follow-up. |
+| `product_signals.repositories.*.fault_source.settings` | Fault sources come from plugins and name stored credentials; set in config.yaml by an admin (#1801); a Settings control is a follow-up. |
 | `code_platform.repositories` | Code platforms come from plugins, which are set in config.yaml; the platform of a repository is set in config.yaml for now, and a Settings control is a follow-up (#1875). |
 | `product_signals.repositories.*.health.*.url` | Health checks reach addresses on the network and are set in config.yaml by an admin (#1800); a Settings control is a follow-up. |
 | `product_signals.repositories.*.health.*.expected_status` | Health checks reach addresses on the network and are set in config.yaml by an admin (#1800); a Settings control is a follow-up. |

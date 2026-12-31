@@ -1,11 +1,12 @@
 import { basename, dirname } from "node:path";
 import { isAuthError, isTransientError } from "../agents/targets.js";
 import { isAgentCrash, isTimedOut } from "../errors.js";
+import { RESERVED_TARGETS } from "../flow/schema.js";
 import type { Step } from "../flow/schema.js";
 import { SLOT_WAITS_DIR } from "../steps/slot-waits.js";
 
 /**
- * Why a step is tried again: a brief outage (always 2 retries), its own test run did not start, or any other failure
+ * Why a step is tried again: a brief outage (always 2 retries, also for a step whose on_failure names a handler), its own test run did not start, or any other failure
  * (both `shellFailureRetries()`), or a crashed top-level agent step (`agentFailureRetries()`).
  */
 export type ShellRetryCause = "outage" | "failure" | "not-run" | "agent";
@@ -48,9 +49,16 @@ export function shellFailureRetries(): number {
   return n <= 5 ? n : 2;
 }
 
+/** True for a shell step whose `on_failure` names another step (not next, end, fail or stop). */
+export function hasFailureHandler(step: { type: Step["type"]; on_failure?: string }): boolean {
+  return step.type === "shell" && typeof step.on_failure === "string" && step.on_failure !== "" && !(RESERVED_TARGETS as readonly string[]).includes(step.on_failure);
+}
+
 export interface ShellRetryAsk {
   stepType: Step["type"];
   ownFailurePath: boolean;
+  /** on_failure names another step: a brief outage is tried again before it is followed */
+  failureHandler?: boolean;
   /** This step's own test run did not start: test-slot could not record it. Tried again also with a failure path. */
   notRun?: boolean;
   error?: string;
@@ -96,11 +104,12 @@ export function ownTestRunNotStarted(output: string, logFile: string): boolean {
 
 /** Whether a failed shell step is tried again after a brief outage or a failure, and after how long. */
 export function shellRetryAction(o: ShellRetryAsk): ShellRetry | undefined {
-  if (o.stepType !== "shell" || (o.ownFailurePath && !o.notRun) || o.accessFailed || o.envFailed) return undefined;
+  if (o.stepType !== "shell" || o.accessFailed || o.envFailed) return undefined;
   if (o.ranAndFailed === false) return undefined;
   if (isTimedOut(o.error) || o.error === "cancelled") return undefined;
   if (isAuthError(o.error, o.output)) return undefined;
   const outage = isTransientError(o.error, o.output);
+  if (o.ownFailurePath && !o.notRun && !(outage && o.failureHandler)) return undefined;
   const cause: ShellRetryCause = o.notRun ? "not-run" : outage ? "outage" : "failure";
   const of = cause === "outage" ? SHELL_RETRIES : (o.failureRetries ?? 0);
   if (o.tries >= of) return undefined;
@@ -142,9 +151,9 @@ export function stepRetryAction(o: StepRetryAsk): ShellRetry | undefined {
 }
 
 /** True when a step was tried again and still fails: the "no retry left" line is due. */
-export function noRetryLeft(o: Pick<StepRetryAsk, "stepType" | "ownFailurePath" | "notRun" | "error" | "ranAndFailed" | "tries" | "crashed" | "externalEffects">): boolean {
+export function noRetryLeft(o: Pick<StepRetryAsk, "stepType" | "ownFailurePath" | "notRun" | "error" | "ranAndFailed" | "tries" | "crashed" | "externalEffects"> & Partial<Pick<StepRetryAsk, "output" | "failureHandler">>): boolean {
   if (o.tries <= 0 || !o.ranAndFailed) return false;
-  if (o.stepType === "shell") return !o.ownFailurePath || o.notRun === true;
+  if (o.stepType === "shell") return !o.ownFailurePath || o.notRun === true || (o.failureHandler === true && isTransientError(o.error, o.output ?? ""));
   if (o.stepType === "claude") return !o.ownFailurePath && !o.externalEffects && (o.crashed === true || isAgentCrash(o.error));
   return false;
 }

@@ -3,11 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  DEFAULT_ACCEPTANCE, DROPPABLE_KINDS, PROTECTED_KINDS, REVIEW_KINDS, kindFromBody, kindMarker, kindOf, kindRates, observedOutcomes, parseDropKinds, stripKindMarker,
+  DEFAULT_ACCEPTANCE, DROPPABLE_KINDS, MAX_FEEDBACK_OUTCOMES, MAX_FEEDBACK_PEOPLE, PROTECTED_KINDS, REVIEW_KINDS, feedbackLogins, kindFromBody, kindMarker, kindOf, kindRates, observedOutcomes, outcomesOfPeople, parseDropKinds, stripKindMarker,
   threadOutcome, withoutDropped, type ThreadSignals,
 } from "../src/review/acceptance.js";
 import {
-  acceptanceView, applyRunFile, reviewAcceptancePath, checkAcceptanceSettings, foldAcceptanceRun, hasPendingFold, readAcceptance, recoverPendingFolds, reviewDropEnv, rowsOf, trimOldest, writeAcceptanceSettings,
+  acceptanceView, applyRunFile, reviewAcceptancePath, checkAcceptanceSettings, foldAcceptanceRun, foldObservedOutcomes, hasPendingFold, readAcceptance, recoverPendingFolds, reviewDropEnv, rowsOf, trimOldest, writeAcceptanceSettings,
   type AcceptanceEntry,
 } from "../src/repos/review-acceptance.js";
 import { RunStateBusyError, takeRunDriver } from "../src/engine/run-driver.js";
@@ -108,6 +108,79 @@ describe("observedOutcomes", () => {
     const got = observedOutcomes([t("A"), t("B", { author: "alice" }), t("C", { reviewId: 2 }), t("D", { body: "no marker" })], ME, new Set([1]));
     expect(got).toEqual([{ thread: "A", kind: "style", outcome: "accepted" }]);
     expect(observedOutcomes([t("A")], "", new Set([1]))).toEqual([]);
+  });
+  it("with no login (a GitHub App) counts the threads GitHub marks as mine, and no other", () => {
+    const got = observedOutcomes([t("A", { mine: true, author: "app[bot]", up: ["alice"] }), t("B", { mine: false }), t("C"), t("D", { mine: true, reviewId: 2 })], "", new Set([1]));
+    expect(got).toEqual([{ thread: "A", kind: "style", outcome: "accepted" }]);
+  });
+  it("with no login does not count a resolution, by anybody", () => {
+    expect(threadOutcome(open({ isResolved: true, resolvedBy: "alice" }), "")).toBeUndefined();
+    expect(threadOutcome(open({ isResolved: true, resolvedBy: "alice", down: ["bob"] }), "")).toBe("rejected");
+    expect(observedOutcomes([t("A", { mine: true, up: [], isResolved: true, resolvedBy: "alice" })], "", new Set([1]))).toEqual([]);
+  });
+});
+
+describe("feedbackLogins", () => {
+  const t = (id: string, o: Record<string, unknown> = {}) => ({ id, author: ME, body: `x\n\n${kindMarker("style")}`, reviewId: 1, isResolved: false, isOutdated: false, up: ["alice"], ...o });
+  it("with no login leaves out whoever resolved the thread, and keeps reactors and repliers of the threads marked mine", () => {
+    const threads = [t("A", { mine: true, up: ["alice"], down: ["bob"], replies: [{ author: "carol", body: "ok" }], resolvedBy: "dave" }), t("B", { up: ["erin"] })];
+    expect(feedbackLogins(threads, "", new Set([1])).logins.sort((a, b) => a.localeCompare(b))).toEqual(["alice", "bob", "carol"]);
+    expect(feedbackLogins(threads, ME, new Set([1])).logins.sort((a, b) => a.localeCompare(b))).toEqual(["alice", "bob", "carol", "dave", "erin"]);
+  });
+});
+
+describe("outcomesOfPeople", () => {
+  const t = (id: string, o: Record<string, unknown> = {}) => ({ id, author: ME, body: `x\n\n${kindMarker("style")}`, reviewId: 1, isResolved: false, isOutdated: false, up: ["alice"], ...o });
+  const level = (m: Record<string, string>) => async (who: string) => m[who] ?? "read";
+  it("counts a writer's reaction and not an outsider's", async () => {
+    const threads = [t("A"), t("B", { up: ["mallory"] })];
+    const got = await outcomesOfPeople(threads, ME, new Set([1]), level({ alice: "write" }), () => true);
+    expect(got).toEqual({ outcomes: [{ thread: "A", kind: "style", outcome: "accepted" }], complete: true });
+  });
+  it("counts nobody and is incomplete when a lookup fails", async () => {
+    const got = await outcomesOfPeople([t("A")], ME, new Set([1]), () => Promise.reject(new Error("gh failed")), () => true);
+    expect(got).toEqual({ outcomes: [], complete: false });
+  });
+  it("is incomplete when asked after alive() turned false, and looks nobody up", async () => {
+    let calls = 0;
+    const got = await outcomesOfPeople([t("A")], ME, new Set([1]), async () => {
+      calls++;
+      return "write";
+    }, () => false);
+    expect(got).toEqual({ outcomes: [], complete: false });
+    expect(calls).toBe(0);
+  });
+  it("is incomplete when the answer comes after alive() turned false", async () => {
+    let live = true;
+    const got = await outcomesOfPeople([t("A")], ME, new Set([1]), async () => {
+      live = false;
+      return "write";
+    }, () => live);
+    expect(got.complete).toBe(false);
+    expect(got.outcomes).toEqual([]);
+  });
+  it("looks each login up once, and has nothing to look up without a login", async () => {
+    let calls = 0;
+    const count = async () => {
+      calls++;
+      return "admin";
+    };
+    const got = await outcomesOfPeople([t("A"), t("B"), t("C")], ME, new Set([1]), count, () => true);
+    expect(calls).toBe(1);
+    expect(got.outcomes).toHaveLength(3);
+    expect(await outcomesOfPeople([t("A")], "", new Set([1]), count, () => true)).toEqual({ outcomes: [], complete: true });
+  });
+  it("is incomplete when more people gave feedback than one read looks up", async () => {
+    const up = Array.from({ length: MAX_FEEDBACK_PEOPLE + 1 }, (_, i) => `user${i}`);
+    const got = await outcomesOfPeople([t("A", { up })], ME, new Set([1]), level({}), () => true);
+    expect(got.complete).toBe(false);
+    expect(got.outcomes).toEqual([]);
+  });
+  it("is incomplete when there are more outcomes than one read keeps", async () => {
+    const threads = Array.from({ length: MAX_FEEDBACK_OUTCOMES + 1 }, (_, i) => t(`A${i}`, { up: ["alice"] }));
+    const got = await outcomesOfPeople(threads, ME, new Set([1]), level({ alice: "write" }), () => true);
+    expect(got.outcomes).toHaveLength(MAX_FEEDBACK_OUTCOMES);
+    expect(got.complete).toBe(false);
   });
 });
 
@@ -323,6 +396,116 @@ describe("the data file", () => {
     expect(fold(put("none", runFile({ posted: {}, outcomes: [] })))).toBe("folded");
     expect(fold(put("some", runFile()))).toBe("folded");
     expect(style().posted).toBe(2);
+  });
+
+  describe("receipts rebuild the counts (#2016)", () => {
+    const H = "a".repeat(40);
+    const receipts = (dir: string, files: Record<string, unknown>) => {
+      mkdirSync(dir, { recursive: true });
+      for (const [name, v] of Object.entries(files)) writeFileSync(join(dir, name), typeof v === "string" ? v : JSON.stringify(v));
+      return dir;
+    };
+    const full = (extra: Record<string, unknown> = {}) => ({
+      "pr.json": { number: 7, head: H, base: "main", reviewed: [] },
+      "posted.json": { head: H, id: 1, url: "", counts: {}, kinds: { style: 2 } },
+      "resolved.json": { head: H, threads: ["T1"], outcomes: [{ thread: "T1", kind: "tests", outcome: "accepted", at: "2026-01-03T00:00:00.000Z" }] },
+      ...extra,
+    });
+    const rows = () => Object.fromEntries(rowsOf(readAcceptance("acme/app")).map((r) => [r.kind, r]));
+    const foldWith = (dir: string) => foldAcceptanceRun({ flow: "pr-review", githubRepo: "Acme/App", runDir: dir, startedAt: "2026-01-02T00:00:00.000Z" });
+
+    it("folds a run folder that has only receipts, once", () => {
+      const dir = receipts(join(runs, "rc1"), full());
+      expect(hasPendingFold(dir)).toBe(true);
+      expect(foldWith(dir)).toBe("folded");
+      expect(rows().style).toMatchObject({ posted: 2 });
+      expect(rows().tests).toMatchObject({ accepted: 1 });
+      const written = JSON.parse(readFileSync(join(dir, "acceptance.json"), "utf8"));
+      expect(written).toMatchObject({ folded: true, pr: 7, head: H, startedAt: "2026-01-02T00:00:00.000Z", posted: { style: 2 } });
+      expect(hasPendingFold(dir)).toBe(false);
+      expect(foldWith(dir)).toBe("skipped");
+      expect(rows().style).toMatchObject({ posted: 2 });
+      expect(rows().tests).toMatchObject({ accepted: 1 });
+    });
+    it("takes the time of pr.json when the run has no start time", () => {
+      const dir = receipts(join(runs, "rc2"), full());
+      expect(foldAcceptanceRun({ flow: "pr-review", githubRepo: "acme/app", runDir: dir })).toBe("folded");
+      expect(Number.isFinite(Date.parse(JSON.parse(readFileSync(join(dir, "acceptance.json"), "utf8")).startedAt))).toBe(true);
+    });
+    it("folds a stale run file (folded, nothing posted) once and not twice", () => {
+      const dir = receipts(join(runs, "rc3"), full({ "acceptance.json": runFile({ folded: true, posted: {}, outcomes: [] }), "resolved.json": { head: H, outcomes: [] } }));
+      expect(hasPendingFold(dir)).toBe(true);
+      expect(foldWith(dir)).toBe("folded");
+      expect(rows().style).toMatchObject({ posted: 2 });
+      expect(foldWith(dir)).toBe("skipped");
+      expect(rows().style).toMatchObject({ posted: 2 });
+    });
+    it("leaves a run file that is not valid alone, byte for byte, with receipts next to it", () => {
+      const dir = receipts(join(runs, "rc4"), full({ "acceptance.json": "{not json" }));
+      expect(hasPendingFold(dir)).toBe(false);
+      expect(foldWith(dir)).toBe("skipped");
+      expect(readFileSync(join(dir, "acceptance.json"), "utf8")).toBe("{not json");
+      expect(rows().style).toMatchObject({ posted: 0 });
+    });
+    it("ignores receipts of another head, links, unknown kinds, counts over 1000 and a bad outcome", () => {
+      const other = "b".repeat(40);
+      expect(hasPendingFold(receipts(join(runs, "o1"), full({ "posted.json": { head: other, kinds: { style: 2 } }, "resolved.json": { head: other, outcomes: [] } })))).toBe(false);
+      expect(hasPendingFold(receipts(join(runs, "o2"), full({ "posted.json": { head: H, kinds: { bogus: 1 } }, "resolved.json": "x" })))).toBe(false);
+      expect(hasPendingFold(receipts(join(runs, "o3"), full({ "posted.json": { head: H, kinds: { style: 1001 } }, "resolved.json": "x" })))).toBe(false);
+      expect(hasPendingFold(receipts(join(runs, "o4"), full({ "posted.json": "x", "resolved.json": { head: H, outcomes: [{ thread: "a b", kind: "style", outcome: "accepted" }] } })))).toBe(false);
+      const linked = receipts(join(runs, "o5"), full({ "posted.json": "x", "resolved.json": "x" }));
+      writeFileSync(join(runs, "target-posted.json"), JSON.stringify({ head: H, kinds: { style: 2 } }));
+      rmSync(join(linked, "posted.json"));
+      symlinkSync(join(runs, "target-posted.json"), join(linked, "posted.json"));
+      expect(hasPendingFold(linked)).toBe(false);
+      // a run file for another head than pr.json keeps its own counts
+      const mixed = receipts(join(runs, "o6"), full({ "acceptance.json": runFile({ head: other }) }));
+      expect(foldWith(mixed)).toBe("folded");
+      expect(rows().style).toMatchObject({ posted: 2 });
+      expect(rows().tests).toMatchObject({ accepted: 0 });
+    });
+    it("has nothing pending without pr.json", () => {
+      const dir = receipts(join(runs, "np"), { "posted.json": { head: H, kinds: { style: 2 } } });
+      expect(hasPendingFold(dir)).toBe(false);
+      expect(foldWith(dir)).toBe("skipped");
+    });
+    it("recovers a run that has only receipts at start-up", async () => {
+      receipts(join(runs, "rec"), full());
+      expect(await recoverPendingFolds([ref("rec")], { load: (name) => ({ ...load(name), startedAt: "2026-01-02T00:00:00.000Z" }) })).toBe(1);
+      expect(rows().style).toMatchObject({ posted: 2 });
+    });
+  });
+
+  describe("foldObservedOutcomes", () => {
+    const o = (thread: string, outcome: "accepted" | "rejected", at: string) => ({ thread, kind: "style" as const, outcome, at });
+    it("folds one outcome, the same call twice gives the same rows, and an older observation does not replace a newer one", () => {
+      expect(foldObservedOutcomes("Acme/App", 7, [o("T1", "accepted", "2026-01-02T00:00:00.000Z")], "2026-01-02T00:00:00.000Z")).toBe("folded");
+      const once = rowsOf(readAcceptance("acme/app"));
+      expect(foldObservedOutcomes("Acme/App", 7, [o("T1", "accepted", "2026-01-02T00:00:00.000Z")], "2026-01-02T00:00:00.000Z")).toBe("folded");
+      expect(rowsOf(readAcceptance("acme/app"))).toEqual(once);
+      expect(style()).toMatchObject({ accepted: 1, rejected: 0 });
+      expect(foldObservedOutcomes("Acme/App", 7, [o("T1", "rejected", "2026-01-01T00:00:00.000Z")], "2026-01-01T00:00:00.000Z")).toBe("folded");
+      expect(style()).toMatchObject({ accepted: 1, rejected: 0 });
+      expect(foldObservedOutcomes("Acme/App", 7, [o("T1", "rejected", "2026-01-03T00:00:00.000Z")], "2026-01-03T00:00:00.000Z")).toBe("folded");
+      expect(style()).toMatchObject({ accepted: 0, rejected: 1 });
+    });
+    it("skips an empty list and an unknown repository", () => {
+      expect(foldObservedOutcomes("Acme/App", 7, [], "2026-01-02T00:00:00.000Z")).toBe("skipped");
+      expect(foldObservedOutcomes("not a repo", 7, [o("T1", "accepted", "2026-01-02T00:00:00.000Z")], "2026-01-02T00:00:00.000Z")).toBe("skipped");
+      expect(style()).toMatchObject({ accepted: 0 });
+    });
+    it("says pending, and keeps the earlier file, when the data file cannot be read or written", () => {
+      expect(foldObservedOutcomes("Acme/App", 7, [o("T1", "accepted", "2026-01-02T00:00:00.000Z")], "2026-01-02T00:00:00.000Z")).toBe("folded");
+      const before = readFileSync(reviewAcceptancePath(), "utf8");
+      during.hook = () => {
+        throw new Error("the lock failed");
+      };
+      const log: string[] = [];
+      expect(foldObservedOutcomes("Acme/App", 7, [o("T2", "accepted", "2026-01-03T00:00:00.000Z")], "2026-01-03T00:00:00.000Z", (m) => log.push(m))).toBe("pending");
+      expect(log.join("\n")).toContain("could not fold");
+      during.hook = undefined;
+      expect(readFileSync(reviewAcceptancePath(), "utf8")).toBe(before);
+    });
   });
 
   it("gives the drop list of the runner: none by default, the dropped kinds, none when off or broken", () => {

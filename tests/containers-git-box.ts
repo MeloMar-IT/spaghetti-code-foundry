@@ -1,12 +1,12 @@
 // A run container by hand, for the git helper tests (#1469): the real step runner in this process, and a stand-in for the container service.
-import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { realGit } from "./helpers/tool-path.js";
 import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
 import { cancelStep, runStep, startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
 
 /** The folder of the real `git` of this machine. */
-export const REAL_GIT_DIR = dirname(execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim());
+export const REAL_GIT_DIR = dirname(realGit());
 
 export interface GitBox {
   container: StepContainer;

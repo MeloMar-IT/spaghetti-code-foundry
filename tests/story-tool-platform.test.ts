@@ -161,6 +161,36 @@ describe("story pr-open and pr-merge on a plugin platform", () => {
     expect(res.stderr).toContain("not the name of a code platform");
   });
 
+  it("writes the edit request of pr-edit with the text from stdin, prints nothing and calls no gh (#1891)", async () => {
+    const dir = folder();
+    const run = story(["pr-edit", "3", "--title", "T2"], { dir, stdin: "new text" });
+    expect(await serve(dir, { outcome: "done", output: "" })).toEqual({ op: "edit", id: 3, title: "T2", body: "new text" });
+    const res = await run.done;
+    expect([res.code, res.stdout]).toEqual([0, ""]);
+    expect(ghCalls()).toBe("");
+  });
+
+  it("sends an empty text of pr-edit as an empty body, and exits 1 with the text of a failed answer (#1891)", async () => {
+    const dir = folder();
+    const run = story(["pr-edit", "3", "--title", "T2"], { dir });
+    expect(await serve(dir, { outcome: "failed", output: "no known outcome" })).toEqual({ op: "edit", id: 3, title: "T2", body: "" });
+    const res = await run.done;
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("no known outcome");
+    expect(ghCalls()).toBe("");
+  });
+
+  it("writes no request for pr-edit with an empty title or a text over 65536 characters (#1891)", async () => {
+    const dir = folder();
+    const empty = await story(["pr-edit", "3", "--title", ""], { dir, stdin: "x" }).done;
+    const long = await story(["pr-edit", "3", "--title", "T"], { dir, stdin: "x".repeat(65_537) }).done;
+    expect(empty.code).toBe(1);
+    expect(long.code).toBe(1);
+    expect(long.stderr).toContain("too long");
+    expect(readdirSync(dir)).toEqual([]);
+    expect(ghCalls()).toBe("");
+  });
+
   it("still calls gh as before when no code platform is set", async () => {
     const res = await story(["pr-find", "feat/x"], { env: { FACTORY_CODE_PLATFORM: undefined } }).done;
     expect(res.code === 0 || res.code === 1).toBe(true);

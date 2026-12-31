@@ -395,6 +395,7 @@ describe("the rule_fix step", () => {
     expect(git(s.repo, "ls-files", "-s", "other.js")).toBe(before);
     expect(git(s.repo, "status", "--porcelain")).toBe(""); // formatted, a.js equals the commit; nothing else is left
     expect(existsSync(join(s.runDir, "static-failed"))).toBe(false);
+    expect(existsSync(join(s.runDir, "rule-fix-pending", "manifest.json"))).toBe(false); // the recovery record is done
   });
 
   it("a formatter that stages an unrelated file leaves its content and index entry as they were", async () => {

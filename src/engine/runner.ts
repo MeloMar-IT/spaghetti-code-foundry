@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, delimiter, dirname, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
-import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryLine, stepRetryAction } from "./transient-retry.js";
+import { agentFailureRetries, hasFailureHandler, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryLine, stepRetryAction } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
 import { repoEffectsMayHaveRun } from "./repo-requests.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
@@ -511,6 +511,10 @@ export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
 async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSummary): Promise<RunSummary> {
   if (!summary.flowDef || !summary.state) throw new Error("this run was created by an older version of Spaghetti Code Foundry and can't be resumed");
   if (opts.decision && summary.status !== "waiting") throw new Error(`run ${opts.runId} is not waiting for approval`);
+  // a decision read for one approval wait is not used for another: refused before anything is written
+  if (opts.decision?.wait !== undefined && approvalWaitKey(summary) !== opts.decision.wait) {
+    throw new Error(`run ${opts.runId} moved on since the approval was read; the decision is not used`);
+  }
   if (summary.status === "waiting" && !opts.decision && !opts.from) throw new Error("run is waiting for approval: approve or reject it");
   if (summary.status === "succeeded" && !opts.from) throw new Error("run already succeeded (pass a step to re-run from)");
   // The clean-up removes the workspace folder of an old run: make it again (empty, or a worktree on the kept branch).
@@ -929,7 +933,7 @@ async function drive(
               readAccount,
               roles: runRoles(summary),
               repoToken: () => containerRepoToken({ engine, vars: scope.ctx.vars }),
-              ...(fresh ? { codexCheck: true } : {}),
+              ...(fresh ? { codexCheck: true, githubSteps: { owner: summary.owner, source: summary.source } } : {}),
               ...(fresh ? { visibility:() => containerRepoVisibility({ vars: scope.ctx.vars, owner: summary.owner }, config, opts.containerVisibility) } : {}),
             })
           : undefined;
@@ -1072,6 +1076,11 @@ export function cancelStoppedRun(runsDir: string, runId: string, config: Config 
   appendLiveLog(s.runDir, "■ cancelled while stopped");
   void notifyRun(config, s).catch(() => {});
   return s;
+}
+
+/** The approval wait of a waiting run (its resumes, step and start): a decision read for one wait is refused in another. Undefined when the run does not wait. */
+export function approvalWaitKey(s: Pick<RunSummary, "resumes" | "waiting">): string | undefined {
+  return s.waiting ? `${s.resumes ?? 0}@${s.waiting.stepId}@${s.waiting.since}` : undefined;
 }
 
 export class AnswerRefused extends Error {
@@ -1530,12 +1539,13 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     // only the top level keeps a resume position, so only there a crashed agent step can be tried again safely
     const agentRetries = top ? agentFailureRetries() : 0;
     const ownFailurePath = step.on_failure !== undefined || (step.type === "claude" && step.on_no_result !== undefined);
+    const failureHandler = hasFailureHandler(step);
     // a repo_ops step whose requests did not run and that has no connectors has no effect to repeat (requests run only after success)
     const externalEffects = step.type === "claude" && repoEffectsMayHaveRun(step, res);
     const shellRetryBefore = summary.shellRetry;
     const notRun = !res.ok && ownTestRunNotStarted(res.output, logFile);
     // set before the record is saved: the failed record and the retry used are written together
-    if (!res.ok && stepRetryAction({ stepType: step.type, ownFailurePath, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries, agentRetries, crashed: res.crashed, externalEffects })) {
+    if (!res.ok && stepRetryAction({ stepType: step.type, ownFailurePath, failureHandler, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries, agentRetries, crashed: res.crashed, externalEffects })) {
       summary.shellRetry = { step: retryKey, tries: tries + 1 };
     }
     const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
@@ -1615,7 +1625,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     }
 
     if (!res.ok) {
-      const again = stepRetryAction({ stepType: step.type, ownFailurePath, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries, agentRetries, crashed: res.crashed, externalEffects });
+      const again = stepRetryAction({ stepType: step.type, ownFailurePath, failureHandler, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries, agentRetries, crashed: res.crashed, externalEffects });
       if (again) {
         // Docker's file sharing stopped (#1572): the retry waits for Docker, not for a set time
         const box = res.dockerSharing ? engine.container : undefined;
@@ -1637,7 +1647,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
           continue;
         }
         // a step with a failure path that now fails for another reason was not out of retries: no such line
-      } else if (noRetryLeft({ stepType: step.type, ownFailurePath, notRun, error: res.error, ranAndFailed, tries, crashed: res.crashed, externalEffects })) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
+      } else if (noRetryLeft({ stepType: step.type, ownFailurePath, failureHandler, notRun, error: res.error, output: res.output, ranAndFailed, tries, crashed: res.crashed, externalEffects })) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
     }
     if (summary.shellRetry?.step === retryKey) summary.shellRetry = undefined; // no try again is pending for this step
 

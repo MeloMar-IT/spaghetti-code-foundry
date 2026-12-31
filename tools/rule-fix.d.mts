@@ -9,6 +9,21 @@ export function safeWrite(
   state: { exists: false } | { exists: true; link: string } | { exists: true; content: string | Buffer; mode: number },
   afterCheck?: () => void,
 ): void;
+export class RestoreError extends Error {}
+export function ruleFix(
+  env: Record<string, string | undefined>,
+  runDir: string,
+  cwd: string,
+  deps?: {
+    detect?: (kind: string) => string;
+    run?: (
+      cmd: string,
+      options: { timeoutMs: number; env: Record<string, string>; cwd: string; logFile: string; onStart?: (pid: number) => void },
+    ) => Promise<{ status: number; timedOut: boolean }>;
+    hooks?: { afterRestore?: () => void; afterIndex?: () => void; beforeManifest?: () => void };
+    groupAlive?: (pid: number) => boolean;
+  },
+): Promise<{ text: string; next: "fix" | "none"; left: unknown[]; changed: boolean }>;
 export function hasVersion(name: string, text: string, version: string): boolean;
 export function staticCommand(env: Record<string, string | undefined>, runDir: string, detect: (kind: string) => string): string;
 export function testCommand(env: Record<string, string | undefined>, detect: (kind: string) => string): string;

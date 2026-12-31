@@ -3,16 +3,17 @@
 // stubborn fixtures by this run's tag. Processes of another run on this machine are never touched.
 // It also fails the run when a Keychain call was refused (src/credentials/keychain.ts), even if a test caught the error.
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { TestProject } from "vitest/node";
 import { refusalReport } from "./helpers/default-keychain.js";
 import { formatStrays, listWithRetry, Owned, processRows, processRowsAsync, strayRows } from "./helpers/stray-procs.js";
+import { makeRunFolder, removeLeftFolders, rootMayGo } from "./helpers/test-temp.js";
 
 declare module "vitest" {
   interface ProvidedContext {
     strayTag: string;
+    testRunRoot: string;
     keychainRefusals: string;
   }
 }
@@ -66,27 +67,47 @@ function followProcesses(tag: string): () => Promise<string | undefined> {
 export default function setup(project: TestProject): () => Promise<void> {
   const tag = `scf-stray-${randomBytes(6).toString("hex")}`;
   project.provide("strayTag", tag);
-  const refusalDir = mkdtempSync(join(tmpdir(), "scf-keychain-refusals-"));
-  const refusals = join(refusalDir, "refusals.jsonl");
+  // One run folder holds every temporary folder of the test helpers (tests/helpers/test-temp.ts).
+  const root = makeRunFolder();
+  project.provide("testRunRoot", root);
+  const refusals = join(root, "keychain-refusals.jsonl");
   project.provide("keychainRefusals", refusals);
+  // Folders left by killed runs go now; the promise gets its catch at once, so a failure never goes unhandled.
+  const swept = removeLeftFolders({ keep: [root] }).catch((e: unknown) => {
+    console.error(`could not look for left-behind test folders: ${e instanceof Error ? e.message : String(e)}`);
+    return [] as string[];
+  });
   const strayCheck = process.platform === "win32" ? undefined : followProcesses(tag);
 
   return async () => {
-    // The refusals come first: a process check that waits or fails must not hide them.
-    const early = refusalReport(refusals);
-    if (early) {
-      console.error(early);
-      process.exitCode = 1;
-    }
+    await swept;
+    let checkFinished = false;
     let strays: string | undefined;
     let refused: string | undefined;
+    // The refusals come first: a process check that waits or fails must not hide them.
+    let early: string | undefined;
     try {
+      early = refusalReport(refusals);
+      if (early) {
+        console.error(early);
+        process.exitCode = 1;
+      }
       strays = await strayCheck?.();
+      checkFinished = true;
       // A process that ended during the check may have recorded a refusal: the file is read again, last.
       refused = refusalReport(refusals);
       if (refused && refused !== early) console.error(refused);
     } finally {
-      rmSync(refusalDir, { recursive: true, force: true });
+      // The folder goes only when no process of the suite is left. Otherwise the next run removes it.
+      if (rootMayGo(checkFinished, strays)) {
+        try {
+          await rm(root, { recursive: true, force: true, maxRetries: 2 });
+        } catch (e) {
+          console.error(`could not remove ${root} (${e instanceof Error ? e.message : String(e)}): a later run removes it`);
+        }
+      } else {
+        console.error(`${root} stays: a later run removes it once no process uses it`);
+      }
     }
     const problems = [refused, strays].filter(Boolean);
     if (!problems.length) return;

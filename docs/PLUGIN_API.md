@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.15`):
+The public names are (plugin API `0.17`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.15"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.17"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -83,7 +83,9 @@ a user name and password for sign-in and says which groups the person is in (see
 Version `0.13` added `api.connector(server)`, a read-only connector a
 plugin supplies (see [Connectors](#connectors)). Version `0.14` added `api.auditSink(sink)` (see
 [Audit sinks](#audit-sinks)). Version `0.15` added the optional `finish()` of an identity provider (see
-[Posted sign-in answer](#posted-sign-in-answer-finish)).
+[Posted sign-in answer](#posted-sign-in-answer-finish)). Version `0.16` added `api.faultSource(source)`, a
+source of product faults (#1801; the built-in `plugins/sentry` uses it). Version `0.17` added the optional
+`poll(request, signal)` of such a source (#2038; see [Fault sources](#fault-sources)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -584,7 +586,9 @@ export function register(api) {
 - **Only the route's permission is asked.** A permission that a handler checks inside its own code (for
   example `start-work` and `release` in `POST runs`) is not sent to the decider.
 - **Limits.** `decide` has 5 seconds. At most 32 calls can be waiting at once; a call beyond that is
-  refused without asking.
+  refused without asking. The Foundry asks at most 16 questions at a time; up to 64 more wait for a turn
+  inside the same 5 seconds, which include the time spent waiting. A question that is still waiting when
+  the request disconnects is dropped and never sent to `decide`.
 - **Failure.** A throw, a rejection, a timeout, an invalid answer or the waiting limit refuses the call:
   the answer is `403` with the text "your company's access system could not be asked; try again later"
   (a deny gives "your company's access system does not allow this here"). The problem is listed once,
@@ -1223,6 +1227,83 @@ export function register(api) {
 - **Removal.** When the plugin is disposed, its sink stops and its pending sends are aborted.
 - **No contract tests yet.** Unlike work sources and notice channels, this point has no contract test
   suite in the package. Test your sink against a fake receiver on this computer.
+
+## Fault sources
+
+`api.faultSource(source)` supplies a named source of product faults (#1801, part 3 of 10 of #1638).
+The core hands a source one signed webhook request from a repository whose `product_signals` entry names
+`fault_source`; the source checks the vendor's own signature and maps the body to one fault. The bundled
+`plugins/sentry` plugin is the example. Plugin API `0.16` added it. Detect it with
+`typeof api.faultSource === "function"`.
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.faultSource({
+    name: "my-tracker",
+    // request.body is a Buffer of the raw bytes; request.headers has lower-case names (no login,
+    // no cookie, no X-Signature); request.secret is the stored signing secret; request.settings
+    // holds the repository's fault_source settings (plain text, at most 20).
+    webhook(request, signal) {
+      if (!signatureOk(request.secret, request.body, request.headers["x-my-signature"])) return { kind: "refused" };
+      return { kind: "fault", fault: { key: "123", title: "Crash", text: "details" } };
+    },
+  });
+}
+```
+
+- **Once, while `register(api)` runs.** A second call, or a call after `register(api)` has ended, is an
+  error. A source with no `name` or `webhook`, or a name that is not one to forty lower-case letters,
+  digits or dashes starting with a letter, stops the start with a message that names the plugin.
+- **The answer.** `webhook` answers one of `refused` (the signature is wrong: the sender gets 401),
+  `ignored` (an event that is not a fault: `{ ok, ignored }`), `invalid` (a body that is not a usable
+  report: 400), `settings` (the repository's settings are not usable: 503), or `fault` with a report.
+  Anything else counts as a failure (503). It may return a promise.
+- **Resolved (#1802).** `{ kind: "resolved", key }` says that the fault with that source key is resolved. The
+  core notes it (`{ ok, id, resolved: true, noted }`) and does not change the fault; a key the core does not
+  know is answered `{ ok, ignored }`. The core fills `request.answers` with the kinds it accepts
+  (`FAULT_WEBHOOK_ANSWERS` in `src/fault-sources/contract.ts`), so answer `resolved` only when that list
+  includes it; on an older core, answer `ignored`. A `resolved` answer for a fault that was never reported
+  is lost, because nothing is stored for it. Notes are kept in `product-faults.resolved.json`. The bundled
+  `plugins/pagerduty` plugin is the example: `incident.triggered` is a `fault`, `incident.resolved` a `resolved`.
+- **The report.** `key` is the source's own id of the fault (the same key is the same fault; at most 200
+  characters and no control characters). `title` (up to 2000 characters) and `text` (up to 8000) are
+  required; `frame` (1000), `culprit` (1000) and `link` (2000) are optional. The core redacts every text
+  on its full value and then cuts it, so a plugin must not cut a field itself: a field over its limit
+  makes the answer invalid. A `link` is kept only when it is `https` without a user or password, and
+  at most 500 characters.
+- **Signature first.** Check the signature before you read any field of the body. Use a comparison that
+  takes the same time for every value (for example `timingSafeEqual` in `node:crypto`).
+- **Deadline.** Each call has 5 seconds. The `signal` is aborted at the deadline, so pass it to your HTTP
+  or parsing work. A call still running at the deadline keeps its place in the limit below until it ends. At most 4 calls wait at once; a fifth is refused
+  and answered as a failure.
+- **Never passed on.** Only the fixed words above reach the caller. The text of your error is not
+  passed on, and it is not stored.
+- **Names.** A name another plugin already supplies is not used; the first one stays and the problem
+  list says which plugin holds it.
+- **Removal.** When the plugin is disposed, its source is removed; a call made after that is refused, and
+  an answer that comes after it is refused too.
+- **Secrets.** The signing secret is given to the source in memory only. It is never stored by the core,
+  logged, or returned in an answer. Do not put it in your own log lines either.
+- **Stored result.** The core writes the report as an `alert` record of the fault store, with the source's
+  name, key, link and culprit kept in `product-faults.sources.json` (see `docs/USER_GUIDE.md`,
+  "Faults in your product").
+- **Polling (plugin API 0.17, #2038).** A source may also have `poll(request, signal)`. A repository whose
+  `fault_source` sets `poll_minutes` (1 to 1440) is asked for new faults at that interval, with the stored
+  `credential` as `request.token` (in memory only). The request holds `repo`, `token`, `settings`, `cursor`
+  (what you answered last time; undefined before the first answer), `started` (the time polling began for the
+  repository; the first poll reads from there) and `now`. Both times are ISO times.
+  - **The answer.** `refused` (the token is wrong: the poll stops until the next look, and nothing is stored),
+    `settings` (the settings are not usable), or `reports` with `faults` (oldest first, at most 500, keys
+    unique, each report as in `webhook`), a `cursor` (1 to 200 characters, no control characters) and, when
+    more is left to read, `truncated: true`. The core does not read the cursor; it saves it only after every
+    report is recorded, so the same faults may come again. Keys make that a no-op.
+  - **Deadline.** Each poll has 30 seconds, and at most 2 polls wait at once; a third is refused and answered
+    as a failure. The `signal` is aborted at the deadline and when the server stops.
+  - **Stored.** The core keeps the cursor in `product-fault-polls.json` (see `docs/USER_GUIDE.md`, "Faults in
+    your product"). Do not put the token in the cursor: a cursor that holds the stored token is not saved.
+- **No contract tests yet.** Test your source against a fake of the vendor on this computer, and send
+  no request to the real service from a test.
 
 ## Semantic versioning
 

@@ -301,7 +301,7 @@ describe("api.noticeChannel", () => {
   };
   const invalid = (c: unknown): NoticeChannel => c as NoticeChannel;
 
-  it("registers, lists and disposes; the api version is 0.15", async () => {
+  it("registers, lists and disposes; the api version is 0.17", async () => {
     let version = "";
     const reg = await load([
       (api) => {
@@ -309,7 +309,7 @@ describe("api.noticeChannel", () => {
         api.noticeChannel(fakeNoticeChannel().channel);
       },
     ]);
-    expect(version).toBe("0.15");
+    expect(version).toBe("0.17");
     expect(reg.plugins[0]!.registered).toEqual([{ point: "notice-channel", name: "fake" }]);
     expect(suppliedNoticeChannels()).toHaveLength(1);
     reg.dispose!();

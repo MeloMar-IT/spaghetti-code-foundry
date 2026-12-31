@@ -80,6 +80,33 @@ export function parseOwnReviewLines(out: string): number[] {
   }
   return ids;
 }
+/** One page of THREADS_QUERY: a first line `{"next": cursor or null}`, then one object per thread. */
+const THREADS_PAGE_JQ = String.raw`(.data.repository.pullRequest.reviewThreads.pageInfo | {next: (if .hasNextPage then .endCursor else null end)}), (${THREADS_JQ})`;
+/** A GraphQL page cursor: it is an argument of gh, so only plain characters pass. */
+const PAGE_CURSOR = /^[A-Za-z0-9+/=_.-]{1,200}$/;
+
+/** The valid threads among the lines gh printed (one JSON object each), at most `limit`; a malformed entry is left out. */
+function parseThreadLines(lines: readonly string[], limit: number): ReviewThread[] {
+  const list: ReviewThread[] = [];
+  for (const l of lines) {
+    if (l.trim() === "") continue;
+    if (list.length >= limit) break;
+    let r: Record<string, unknown> | null;
+    try {
+      r = JSON.parse(l) as Record<string, unknown> | null;
+    } catch {
+      continue;
+    }
+    if (!r || typeof r !== "object") continue;
+    const { id, isResolved, isOutdated, path, line, comments, author, body, reviewId, mine } = r;
+    if (typeof id !== "string" || !THREAD_ID.test(id) || typeof isResolved !== "boolean" || typeof isOutdated !== "boolean") continue;
+    if (typeof path !== "string" || typeof line !== "number" || !Number.isSafeInteger(line) || line < 0) continue;
+    if (typeof comments !== "number" || !Number.isSafeInteger(comments) || comments < 0) continue;
+    if (typeof author !== "string" || typeof body !== "string" || typeof reviewId !== "number" || !Number.isSafeInteger(reviewId) || reviewId < 0) continue;
+    list.push({ id, isResolved, isOutdated, path, line, comments, author, body, reviewId, mine: mine === true, ...threadSignals(r) });
+  }
+  return list;
+}
 const RESOLVE_QUERY = String.raw`mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}`;
 /** The most threads that are read; the rest are left alone. */
 const MAX_THREADS = 1000;
@@ -89,7 +116,7 @@ const KEEP_COMMENT_BUDGET_MS = 120_000;
 const lastLine = (s: string): string => (s.replace(/\r\n/g, "\n").trimEnd().split("\n").at(-1) ?? "").trim();
 const THREAD_ID = /^[A-Za-z0-9_=-]{1,200}$/;
 
-/** A list of at most 20 short logins; anything else is not a list (the field is left out). */
+/** A list of at most 80 short logins; anything else is not a list (the field is left out). */
 function logins(v: unknown): string[] | undefined {
   // four reaction groups of up to 20 users each can be joined: at most 80 entries
   if (!Array.isArray(v) || v.length > 80) return undefined;
@@ -739,25 +766,32 @@ export class GitHubStore implements StoryStore {
       undefined,
       timeoutMs,
     );
-    const list: ReviewThread[] = [];
-    for (const l of out.split("\n")) {
-      if (l.trim() === "") continue;
-      if (list.length >= MAX_THREADS) break;
-      let r: Record<string, unknown> | null;
-      try {
-        r = JSON.parse(l) as Record<string, unknown> | null;
-      } catch {
-        continue;
-      }
-      if (!r || typeof r !== "object") continue;
-      const { id, isResolved, isOutdated, path, line, comments, author, body, reviewId, mine } = r;
-      if (typeof id !== "string" || !THREAD_ID.test(id) || typeof isResolved !== "boolean" || typeof isOutdated !== "boolean") continue;
-      if (typeof path !== "string" || typeof line !== "number" || !Number.isSafeInteger(line) || line < 0) continue;
-      if (typeof comments !== "number" || !Number.isSafeInteger(comments) || comments < 0) continue;
-      if (typeof author !== "string" || typeof body !== "string" || typeof reviewId !== "number" || !Number.isSafeInteger(reviewId) || reviewId < 0) continue;
-      list.push({ id, isResolved, isOutdated, path, line, comments, author, body, reviewId, mine: mine === true, ...threadSignals(r) });
+    return parseThreadLines(out.split("\n"), MAX_THREADS);
+  }
+  /**
+   * One page (at most 100) of the review threads, from the cursor `after` (none: the first page). `next`: the cursor of the following page,
+   * absent on the last one. For a long pull request read over several checks; malformed entries are left out as in reviewThreads.
+   */
+  async reviewThreadPage(pr: number, after: string | undefined, timeoutMs: number): Promise<{ threads: ReviewThread[]; next?: string }> {
+    number(pr, "a pull request number");
+    if (after !== undefined && !PAGE_CURSOR.test(after)) throw new Error("not a page cursor");
+    const { owner, name } = this.ownerAndName();
+    const out = await gh(
+      ["api", "graphql", "-F", `pr=${pr}`, "-f", `owner=${owner}`, "-f", `name=${name}`, ...(after === undefined ? [] : ["-f", `endCursor=${after}`]), "-f", `query=${THREADS_QUERY}`, "--jq", THREADS_PAGE_JQ],
+      undefined,
+      timeoutMs,
+    );
+    const lines = out.split("\n").filter((l) => l.trim() !== "");
+    let head: unknown;
+    try {
+      head = JSON.parse(lines[0] ?? "");
+    } catch {
+      head = undefined;
     }
-    return list;
+    const next = typeof head === "object" && head !== null ? (head as { next?: unknown }).next : undefined;
+    if (typeof head !== "object" || head === null || !("next" in head)) throw new Error("gh gave no usable page of review threads");
+    if (next !== null && !(typeof next === "string" && PAGE_CURSOR.test(next))) throw new Error("gh gave no usable page of review threads");
+    return { threads: parseThreadLines(lines.slice(1), 100), ...(typeof next === "string" ? { next } : {}) };
   }
   async resolveReviewThread(threadId: string, timeoutMs: number): Promise<void> {
     if (typeof threadId !== "string" || !THREAD_ID.test(threadId)) throw new Error("not a review thread id");

@@ -5,6 +5,8 @@ name: Image budget
 # With no budget yet it prints the values to commit and passes. Read-only, no secrets, nothing is pushed.
 # The run-images job (#1459) builds the base run image and its layers (images/run/), measures each one against
 # the "images" entries of the same file, and fails when an image holds Claude Code or a sign-in file in any layer.
+# The container-run job (#2079) runs a short flow with containers.runs: on against the runner's Docker Engine and checks
+# by label that nothing of the run is left (scripts/container-check.mjs).
 on:
   pull_request:
   workflow_dispatch:
@@ -135,3 +137,41 @@ jobs:
         env:
           IMAGE_SIZES: ${{ steps.build.outputs.sizes }}
         run: node scripts/image-budget.mjs
+
+  container-run:
+    name: container run
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CHECK_TIMEOUT_SECONDS: "1200"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install and build
+        run: npm ci && npm run build
+      - name: Build the base run image
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r line; do
+            case "$line" in ''|'#'*) continue ;; esac
+            args+=(--build-arg "$line")
+          done < images/run/versions.env
+          timeout -k 30 1800 docker build --platform linux/amd64 "${args[@]}" -t scf-run:base -f images/run/base.Dockerfile images/run
+          version=$(node -p 'require("./package.json").version')
+          timeout -k 10 60 docker tag scf-run:base "scf-run:$version"
+      - name: Run a flow in containers
+        timeout-minutes: 25
+        run: |
+          set -eu
+          dir=$(mktemp -d)
+          cleanup() {
+            timeout -k 10 300 node scripts/container-check.mjs cleanup "$dir" || true
+            rm -rf "$dir"
+          }
+          trap cleanup EXIT
+          timeout -k 30 "$CHECK_TIMEOUT_SECONDS" node scripts/container-check.mjs run "$dir"

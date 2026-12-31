@@ -4,7 +4,8 @@
 // real one (handleRequest) over an in-memory docker whose `run` starts the step runner in this process; a fake `git` first on the
 // server's PATH records every call the server makes, and then runs the real git.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { toolPath } from "./helpers/tool-path.js";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
@@ -105,7 +106,7 @@ function runnerDocker(): DockerExec {
       const requestsDir = mountSource(args, "/scf/requests");
       const r = startStepRunner({ requestsDir, resultsDir: results, heartbeatMs: 50 });
       // the programs of a step find the real git, not the server's fake
-      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), hostEnv: (env: Record<string, string>) => ({ ...env, PATH: `${dirname(process.execPath)}:${REAL_GIT_DIR}:${env.PATH ?? ""}` }) };
+      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), hostEnv: (env: Record<string, string>) => ({ ...env, PATH: toolPath(`${REAL_GIT_DIR}:${env.PATH ?? ""}`) }) };
       const box = { opts, results, controllers: new Set<AbortController>(), running: new Set<Promise<number>>() };
       boxes.set(name, box);
       runners.set(name, {

@@ -17,6 +17,7 @@ import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
 import { CODE_PLATFORM_NAME_RE, GITHUB_PLATFORM_NAME } from "./code-platforms/contract.js";
 import { GITHUB_SOURCE_NAME, WORK_SOURCE_NAME_RE } from "./work-sources/contract.js";
+import { FAULT_SOURCE_NAME_RE } from "./fault-sources/contract.js";
 import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/rules.js";
 import { ConnectorIdListSchema, WorkspaceListSchema } from "./workspaces/list.js";
 import { GroupRoleListSchema } from "./auth/group-roles.js";
@@ -26,6 +27,16 @@ import { CANONICAL_LIMITS } from "./skills/canonical-rules.js";
 import { RESOLVE_DEFAULTS, RESOLVE_RANGE } from "./skills/resolve-rules.js";
 import { decodeBase64Exact, MAX_RELEASE_KEYS } from "./skills/release-signature.js";
 import { artifactPathProblem, relativePathProblem, REVIEW_DEFAULTS, REVIEW_RANGE, SKILL_DIGEST_RE, SkillIdSchema, SkillVersionSchema, ToolPolicySchema, UnresolvedPolicySchema } from "./skills/schema.js";
+
+/** The name of one of the stored token credentials (never its value). */
+const StoredTokenName = z
+  .string()
+  .min(1)
+  .max(100)
+  .refine(
+    (s) => s === s.trim() && !/[\u0000-\u001f\u007f-\u009f]/.test(s) && !s.toLowerCase().startsWith("repo:"),
+    "the name of one of your stored token credentials (1 to 100 characters, not repo:…)",
+  );
 
 const JiraStatusName = z.string().min(1).max(100).regex(/^[^\u0000-\u001f\u007f-\u009f]+$/, "no control characters");
 
@@ -770,6 +781,20 @@ export const ConfigSchema = z
      */
     watchdog: z.object({ pump_minutes: z.number().int().min(5).max(1440).default(30), watcher_minutes: z.number().int().min(5).max(1440).default(30) }).strict().prefault({}),
     /**
+     * Story sizes (`scf size`, #1821): a plan that changes at most `small_files` files and `small_lines` lines is small; at most
+     * `normal_files` and `normal_lines` is normal. Above that it is large, up to the build limits of the flow (`max_files`, `max_code_lines`),
+     * and over them it is split.
+     */
+    size: z
+      .object({
+        small_files: z.number().int().min(1).max(100_000).default(3),
+        small_lines: z.number().int().min(1).max(100_000).default(150),
+        normal_files: z.number().int().min(1).max(100_000).default(8),
+        normal_lines: z.number().int().min(1).max(100_000).default(400),
+      })
+      .strict()
+      .prefault({}),
+    /**
      * Reliability targets (#1031): the objective of each target as a share from 0 to 1 (the error budget is what it leaves),
      * how many hours a release may wait for its install, and how many minutes a fault may take to be found.
      */
@@ -1349,15 +1374,31 @@ export const ConfigSchema = z
               .object({
                 webhook: z
                   .object({
-                    secret: z
-                      .string()
-                      .min(1)
-                      .max(100)
-                      .refine(
-                        (s) => s === s.trim() && !/[\u0000-\u001f\u007f-\u009f]/.test(s) && !s.toLowerCase().startsWith("repo:"),
-                        "the name of one of your stored token credentials (1 to 100 characters, not repo:…)",
-                      ),
+                    secret: StoredTokenName,
                     owner: z.string().max(254).optional(),
+                  })
+                  .strict()
+                  .optional(),
+                /**
+                 * A fault source a plugin supplies (#1801), for example `sentry`: its signed webhook posts to the same address
+                 * as the alert webhook (without `X-Signature`). `webhook_secret` and `credential` are names of stored token
+                 * credentials (never values); `owner` is the e-mail of the account that holds the secret (default: the first admin).
+                 * `poll_minutes` (#2038) turns on polling of the source (its `credential` is the token it polls with) every that many minutes.
+                 */
+                fault_source: z
+                  .object({
+                    source: z.string().regex(FAULT_SOURCE_NAME_RE, "the name of a fault source a plugin supplies (1 to 40 lower-case letters, digits or dashes, starting with a letter)"),
+                    webhook_secret: StoredTokenName,
+                    credential: StoredTokenName,
+                    owner: z.string().max(254).optional(),
+                    poll_minutes: z.number().int().min(1).max(1440).optional(),
+                    settings: z
+                      .record(
+                        z.string().regex(/^[a-z][a-z0-9_]{0,39}$/, "a setting name is 1 to 40 lower-case letters, digits or underscores, starting with a letter"),
+                        z.string().min(1).max(200).refine((s) => !/[\u0000-\u001f\u007f-\u009f]/.test(s), "has a control character"),
+                      )
+                      .refine((r) => Object.keys(r).length <= 20, "at most 20 settings")
+                      .default({}),
                   })
                   .strict()
                   .optional(),
@@ -1424,6 +1465,7 @@ export type WatcherConfig = z.infer<typeof WatcherSchema> & {
 };
 export type Config = Omit<z.infer<typeof ConfigSchema>, "watchers"> & { watchers: WatcherConfig[] };
 export type ProductSignalsConfig = Config["product_signals"];
+export type FaultSourceConfig = NonNullable<ProductSignalsConfig["repositories"][string]["fault_source"]>;
 /** The settings of the run containers (#1450). */
 export type ContainersConfig = Config["containers"];
 

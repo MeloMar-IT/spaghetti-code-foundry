@@ -193,7 +193,7 @@ describe("api.onUsage", () => {
     });
 
   it("reports version 0.2 and lists the handlers in `registered`", async () => {
-    expect(PLUGIN_API_VERSION).toBe("0.15");
+    expect(PLUGIN_API_VERSION).toBe("0.17");
     const reg = await load([(api) => (api.onUsage(() => {}), api.onUsage(() => {}))]);
     expect(reg.plugins[0]!.registered).toEqual([{ point: "usage", name: "onUsage" }, { point: "usage", name: "onUsage" }]);
     reg.dispose!();
@@ -285,7 +285,7 @@ describe("the declared plugin API version and kind", () => {
   const noop = () => {};
 
   it("refuses a plugin that needs a newer plugin API before register(api) runs, and loads no later plugin", async () => {
-    for (const apiVersion of ["0.16", "1.0"]) {
+    for (const apiVersion of ["0.18", "1.0"]) {
       const calls: string[] = [];
       const err = await failure(loadMods([{ apiVersion, register: noop }, { register: noop }], calls));
       expect(err).toBeInstanceOf(PluginLoadError);
@@ -298,12 +298,17 @@ describe("the declared plugin API version and kind", () => {
 
   it("refuses a declaration on the default export too", async () => {
     const calls: string[] = [];
-    const err = await failure(loadMods([{ default: { apiVersion: "0.16", register: noop } }], calls));
-    expect(err.message).toContain("needs plugin API 0.16");
+    const err = await failure(loadMods([{ default: { apiVersion: "0.18", register: noop } }], calls));
+    expect(err.message).toContain("needs plugin API 0.18");
     expect(calls).toEqual([]);
   });
 
-  it("loads a plugin that declares the current API version 0.15", async () => {
+  it("loads a plugin that declares the current API version 0.17", async () => {
+    const r = await loadMods([{ apiVersion: "0.17", register: noop }]);
+    expect(r.plugins[0]).toMatchObject({ needsApi: "0.17" });
+  });
+
+  it("still loads a plugin that declares the older API version 0.15", async () => {
     const r = await loadMods([{ apiVersion: "0.15", register: noop }]);
     expect(r.plugins[0]).toMatchObject({ needsApi: "0.15" });
   });
@@ -327,7 +332,7 @@ describe("the declared plugin API version and kind", () => {
 
   it("refuses a malformed apiVersion or an invalid kind and names the plugin", async () => {
     const a = await failure(loadMods([{ apiVersion: 0.5, register: noop }]));
-    expect(a.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares an apiVersion that is not a version like "0\.15"/);
+    expect(a.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares an apiVersion that is not a version like "0\.17"/);
     const k = await failure(loadMods([{ kind: "Not Valid", register: noop }]));
     expect(k.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares a kind that is not/);
     expect(k.message).not.toContain("Not Valid");

@@ -221,6 +221,33 @@ describe("the options of checks, reviews and comment (#1968)", () => {
   });
 });
 
+describe("the options of updateChange (#1891)", () => {
+  it("cancels a pending call at once, and does not call the plugin for a signal that is already aborted", async () => {
+    const never = vi.fn(() => new Promise<never>(() => undefined));
+    supply({ ...fakeCodePlatform().platform, updateChange: never });
+    const h = suppliedCodePlatform("fake")!;
+    const done = new AbortController();
+    done.abort();
+    expect((await rejection(h.updateChange("acme/app", 1, { title: "T" }, { signal: done.signal }))).message).toContain("cancelled");
+    expect(never).not.toHaveBeenCalled();
+    const ac = new AbortController();
+    const pending = rejection(h.updateChange("acme/app", 1, { title: "T" }, { signal: ac.signal }));
+    await vi.waitFor(() => expect(never).toHaveBeenCalledTimes(1));
+    ac.abort();
+    expect((await pending).message).toContain("was cancelled");
+  });
+  it("shortens the deadline with timeoutMs, and works as before without options", async () => {
+    supply({ ...fakeCodePlatform().platform, updateChange: () => new Promise<never>(() => undefined) });
+    expect((await rejection(suppliedCodePlatform("fake")!.updateChange("acme/app", 1, { title: "T" }, { timeoutMs: 20 }))).message).toContain("did not answer");
+    disposeCodePlatforms("test");
+    const fake = fakeCodePlatform();
+    supply(fake.platform);
+    fake.platform.openChange({ repo: "acme/app", head: "feat/x", base: "main", title: "T", body: "" }, new AbortController().signal);
+    await suppliedCodePlatform("fake")!.updateChange("acme/app", 1, { title: "T2" });
+    expect(fake.changes.get(1)?.title).toBe("T2");
+  });
+});
+
 describe("the options of openChange (#1875)", () => {
   const ok = { id: 1, url: "https://code.example/c" };
   it("does not call the plugin when the passed signal is already aborted", async () => {

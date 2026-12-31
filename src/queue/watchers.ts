@@ -110,6 +110,8 @@ export interface WatcherManagerOptions {
   containersUp?: () => Promise<boolean>;
   /** A repository watcher was started (server start, or a changed config): saved webhook tickets are given to it again (#1751). Must not throw. */
   watcherStarted?: (id: string) => void;
+  /** A check of repository watcher `id` ended, well or not (#2045). Must not throw. */
+  checkEnded?: (id: string) => void;
   /** A check of watcher `id` that looked at this webhook ticket ended well (#1751). Must not throw. */
   ticketDone?: (id: string, ticket: string) => void;
   /** Told of the incidents the monitor recorded in a check, once each: the urgent alerts (#1035). */
@@ -287,7 +289,13 @@ export class WatcherManager {
         hotfixToMain: () => this.o.config().hotfix_to_main,
         peers: () => this.tracked(),
         config: () => this.o.config(),
-        afterCheck: isLocalRepoName(cfg.github_repo) ? undefined : () => this.noteRateLimit(),
+        afterCheck: async () => {
+          try {
+            if (!isLocalRepoName(cfg.github_repo)) await this.noteRateLimit();
+          } finally {
+            this.o.checkEnded?.(id);
+          }
+        },
         gh: this.identityOf(cfg),
         // the watcher's own copy: it removes it when it stops
         repoGh: (repoId) => (this.o.ghIdentity ? this.o.ghIdentity(repoId) : repoGhIdentity(repoId, { config: this.o.config, log: this.o.log })),

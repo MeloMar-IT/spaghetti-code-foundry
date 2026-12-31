@@ -9,7 +9,8 @@ export const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
 /** An issue as the fake gh stores it (the REST shape). */
 export interface FakeIssue {
   number: number;
-  state: "open" | "closed";
+  /** The capitalised forms are for tests of a store that answers in upper case (#2085). */
+  state: "open" | "closed" | "OPEN" | "Open";
   state_reason: string | null;
   title: string;
   body: string;

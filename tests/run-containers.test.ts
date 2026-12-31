@@ -10,10 +10,11 @@ import { addAiAccount, aiAccountsPath, setAiAccountOf } from "../src/auth/ai-acc
 import { resetRedactCache } from "../src/credentials/redact.js";
 import { markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { fakeKeychain } from "./helpers/keychain.js";
-import { addRepo } from "../src/auth/repos.js";
-import { dataHome } from "../src/auth/store.js";
+import { addRepo, removeReposLocked } from "../src/auth/repos.js";
+import { dataHome, withAuthLockAsync } from "../src/auth/store.js";
 import { createUser } from "../src/auth/users.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
+import { toolPath } from "./helpers/tool-path.js";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { type ContainerRequest, type ContainerResponse, ContainerResponseSchema } from "../src/containers/requests.js";
 import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
@@ -163,7 +164,7 @@ function runnerDocker(): DockerExec {
       // the container's own home (a tmpfs in the real container): the Codex folder of a Codex step lives in it (#1511)
       const home = join(tmp, `home-${name}`);
       mkdirSync(home, { recursive: true });
-      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), codexHomeDir: join(home, ".codex"), codexLockPollMs: 10, hostEnv: (env: Record<string, string>) => (stepEnvs.push(env), { ...env, SCF_TEST_HOME: home, ...(env.CODEX_HOME ? { HOME: home } : {}), PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) };
+      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), codexHomeDir: join(home, ".codex"), codexLockPollMs: 10, hostEnv: (env: Record<string, string>) => (stepEnvs.push(env), { ...env, SCF_TEST_HOME: home, ...(env.CODEX_HOME ? { HOME: home } : {}), PATH: toolPath(env.PATH ?? "") }) };
       const box = { opts, results, controllers: new Set<AbortController>(), running: new Set<Promise<number>>() };
       boxes.set(name, box);
       runners.set(name, {
@@ -848,6 +849,34 @@ describe("a private repository without a GitHub token (#1508)", () => {
     expect(s.history).toEqual([]);
     expect(dockerOps()).toEqual([]);
     expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("no GitHub token:");
+  });
+
+  it("stops a sign-in step of an owner with no record of the repository, before any container (#2078)", async () => {
+    gh.mockResolvedValue("false\n");
+    const yaml = `name: s\nworkspace: empty\nsteps:\n  - {id: push, type: shell, repo_access: true, run: "true"}\n  - {id: after, type: shell, run: "true"}\n`;
+    const s = await go(yaml, startService(), over());
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("the step push signs in to the repository");
+    expect(s.containerStarts).toBeUndefined();
+    expect(s.history).toEqual([]);
+    expect(dockerOps()).toEqual([]);
+  });
+
+  it("does not stop a resume whose sign-in record is gone (#2078)", async () => {
+    const user = (await createUser({ name: "Res", email: `res-2078-${randomUUID()}@example.invalid`, password: TEST_PASSWORD, role: "admin" })).id;
+    addRepo(user, { url: "acme/app", method: "github-token", token: "github_pat_fake_for_tests_0002" });
+    gh.mockResolvedValue("false\n");
+    const yaml = `name: r\nworkspace: empty\nsteps:\n  - {id: push, type: shell, repo_access: true, run: "echo signed"}\n  - {id: gate, type: approval, message: "Go?"}\n  - {id: after, type: shell, run: "echo after"}\n`;
+    const client = startService();
+    const o = { ...over(), owner: user };
+    const first = await go(yaml, client, o);
+    expect(first.reason ?? "").not.toContain("signs in to the repository");
+    expect(first.status).toBe("waiting");
+    await withAuthLockAsync(() => removeReposLocked(user));
+    const done = await resumeRun({ runId: "rc1", runsDir, claudeBin, codexBin, containerClient: client, containerStart: start, decision: { approved: true }, ...o });
+    expect(done.reason ?? "").not.toContain("signs in to the repository");
+    expect(done.status).toBe("succeeded");
+    expect(done.history.map((h) => h.output.trim())).toContain("after");
   });
 
   it("runs a public repository", async () => {

@@ -6,11 +6,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { loadFlow } from "../src/flow/load.js";
 import type { Flow, Step } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
+import { fixturesOfVersion } from "./data-bundle-fixtures.js";
 
 // The version raise of release-daily (#1845): the shape of the steps, and the steps run alone on real git repositories (a bare remote
-// and a clone of it): the raise, a repeated run, nothing to release, a push that was refused, and the whole chain raise → tests → push → end.
+// and a clone of it): the raise followed by the data fixture of the new version (#2083), a repeated run, nothing to release, a push that was refused, and the whole chain raise → tests → push → end.
 // test-budget: git repositories are made once (a template); every case clones it.
-const IDS = ["version_raise", "version_fixture", "version_commit", "version_risky", "version_tests", "version_approval_facts", "version_approval", "version_push", "version_end"];
+const IDS = ["version_raise", "version_fixture", "version_commit", "version_risky", "version_tests", "version_approval_facts", "version_approval", "version_approval_turn", "version_push", "version_end"];
 let root: string, template: string, release: Flow, story: Flow;
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", timeout: 60_000 }).trim();
 
@@ -342,6 +343,89 @@ describe("the version steps run alone on git repositories", () => {
     const again = await step("version_raise", { outputs });
     expect(again.output).toContain("VERSION: settled — develop has 0.5.0, main has 0.4.0");
     expect(git(work, "rev-parse", "HEAD")).toBe(commit);
+  });
+
+  // The repository has scripts/make-bundle-fixture.ts (pushed to the remote develop); fake npm and npx come first on the PATH.
+  const FIXTURE_MADE = 'mkdir -p tests/fixtures/bundles; v=$(node -p "require(\'./package.json\').version"); echo bundle > "tests/fixtures/bundles/$v-current.tar.enc"';
+  const withFixtureScript = (npxBody: string): Record<string, string> => {
+    mkdirSync(join(work, "scripts"), { recursive: true });
+    writeFileSync(join(work, "scripts", "make-bundle-fixture.ts"), "// made by the fake npx\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-q", "-m", "Merge #2: the fixture script");
+    git(work, "push", "-q", "origin", "develop");
+    const bin = mkdtempSync(join(root, "bin-"));
+    for (const [name, body] of [["npm", "exit 0"], ["npx", npxBody]] as const) {
+      writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+      chmodSync(join(bin, name), 0o755);
+    }
+    return { PATH: `${bin}:${process.env.PATH ?? ""}` };
+  };
+  const FIXTURE_HOLD = "The data fixture of the new version could not be made";
+
+  it("the raise, then the fixture: the version commit holds the fixture of the new version", async () => {
+    // the flow follows these jumps; runShellStepAlone() does not, so they are checked here
+    expect(stepOf(release, "version_raise").on_success).toBe("version_fixture");
+    expect(stepOf(release, "version_fixture").on_success).toBe("version_commit");
+    expect(stepOf(release, "version_commit").on_failure).toBe("version_end");
+    const env = withFixtureScript(FIXTURE_MADE);
+    const before = remoteSha("develop");
+    const raised = await step("version_raise", { env });
+    expect(raised.output).toContain("VERSION: raised 0.4.0 → 0.5.0 (minor)");
+    const outputs: [string, string][] = [["version_raise", raised.output]];
+    const made = await step("version_fixture", { env, outputs });
+    expect(made.exitCode, `${made.output}\n${made.stderr}`).toBe(0);
+    expect(made.output).toContain("VERSION FIXTURE: made for 0.5.0");
+    outputs.push(["version_fixture", made.output]);
+    expect((await step("version_commit", { env, outputs })).output).toContain("VERSION FIXTURE: committed");
+    expect(git(work, "rev-parse", "HEAD~1")).toBe(before);
+    expect(git(work, "log", "-1", "--format=%s")).toBe("Release 0.5.0: raise the version");
+    expect(pkgOf("HEAD")).toBe("0.5.0");
+    const inCommit = git(work, "ls-tree", "--name-only", "HEAD", "tests/fixtures/bundles/").split("\n").map((p) => p.replace(/^.*\//, ""));
+    expect(fixturesOfVersion(inCommit, pkgOf("HEAD"))).toEqual(["0.5.0-current.tar.enc"]);
+    expect(git(work, "show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean).sort((a, b) => (a < b ? -1 : 1))).toEqual([
+      "docs/CHANGELOG.md",
+      "package-lock.json",
+      "package.json",
+      "tests/fixtures/bundles/0.5.0-current.tar.enc",
+    ]);
+    expect(git(work, "status", "--porcelain")).toBe("");
+    expect(remoteSha("develop")).toBe(before);
+  });
+
+  it("a fixture that cannot be made holds the release, and the unpushed raise is dropped", async () => {
+    expect(stepOf(release, "version_fixture").on_failure).toBe("version_end");
+    const env = withFixtureScript("exit 1");
+    const raised = await step("version_raise", { env });
+    expect(raised.output).toContain("VERSION: raised 0.4.0 → 0.5.0 (minor)");
+    const failed = await step("version_fixture", { env, outputs: [["version_raise", raised.output]] });
+    expect(failed.exitCode).not.toBe(0);
+    expect(failed.output).toContain("VERSION FIXTURE: failed — the fixture of 0.5.0 could not be made");
+    const end = await step("version_end", { env, outputs: [["version_raise", raised.output], ["version_fixture", failed.output]] });
+    expect(end.output).toContain("VERSION: held");
+    expect(routeOf(release, "version_end", end.output)).toBe("release_held");
+    expect(readFileSync(join(runDir, "gate.md"), "utf8")).toContain(FIXTURE_HOLD);
+    expect(git(work, "rev-parse", "HEAD")).toBe(remoteSha("develop"));
+    expect(existsSync(join(work, "tests/fixtures/bundles/0.5.0-current.tar.enc"))).toBe(false);
+  });
+
+  it("a fixture that cannot be committed holds the release the same way", async () => {
+    expect(stepOf(release, "version_commit").on_failure).toBe("version_end");
+    const env = withFixtureScript(FIXTURE_MADE);
+    const raised = await step("version_raise", { env });
+    const outputs: [string, string][] = [["version_raise", raised.output]];
+    const made = await step("version_fixture", { env, outputs });
+    expect(made.output).toContain("VERSION FIXTURE: made for 0.5.0");
+    outputs.push(["version_fixture", made.output]);
+    git(work, "commit", "-q", "--amend", "-m", "something else");
+    const failed = await step("version_commit", { env, outputs });
+    expect(failed.exitCode).not.toBe(0);
+    expect(failed.output).toContain("VERSION FIXTURE: failed — the last commit is not the version commit");
+    outputs.push(["version_commit", failed.output]);
+    const end = await step("version_end", { env, outputs });
+    expect(end.output).toContain("VERSION: held");
+    expect(routeOf(release, "version_end", end.output)).toBe("release_held");
+    expect(readFileSync(join(runDir, "gate.md"), "utf8")).toContain(FIXTURE_HOLD);
+    expect(git(work, "rev-parse", "HEAD")).toBe(remoteSha("develop"));
   });
 });
 
