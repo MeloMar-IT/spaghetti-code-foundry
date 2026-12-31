@@ -8,7 +8,7 @@ import { CLIENT_MAX, cleanClient, clientOf } from "../src/auth/audit-client.js";
 import { createServiceAccount, getServiceAccount, recordServiceUse, revokeServiceToken, writeServiceLine } from "../src/auth/service-accounts.js";
 import { createUser } from "../src/auth/users.js";
 import { HttpError } from "../src/server/http.js";
-import { clientLabel, flushServiceLines, newServiceCall, pendingServiceLines, serviceCaller, serviceOk, type ServiceCall, type ServiceResponse } from "../src/server/service-requests.js";
+import { auditClosedEarly, auditRefused, clientLabel, flushServiceLines, newServiceCall, pendingServiceLines, serviceCaller, serviceOk, type ServiceCall, type ServiceResponse } from "../src/server/service-requests.js";
 
 // The client label and the late audit line of a service account's change (#877). Unit level: no server.
 
@@ -161,6 +161,56 @@ describe("serviceOk on a change", () => {
     const res = fakeRes();
     expect(() => serviceOk(ctx, call, res)).toThrow(HttpError);
     expect(res.listenerCount("close")).toBe(0);
+  });
+});
+
+describe("auditClosedEarly", () => {
+  it("writes one failed line, with the label, and not a second one", () => {
+    const call = liveCall("POST", ["runs", "r1", "cancel"], "phone");
+    auditClosedEarly(ctx, call);
+    expect(call.written).toBe(true);
+    expect(lines()).toEqual([expect.objectContaining({ result: "failed", target: "POST runs/:id/cancel", detail: "the connection closed early; client phone" })]);
+    auditClosedEarly(ctx, call);
+    expect(lines()).toHaveLength(1);
+  });
+
+  it("writes nothing after the ok line of a read", () => {
+    const { token } = createServiceAccount({ name: "Reader", scope: ["GET runs"] });
+    const call = newServiceCall(token!, "GET", ["runs"]);
+    serviceCaller(ctx, local("/api/runs"), call, undefined);
+    serviceOk(ctx, call, fakeRes());
+    auditClosedEarly(ctx, call);
+    expect(lines()).toEqual([expect.objectContaining({ result: "ok" })]);
+  });
+
+  it("keeps the line and writes it once the lock is free, when another process holds the lock", () => {
+    vi.useFakeTimers();
+    const call = liveCall("POST", ["runs", "r1", "cancel"], "phone");
+    holdLock();
+    auditClosedEarly(ctx, call);
+    expect(call.written).toBe(true);
+    expect(lines()).toHaveLength(0);
+    expect(pendingServiceLines()).toBe(1);
+    rmSync(lockDir(), { recursive: true });
+    vi.advanceTimersByTime(25);
+    expect(lines()).toEqual([expect.objectContaining({ result: "failed", detail: "the connection closed early; client phone" })]);
+    expect(pendingServiceLines()).toBe(0);
+    expect(logs).toEqual([]);
+  });
+
+  it("does not throw when the log cannot be opened", () => {
+    const call = liveCall("POST", ["runs", "r1", "cancel"]);
+    mkdirSync(auditPath());
+    expect(() => auditClosedEarly(ctx, call)).not.toThrow();
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatch(/^auth: /);
+  });
+
+  it("keeps the text of a refusal in auditRefused", () => {
+    const call = newServiceCall("scf_svc_nope", "GET", ["runs"]);
+    expect(() => serviceCaller(ctx, local("/api/runs"), call, undefined)).toThrow(HttpError);
+    auditRefused(ctx, call, new HttpError(401, "unknown token"));
+    expect(lines()[0]).toMatchObject({ result: "failed", target: "GET runs", detail: expect.stringMatching(/^401 unknown token/) });
   });
 });
 

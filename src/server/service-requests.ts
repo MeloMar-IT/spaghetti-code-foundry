@@ -115,13 +115,34 @@ export function resolveActing(account: ServiceAccount): ServiceAccount {
  * that names no account is audited with `anonymous` as the actor.
  */
 export function auditRefused(ctx: ApiContext, call: ServiceCall, e: unknown): void {
-  if (call.written) return;
-  call.written = true;
   const status = e instanceof HttpError ? e.status : 500;
   const text = call.why ?? (e instanceof HttpError ? e.message : "error");
+  writeFailed(ctx, call, `${status} ${text}`);
+}
+
+const CLOSED_EARLY = "the connection closed early";
+
+/**
+ * The `failed` line of a service request that left during its access checks, once. Best effort: it never throws.
+ */
+export function auditClosedEarly(ctx: ApiContext, call: ServiceCall): void {
+  writeFailed(ctx, call, CLOSED_EARLY);
+}
+
+function writeFailed(ctx: ApiContext, call: ServiceCall, base: string): void {
+  if (call.written) return;
+  const use: ServiceUse = { result: "failed", target: targetOf(call), ...withDetail(detailOf(base), call.found, call.client) };
   try {
-    recordServiceUse(call.found?.account.id, { result: "failed", target: targetOf(call), ...withDetail(detailOf(`${status} ${text}`), call.found, call.client) }, { touch: call.account !== undefined });
+    recordServiceUse(call.found?.account.id, use, { touch: call.account !== undefined });
+    call.written = true;
   } catch (err) {
+    // a lock held by another process: the line is tried again shortly, and is not lost on a busy moment (#2087)
+    if (err instanceof StoreError && err.kind === "locked") {
+      call.written = true;
+      writeLate({ id: call.found?.account.id ?? "anonymous", use, log: ctx.diagLog });
+      return;
+    }
+    call.written = true;
     lost(ctx, err);
   }
 }
