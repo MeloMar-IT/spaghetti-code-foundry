@@ -340,6 +340,16 @@ describe("checkReviewFeedback", () => {
       expect(t.folds[0]!.outcomes).toMatchObject([{ thread: "T7", kind: "style", outcome: "accepted" }]);
       expect(t.calls.own).toEqual([7]);
     });
+    it("treats a login that cannot be read (an App token: `api user` fails) as no login, not as a failed read", async () => {
+      const t = app();
+      t.s.login = new Error("HTTP 403: Resource not accessible by integration");
+      expect(await t.run()).toEqual({ sampled: [7], final: [] });
+      expect(t.folds[0]!.outcomes).toMatchObject([{ thread: "T7", outcome: "accepted" }]);
+      const u = app();
+      u.s.login = new Error("no gh");
+      u.s.own = undefined;
+      expect(await u.run()).toEqual({ sampled: [], final: [], skipped: "no-login" });
+    });
     it("counts nothing for a thread that is not marked mine, and does not look up or count who resolved a thread", async () => {
       const t = app();
       t.s.threads.set(7, [
@@ -543,6 +553,13 @@ describe("recoverPostedKinds", () => {
     expect(await recoverPostedKinds(deps(threads, folds))).toBe(0);
     expect(receipt().kinds).toBeUndefined();
     expect(folds).toEqual([]);
+  });
+  it("recovers the kinds when the login cannot be read (an App token), by the review ids GitHub marks as ours", async () => {
+    const folds: string[] = [];
+    const base = deps(async () => [{ ...thread("N1", { reviewId: 11 }), mine: true }], folds);
+    const d: PostedKindsDeps = { ...base, store: { ...base.store, stepLogin: async () => { throw new Error("HTTP 403"); } } };
+    expect(await recoverPostedKinds(d)).toBe(1);
+    expect(receipt().kinds).toEqual({ style: 1 });
   });
   it("writes the kinds of the reviews GitHub marks as ours, and forgets the attempt", async () => {
     const folds: string[] = [];

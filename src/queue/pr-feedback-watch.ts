@@ -69,6 +69,19 @@ export type FeedbackStore = Required<Pick<StoryStore, "reviewThreads" | "stepLog
 type OwnedStore = Pick<StoryStore, "changeReviews" | "ownReviewIds">;
 
 /**
+ * The login gh acts as. A GitHub App token has none: `gh api user` fails, and that is "" (as in tools/pr-review), not a failed read; the
+ * reviews and threads are then told apart by GitHub's own marks. A login that fails for another reason gives "" too, which is safe: only
+ * what GitHub marks as written by this account counts then.
+ */
+async function loginOf(store: Pick<FeedbackStore, "stepLogin">, timeoutMs: number): Promise<string> {
+  try {
+    return (await store.stepLogin(timeoutMs)).trim();
+  } catch {
+    return "";
+  }
+}
+
+/**
  * The reviews of a pull request. With a login they are as `changeReviews` gives them. With none (a GitHub App), each is marked `mine` when
  * GitHub says the account wrote it (`ownReviewIds`, read second, so a review missing from it counts as not ours); `alive()` is checked
  * between the two requests. Returns undefined when the watcher stopped. Throws when a read fails, or when there is no login and the store
@@ -129,13 +142,7 @@ export async function checkReviewFeedback(d: FeedbackCheckDeps): Promise<Feedbac
     for (const pr of d.progress.keys()) if (!tracked.has(pr)) d.progress.delete(pr);
     const due = feedbackDue(prs.filter((pr) => !d.busy(pr)), d.marks, now);
     if (due.length === 0) return result;
-    let login = "";
-    try {
-      login = (await d.store.stepLogin(left())).trim();
-    } catch {
-      d.log("[feedback] the login could not be read");
-      return result;
-    }
+    const login = await loginOf(d.store, left());
     if (!alive()) return result;
     // no login is fine when the store can tell its own reviews (a GitHub App): `mine` and ownReviewIds stand in for it
     if (!login && !d.store.ownReviewIds) return { ...result, skipped: "no-login" };
@@ -267,7 +274,7 @@ export async function recoverPostedKinds(d: PostedKindsDeps): Promise<number> {
     wanted.sort((a, b) => lastTried(a.runId) - lastTried(b.runId)); // stable: ties stay in history order
     wanted.length = Math.min(wanted.length, FEEDBACK_PRS_PER_CHECK);
     // no login is fine here: a GitHub App token has none, and the review ids GitHub marks as ours and the thread's `mine` flag stand in
-    const login = (await d.store.stepLogin(left())).trim();
+    const login = await loginOf(d.store, left());
     if (!alive() || (!login && !d.store.ownReviewIds)) return 0;
     for (const w of wanted) {
       if (!alive()) break;
