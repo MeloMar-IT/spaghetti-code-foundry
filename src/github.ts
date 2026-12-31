@@ -486,6 +486,9 @@ export interface RestIssue {
   user?: { login?: string } | null;
 }
 
+/** Whether a REST issue (GitHub or the local store) is open; the state is compared without case, as gh and GraphQL use upper case. */
+export const isOpenRestIssue = (i: { state?: unknown }): boolean => typeof i.state === "string" && i.state.toLowerCase() === "open";
+
 const errorText = (e: unknown) => `${String((e as { stderr?: string }).stderr ?? "")} ${String((e as Error).message)}`;
 
 /** One call to the issue list of a repository: the answer as a list, pull requests left out. */

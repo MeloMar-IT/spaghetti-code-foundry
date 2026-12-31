@@ -99,6 +99,18 @@ it("queues the ticket's story although the label list is cut before it", async (
   await finishAll();
 });
 
+it("queues a ticket whose issue state comes back in capitals, and refuses a closed one (#2085)", async () => {
+  const id = `${Math.trunc(performance.now())}`;
+  gh.setBugIssues([rest(140, { state: "OPEN" }), rest(141, { state: "closed" })]);
+  expect((await deliver(`w-caps-${id}`, 140)).status).toBe(202);
+  await vi.waitFor(() => expect(queued()).toContain("140"), { timeout: 15_000, interval: 20 });
+  expect((await deliver(`w-caps-closed-${id}`, 141)).status).toBe(202);
+  await vi.waitFor(() => expect(logs.some((l) => l.includes("webhook ticket #141 is not ready"))).toBe(true), { timeout: 15_000, interval: 20 });
+  await idle();
+  expect(queued()).not.toContain("141");
+  await finishAll();
+});
+
 it("starts nothing for a ticket without the label, for a pull request and for an unknown number", async () => {
   gh.setBugIssues([rest(50), rest(60, { labels: [] }), rest(61, { pull_request: {} })]);
   for (const n of [60, 61, 62]) {
