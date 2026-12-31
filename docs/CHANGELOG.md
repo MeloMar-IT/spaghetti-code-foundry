@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Docs: the user guide and the design notes no longer say that the automatic skill update (#775) and the delivery handoff comment (#698) are missing (#2129).
 - Added (#1802, part 4 of 10 of #1638, self-repair): the built-in `pagerduty` plugin (`plugins/pagerduty`) turns PagerDuty incident webhooks into product faults, and a resolved incident is noted on its fault. The plugin API stays `0.17`; the webhook answer gains a `resolved` kind.
   - **Signature first.** The plugin checks `X-PagerDuty-Signature` before it reads any field: one or more `v1=<hex>` values, each the HMAC-SHA256 of the raw body keyed with the stored signing secret. A bad or missing signature answers 401. At most 10 parts and 1024 characters are read.
   - **Triggered.** `incident.triggered` of the configured service (`settings.service_id`) opens one fault, keyed by the PagerDuty incident id. A repeat of the same incident adds to `count` and does not make a new record. The text has the title, service, urgency, priority and incident number; the link is kept only when it is `https`. Other event types and other services answer `{ ok, ignored }`.

@@ -9822,7 +9822,7 @@ The `skill-write` flow turns an issue of a skill library into a skill on `main`:
 
 A reply on the issue resumes the run at the start, and the run keeps the draft it wrote: the writer builds on it with the answer instead of starting over. The agent runs of the screen and the measurement count toward the run's cost; the flow's budget is $40.
 
-Not yet in the Foundry: an improve signal for a gate that blocks an automatic update of a library skill. It waits for the automatic update part of the skill library (#775).
+A skill that fails a gate in an automatic update of a library source (#775) gets one issue, `Skill <id> failed the <gate> gate`, in the source's repository. The issue has the label `skills.authoring.label`, so the `skill-write` flow picks it up. See [Skill library sources](#skill-library-sources).
 
 #### Write a skill
 
