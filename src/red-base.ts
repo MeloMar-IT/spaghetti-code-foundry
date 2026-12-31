@@ -92,7 +92,8 @@ function readFileOrNone(file: string): RedFile {
   }
 }
 
-export interface LiveRed { repo: string; branch: string; commit: string; since: string; problem?: string; fix?: number }
+/** `failing` is the list of the stored state (optional for callers that build one by hand: then it covers no stop). */
+export interface LiveRed { repo: string; branch: string; commit: string; since: string; problem?: string; fix?: number; failing?: string[] }
 
 /** A state that `liveReds` lists: not cleared, with a commit, a list of failing tests and a valid time. */
 const isLive = (s: RedState | null | undefined): s is RedState => !!s && !s.cleared && typeof s.commit === "string" && Array.isArray(s.failing) && !Number.isNaN(Date.parse(s.since));
@@ -101,7 +102,7 @@ const isLive = (s: RedState | null | undefined): s is RedState => !!s && !s.clea
 export function liveReds(file: string): LiveRed[] {
   const j = readStateFile(file);
   return Object.entries(j.repos).flatMap(([repo, branches]) => Object.entries(branches ?? {}).flatMap(([branch, s]) =>
-    isLive(s) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since, ...(typeof s.problem === "string" && s.problem ? { problem: s.problem } : {}), ...(s.fix && Number.isInteger(s.fix.issue) && s.fix.issue > 0 ? { fix: s.fix.issue } : {}) }] : []));
+    isLive(s) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since, failing: s.failing.filter((t) => typeof t === "string"), ...(typeof s.problem === "string" && s.problem ? { problem: s.problem } : {}), ...(s.fix && Number.isInteger(s.fix.issue) && s.fix.issue > 0 ? { fix: s.fix.issue } : {}) }] : []));
 }
 
 /** A stored state that is not cleared and that `liveReds` does not list (a damaged entry) cannot say the branch is green. A valid red state can. */

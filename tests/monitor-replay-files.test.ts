@@ -1,8 +1,9 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { saveRun, type RunSummary, type StepRecord } from "../src/engine/state.js";
+import { liveReds, redFile, writeRed } from "../src/red-base.js";
 import { loadFindings } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { Scheduler } from "../src/queue/scheduler.js";
@@ -46,6 +47,7 @@ describe("run-file faults, read by the monitor from the data folder", () => {
   const monitor = () =>
     new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
       scheduler: new Scheduler({ runsDir, config: () => config }), watchers: () => [], thresholds: () => config.monitor, log: () => {}, file,
+      incidents: { baseReds: () => liveReds(redFile(runsDir)) },
     });
   const fingerprints = () => loadFindings(file).findings.filter((f) => !f.gone).map((f) => f.fingerprint);
 
@@ -60,6 +62,52 @@ describe("run-file faults, read by the monitor from the data folder", () => {
     save(failedBuild("3"));
     await m.tick(true);
     expect(fingerprints()).toContain("same-step-failing|acme/app|issue-gitflow|build");
+  });
+
+  it("does not count named baseline stops that the recorded red state covers, and counts them without a stop record (#2107)", async () => {
+    writeRed(redFile(runsDir), "acme/app", "develop", { branch: "develop", commit: "a".repeat(40), failing: ["a.B.c"], assertions: [], since: iso(Date.now() - 8 * MIN), held: false });
+    const steps = [{ id: "baseline_tests", type: "shell", run: "x", on_failure: "baseline_failed" }, { id: "baseline_failed", type: "shell", run: "x" }];
+    const rec = (id: string, output: string) => ({ id, type: "shell", visit: 1, ok: false, output, error: "exit code 1", startedAt: iso(Date.now() - 6 * MIN), durationMs: 1, logFile: "x" }) as StepRecord;
+    const stopped = (issue: string, withFile: boolean) => {
+      const at = Date.now();
+      const runId = `20261122-1100${String(++n).padStart(2, "0")}-abcd`;
+      const runDir = join(runsDir, runId);
+      mkdirSync(runDir, { recursive: true });
+      if (withFile) {
+        writeFileSync(join(runDir, "baseline-stop.json"), JSON.stringify({ version: 1, branch: "develop", commit: "a".repeat(40), clean: true, at: iso(at - 7 * MIN), failing: ["a.B.c"], assertions: [] }));
+      }
+      saveRun({
+        runId, flow: "issue-gitflow", task: "t", status: "failed", startedAt: iso(at - 10 * MIN), finishedAt: iso(at - 5 * MIN), reason: 'step "baseline_failed" failed: exit code 1',
+        vars: { github_repo: "acme/app", issue }, totalCostUsd: 0, state: { next: null, steps: {}, visits: {} }, runDir, flowDef: { name: "issue-gitflow", defaults: {}, steps },
+        history: [rec("baseline_tests", ""), rec("baseline_failed", "BASELINE: stopped — the issue names no failing tests to fix\n")],
+      } as unknown as RunSummary);
+    };
+    const m = monitor();
+    for (const i of ["1", "2", "3"]) stopped(i, true);
+    await m.tick(true);
+    expect(fingerprints().filter((x) => x.startsWith("same-step-failing|"))).toEqual([]);
+    for (const i of ["4", "5", "6"]) stopped(i, false);
+    await m.tick(true);
+    expect(fingerprints()).toContain("same-step-failing|acme/app|issue-gitflow|baseline_tests");
+  });
+
+  it("counts named baseline stops when the watcher recorded no red state (head unknown or save failed) (#2107)", async () => {
+    const steps = [{ id: "baseline_tests", type: "shell", run: "x", on_failure: "baseline_failed" }, { id: "baseline_failed", type: "shell", run: "x" }];
+    const at = Date.now();
+    for (const i of ["1", "2", "3"]) {
+      const runId = `20261122-1200${i.padStart(2, "0")}-abcd`;
+      const runDir = join(runsDir, runId);
+      mkdirSync(runDir, { recursive: true });
+      writeFileSync(join(runDir, "baseline-stop.json"), JSON.stringify({ version: 1, branch: "develop", commit: "a".repeat(40), clean: true, at: iso(at - 7 * MIN), failing: ["a.B.c"], assertions: [] }));
+      const out = "BASELINE: stopped — the issue names no failing tests to fix\n";
+      saveRun({
+        runId, flow: "issue-gitflow", task: "t", status: "failed", startedAt: iso(at - 10 * MIN), finishedAt: iso(at - 5 * MIN), reason: 'step "baseline_failed" failed: exit code 1',
+        vars: { github_repo: "acme/app", issue: i }, totalCostUsd: 0, state: { next: null, steps: {}, visits: {} }, runDir, flowDef: { name: "issue-gitflow", defaults: {}, steps },
+        history: [{ id: "baseline_tests", type: "shell", visit: 1, ok: false, output: "", error: "exit code 1", startedAt: iso(at - 6 * MIN), durationMs: 1, logFile: "x" }, { id: "baseline_failed", type: "shell", visit: 1, ok: false, output: out, error: "exit code 1", startedAt: iso(at - 6 * MIN), durationMs: 1, logFile: "x" }],
+      } as unknown as RunSummary);
+    }
+    await monitor().tick(true);
+    expect(fingerprints()).toContain("same-step-failing|acme/app|issue-gitflow|baseline_tests");
   });
 
   it("finds a run that is resumed again and again, and not after three resumes", async () => {
