@@ -6,7 +6,7 @@ import { suppliedNoticeChannels } from "../notice-channels/contract.js";
 import { refOf } from "../notices.js";
 import { appBase } from "../public-url.js";
 import { claimDelivery } from "../reliability/alert-owner.js";
-import { alertFor, alertsFile, failAlert, markDelivered, MAX_ATTEMPTS, pendingAlerts, pendingFile, queueAlerts, releaseDelivery, settleAlerts, startDelivery, type Alert } from "../reliability/alerts.js";
+import { alertFor, alertsFile, backfillMirror, failAlert, markDelivered, MAX_ATTEMPTS, pendingAlerts, pendingFile, queueAlerts, releaseDelivery, settleAlerts, startDelivery, type Alert } from "../reliability/alerts.js";
 import type { ApiContext } from "./server.js";
 
 const MAX_MESSAGE = 600;
@@ -262,9 +262,21 @@ export function startAlertRetrySweep(
   let stopped = false;
   let current: Promise<number> | undefined;
   const cancel = new AbortController();
+  // The copy of the plugin keys for older builds (#2032) is written until it succeeds: an install of the old layout gets it at the first
+  // check that can write, and a failure is logged once, not at every check.
+  let mirrored = false;
+  let mirrorFailing = false;
+  const mirror = (): void => {
+    if (mirrored) return;
+    mirrored = backfillMirror(recordFile());
+    if (mirrored && mirrorFailing) ctx.diagLog?.("urgent alerts: the copy of the plugin keys for older builds is now in place");
+    if (!mirrored && !mirrorFailing) ctx.diagLog?.("! urgent alerts: the copy of the plugin keys for older builds could not be written; it is tried again at each check");
+    mirrorFailing = !mirrored;
+  };
   const tick = (): Promise<number> => {
     if (current) return current;
     if (stopped || o.off?.() === true) return Promise.resolve(0);
+    mirror();
     const run: Promise<number> = resumeAlerts(ctx, cancel.signal, o.now?.() ?? new Date())
       .catch(() => 0)
       .finally(() => {

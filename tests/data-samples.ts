@@ -182,7 +182,7 @@ function historySamples(item: CatalogueItem): Sample[] | undefined {
  * Temporary copies of a file whose pattern has a `*`: a shorter pattern of the catalogue matches every name they could
  * have, so no file belongs to them.
  */
-export const SHADOWED: readonly string[] = ["config.yaml.before-watcher-move-*", "monitor-guard.json.broken*"].flatMap((source) => [
+export const SHADOWED: readonly string[] = ["config.yaml.before-watcher-move-*", "monitor-guard.json.broken*", "notices.json.broken-*"].flatMap((source) => [
   `${source}.*.tmp`,
   `${source}.tmp-*`,
   `.${source}.*.tmp`,

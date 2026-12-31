@@ -2244,6 +2244,8 @@ in a service account's scope).
 - Notices are recorded whether or not a macOS or Slack channel is set. With `FACTORY_NO_NOTIFY=1` the
   notifier is off and nothing is recorded.
 - Known secret values are redacted from `title`, `text` and `link`.
+- A `notices.json` that cannot be read (a disk or permission error) is left as it is; the notices stay in memory until the
+  next restart. A file that reads but is not a valid record is kept as `notices.json.broken-<ms>-<n>` before a new one starts.
 - Notices are kept for 7 days. A `since` older than that, or newer than `seq`, answers `reset: true`
   with no notices: read the current state through the normal routes, then keep the new `seq`.
 
@@ -12448,7 +12450,8 @@ alert in `FACTORY_MESSAGE`):
 
 Each alert says what happened and what the Foundry already does about it (for example that it went back to the working version, or
 builds reliability work first, and that it writes a postmortem). An alert is sent at most once for each incident (for the budget: once for each
-period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. An alert that a channel did not get
+period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. Its main file also
+keeps the keys of the plugin alerts, so a rollback to an older version does not send them again. An alert that a channel did not get
 (Slack or the desktop failed, or the notify command ended with an error) is tried again on that channel only, after 1 and then 5 minutes,
 3 attempts in all. Then it is kept as failed: `scf alerts list` shows it and `scf alerts retry <key>|all` sends it again. Only one server
 at a time sends an alert; another one on the same data folder takes over when that server's process is gone. In rare cases, such as a
