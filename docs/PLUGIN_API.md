@@ -1210,6 +1210,11 @@ export function register(api) {
 - **The answer.** `send` answers `true` (delivered) or `false`, directly or as a promise. Anything else,
   a throw, or a timeout counts as not delivered. The batch is then tried again after 1 second, and the
   wait doubles up to 60 seconds. The place moves on only after `true`.
+- **Refused.** `send(lines, signal, answers)` gets a third argument, `answers`, which lists `"refused"`. Answer
+  `"refused"` only when the receiver refuses the lines for good (a wrong or expired token, a permanent 4xx
+  error); it is shown as a problem after the first try, and the batch is still tried again. Your sink must not
+  answer `"refused"` unless `answers` lists it: an older Foundry passes no list. A refusal stays shown until a
+  send works, so answer `false` for temporary failures (5xx, timeouts, network errors).
 - **Deadline.** Each send has 10 seconds. The `signal` is aborted at the deadline and when the plugin is
   disposed, so pass it to your HTTP call.
 - **Never blocking.** The audit write does not wait for a sink, and a sink cannot fail a write. Only the

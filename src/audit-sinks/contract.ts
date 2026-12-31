@@ -1,5 +1,7 @@
 import type { RemovedLine } from "./cursor.js";
-import { AuditDelivery, type AuditSinkLimits } from "./delivery.js";
+import { AUDIT_SINK_ANSWERS, AuditDelivery, type AuditSinkAnswer, type AuditSinkLimits } from "./delivery.js";
+
+export { AUDIT_SINK_ANSWERS, type AuditSinkAnswer };
 
 /**
  * The audit sink contract (#1713, part 12 of #1631): a named sink that gets each line of `audit.jsonl` after it is written, in
@@ -13,7 +15,8 @@ export const AUDIT_SINK_NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
 /** What a plugin gives `api.auditSink`. `lines` are the exact JSON texts of the audit lines. */
 export interface AuditSink {
   readonly name: string;
-  send(lines: readonly string[], signal: AbortSignal): boolean | PromiseLike<boolean>;
+  /** May answer "refused" (a wrong token or address) only when `answers` lists it; an older core passes none. */
+  send(lines: readonly string[], signal: AbortSignal, answers?: readonly "refused"[]): AuditSinkAnswer | PromiseLike<AuditSinkAnswer>;
 }
 
 /** Why `sink` is not an audit sink (the shape only), in fixed words; undefined when it is one. */
@@ -44,7 +47,7 @@ export function readAuditSink(sink: unknown): { sink: AuditSink } | { problem: s
   if (problem) return { problem };
   // auditSinkProblem has just checked the name and send of this copy
   const fn = send as AuditSink["send"];
-  return { sink: Object.freeze({ name: name as string, send: (l: readonly string[], sig: AbortSignal) => fn.call(sink, l, sig) }) };
+  return { sink: Object.freeze({ name: name as string, send: (l: readonly string[], sig: AbortSignal, a?: readonly "refused"[]) => fn.call(sink, l, sig, a) }) };
 }
 
 interface Registration {
