@@ -23,6 +23,7 @@ export const SETTING_EXCEPTIONS: Record<string, string> = {
   "product_signals.repositories.*.fault_source.webhook_secret": "Fault sources come from plugins and name stored credentials; set in config.yaml by an admin (#1801); a Settings control is a follow-up.",
   "product_signals.repositories.*.fault_source.credential": "Fault sources come from plugins and name stored credentials; set in config.yaml by an admin (#1801); a Settings control is a follow-up.",
   "product_signals.repositories.*.fault_source.owner": "Fault sources come from plugins and name stored credentials; set in config.yaml by an admin (#1801); a Settings control is a follow-up.",
+  "product_signals.repositories.*.fault_source.poll_minutes": "Fault sources come from plugins and name stored credentials; set in config.yaml by an admin (#1801); a Settings control is a follow-up.",
   "product_signals.repositories.*.fault_source.settings": "Fault sources come from plugins and name stored credentials; set in config.yaml by an admin (#1801); a Settings control is a follow-up.",
   "code_platform.repositories": "Code platforms come from plugins, which are set in config.yaml; the platform of a repository is set in config.yaml for now, and a Settings control is a follow-up (#1875).",
   "product_signals.repositories.*.health.*.url": "Health checks reach addresses on the network and are set in config.yaml by an admin (#1800); a Settings control is a follow-up.",

@@ -67,3 +67,76 @@ export function fakeSentry(o: { base: string; secret: string }) {
     },
   };
 }
+
+// ---- the issues API (#2038): an injected `fetch`, no network and no server ----
+
+/** One issue as the issues API lists it (the shape of the webhook's `data.issue`). `over` is merged over the default. */
+export function sentryIssue(over: Record<string, unknown> = {}): Record<string, unknown> {
+  const body = sentryIssuePayload({ issue: over }) as { data: { issue: Record<string, unknown> } };
+  return body.data.issue;
+}
+
+export interface FakeSentryCall {
+  url: string;
+  authorization: string | undefined;
+  redirect: string | undefined;
+  signal: AbortSignal | undefined;
+}
+
+/**
+ * A fake issues API. It answers 401 for a wrong token and 404 for an unknown organization or project, filters by the `firstSeen`
+ * range of the query (`>=`, and `<=` when given), sorts newest first, and pages with Sentry's `Link` header (`pageSize` issues a page).
+ * `issues` may be changed between calls. `hang`: a call that never answers until its signal aborts. `status`: every call answers it.
+ */
+export function fakeSentryApi(o: {
+  token: string;
+  issues: Record<string, unknown>[];
+  pageSize?: number;
+  organization?: string;
+  project?: string;
+  status?: number;
+  hang?: boolean;
+  /** Changes the headers of an answer; gets the number of the call (from 1). */
+  tweak?: (n: number, headers: Record<string, string>) => void;
+}) {
+  const calls: FakeSentryCall[] = [];
+  const size = o.pageSize ?? 100;
+  const time = (s: string | undefined): number | undefined => (s === undefined ? undefined : Date.parse(s.endsWith("Z") ? s : `${s}Z`));
+  const fetchFn = (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input));
+    const headers = new Headers(init?.headers);
+    calls.push({ url: url.href, authorization: headers.get("authorization") ?? undefined, redirect: init?.redirect, signal: init?.signal ?? undefined });
+    if (o.hang) {
+      return new Promise<Response>((_, reject) => {
+        const stop = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        if (init?.signal?.aborted) stop();
+        else init?.signal?.addEventListener("abort", stop, { once: true });
+      });
+    }
+    if (o.status !== undefined) return Promise.resolve(new Response("[]", { status: o.status }));
+    if (headers.get("authorization") !== `Bearer ${o.token}`) return Promise.resolve(new Response("{}", { status: 401 }));
+    const want = `/api/0/projects/${o.organization ?? FAKE_SENTRY_ORG}/${o.project ?? FAKE_SENTRY_PROJECT}/issues/`;
+    if (url.pathname !== want) return Promise.resolve(new Response("{}", { status: 404 }));
+    const query = url.searchParams.get("query") ?? "";
+    const from = time(/firstSeen:>=(\S+)/.exec(query)?.[1]);
+    const to = time(/firstSeen:<=(\S+)/.exec(query)?.[1]);
+    const all = o.issues
+      .filter((i) => {
+        const at = Date.parse(String(i.firstSeen));
+        return (from === undefined || at >= from) && (to === undefined || at <= to);
+      })
+      .sort((a, b) => Date.parse(String(b.firstSeen)) - Date.parse(String(a.firstSeen)));
+    const offset = Number.parseInt(url.searchParams.get("cursor") ?? "0", 10);
+    const page = all.slice(offset, offset + size);
+    const more = offset + size < all.length;
+    const nextUrl = new URL(url.href);
+    nextUrl.searchParams.set("cursor", String(offset + size));
+    const out: Record<string, string> = {
+      "content-type": "application/json",
+      link: `<${url.href}>; rel="previous"; results="false"; cursor="0", <${nextUrl.href}>; rel="next"; results="${more}"; cursor="${offset + size}"`,
+    };
+    o.tweak?.(calls.length, out);
+    return Promise.resolve(new Response(JSON.stringify(page), { status: 200, headers: out }));
+  };
+  return { fetch: fetchFn, calls };
+}

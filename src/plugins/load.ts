@@ -26,7 +26,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.16";
+export const PLUGIN_API_VERSION = "0.17";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -135,6 +135,8 @@ export interface PluginApi {
    * itself, and answers `refused`, `ignored`, `invalid`, `settings` or one `fault` report. The Foundry stores each report as a
    * product fault. Once per plugin, and only while register(api) runs; an invalid source stops the start. A second plugin with the
    * same name is reported in the problem list. Detect it with `typeof api.faultSource === "function"`.
+   * Plugin API 0.17 adds the optional `source.poll(request, signal)` (#2038): a repository whose `fault_source` sets `poll_minutes` is
+   * asked for new faults on that interval, with the stored `credential` token, and answers `refused`, `settings` or `reports`.
    */
   readonly faultSource: (source: FaultSource) => void;
   /**

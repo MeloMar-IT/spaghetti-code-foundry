@@ -306,6 +306,8 @@ const JOBS: CatalogueItem[] = [
   item("state", "product-faults.stories.broken-*.json", "copies of a fault story file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.investigations.broken-*.json", "copies of an investigation file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.broken-*.json", "copies of a fault file that could not be read or was partly damaged, one per recovery", PERSONAL),
+  item("state", "product-fault-polls.json", "where polling of each fault source stopped: an opaque mark of the plugin and the time polling began (no token)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-fault-polls.broken-*.json", "copies of a fault poll file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-health.json", "health faults the Foundry found in the products of watched repositories (a check's address and a fixed reason)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-health-pending.json", "health faults that must open but are not written yet (an address and a fixed reason)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-health.broken-*.json", "copies of a health fault file that could not be read or was partly damaged, one per recovery", PERSONAL),

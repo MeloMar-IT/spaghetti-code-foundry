@@ -1369,6 +1369,7 @@ export const ConfigSchema = z
                  * A fault source a plugin supplies (#1801), for example `sentry`: its signed webhook posts to the same address
                  * as the alert webhook (without `X-Signature`). `webhook_secret` and `credential` are names of stored token
                  * credentials (never values); `owner` is the e-mail of the account that holds the secret (default: the first admin).
+                 * `poll_minutes` (#2038) turns on polling of the source (its `credential` is the token it polls with) every that many minutes.
                  */
                 fault_source: z
                   .object({
@@ -1376,6 +1377,7 @@ export const ConfigSchema = z
                     webhook_secret: StoredTokenName,
                     credential: StoredTokenName,
                     owner: z.string().max(254).optional(),
+                    poll_minutes: z.number().int().min(1).max(1440).optional(),
                     settings: z
                       .record(
                         z.string().regex(/^[a-z][a-z0-9_]{0,39}$/, "a setting name is 1 to 40 lower-case letters, digits or underscores, starting with a letter"),

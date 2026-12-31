@@ -27,6 +27,8 @@ import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js"
 import { environmentsPurgeKeeperLocked } from "../environments/config.js";
 import { startDependencySweep } from "./dependency-sweep.js";
 import { startHealthSweep } from "./health-sweep.js";
+import { faultPollTargets, startFaultPollSweep } from "./fault-poll-sweep.js";
+import { faultSourceFor } from "../fault-sources/contract.js";
 import { healthChecksOf, repoChecksPaused } from "../product-faults/health.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
 import { factoryHome } from "../home.js";
@@ -115,7 +117,7 @@ import { epicRoutes } from "./api-epics.js";
 import { startCampaignSweep } from "../campaigns/sweep.js";
 import { campaignRoutes, campaignSweepDeps } from "./api-campaigns.js";
 import { campaignControlRoutes, endedCampaignCleanup } from "./api-campaign-control.js";
-import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js";
+import { productFaultRoutes, productSignalRoute, secretFor } from "./api-product-faults.js";
 import { scimRoute } from "./api-scim.js";
 import { resumeWebhookWork, retryWebhookWork, webhookAdminRoutes, webhookRoute, webhookTicketDone } from "./api-webhooks.js";
 import { recoverWebhooks } from "../webhooks/webhooks.js";
@@ -743,6 +745,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
   let stopHealthSweep: () => void = () => {};
+  let stopFaultPollSweep: () => void = () => {};
   let stopAlertSourceSweep: () => Promise<void> = () => Promise.resolve();
   let stopAlertRetrySweep: () => Promise<void> = () => Promise.resolve();
   let stopCopilotRecovery: () => void = () => {};
@@ -819,6 +822,15 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       paused: (r) => repoChecksPaused(r, ctx.config().watchers, ctx.blockedWatchers()) || !!ctx.exportHold?.active(),
       log: sink,
       // a held start (a new version not yet confirmed) holds the watchers too: no call and no write until it is confirmed
+      off: () => retired() || importWaits() || !!ctx.startHeld || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
+    }).stop;
+    // Fault sources with `poll_minutes` are asked for new faults through their plugin (#2038); the token is read for each poll.
+    stopFaultPollSweep = startFaultPollSweep({
+      targets: () => faultPollTargets(ctx.config().product_signals),
+      handle: (source) => faultSourceFor(source),
+      token: (t) => secretFor({ secret: t.credential, owner: t.owner }),
+      paused: (r) => repoChecksPaused(r, ctx.config().watchers, ctx.blockedWatchers()) || !!ctx.exportHold?.active() || !!homeMoved(),
+      log: sink,
       off: () => retired() || importWaits() || !!ctx.startHeld || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
     }).stop;
     // (the alert sweeps start in live(), once the notice log exists: an alert sent before it would skip that channel)
@@ -1387,6 +1399,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopSignInSweep();
       stopDependencySweep();
       stopHealthSweep();
+      stopFaultPollSweep();
       // deliveries in progress are cancelled; the close waits (at most 5 s) until they gave back their attempt
       const alertsIdle = Promise.race([Promise.all([stopAlertSourceSweep(), stopAlertRetrySweep()]), new Promise<void>((resolve) => setTimeout(resolve, 5000).unref())]);
       stopCopilotRecovery();
