@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { toolPath } from "./helpers/tool-path.js";
 import { afterAll, describe, expect, it } from "vitest";
 import { scenarioOffers } from "../src/skill-eval/effect.js";
 import { credentialProblem } from "../src/skills/credential-scan.js";
@@ -113,7 +114,7 @@ describe("the fixtures", () => {
   it("js-cart passes its own tests", () => {
     const dir = workFolder("js-cart");
     expect((JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { scripts: { test: string } }).scripts.test).toBe("node --test");
-    const r = spawnSync("node", ["--test"], { cwd: dir, encoding: "utf8", env: { ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ""}` } });
+    const r = spawnSync("node", ["--test"], { cwd: dir, encoding: "utf8", env: { ...process.env, PATH: toolPath(process.env.PATH ?? "") } });
     expect(r.status, r.stdout + r.stderr).toBe(0);
   });
 });

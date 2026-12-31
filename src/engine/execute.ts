@@ -194,6 +194,8 @@ export interface ApprovalDecision {
   approved: boolean;
   by?: string;
   note?: string;
+  /** The approval wait this decision was read for (approvalWaitKey); another wait refuses it. Older versions ignore it. */
+  wait?: string;
 }
 
 export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "continuesSwitch" |"tools" | "contextTokens" | "agentTime" | "skills" | "connectors" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
@@ -629,7 +631,7 @@ async function runParallel<T>(branches: (() => Promise<T>)[], oneByOne: boolean)
 const heavyLimit = (engine: Engine) => ({ slots: heavySteps, limit: engine.config.containers.heavy_steps });
 
 /** The built-in steps that only wait: for the merge turn (#1590), or for develop to move (#1972). */
-const TURN_WAITS: ReadonlySet<string> = new Set(["wait_develop", "wait_back", "wait_develop_move"]);
+const TURN_WAITS: ReadonlySet<string> = new Set(["wait_develop", "wait_back", "wait_develop_move", "merge_approval_turn", "backmerge_approval_turn"]);
 
 /**
  * A step that only waits for the merge turn takes no place for heavy steps: the run that holds the turn may need that very

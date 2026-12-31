@@ -17,7 +17,7 @@ import { looksLikeGithubRepo, runTarget } from "./run-target.js";
 import { listBlocks } from "./flow/blocks.js";
 import { checkFlow } from "./flow/check.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
-import { factoryHome, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
+import { factoryHome, flowDir, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
 import { startServer, type ApiContext } from "./server/server.js";
 import { RESET_DRAIN_MS, closeResets } from "./server/forgot-password.js";
 import { warmUpFromEnv } from "./server/warm-up.js";
@@ -158,7 +158,9 @@ Usage:
   scf policy restore <id> [--force]             Put back the last-known-good copy of a mandatory policy overlay
   scf policy break-glass --reason "<text>" --for <n>m|<n>h   Start a time-limited, audited break-glass (no effect on runs yet)
   scf policy break-glass --end                 End the break-glass
-  scf evidence verify <run-id> [--json]          Check the evidence of a run: manifest, chain of events, named files
+  scf size <issue | run-id | plan-file> [--repo owner/name] [--json]   How big a story is from its plan: small, normal, large or split (read-only; exit 2: unknown)
+  scf size downgrade                             Take the size settings out of config.yaml for the version before scf size
+  scf evidence verify <run-id> [--json]        Check the evidence of a run: manifest, chain of events, named files
   scf delivery validate --contract f --signature f --public-key k …   Check a delivery contract against the checked-out commit (for CI)
   scf delivery verify <run-id> [--json] [--public-key f]   Check the delivery contracts of a run against the trusted key (offline)
   scf delivery public-key                        Print the configured signing key as an allowed_signers line
@@ -418,7 +420,7 @@ async function main(argv: string[]): Promise<number> {
   // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite, and --out is written outside the data folder.
   // `scf watch --preview` only reads: it saves nothing and starts nothing.
   // `scf analyst compare` only reads the run files: no migration.
-  if (!(cmd === "watch" && values.preview) && !(cmd === "analyst" && arg === "compare") &&cmd !== "components" && cmd !== "promote" && cmd !== "delivery" &&(cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
+  if (!(cmd === "watch" && values.preview) && !(cmd === "analyst" && arg === "compare") &&cmd !== "components" && cmd !== "promote" && cmd !== "size" && cmd !== "delivery" &&(cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
     if (warmUp) {
       // moving or repairing the data folder writes, and the paths are loaded already: only a normal start does it
       const pending = dataHomePending() ?? importSwitchPending(importHomes());
@@ -1103,6 +1105,48 @@ async function main(argv: string[]): Promise<number> {
     case "evidence": {
       const { evidenceCommand } = await import("./evidence/cli.js");
       return evidenceCommand(positionals.slice(1), { runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")), json: values.json }, (line) => void process.stdout.write(line + "\n"));
+    }
+
+    case "size": {
+      if (positionals[1] === "downgrade") {
+        // Writes config.yaml (only the size section goes); takes no option.
+        const { sizeDowngradeCommand, SIZE_DOWNGRADE_USAGE } = await import("./story-size-downgrade.js");
+        if (values.repo !== undefined || values.json || values["runs-dir"] !== undefined) throw new Error(SIZE_DOWNGRADE_USAGE);
+        const { CONFIG_PATH, readConfigText, writeConfigFile } = await import("./config.js");
+        return sizeDowngradeCommand(positionals.slice(2), { read: () => readConfigText(), write: (t) => writeConfigFile(CONFIG_PATH(), t) }, (line) => void process.stdout.write(line + "\n"));
+      }
+      // Reads only: the run files, a plan file and (for an issue without a run) the plan comment. No run, no agent, nothing written.
+      const { sizeCommand, MAX_PLAN_FILE_BYTES, briefsOfRuns } = await import("./story-size.js");
+      const { buildLimitsOf } = await import("./refinement/build-limits.js");
+      const { issueComments } = await import("./github.js");
+      const { loadRunStrict } = await import("./engine/state.js");
+      const runsDir = resolve(values["runs-dir"] ?? join(factoryHome(), "runs"));
+      const config = loadConfig();
+      const cwd = process.cwd();
+      return sizeCommand(positionals.slice(1), { repo: values.repo, json: values.json }, {
+        runs: () => briefsOfRuns(runsDir),
+        loadRun: (id) => loadRunStrict(runsDir, id),
+        readFile: (p) => {
+          const path = resolve(p);
+          const st = existsSync(path) ? statSync(path) : undefined;
+          if (!st?.isFile()) return undefined;
+          if (st.size > MAX_PLAN_FILE_BYTES) throw new Error(`${p} is larger than ${MAX_PLAN_FILE_BYTES} bytes`);
+          return readFileSync(path, "utf8");
+        },
+        issueComments: (repo, n) => issueComments(repo, n, 30_000),
+        settings: () => config.size,
+        foundryLogins: () => (config.github_app?.slug ? [`${config.github_app.slug}[bot]`] : []),
+        // A lookup that fails stops the command: its limits are not known, so no default is used in their place.
+        repoLimits: (repo) => {
+          const watchers = [...config.watchers, ...effectiveRepoWatchers(listRepoWatchers(), getRepo, getUser, config.watchers.map((w) => w.id)).runnable];
+          return buildLimitsOf(repo, watchers, (f) => loadFlow(f, cwd).flow.vars);
+        },
+        defaultLimits: () => {
+          // the built-in flow, explicitly: a flow of the same name in the folder or in the data folder must not change the limits
+          const vars = parseFlow(readFileSync(join(flowDir("builtin", cwd), "issue-gitflow.yaml"), "utf8"), "issue-gitflow").vars;
+          return { maxFiles: Number.parseInt(vars.max_files ?? "15", 10), maxCodeLines: Number.parseInt(vars.max_code_lines ?? "800", 10) };
+        },
+      }, (line) => void process.stdout.write(line + "\n"));
     }
 
     case "delivery": {

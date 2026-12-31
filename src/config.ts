@@ -781,6 +781,20 @@ export const ConfigSchema = z
      */
     watchdog: z.object({ pump_minutes: z.number().int().min(5).max(1440).default(30), watcher_minutes: z.number().int().min(5).max(1440).default(30) }).strict().prefault({}),
     /**
+     * Story sizes (`scf size`, #1821): a plan that changes at most `small_files` files and `small_lines` lines is small; at most
+     * `normal_files` and `normal_lines` is normal. Above that it is large, up to the build limits of the flow (`max_files`, `max_code_lines`),
+     * and over them it is split.
+     */
+    size: z
+      .object({
+        small_files: z.number().int().min(1).max(100_000).default(3),
+        small_lines: z.number().int().min(1).max(100_000).default(150),
+        normal_files: z.number().int().min(1).max(100_000).default(8),
+        normal_lines: z.number().int().min(1).max(100_000).default(400),
+      })
+      .strict()
+      .prefault({}),
+    /**
      * Reliability targets (#1031): the objective of each target as a share from 0 to 1 (the error budget is what it leaves),
      * how many hours a release may wait for its install, and how many minutes a fault may take to be found.
      */

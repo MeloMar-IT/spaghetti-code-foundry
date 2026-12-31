@@ -144,7 +144,7 @@ export function isCovered(key: string): boolean {
   // No generated control can edit these safely: src/settings/exceptions.ts says why.
   if (key === "help.disabled_accounts" || key === "help.pilot_accounts" || key === "help.sensitive_patterns" || key === "governance.owner" || key === "metrics_sharing.endpoint" || key === "metrics_sharing.timeout_ms" || key.startsWith("skills.releases.auto_key.")) return false;
   if (["ui.redesign", "runs_archive_days", "default_model", "router.fallback", "router.fallback_on", "isolate_agents", "cost_limits", "daily_budget_usd", "simple_project_daily_budget_usd", "concurrency", "bug_slots_percent", "protected_branches", "hotfix_to_main", "secret_scan", "delivery.signing_key_path", "delivery.required_checks", "delivery.artifacts", "delivery.provenance", "policy.enforce", "promotion.enforce"].includes(key)) return true;
-  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup.", "sonar.", "mail.", "controller.", "containers.", "local_models.", "identity.", "approvals."].some((p) => key.startsWith(p));
+  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "size.", "reliability.", "backup.", "sonar.", "mail.", "controller.", "containers.", "local_models.", "identity.", "approvals."].some((p) => key.startsWith(p));
 }
 
 type Text = { label: string; help: string; effect: SettingEffect; control?: string };
@@ -194,6 +194,10 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "reliability.health_up": G("Target: server answers", "The share of minutes (0 to 1) in which the server should answer its health route."),
   "reliability.release_hours": G("Release install limit (hours)", "How long after the self-update first sees a commit of main its install may take before it counts as late."),
   "reliability.found_minutes": G("Fault found limit (minutes)", "How long after the moment it could first be found a fault may take to be found before it counts as late."),
+  "size.small_files": G("Small story: most files", "A plan that changes at most this many files, and at most the lines below, is small in scf size."),
+  "size.small_lines": G("Small story: most lines", "A plan with at most this many lines of production code, and at most the files above, is small in scf size."),
+  "size.normal_files": G("Normal story: most files", "A plan that changes at most this many files, and at most the lines below, is normal in scf size, and a story above it is large."),
+  "size.normal_lines": G("Normal story: most lines", "A plan with at most this many lines of production code, and at most the files above, is normal in scf size, and a story above it is large."),
   "watchdog.pump_minutes": G("Queue stands still (minutes)", "When a job could start but the queue has not moved for this long, the watchdog (scf watchdog install) restarts the server, at most once in 24 hours, and a second time it asks you."),
   "watchdog.watcher_minutes": G("Watchers stand still (minutes)", "When a job could start and no watcher has finished a check for this long (at least three of its intervals), the watchdog restarts the server, at most once in 24 hours."),
   "governor.priority": N("Priority of runs", "How much processor time the agents, builds and tests of a run leave to your other programs; background can slow runs a lot on macOS."),

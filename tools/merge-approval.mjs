@@ -2,12 +2,13 @@
 // The facts of the change an outside gate is asked to approve (#1722). The decisions are in dist/merge-approval.js. Usage, in the checkout,
 // on the tested commit that is about to be pushed (the merge commit, or the version commit of a release):
 //   merge-approval.mjs facts <run-dir> <target-branch>
+//   merge-approval.mjs base <run-dir>     prints the base the facts name (#2014: the push steps check that develop is still it)
 // It writes <run-dir>/merge-approval-change.json: the commit (HEAD), the merge base with origin/<target>, the number of files and lines
 // the change touches, and the security gate's accepted findings for this commit (rule, level, key only; never a path or code). The engine
 // then asks the gate about exactly that commit. Exit 0: written. Exit 1: a problem (one line says which; nothing is approved).
 // repo-access: none
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const env = process.env;
@@ -17,8 +18,19 @@ const stop = (why) => {
   say(`outside approval: ${why} — nothing is approved`);
   process.exit(1);
 };
+if (command === "base" && dirArg && !targetArg) {
+  // Reads only the facts file: no git, no dist. Exit 1 when the facts are missing or the base is not a commit id.
+  try {
+    const base = JSON.parse(readFileSync(join(resolve(dirArg), "merge-approval-change.json"), "utf8")).base;
+    if (typeof base !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(base)) process.exit(1);
+    say(base);
+    process.exit(0);
+  } catch {
+    process.exit(1);
+  }
+}
 if (command !== "facts" || !dirArg || !targetArg) {
-  process.stderr.write("merge-approval: usage: merge-approval.mjs facts <run-dir> <target-branch>\n");
+  process.stderr.write("merge-approval: usage: merge-approval.mjs facts <run-dir> <target-branch> | base <run-dir>\n");
   process.exit(2);
 }
 if (!/^[\w./-]{1,100}$/.test(targetArg) || targetArg.startsWith("-")) stop("the target branch name is not valid");

@@ -7,6 +7,7 @@ const wrongKind: Record<string, string[]> = {
   "account-work": ["users.json"],
   "ai-accounts": ["audit.jsonl"],
   "ai-token": ["ai-token.json"],
+  "notice-log-start": ["notices.json"],
   "environments-smoke-service": ["audit.jsonl"],
   "product-fault-stories-chain": ["product-faults.stories.json", "product-faults.stories.json.aside"],
   "sonar-token": ["sonar-token.json"],

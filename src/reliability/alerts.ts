@@ -129,7 +129,8 @@ export interface FailedAlert extends Omit<PendingAlert, "next"> { failedAt: stri
 /**
  * Four files. What was sent is in `reliability-alerts.json`, in the form of every older build, with built-in keys only. The plugin
  * keys, the pending alerts and the failed alerts each have their own file: an older build never reads or writes them, so its saves
- * cannot drop a plugin key, an unfinished delivery or a failed alert. `plugin` numbers the plugin keys in the order they were seen
+ * cannot drop a plugin key, an unfinished delivery or a failed alert. The main file also holds a copy of the plugin keys with
+ * placeholder times in 1970, so 0.14.0 (which reads plugin keys there) reads them as sent after a rollback. `plugin` numbers the plugin keys in the order they were seen
  * (`next` is the next number), so a changed clock cannot change which key is forgotten.
  */
 export interface AlertRecord {
@@ -194,6 +195,10 @@ function readPart<T>(file: string, name: "sent" | "pending" | "failed", entry: (
 
 const isPluginKey = (k: string): boolean => k.startsWith(PLUGIN_KEY_PREFIX);
 
+/** A copy of a plugin key in the main file has a time in the first second after 1970: one placeholder per kept key. */
+const MIRROR_SPAN_MS = MAX_REMEMBERED_PLUGIN;
+const isMirrorTime = (t: string): boolean => Date.parse(t) < MIRROR_SPAN_MS;
+
 /** `isSent` and `markSent` hide that plugin keys have their own numbered list. */
 const isSent = (rec: AlertRecord, key: string): boolean => (isPluginKey(key) ? rec.plugin[key] !== undefined : rec.sent[key] !== undefined);
 function markSent(rec: AlertRecord, key: string, at: string): void {
@@ -224,11 +229,13 @@ function loadRecord(file: string): AlertRecord {
   }
   const rec: AlertRecord = { version: 1, sent, plugin, next, pending: readPart(pendingFile(file), "pending", pendingOf), failed: readPart(failedFile(file), "failed", failedOf) };
   loaded.set(rec, { plugin: pluginBody(rec) ?? "", failed: failedBody(rec) ?? "" });
-  // plugin keys that a build without the plugin file wrote into the main file move over, oldest first
+  // Plugin keys in the main file move over, oldest first. A copy (placeholder time) is a claim only when the plugin file lacks the key;
+  // a real time means an older build sent or saw the key again, so it is the newest.
+  rec.next = Math.max(rec.next, ...Object.values(rec.plugin).map((n) => n + 1));
   const moved = Object.entries(sent).filter(([k]) => isPluginKey(k)).sort((a, b) => Date.parse(a[1]) - Date.parse(b[1]));
-  for (const [k] of moved) {
+  for (const [k, t] of moved) {
     delete sent[k];
-    if (rec.plugin[k] === undefined) rec.plugin[k] = rec.next++;
+    if (!isMirrorTime(t) || rec.plugin[k] === undefined) rec.plugin[k] = rec.next++;
   }
   rec.next = Math.max(rec.next, ...Object.values(rec.plugin).map((n) => n + 1));
   // a failed alert is sent and not pending, also when a change stopped between two files
@@ -272,23 +279,53 @@ export function failedAlerts(file: string): FailedAlert[] {
 /** `dependency|<id>|` for the key of a dependency alert: what the keys of all its down periods start with. */
 const dependencyGroup = (key: string): string | undefined => (key.startsWith("dependency|") ? key.slice(0, key.lastIndexOf("|") + 1) : undefined);
 
+/** The plugin keys that were seen last, newest first, with their number. */
+function keptPlugin(rec: AlertRecord): [string, number][] {
+  return Object.entries(rec.plugin).sort((a, b) => b[1] - a[1]).slice(0, MAX_REMEMBERED_PLUGIN);
+}
+
 /** The plugin file: the plugin keys that were seen last, by their number; null when there are none. */
 function pluginBody(rec: AlertRecord): string | null {
-  const kept = Object.entries(rec.plugin).sort((a, b) => b[1] - a[1]).slice(0, MAX_REMEMBERED_PLUGIN);
+  const kept = keptPlugin(rec);
   return kept.length ? JSON.stringify({ version: 1, next: rec.next, sent: Object.fromEntries(kept) }) : null;
 }
 const failedBody = (rec: AlertRecord): string | null => (Object.keys(rec.failed).length ? JSON.stringify({ version: 1, failed: rec.failed }) : null);
 
-/** The main file, in the form of every older build: built-in keys only, the newest 300; dependency keys are always kept. */
+/** The copy of the plugin keys in the main file: placeholder times in the first second after 1970, the oldest key first. */
+function mirrorOf(rec: AlertRecord): Record<string, string> {
+  return Object.fromEntries(keptPlugin(rec).reverse().map(([k], i) => [k, new Date(i).toISOString()]));
+}
+
+/**
+ * The main file, in the form every older build reads: `sent` with times. It holds the newest 300 built-in keys, every dependency key,
+ * and a copy of the plugin keys with placeholder times near 1970. A build from before plugin alerts then drops the copies first,
+ * never a built-in key; 0.14.0 reads them as sent. This build trusts the plugin file, not the copy times.
+ */
 function mainBody(rec: AlertRecord): string {
   const entries = Object.entries(rec.sent);
   const others = entries.filter(([k]) => !dependencyGroup(k)).sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, MAX_REMEMBERED);
-  return JSON.stringify({ version: 1, sent: Object.fromEntries([...entries.filter(([k]) => dependencyGroup(k)), ...others]) });
+  return JSON.stringify({ version: 1, sent: { ...Object.fromEntries([...entries.filter(([k]) => dependencyGroup(k)), ...others]), ...mirrorOf(rec) } });
+}
+
+/**
+ * Rewrites the copy of the plugin keys in the main file when it does not match the plugin keys (a record of the old layout).
+ * Under the lock; writes nothing when the copy is right. False when the record could not be read, locked or saved.
+ */
+export function backfillMirror(file: string): boolean {
+  return update(file, (rec) => {
+    const j = readJson(file);
+    const have: Record<string, unknown> = {};
+    if (isObject(j) && isObject(j.sent)) for (const [k, v] of Object.entries(j.sent)) if (isPluginKey(k)) have[k] = v;
+    const want = mirrorOf(rec);
+    const same = Object.keys(want).length === Object.keys(have).length && Object.entries(want).every(([k, v]) => have[k] === v);
+    return !same;
+  });
 }
 
 /**
  * How a change is saved. The order is what a stop between two files leaves behind:
- * - normal: plugin keys, built-in keys, pending, failed. A key is sent before it stops being pending.
+ * - normal: built-in keys with the copy of the plugin keys (main file), plugin file, pending, failed. A key is sent before it stops
+ *   being pending, and a claim is in the main file (which 0.14.0 reads) before it is only in the plugin file.
  * - fail: the failed alert first. The payload is then on disk before the alert counts as sent, and a stop in between leaves it pending.
  * A manual retry uses the normal order: a stop after the key left `sent` but before `failed` changed still reads as failed.
  */
@@ -312,12 +349,13 @@ function saveAlerts(file: string, rec: AlertRecord, how: Change): void {
     if ((body ?? "") !== was) put(to, body);
   };
   const steps = [
-    () => changedOnly(pluginFile(file), pluginBody(rec), before?.plugin),
     () => put(file, mainBody(rec)),
+    () => changedOnly(pluginFile(file), pluginBody(rec), before?.plugin),
     () => put(pendingFile(file), Object.keys(rec.pending).length ? JSON.stringify({ version: 1, pending: rec.pending }) : null),
     () => changedOnly(failedFile(file), failedBody(rec), before?.failed),
   ];
   const order = how === "fail" ? [3, 0, 1, 2] : [0, 1, 2, 3];
+  // steps: 0 main (with the copy), 1 plugin file, 2 pending, 3 failed
   for (const i of order) steps[i]?.();
 }
 

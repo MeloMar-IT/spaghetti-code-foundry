@@ -11,7 +11,7 @@ import { fixturesOfVersion } from "./data-bundle-fixtures.js";
 // The version raise of release-daily (#1845): the shape of the steps, and the steps run alone on real git repositories (a bare remote
 // and a clone of it): the raise followed by the data fixture of the new version (#2083), a repeated run, nothing to release, a push that was refused, and the whole chain raise → tests → push → end.
 // test-budget: git repositories are made once (a template); every case clones it.
-const IDS = ["version_raise", "version_fixture", "version_commit", "version_risky", "version_tests", "version_approval_facts", "version_approval", "version_push", "version_end"];
+const IDS = ["version_raise", "version_fixture", "version_commit", "version_risky", "version_tests", "version_approval_facts", "version_approval", "version_approval_turn", "version_push", "version_end"];
 let root: string, template: string, release: Flow, story: Flow;
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", timeout: 60_000 }).trim();
 

@@ -747,9 +747,11 @@ A run that stops waits as needs you, and the reason names the command, for examp
 A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
 stops the parent run too.
 
-A built-in shell step that stops a run on purpose, such as a failed baseline, a refused push or an input check, is marked
-`on_failure: "fail"`. Such a step is not retried after a short outage or by the watcher's time-limit retry, because a
-wait would not change its answer.
+A shell step whose `on_failure` names another step is tried again twice after a brief outage (a `503`, a reset connection;
+after 1 and 3 minutes, logged with `↻`) before that step runs. Its other failures go to the handler at once. A built-in
+shell step that stops a run on purpose, such as a failed baseline, a refused push or an input check, is marked
+`on_failure: "fail"`. Such a step, and a step whose `on_failure` is `next`, `end` or `stop`, is not retried after a short
+outage or by the watcher's time-limit retry, because a wait would not change its answer.
 
 When the story itself asks for the refused command, the reason says so (#1088). The Foundry reads the "Done when",
 "Acceptance criteria" and "Tests" lines of the story the run read (`issue-body.md`) and looks for one that asks for
@@ -2245,6 +2247,8 @@ in a service account's scope).
 - Notices are recorded whether or not a macOS or Slack channel is set. With `FACTORY_NO_NOTIFY=1` the
   notifier is off and nothing is recorded.
 - Known secret values are redacted from `title`, `text` and `link`.
+- A `notices.json` that cannot be read (a disk or permission error) is left as it is; the notices stay in memory until the
+  next restart. A file that reads but is not a valid record is kept as `notices.json.broken-<ms>-<n>` before a new one starts.
 - Notices are kept for 7 days. A `since` older than that, or newer than `seq`, answers `reset: true`
   with no notices: read the current state through the normal routes, then keep the new `seq`.
 
@@ -4674,7 +4678,11 @@ Each line comment that the review posts has a kind: security, correctness, error
 - **Accepted** when a later push resolves the thread with a fix, when someone with write access gives the comment a 👍, or when they reply with thanks, agreement or a `/fix` request.
 - **Rejected** when someone with write access resolves the thread without a change, gives it a 👎, hides it, or replies that it is not a bug, a false positive or by design.
 
-Only people with write access count; anyone else's reaction or reply is ignored. The outcomes are read at the start of a later review run and saved when that run ends. A failed save is tried again at the next start of the Foundry.
+Only people with write access count; anyone else's reaction or reply is ignored. The outcomes are read at the start of a later review run and saved when that run ends. The Foundry also reads them on its own, after each review check: a few reviewed pull requests per check, each open one about every 6 hours, and a closed one once more when it closes. So a 👍 or a reply after the last push still counts. A failed save is tried again at the next start of the Foundry.
+
+A big pull request is read a page at a time over several checks (one page of 100 threads and up to 50 people per check). Its counts are saved only when the whole pull request has been read. A read that is too big to finish (more than 50 pages of threads, 500 people or 1,000 outcomes) is never saved as complete, so a closed pull request does not get a partial count. A read that is older than 6 hours starts again from its first page.
+
+With a GitHub App token there is no login of the Foundry's own. The Foundry then counts as its own the reviews and comments that GitHub marks as written by the account the token acts as, as a review run does. Without a login, a resolved thread counts neither as accepted nor as rejected, since the Foundry cannot tell its own name in the resolver field. Thumbs and replies still count. If GitHub marks none of the reviews as the Foundry's, the pull request's counts are not changed.
 
 - **Rates.** The rate of a kind is accepted ÷ (accepted + rejected), in percent. Comments that nobody has decided yet count as posted only.
 - **Dropping (on by default).** A kind stops being posted for that repository when it has at least **minComments** decided comments (default 20) and its rate is below **minRate** (default 20 %). Security, correctness, error handling and data loss are never dropped, whatever their rate. The review body says how many findings were left out and of which kinds; those findings are not counted in the merge check. A dropped kind gets no new comments, so it stays dropped until you change the settings.
@@ -4748,6 +4756,7 @@ watchers:
   - **started**, when the run starts, with a link to the run;
   - **the plan**, once per planning round (its `PLAN_STATUS` and `ROUTE` lines are left out);
   - **needs more information**, with the questions. Answer them in a comment on the ticket, or on the run page;
+  - **waits for approval**, with the approval message and the commands to use (see below);
   - **finished**, with the pull request link and the summary of the work;
   - **could not finish**, with the reason of the failure.
 
@@ -4777,6 +4786,37 @@ watchers:
   at a later check.
   A check reads the replies of at most 20 waiting tickets. The place rotates from check to check, so a run
   that is 21st in line is reached at a later check.
+- **Approving on the ticket (#1949).** A run that waits at an approval step posts "waits for approval" with
+  its message, once for each wait. Then a person can decide on the ticket with `/approve note` or
+  `/reject note` (the note is optional; it is cut to 2,000 characters). The run goes on at the next check,
+  and the decision is written in the run log and in the step's output as `approved by <account id>: note`
+  or `rejected by <account id>: note`.
+  - **Who may approve.** The comment's author must have a Jira account mapped to a Foundry account (an admin
+    maps it with `PUT /api/users/:id/jira-account`). That account must be active and not a service account,
+    a member of the run's workspace or an admin, and have the `approve` permission on the run's repository
+    (a role or a grant). With `approvals.four_eyes` on, the person who started the run cannot approve it. When
+    platform access is on, the account must also have write access to the repository. Any error while
+    checking means no.
+  - **Only commands after the approval comment.** Only `/approve` and `/reject` comments written after the
+    run's "waits for approval" comment count, and only for that wait. A later wait needs a new comment.
+    Comments by the Foundry, comments with a Foundry marker and `/overrule` never count.
+  - **A command that is not allowed.** A mapped person who may not approve gets one comment, "did not use
+    this /approve or /reject: its author may not approve this run", which names neither the person nor the
+    reason. The run keeps waiting. That command never counts later, even if the person gets the right
+    afterwards or the comment is deleted. The first allowed command decides the run; an earlier refused one
+    is still answered.
+  - **People who are not mapped.** A comment by a person without a mapped Foundry account, or by a mapped
+    account that is blocked, gets nothing on the ticket and never counts later. The run log gets the line
+    `· Jira: a comment by a person who is not mapped to a Foundry account was ignored (comment 10042)` once
+    for each comment. The comment's text is never written.
+  - **Decisions are checked again.** A decision is used only if the run is still waiting at the same wait.
+    A run that moved on before the decision is used gets no decision, and the log says so.
+  - **Which watchers.** This works for any flow of a Jira watcher with an approval step. The built-in
+    `jira-story` flow has none yet.
+- **Downgrade.** Before you go back to an older version, wait until no approval decision is queued (each run
+  that waited has moved on). An older version does not check the wait of a decision, so it could apply a
+  queued one to a later wait of the same run. The ticket markers still prevent a second comment after a
+  downgrade.
 - **Status changes.** With `jira_transitions`, the ticket moves to `started` after the started comment, and
   to `done` after the finished comment. The names are the status names of your Jira workflow. If Jira has no
   such status, the ticket does not move: the watcher says so in the log and tries again at later checks.
@@ -6627,9 +6667,11 @@ flowchart LR
     approval. With a name set, the Foundry asks the gate before a story merge, a hotfix, a back-merge, a
     version commit or a conflict resolution is pushed to `develop` or `main`. The request holds the
     repository, the exact commit SHA, a summary of the diff (file and line counts, never paths or code)
-    and the security gate's findings. The step waits up to 24 hours, and while it waits it can hold the
-    `develop` turn of other runs. Only a yes for that exact commit lets the push go on; a new commit
-    needs a new yes. No answer, a timeout, a refusal or an error stops the run, and nothing is pushed.
+    and the security gate's findings. The step waits up to 24 hours. Only a yes for that exact commit
+    lets the push go on; a new commit needs a new yes. While it waits, the run does not hold the
+    `develop` turn (#2014): it takes the turn again after the yes, and checks that develop is still the
+    base that was asked about. If develop already has the approved commit (a push that landed before a restart), the run goes on to its cleanup and does not ask again (#2088). A read of develop before the push is tried up to 3 times, waiting 30 s and then 60 s (`FACTORY_PUSH_RETRY_SEC` sets the first wait); if all tries fail, nothing is pushed. If it cannot take the turn again in time, the story fails and nothing is
+    pushed. No answer, a timeout, a refusal or an error stops the run, and nothing is pushed.
     The answer is recorded in the run evidence (`merge-approval/` records). A batch of stories is not
     pushed while the setting is set, `release-daily` skips its SonarQube fixes and a local release does
     not update `main` while it is set, and the release pull request into `main` has no approval step yet.
@@ -6934,7 +6976,7 @@ flowchart LR
 - **Size limit:** a plan over 15 files or about 800 lines of production code (tests and docs
   don't count) is split into smaller issues instead — automatically when the split risk is low
   (`max_files`, `max_code_lines`). A split part may be up to 25% over each limit and is built as one change
-  (see "Issues that are too big").
+  (see "Issues that are too big"). `scf size` gives the same verdict for a plan, without a story run (see "How big a story is").
 
 #### The human-in-the-loop pipeline
 
@@ -8049,7 +8091,7 @@ A repository can be closed to service accounts: in its Run settings, tick **Clos
 
 If the person is blocked, removed, or cannot sign in under the current sign-in mode, the account's requests get 403 with the reason, and an open stream ends. Health shows the same reason for a running managed service. The check runs on every request, so a block takes effect at once.
 
-**Audit lines and the client label.** Every request of a service account is in the audit log as one `service-request` line: the account, the method and route, the status and, with `actsFor`, the person. A change (`POST`, `PUT`, `PATCH`, `DELETE`) gets its one line when its response is done, with the status `ok` or `failed`. A read (`GET`) gets its line before it runs. A refusal keeps its line. Bodies, answer texts and tokens are never written to a line.
+**Audit lines and the client label.** Every request of a service account is in the audit log as one `service-request` line: the account, the method and route, the status and, with `actsFor`, the person. A change (`POST`, `PUT`, `PATCH`, `DELETE`) gets its one line when its response is done, with the status `ok` or `failed`. A read (`GET`) gets its line before it runs. A refusal keeps its line. A request whose client disconnects during its checks gets a `failed` line with the detail "the connection closed early". Bodies, answer texts and tokens are never written to a line.
 
 A program may send the optional header `X-SCF-Client: <label>` to say which of its devices or clients made the request, such as `X-SCF-Client: kiosk-2`. The label is written at the end of the line as `client <label>`. It is a label the program chooses, not proof of which device sent the request. Control characters are removed, surrounding spaces are trimmed, and a label longer than 64 characters is cut to 64; a label is never refused. A request without the header writes no `client` part. The label shows as the Client field of an entry on the Audit page and in `GET /api/audit`, and the Client filter and the `client` filter of `GET /api/audit` and `GET /api/audit/export` find lines by it.
 
@@ -12415,7 +12457,8 @@ alert in `FACTORY_MESSAGE`):
 
 Each alert says what happened and what the Foundry already does about it (for example that it went back to the working version, or
 builds reliability work first, and that it writes a postmortem). An alert is sent at most once for each incident (for the budget: once for each
-period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. An alert that a channel did not get
+period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. Its main file also
+keeps the keys of the plugin alerts, so a rollback to an older version does not send them again. An alert that a channel did not get
 (Slack or the desktop failed, or the notify command ended with an error) is tried again on that channel only, after 1 and then 5 minutes,
 3 attempts in all. Then it is kept as failed: `scf alerts list` shows it and `scf alerts retry <key>|all` sends it again. Only one server
 at a time sends an alert; another one on the same data folder takes over when that server's process is gone. In rare cases, such as a
@@ -13049,6 +13092,45 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf policy restore <id> [--force]` | Put back the last-known-good copy of a mandatory policy overlay as `policies/<id>.json`. A valid file is only replaced with `--force`; the replaced file is kept as `<id>.json.replaced-<time>` ([Restore the last-known-good copy](#restore-the-last-known-good-copy)) |
 | `scf policy break-glass --reason "<text>" --for <n>m\|<n>h` | Start a time-limited, audited break-glass record in the data folder. The reason is required (up to 200 characters, no credential-like text) and so is the duration (1 minute to 4 hours). A start while one is active is refused. While it is active, a privileged step that a broken mandatory policy would stop goes on ([Break-glass](#break-glass)) |
 | `scf policy break-glass --end` | End the active break-glass now and write its audit line. Exit 1 when none is active. The steps it let go on are denied again ([Break-glass](#break-glass)) |
+| `scf size <issue-number \| run-id \| plan-file> [--repo owner/name] [--json]` | Say how big a story is from its plan: `small`, `normal`, `large` or `split` (see "How big a story is" below). Exit code 0 a size is given, 2 `unknown` (no plan yet, or no readable `SIZE:` line). Reads only; works when the server is not running |
+| `scf size downgrade` | Take the `size` section out of `config.yaml` so the version before `scf size` can read the file, and keep its values as a comment at the end (see "Going back to an older version" under "How big a story is"). Writes nothing when there is no `size` section. Stop the server first |
+
+**How big a story is.** `scf size` reads the `SIZE:` line of a plan and prints one of four sizes.
+It needs no server and no network, and it prints no cost, price or model name.
+
+```
+$ scf size 1821
+small — 3 files, 120 lines (limits: small 3/150, normal 8/400, large 15/800)
+$ scf size 1821 --json
+{"size":"small","files":3,"lines":120,"mechanical":false,"source":"run 20261230-120000-ab12","limits":{"small":{"files":3,"lines":150},"normal":{"files":8,"lines":400},"large":{"files":15,"lines":800}}}
+```
+
+- The argument is an issue number (the newest run of the issue, or its plan comment when that run
+  has no plan), a run id, or the path of a plan file (up to 1 MB). `--repo` names the repository
+  for an issue that has runs in more than one.
+- `small` is at most `size.small_files` files and `size.small_lines` lines of production code (3 and
+  150 by default). `normal` is at most `size.normal_files` and `size.normal_lines` (8 and 400). `large` is
+  above normal and within `max_files` and `max_code_lines` of the flow (15 and 800). `split` is over
+  those limits: the Foundry splits the story instead of building it. These are the limits `size_gate`
+  uses, so `split` is true exactly when `size_gate` would split the plan.
+- A story takes the larger of its file and line sizes. A plan with `MECHANICAL: yes` keeps its size, and the
+  output says `mechanical`. A plan comment does not show a `MECHANICAL` line, so `mechanical` is `null` in
+  `--json` for it unless the plan says so.
+- `unknown` gives the reason and exit code 2 for a plan that does not exist yet, or a `SIZE:` line with no
+  readable numbers. The command never guesses and never starts a planner.
+
+**Going back to an older version.** The version before `scf size` refuses the whole `config.yaml` when it has a `size`
+section, so the server would not start. Before you go back, run `scf size downgrade` on this version, then stop the server
+and start the older one:
+
+1. Stop the server, so nothing writes `config.yaml` while the command runs. A settings save made while the server runs is overwritten.
+2. Run `scf size downgrade`. It removes the `size:` section and writes its values as a last line, `# size: {…}`, with a note above it.
+   If the file has no `size` section, it writes nothing and says so. If it cannot change the file safely (for example a layout it
+   cannot check), it changes nothing and says "edit the file by hand".
+3. Start the older version. Other settings are unchanged.
+
+To use `scf size` again on this version, remove the `# ` from the last line of `config.yaml` (or set the sizes on the Settings
+page), then start the server.
 
 **Plan records.** When `issue-plan` posts a plan, the Foundry saves a small plan record in
 `<data folder>/skill-plans/`. It holds the skill request, the plan comment ID and hash, the HEAD
@@ -15499,6 +15581,15 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | --- | --- | --- | --- | --- | --- |
 | `watchdog.pump_minutes` | **Queue stands still (minutes):** When a job could start but the queue has not moved for this long, the watchdog (scf watchdog install) restarts the server, at most once in 24 hours, and a second time it asks you. | `30` | whole number from 5 to 1440 | at once | Settings |
 | `watchdog.watcher_minutes` | **Watchers stand still (minutes):** When a job could start and no watcher has finished a check for this long (at least three of its intervals), the watchdog restarts the server, at most once in 24 hours. | `30` | whole number from 5 to 1440 | at once | Settings |
+
+### Settings: size
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `size.small_files` | **Small story: most files:** A plan that changes at most this many files, and at most the lines below, is small in scf size. | `3` | whole number from 1 to 100000 | at once | Settings |
+| `size.small_lines` | **Small story: most lines:** A plan with at most this many lines of production code, and at most the files above, is small in scf size. | `150` | whole number from 1 to 100000 | at once | Settings |
+| `size.normal_files` | **Normal story: most files:** A plan that changes at most this many files, and at most the lines below, is normal in scf size, and a story above it is large. | `8` | whole number from 1 to 100000 | at once | Settings |
+| `size.normal_lines` | **Normal story: most lines:** A plan with at most this many lines of production code, and at most the files above, is normal in scf size, and a story above it is large. | `400` | whole number from 1 to 100000 | at once | Settings |
 
 ### Settings: reliability
 

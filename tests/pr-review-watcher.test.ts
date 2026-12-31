@@ -12,6 +12,8 @@ import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { WatcherManager } from "../src/queue/watchers.js";
 import { reviewMarker } from "../src/review/pull-request.js";
+import { kindMarker } from "../src/review/acceptance.js";
+import { readAcceptance } from "../src/repos/review-acceptance.js";
 import { claudeBin, fakeGit, fakeGithub, fakeThread } from "./helpers/fake-github.js";
 
 // The pr-review watcher end to end: the real watcher, scheduler and pr-review flow with the fake gh and the fake claude.
@@ -106,9 +108,46 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
     // every page is read: the eligible pull request is on the second one
     expect(gh.ghLog()).toContain(PAGE_1);
     expect(gh.ghLog()).toContain(PAGE_2);
+    // a writer's thumbs up on a comment of the review that was posted: the next check counts it without any review run (#2016)
+    gh.setPrReviews([{ body: reviewMarker("r-0", head), commitId: head, login: "foundry-owner", id: 11 }]);
+    gh.setPrThreads([fakeThread("T-up", { reviewId: 11, body: `**high** t\n\nd\n\n${kindMarker("style")}`, up: ["alice"] })]);
     await w.tick();
     await scheduler.idle();
     expect(reviewRuns()).toHaveLength(1);
+    expect(readAcceptance("acme/app").threads["T-up"]).toMatchObject({ kind: "style", outcome: "accepted", pr: 7 });
+    gh.setPrReviews([]);
+    gh.setPrThreads([]);
+  });
+
+  it("with a GitHub App sign-in (no login): recovers the kinds of a receipt and counts a thread, by GitHub's own marks (#2096)", async () => {
+    const run = reviewRuns().find((r) => r.source?.startsWith("watcher rv pr #7 "));
+    const dir = scheduler.briefs().find((b) => b.runId === run?.runId)?.runDir;
+    expect(dir).toBeDefined();
+    const receiptFile = join(dir!, "posted.json");
+    // the receipt as the posting step leaves it when its thread read failed: the review is found, the kinds are missing
+    const receipt = JSON.parse(readFileSync(receiptFile, "utf8")) as Record<string, unknown>;
+    delete receipt.kinds;
+    writeFileSync(receiptFile, JSON.stringify({ ...receipt, head, found: true }));
+    gh.setPrReviews([{ body: reviewMarker("r-0", head), commitId: head, login: "foundry-owner", id: 11 }, { body: "x", commitId: head, login: "someone", id: 12 }]);
+    gh.setPrThreads([
+      fakeThread("T-app", { reviewId: 11, body: `**high** t\n\nd\n\n${kindMarker("style")}`, up: ["alice"] }),
+      fakeThread("T-other", { reviewId: 12, author: "someone", body: `x\n\n${kindMarker("style")}`, up: ["alice"] }),
+    ]);
+    process.env.FAKE_GH_NO_USER = "1";
+    try {
+      listing(head);
+      const w = watcher();
+      await w.tick();
+      await scheduler.idle();
+    } finally {
+      delete process.env.FAKE_GH_NO_USER;
+      gh.setPrReviews([]);
+      gh.setPrThreads([]);
+    }
+    expect(JSON.parse(readFileSync(receiptFile, "utf8"))).toMatchObject({ kinds: { style: 1 } });
+    const found = readAcceptance("acme/app").threads;
+    expect(found["T-app"]).toMatchObject({ kind: "style", outcome: "accepted", pr: 7 });
+    expect(found["T-other"]).toBeUndefined();
   });
 
   it("starts nothing for a new head while the daily cap is reached, and says why", async () => {

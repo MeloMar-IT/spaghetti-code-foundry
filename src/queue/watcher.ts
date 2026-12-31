@@ -3,7 +3,7 @@ import type { LocalStoryFacts } from "../stories/local-store.js";
 import { join } from "node:path";
 import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
-import type { Config, WatcherConfig } from "../config.js";
+import { loadConfig, type Config, type WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
 import { OVERRULED_REASON, appendLiveLog, appendLiveLogCheckedAsync, isOverruledStop, isStoppedCancel, liveLogSearchLineAsync, liveLogTailAsync, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, runPlace, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.js";
@@ -18,7 +18,7 @@ import { isSkillGapStop } from "../skills/gap-issues.js";
 import { commentReads, extraWaitingIssues, EXTRA_READS_PER_CHECK, EXTRA_READ_MEMO_MS, isPaused, openQuestion, steppedAsideFor, waitingLabelOf, waitsAs, type CommentReads } from "./waiting-issues.js";
 import { localWatcherProblem } from "../repos/watchers.js";
 import { localWatcherConfig, watcherRepoAccess, type WatcherRepoAccess } from "./watcher-local.js";
-import { commentsAfter, ghActsAsApp, ghJson, isBot, isOverruleReply, isStatusComment, withGhEnv, type Comment, type Issue, type RestIssue } from "../github.js";
+import { commentsAfter, ghActsAsApp, ghJson, isBot, isOpenRestIssue, isOverruleReply, isStatusComment, withGhEnv, type Comment, type Issue, type RestIssue } from "../github.js";
 import { storeFor, type BranchMergeState, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
 import { dependencyTriesFor } from "./dependency-tries.js";
@@ -50,6 +50,7 @@ import { freshIssueList, isTrackingEpic, partOfIssue, readIssueList } from "./is
 import type { RepoGhIdentity } from "./gh-identity.js";
 import { CrossDeps, unreadNote } from "./cross-deps.js";
 import type { Scheduler } from "./scheduler.js";
+import { APPROVE_RE } from "../turn-actions.js";
 import { bugStoryLive, runIsLive, stampHolds, waitStarts } from "./wait-reason.js";
 import { StatusComments } from "./status-comment.js";
 import { appBase, appLink } from "../public-url.js";
@@ -64,6 +65,9 @@ import { releasedLater, retainedSuccesses, SUPERSEDED_BY } from "../release/supe
 import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { checkFixCommands } from "./pr-fix-watch.js";
+import { checkReviewFeedback, recoverPostedKinds, type FeedbackMark } from "./pr-feedback-watch.js";
+import type { FeedbackProgress } from "./pr-feedback-progress.js";
+import { foldAcceptanceRun, foldObservedOutcomes } from "../repos/review-acceptance.js";
 import { FixBacklogFile, prFixBacklogFile, type FixBacklog } from "./pr-fix-backlog.js";
 import type { JiraPerson } from "./jira-replies.js";
 import { noteLock } from "./jira-notes.js";
@@ -285,8 +289,6 @@ export function goesFirst(issue: { labels: { name: string }[] }, labels: string[
 
 const firstMeta = (first?: { storyAt?: string; outsideShare?: boolean }) =>
   first ? { priority: true, ...(first.storyAt ? { storyAt: first.storyAt } : {}), ...(first.outsideShare ? { outsideShare: true } : {}) } : {};
-
-const APPROVE_RE = /^[^\S\r\n\u2028\u2029]*\/(approve|reject)\b[ \t]*(?![ \t])(.*)$/im;
 
 /** The hidden mark of a `/defaults` comment the watcher wrote itself (auto_defaults), and how many it writes per issue. */
 const AUTO_DEFAULTS_MARK = "<!-- spaghetti-code-foundry auto-defaults -->";
@@ -2117,7 +2119,7 @@ export class Watcher {
       alive();
       const names = got ? issueLabelNames(got) : [];
       const isPull = (got as { pull_request?: unknown } | undefined)?.pull_request;
-      if (got && !isPull && got.state === "open" && names.includes(this.cfg.label)) {
+      if (got && !isPull && isOpenRestIssue(got) && names.includes(this.cfg.label)) {
         issues.push({ number: got.number, title: got.title, labels: names.map((name) => ({ name })), body: got.body ?? "", createdAt: got.created_at } as Issue);
       } else {
         this.d.log(`[${this.cfg.id}] webhook ticket #${n} is not ready: it is not an open issue with the label "${this.cfg.label}"; nothing is started for it`);
@@ -2347,7 +2349,7 @@ export class Watcher {
           const fixNo = red.state.fix.issue;
           const got = await this.store.get(fixNo, 20_000).catch(() => undefined);
           alive();
-          if (got && got.state === "open" && eligible(issueLabelNames(got))) {
+          if (got && isOpenRestIssue(got) && eligible(issueLabelNames(got))) {
             issues.push({ number: got.number, title: got.title, labels: issueLabelNames(got).map((name) => ({ name })), body: got.body ?? "", createdAt: got.created_at } as Issue);
           }
         }
@@ -3985,6 +3987,74 @@ export class Watcher {
     }
     // the sweep reads on past the window only when the window began at page 1: later windows are read by the review check itself
     await this.tickFixCommands(token, prs, reviewListComplete(first, listed.more), first === 1 ? REVIEW_PAGES : 0);
+    await this.tickReviewFeedback(token, open, history);
+  }
+
+  /** What the feedback sweep has read per pull request (lost at a restart; the fold is idempotent). */
+  private feedbackMarks = new Map<number, FeedbackMark>();
+  /** The batches of the big pull requests being read, when each receipt's kinds were last tried, and where the receipt scan goes on (all memory only). */
+  private feedbackProgress = new Map<number, FeedbackProgress>();
+  private postedKindsTried = new Map<string, number>();
+  private postedKindsScan = { at: 0 };
+
+  /** Counts what people did with the Foundry's review comments, apart from review runs (see pr-feedback-watch.ts). A problem here never stops the reviews. */
+  private async tickReviewFeedback(token: number, open: OpenHeads, history: ReviewHistoryEntry[]) {
+    const { reviewThreads, reviewThreadPage, stepLogin, changeForFix, ownReviewIds } = this.store;
+    if (!reviewThreads || !stepLogin) return;
+    try {
+      const store = this.store;
+      const runDirs = new Map(this.d.scheduler.briefs().map((b) => [b.runId, b.runDir]));
+      await checkReviewFeedback({
+        watcherId: this.cfg.id,
+        clock: () => Date.now(),
+        history,
+        hasReceipt: (runId) => {
+          const dir = runDirs.get(runId);
+          return dir !== undefined && existsSync(join(dir, "posted.json"));
+        },
+        open,
+        marks: this.feedbackMarks,
+        progress: this.feedbackProgress,
+        busy: (pr) => this.d.scheduler.isLocked(`${this.repo}#${pr}`),
+        stopped: () => token !== this.tickToken || this.retired,
+        store: {
+          reviewThreads: (pr, t) => reviewThreads.call(store, pr, t),
+          stepLogin: (t) => stepLogin.call(store, t),
+          changeReviews: (pr, t) => store.changeReviews(pr, t),
+          permission: (who, t) => store.permission(who, t),
+          ...(ownReviewIds ? { ownReviewIds: (pr: number, t?: number) => ownReviewIds.call(store, pr, t) } : {}),
+          ...(reviewThreadPage ? { reviewThreadPage: (pr: number, after: string | undefined, t: number) => reviewThreadPage.call(store, pr, after, t) } : {}),
+          ...(changeForFix ? { changeForFix: (pr: number, t?: number) => changeForFix.call(store, pr, t) } : {}),
+        },
+        fold: (pr, outcomes, at) => foldObservedOutcomes(this.repo, pr, outcomes, at, (m) => this.d.log(m)),
+        log: (m) => this.d.log(`[${this.cfg.id}] ${m}`),
+      });
+      // a receipt whose kinds could not be read when it was written: read again here, not only when the posting step runs again (#2016)
+      await recoverPostedKinds({
+        watcherId: this.cfg.id,
+        clock: () => Date.now(),
+        history,
+        runDir: (runId) => runDirs.get(runId),
+        busy: (pr) => this.d.scheduler.isLocked(`${this.repo}#${pr}`),
+        stopped: () => token !== this.tickToken || this.retired,
+        store: {
+          reviewThreads: (pr, t) => reviewThreads.call(store, pr, t),
+          stepLogin: (t) => stepLogin.call(store, t),
+          changeReviews: (pr, t) => store.changeReviews(pr, t),
+          ...(ownReviewIds ? { ownReviewIds: (pr: number, t?: number) => ownReviewIds.call(store, pr, t) } : {}),
+        },
+        tried: this.postedKindsTried,
+        scan: this.postedKindsScan,
+        fold: (runId) => {
+          const dir = runDirs.get(runId);
+          if (!dir) return "skipped";
+          return foldAcceptanceRun({ flow: "pr-review", githubRepo: this.repo, runDir: dir, startedAt: this.d.scheduler.get(runId)?.startedAt }, (m) => this.d.log(m));
+        },
+        log: (m) => this.d.log(`[${this.cfg.id}] ${m}`),
+      });
+    } catch (e) {
+      this.d.log(`[${this.cfg.id}] ! review feedback could not be read: ${errorLine((e as Error).message)}`);
+    }
   }
 
   /** Replies `/fix` to the Foundry's line comments (see pr-fix-watch.ts). A problem here never stops the reviews. */
@@ -4055,6 +4125,8 @@ export class Watcher {
   private jiraDiscovery: JiraDiscovery = {};
   /** Where the reply phase goes on at the next check (lost at a restart). */
   private jiraReplyCursor = { value: 0 };
+  /** Where the approval phase goes on at the next check (lost at a restart). */
+  private jiraApprovalCursor = { value: 0 };
   private jiraNoteCursor: { after?: string } = {};
   private jiraNoteLock = noteLock();
 
@@ -4129,6 +4201,21 @@ export class Watcher {
           },
           noteCursor: this.jiraNoteCursor,
           noteLock: this.jiraNoteLock,
+        },
+        approvals: {
+          target: (runId) => {
+            const owner = sch.ownerOf(runId);
+            if (owner === undefined) throw new Error("the run's owner is not known");
+            const repo = sch.repoOf(runId);
+            return { owner, workspace: sch.workspaceOf(runId), ...(repo !== undefined ? { repo } : {}), config: this.d.config?.() ?? loadConfig() };
+          },
+          decide: ({ runId, ticketId, decision }) => {
+            if (this.retired) throw new Error("this watcher was stopped");
+            if (sch.isActive(runId) || sch.isQueued(runId)) return "the run is already queued or running";
+            this.queue({ kind: "resume", runId, decision }, { lockKey: jiraLockKey(this.repo, ticketId), source: jiraRunSource(this.cfg.id, ticketId) });
+            return "queued";
+          },
+          cursor: this.jiraApprovalCursor,
         },
       } : {}),
     });

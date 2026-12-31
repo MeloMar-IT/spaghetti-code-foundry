@@ -113,6 +113,7 @@ function isFixReply(body: string): boolean {
 export function threadOutcome(t: ThreadSignals, login: string, people?: ReadonlySet<string>): Outcome | undefined {
   // `people`: the logins known to have write access. When given, nobody else's feedback counts (an outsider cannot steer what is posted).
   const person = (s: string): boolean => s !== "" && s !== login && !s.endsWith("[bot]") && (people === undefined || people.has(s));
+  // with no login (a GitHub App) nobody can say who resolved a thread: the Foundry's own name is unknown, so resolution is not counted
   if (login && t.isResolved && t.resolvedBy === login) return "accepted";
   if (t.minimized === true) return "rejected";
   if ((t.down ?? []).some(person)) return "rejected";
@@ -120,39 +121,84 @@ export function threadOutcome(t: ThreadSignals, login: string, people?: Readonly
   if (replies.some((r) => hasPhrase(r.body, NEGATIVE))) return "rejected";
   if ((t.up ?? []).some(person)) return "accepted";
   if (replies.some((r) => isFixReply(r.body) || hasPhrase(r.body, POSITIVE))) return "accepted";
-  if (t.isResolved && !t.isOutdated && t.resolvedBy !== undefined && person(t.resolvedBy)) return "rejected";
+  if (login !== "" && t.isResolved && !t.isOutdated && t.resolvedBy !== undefined && person(t.resolvedBy)) return "rejected";
   return undefined;
 }
 
+/** Is this thread's first comment the Foundry's? By login when there is one; otherwise by GitHub's own mark (`mine`, a GitHub App has no login). */
+const ours = (t: { author: string; mine?: boolean }, login: string): boolean => (login ? t.author === login : t.mine === true);
+
 /** `at`: when this outcome was observed; a resumed resolution has its own time. */
 export interface ObservedOutcome { thread: string; kind: ReviewKind; outcome: Outcome; at?: string }
-interface OutcomeThread extends ThreadSignals { id: string; author: string; body: string; reviewId: number }
+export interface OutcomeThread extends ThreadSignals { id: string; author: string; body: string; reviewId: number; mine?: boolean }
 
-/** The logins (at most `max`) that gave feedback on the Foundry's marked comments in trusted reviews: whose write access has to be checked. */
-export function feedbackLogins(threads: readonly OutcomeThread[], login: string, trusted: ReadonlySet<number>, max = 50): string[] {
+/** The most people one feedback read looks up; more than this makes the read incomplete (the caller must not mark it final). */
+export const MAX_FEEDBACK_PEOPLE = 500;
+/** The most outcomes one read keeps; more makes the read incomplete. */
+export const MAX_FEEDBACK_OUTCOMES = 1000;
+
+/**
+ * The logins (at most `max`) that gave feedback on the Foundry's marked comments in trusted reviews: whose write access has to be checked.
+ * `truncated`: there were more than `max`, so some people are not in the list.
+ */
+export function feedbackLogins(threads: readonly OutcomeThread[], login: string, trusted: ReadonlySet<number>, max = MAX_FEEDBACK_PEOPLE): { logins: string[]; truncated: boolean } {
   const out = new Set<string>();
   for (const t of threads) {
-    if (!login || t.author !== login || !trusted.has(t.reviewId) || !kindFromBody(t.body)) continue;
-    for (const s of [...(t.up ?? []), ...(t.down ?? []), ...(t.replies ?? []).map((r) => r.author), ...(t.resolvedBy ? [t.resolvedBy] : [])]) {
+    if (!ours(t, login) || !trusted.has(t.reviewId) || !kindFromBody(t.body)) continue;
+    for (const s of [...(t.up ?? []), ...(t.down ?? []), ...(t.replies ?? []).map((r) => r.author), ...(login && t.resolvedBy ? [t.resolvedBy] : [])]) {
       if (s !== "" && s !== login && !s.endsWith("[bot]") && /^[A-Za-z0-9-]{1,39}$/.test(s)) out.add(s);
-      if (out.size >= max) return [...out];
     }
   }
-  return [...out];
+  const logins = [...out];
+  return { logins: logins.slice(0, max), truncated: logins.length > max };
 }
 
 /** The decided outcomes of the Foundry's own comments: first comment by `login`, in a trusted review, with a kind marker. */
 export function observedOutcomes(threads: readonly OutcomeThread[], login: string, trusted: ReadonlySet<number>, people?: ReadonlySet<string>): ObservedOutcome[] {
   const out: ObservedOutcome[] = [];
-  if (!login) return out;
   for (const t of threads) {
-    if (t.author !== login || !trusted.has(t.reviewId)) continue;
+    if (!ours(t, login) || !trusted.has(t.reviewId)) continue;
     const kind = kindFromBody(t.body);
     if (!kind) continue;
     const outcome = threadOutcome(t, login, people);
     if (outcome) out.push({ thread: t.id, kind, outcome });
   }
   return out;
+}
+
+/**
+ * The one rule for counting feedback, shared by the review tool and the watcher's sweep: only people with write, maintain or admin
+ * access count (`permissionOf` gives the level), and only the Foundry's marked first comments in trusted reviews. Each login is looked up
+ * once. A lookup that fails, or that is asked after `alive()` turned false, counts that person as nobody and makes the result
+ * incomplete: the caller must not treat an incomplete result as final. At most 1000 outcomes.
+ */
+export async function outcomesOfPeople(
+  threads: readonly OutcomeThread[], login: string, trusted: ReadonlySet<number>,
+  permissionOf: (login: string) => Promise<string>, alive: () => boolean,
+): Promise<{ outcomes: ObservedOutcome[]; complete: boolean }> {
+  const people = new Set<string>();
+  const found = feedbackLogins(threads, login, trusted);
+  // a list cut short leaves people out: their later reactions could change an outcome, so the read is not complete
+  let complete = !found.truncated;
+  for (const who of found.logins) {
+    if (!alive()) {
+      complete = false;
+      break;
+    }
+    try {
+      const level = await permissionOf(who);
+      if (!alive()) {
+        complete = false;
+        break;
+      }
+      if (["write", "maintain", "admin"].includes(level)) people.add(who);
+    } catch {
+      complete = false; // unknown: not counted, and not a final answer
+    }
+  }
+  const outcomes = observedOutcomes(threads, login, trusted, people);
+  if (outcomes.length > MAX_FEEDBACK_OUTCOMES) complete = false;
+  return { outcomes: outcomes.slice(0, MAX_FEEDBACK_OUTCOMES), complete };
 }
 
 // ---- dropping ----

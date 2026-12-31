@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { closeIssue, listAllIssues, listNewestIssues, listOpenIssues, listOpenIssuesByLabelPages, updateIssue } from "../src/github.js";
+import { closeIssue, isOpenRestIssue, listAllIssues, listNewestIssues, listOpenIssues, listOpenIssuesByLabelPages, updateIssue } from "../src/github.js";
 import { fakeGithub, type FakeIssue } from "./helpers/fake-github.js";
 
 let gh: ReturnType<typeof fakeGithub>;
@@ -262,5 +262,17 @@ describe("listOpenIssuesByLabelPages", () => {
     }
     gh.setBugIssues([{ ...labelled(1), title: undefined } as unknown as FakeIssue]);
     await expect(listOpenIssuesByLabelPages("o/r", L, { fromPage: 1, pages: 1 })).rejects.toThrow(/not well formed/);
+  });
+});
+
+describe("isOpenRestIssue", () => {
+  it.each(["open", "OPEN", "Open"])("counts %s as open", (state) => {
+    expect(isOpenRestIssue({ state })).toBe(true);
+  });
+  it.each([["closed"], ["CLOSED"], [""], [undefined], [null], [1]])("does not count %s as open", (state) => {
+    expect(isOpenRestIssue({ state })).toBe(false);
+  });
+  it("does not count a missing state as open", () => {
+    expect(isOpenRestIssue({})).toBe(false);
   });
 });

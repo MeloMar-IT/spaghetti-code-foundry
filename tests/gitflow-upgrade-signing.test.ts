@@ -9,6 +9,7 @@ import { gitflowRefusal, SIGNING_GITFLOW_DIGEST, SIGNING_MAIN_GITFLOW_DIGEST, up
 import { parseFlow } from "../src/flow/load.js";
 import type { Flow, ShellStep } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
+import { entryFor, withShippedSet } from "./helpers/gitflow-shapes.js";
 
 // A run saved before signing (#1820) has the old merge steps: no signature gate, no signing flag, no signed rebuild. On resume it
 // gets the current steps, so "require signed commits" holds for it as well.
@@ -24,11 +25,8 @@ const shell = (f: Flow, id: string): ShellStep => {
 };
 /** The current flow as an old run saved it: the old scripts, no signing flags, no sign_rebuild and no route to it. */
 const savedBeforeSigning = (): Flow => {
-  const f = structuredClone(current);
-  ["merge_develop", "test_develop", "push_develop"].forEach((id, i) => {
-    shell(f, id).run = before.develop[i]!;
-  });
-  shell(f, "merge_main").run = before.main[0]!;
+  // the develop and main steps have the fields the shipped flow had then (no signing flag, no route to sign_rebuild)
+  const f = withShippedSet(withShippedSet(current, "develop", entryFor("develop", SIGNING_GITFLOW_DIGEST), before.develop), "main", entryFor("main", SIGNING_MAIN_GITFLOW_DIGEST), before.main);
   f.steps = f.steps.filter((s) => s.id !== "sign_rebuild");
   for (const s of f.steps) {
     if (s.type !== "shell") continue;

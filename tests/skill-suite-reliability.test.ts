@@ -1,7 +1,8 @@
 import { execFile, spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { toolPath } from "./helpers/tool-path.js";
 import { afterAll, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { cleanGitEnv } from "../src/skill-eval/fixture.js";
@@ -21,7 +22,7 @@ if (read.state !== "ok") throw new Error(JSON.stringify(read));
 const suite = read.suite;
 const instructions = suite.instructions!;
 
-const env = (out: string) => ({ ...cleanGitEnv(process.env), PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ""}`, FACTORY_OUT_WORK: out });
+const env = (out: string) => ({ ...cleanGitEnv(process.env), PATH: toolPath(process.env.PATH ?? ""), FACTORY_OUT_WORK: out });
 const GIT = ["-c", "user.name=test", "-c", "user.email=test@invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"];
 const made: string[] = [];
 const tmp = () => {

@@ -1,3 +1,4 @@
+import type { Config } from "../config.js";
 import { BOT_MARKERS } from "../github.js";
 import { answerWaitKey } from "../engine/runner.js";
 import type { RunSummary } from "../engine/state.js";
@@ -13,12 +14,29 @@ import { parseOverrule } from "./overrule.js";
 /** The only line the run's live log gets for a comment by someone who is not mapped. It holds no text of the comment. */
 export const JIRA_UNMAPPED_LINE = "· Jira: a comment by a person who is not mapped to a Foundry account was ignored";
 
+const TICKET_KEY_RE = /^([A-Z][A-Z0-9_]{0,29}-[1-9]\d{0,9}): /;
+/** The ticket key (PROJ-12) at the start of a work item's title; undefined when the title has none. */
+export function ticketKeyOf(title: string): string | undefined {
+  return TICKET_KEY_RE.exec(title)?.[1];
+}
+export const jiraMarker = (runId: string, ticketKey: string, postKey: string): string => `<!-- claude-factory run=${runId} jira=${ticketKey} post=${postKey} -->`;
+/** One run per ticket at a time, in any watcher of the repository. */
+export const jiraLockKey = (repo: string, ticketId: number): string => `${repo}#jira:${ticketId}`;
+
+/** What the right to approve is checked for: the run's owner, workspace and repository, and the settings in force. */
+export interface JiraApproveTarget {
+  owner: string;
+  workspace: string;
+  repo?: string;
+  config: Pick<Config, "approvals">;
+}
+
 /** The Foundry account a Jira account is mapped to. */
 export interface JiraPerson {
   userId: string;
   name: string;
-  /** Whether the person may approve (decided in a later change; false until then). */
-  mayApprove: boolean;
+  /** Whether the person may approve this run (#1949). Never rejects: false on any error. */
+  mayApprove(t: JiraApproveTarget): Promise<boolean>;
 }
 
 /** The reference a saved answer keeps for a Jira comment. */

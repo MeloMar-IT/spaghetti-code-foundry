@@ -7,12 +7,13 @@ import { MAX_COMMENTS, isAfterCursor, type WorkComment, type WorkCursor, type Wo
 import { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile } from "./jira-post-log.js";
 import {
   jiraAnswerBy, jiraAnswerText, jiraCommentRef, pendingNotes, pendingRef, questionRound, rejectedOf, withRejected,
-  repliesAfter, savedRefs, type IgnoredKind, type JiraPerson,
+  repliesAfter, savedRefs, jiraLockKey, jiraMarker, ticketKeyOf, type IgnoredKind, type JiraPerson,
 } from "./jira-replies.js";
+import { approvalPhase, approvalPost, type JiraApprovalDeps } from "./jira-approvals.js";
 import { JIRA_NOTE_PHASE_MS, drainNotes, noteBudget, noteIgnored, type NoteBudget, type NoteDeps, type NoteLock, type NoteLog } from "./jira-notes.js";
 import type { Scheduler } from "./scheduler.js";
 
-export { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile };
+export { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile, jiraLockKey, jiraMarker, ticketKeyOf };
 
 /**
  * The Jira watcher (#1745): Jira tickets with the watcher's label (or assignee) start `jira-story` runs, and what the runs do
@@ -43,22 +44,14 @@ const READS_TIMED_OUT = "Jira: the time for reading tickets in this check is use
 const CURSOR_TIE = `Jira: more than ${JIRA_CURSOR_IDS_MAX} tickets share one creation time; discovery starts again at the oldest ticket`;
 
 const SOURCE_RE = /^watcher ([\w-]+) jira #(\d+)$/;
-const TICKET_KEY_RE = /^([A-Z][A-Z0-9_]{0,29}-[1-9]\d{0,9}): /;
 const PR_URL_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/;
 
 /** The source text of a run this watcher started for a ticket. */
 export const jiraRunSource = (watcherId: string, ticketId: number): string => `watcher ${watcherId} jira #${ticketId}`;
-/** One run per ticket at a time, in any watcher of the repository. */
-export const jiraLockKey = (repo: string, ticketId: number): string => `${repo}#jira:${ticketId}`;
 /** The status the watcher asks the work source for: the assignee (`assignee:<account id>`) or the label. */
 export function jiraTrigger(cfg: Pick<WatcherConfig, "label" | "jira_assignee">): string {
   return cfg.jira_assignee !== undefined ? `assignee:${cfg.jira_assignee}` : cfg.label;
 }
-/** The ticket key (PROJ-12) at the start of a work item's title; undefined when the title has none. */
-export function ticketKeyOf(title: string): string | undefined {
-  return TICKET_KEY_RE.exec(title)?.[1];
-}
-export const jiraMarker = (runId: string, ticketKey: string, postKey: string): string => `<!-- claude-factory run=${runId} jira=${ticketKey} post=${postKey} -->`;
 
 const CUT_NOTE = `(The ticket text was cut: it is longer than ${JIRA_TASK_MAX_BYTES} bytes.)`;
 
@@ -212,6 +205,8 @@ export interface JiraCheckDeps {
   now(): number;
   /** Replies as answers (#1948). Without it no reply is read. */
   replies?: JiraReplyDeps;
+  /** Approvals on the ticket (#1949); needs `replies` too (the notes of ignored comments). */
+  approvals?: JiraApprovalDeps;
 }
 
 const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
@@ -357,7 +352,9 @@ async function postPhase(d: JiraCheckDeps): Promise<void> {
     };
     try {
       if (ref.updatedAt !== undefined && ref.status !== "queued" && ref.status !== "active" && d.seen.get(ref.runId) === ref.updatedAt) continue;
-      const wanted = postsWanted(ref, d.getRun(ref.runId), d.runLink(ref.runId));
+      const run = d.getRun(ref.runId);
+      const ask = d.approvals && run ? approvalPost(run, d.runLink(ref.runId)) : undefined;
+      const wanted = [...postsWanted(ref, run, d.runLink(ref.runId)), ...(ask ? [ask] : [])];
       if (undelivered(d, ref.runId, wanted) === 0) {
         if (ref.updatedAt !== undefined) d.seen.set(ref.runId, ref.updatedAt);
         continue;
@@ -377,9 +374,9 @@ async function postPhase(d: JiraCheckDeps): Promise<void> {
   // the notes of ignored comments and the rejected replies of a run that still waits for an answer are needed at every check
   for (const x of own) {
     const keys = d.posts.keys(x.runId);
-    const notes = keys.some((k) => k.startsWith("ignored:") || k.startsWith("rejected:"));
+    const notes = keys.some((k) => k.startsWith("ignored:") || k.startsWith("rejected:") || k.startsWith("denied:") || k.startsWith("denial-due:"));
     // a note that is recorded and not yet cleared stays until its line is written, whatever the run does meanwhile
-    if (pendingNotes(keys).length > 0 || (!x.archived && x.status === "stopped" && notes)) keep.add(x.runId);
+    if (pendingNotes(keys).length > 0 || (!x.archived && (x.status === "stopped" || x.status === "waiting") && notes)) keep.add(x.runId);
   }
   d.posts.prune(keep);
   if (d.posts.problem) d.actOnce(`Jira: ${d.posts.problem}`);
@@ -521,6 +518,10 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
     if (!d.alive()) return;
     await replyPhase(d, d.replies, nd, budget);
     if (!d.alive()) return;
+    if (d.approvals) {
+      await approvalPhase(d, d.replies, d.approvals, nd, budget);
+      if (!d.alive()) return;
+    }
   }
 
   const excluded = new Set(d.excludeLabels.map((l) => l.toLowerCase()));

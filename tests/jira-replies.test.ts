@@ -20,7 +20,7 @@ const SITE = "https://example.invalid";
 const OPTS = { site: SITE, email: "bot@example.invalid", token_secret: "jira-api-token", project: "PROJ", status_in_progress: "In Progress", status_done: "Done" };
 const OWNER = "jira-replies-test";
 const MARKER = jiraMarker("r1", "PROJ-1", "needs_info-0");
-const ANN: JiraPerson = { userId: "u-ann", name: "Ann", mayApprove: false };
+const ANN: JiraPerson = { userId: "u-ann", name: "Ann", mayApprove: async () => false };
 
 const c = (id: string, body: string, over: Partial<WorkComment> = {}): WorkComment => ({ id, author: "x", body, createdAt: "2026-01-02T10:00:00.000Z", mine: false, ...over });
 const asked = (id = "10", over: Partial<WorkComment> = {}) => c(id, `questions\n${MARKER}`, { mine: true, createdAt: "2026-01-02T09:00:00.000Z", ...over });
@@ -502,7 +502,7 @@ describe("the reply phase of a check", () => {
     await checkJira(w.deps());
     expect(w.posts.keys("r1")).toEqual(expect.arrayContaining(["rejected:12", "rejected:format-exact"]));
     expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
-    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: false });
+    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: async () => false });
     w.st.answers.length = 0;
     await checkJira(w.deps());
     expect(w.st.answers).toHaveLength(1);
@@ -548,7 +548,7 @@ describe("the reply phase of a check", () => {
     expect(keys.some((k) => k.startsWith("rejected:upto-"))).toBe(false);
     expect(keys.length).toBeLessThanOrEqual(100);
     expect(w.st.logged.filter((x) => x.line === ignoredLine("unmapped", "11"))).toHaveLength(1);
-    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: false });
+    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: async () => false });
     w.st.answers.length = 0;
     await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
     expect(w.st.answers).toHaveLength(1);
@@ -565,7 +565,7 @@ describe("the reply phase of a check", () => {
     await checkJira(w.deps());
     expect(w.posts.keys("r1")).toContain("rejected:range-12-160");
     expect(w.posts.keys("r1").length).toBeLessThanOrEqual(100);
-    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: false });
+    w.st.people.set("acct-bob", { userId: "u-bob", name: "Bob", mayApprove: async () => false });
     w.st.answers.length = 0;
     await checkJira(w.deps({ posts: new JiraPostLog(join(dir, "posts.json")) }));
     expect(w.st.answers[0]!.comments).toEqual([jiraCommentRef(1, "11")]);

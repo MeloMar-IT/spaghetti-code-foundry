@@ -1,0 +1,752 @@
+{
+ "shapes": [
+  {
+   "set": "main",
+   "digests": [
+    "f7a2985fdfbf432304f60e92a70e71e6b4a3fbc96687108787cf68e44dad7e31"
+   ],
+   "commits": [
+    "5e076d8fc899",
+    "5fd5a1acfcda",
+    "c037fc741254"
+   ],
+   "steps": [
+    {
+     "id": "merge_main",
+     "description": "Hotfix: merge the hotfix branch into the newest main (no fast-forward); nothing is pushed yet",
+     "jump_only": true,
+     "on_success": "test_main",
+     "max_visits": 4,
+     "timeout_sec": 7200,
+     "type": "shell",
+     "repo_access": true
+    }
+   ]
+  },
+  {
+   "set": "develop",
+   "digests": [
+    "f3d808b5b09741c6d63d341459f6f662b4997052da95d3e70f9b9449801eeda9"
+   ],
+   "commits": [
+    "84f4c45e6e59",
+    "e0971cfdd8d4",
+    "9d418330ef1c"
+   ],
+   "steps": [
+    {
+     "id": "merge_develop",
+     "description": "Merge the feature branch into develop (one merge at a time); conflicts go to an agent",
+     "jump_only": true,
+     "on_success": "test_develop",
+     "routes": [
+      {
+       "if": "^CONFLICTS\\s*$",
+       "goto": "resolve_conflicts"
+      }
+     ],
+     "max_visits": 10,
+     "timeout_sec": 28800,
+     "type": "shell",
+     "repo_access": true
+    },
+    {
+     "id": "test_develop",
+     "description": "The merged develop must pass the tests before it is pushed",
+     "jump_only": true,
+     "on_success": "push_develop",
+     "on_failure": "red_develop",
+     "max_visits": 10,
+     "timeout_sec": 7200,
+     "type": "shell"
+    },
+    {
+     "id": "push_develop",
+     "description": "Push develop; if it moved meanwhile, merge again",
+     "on_success": "report",
+     "routes": [
+      {
+       "if": "^MOVED\\s*$",
+       "goto": "merge_develop"
+      },
+      {
+       "if": "^LOCAL_BUSY\\s*$",
+       "goto": "wait_local_tree"
+      }
+     ],
+     "type": "shell",
+     "repo_access": true
+    }
+   ]
+  },
+  {
+   "set": "develop",
+   "digests": [
+    "962838f732f91955254e0fb703cdfd71a2484804503a6abacbd6358224a0f6a4"
+   ],
+   "commits": [
+    "bbe68e5c82b7",
+    "8f20c5395b76",
+    "67759748b83e"
+   ],
+   "steps": [
+    {
+     "id": "merge_develop",
+     "description": "Merge the feature branch into develop (one merge at a time); conflicts go to an agent",
+     "jump_only": true,
+     "on_success": "test_develop",
+     "routes": [
+      {
+       "if": "^CONFLICTS\\s*$",
+       "goto": "resolve_conflicts"
+      }
+     ],
+     "max_visits": 10,
+     "timeout_sec": 28800,
+     "type": "shell",
+     "repo_access": true
+    },
+    {
+     "id": "test_develop",
+     "description": "The merged develop must pass the tests before it is pushed",
+     "jump_only": true,
+     "on_success": "push_develop",
+     "on_failure": "red_develop",
+     "routes": [
+      {
+       "if": "^NOT_ON_DEVELOP\\s*$",
+       "goto": "fail"
+      }
+     ],
+     "max_visits": 10,
+     "timeout_sec": 7200,
+     "type": "shell"
+    },
+    {
+     "id": "push_develop",
+     "description": "Push develop; if it moved meanwhile, merge again",
+     "on_success": "report",
+     "routes": [
+      {
+       "if": "^MOVED\\s*$",
+       "goto": "merge_develop"
+      },
+      {
+       "if": "^LOCAL_BUSY\\s*$",
+       "goto": "wait_local_tree"
+      }
+     ],
+     "type": "shell",
+     "repo_access": true
+    }
+   ]
+  },
+  {
+   "set": "back",
+   "digests": [
+    "d2602a820f3806447f31b7d9509e6c342e298cf782b3f3df4a0cd7789d1e6245"
+   ],
+   "commits": [
+    "8481c99d34b1",
+    "ffb9cf329385",
+    "810278aa0a6f"
+   ],
+   "steps": [
+    {
+     "id": "merge_back",
+     "description": "Hotfix: merge main into develop (one merge at a time); conflicts go to an agent",
+     "jump_only": true,
+     "on_success": "test_back",
+     "routes": [
+      {
+       "if": "^CONFLICTS\\s*$",
+       "goto": "resolve_back"
+      },
+      {
+       "if": "^UP_TO_DATE:",
+       "goto": "hotfix_done"
+      },
+      {
+       "if": "^DEVELOP_BEHIND:",
+       "goto": "hotfix_done"
+      }
+     ],
+     "max_visits": 4,
+     "timeout_sec": 7200,
+     "type": "shell",
+     "repo_access": true
+    }
+   ]
+  },
+  {
+   "set": "conflict",
+   "digests": [
+    "0a919e2b2d42c62d867c176d7946e307b345169610232d6de55732479d907f39"
+   ],
+   "commits": [
+    "9e9b13141d7f",
+    "46e51a069d05",
+    "f265accbd4da"
+   ],
+   "steps": [
+    {
+     "id": "finish_merge",
+     "jump_only": true,
+     "on_success": "test_develop",
+     "on_failure": "resolve_conflicts",
+     "type": "shell"
+    },
+    {
+     "id": "finish_back",
+     "jump_only": true,
+     "on_success": "test_back",
+     "on_failure": "resolve_back",
+     "routes": [
+      {
+       "if": "^DEVELOP_BEHIND:",
+       "goto": "hotfix_done"
+      }
+     ],
+     "type": "shell"
+    },
+    {
+     "id": "check_merge",
+     "description": "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+     "jump_only": true,
+     "on_success": "test_develop",
+     "max_visits": 3,
+     "type": "shell"
+    },
+    {
+     "id": "check_merge_back",
+     "description": "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+     "jump_only": true,
+     "on_success": "test_back",
+     "max_visits": 3,
+     "type": "shell"
+    }
+   ]
+  },
+  {
+   "set": "back",
+   "digests": [
+    "d2602a820f3806447f31b7d9509e6c342e298cf782b3f3df4a0cd7789d1e6245"
+   ],
+   "commits": [
+    "054989d4834a",
+    "88fc90d52ab8",
+    "431d58c445af"
+   ],
+   "steps": [
+    {
+     "id": "merge_back",
+     "description": "Hotfix: merge main into develop (one merge at a time); conflicts go to an agent",
+     "jump_only": true,
+     "on_success": "test_back",
+     "on_failure": "fail",
+     "routes": [
+      {
+       "if": "^CONFLICTS\\s*$",
+       "goto": "resolve_back"
+      },
+      {
+       "if": "^UP_TO_DATE:",
+       "goto": "hotfix_done"
+      },
+      {
+       "if": "^DEVELOP_BEHIND:",
+       "goto": "hotfix_done"
+      }
+     ],
+     "max_visits": 4,
+     "timeout_sec": 7200,
+     "type": "shell",
+     "repo_access": true
+    }
+   ]
+  },
+  {
+   "set": "main",
+   "digests": [
+    "f7a2985fdfbf432304f60e92a70e71e6b4a3fbc96687108787cf68e44dad7e31"
+   ],
+   "commits": [
+    "054989d4834a",
+    "88fc90d52ab8",
+    "431d58c445af"
+   ],
+   "steps": [
+    {
+     "id": "merge_main",
+     "description": "Hotfix: merge the hotfix branch into the newest main (no fast-forward); nothing is pushed yet",
+     "jump_only": true,
+     "on_success": "test_main",
+     "on_failure": "fail",
+     "max_visits": 4,
+     "timeout_sec": 7200,
+     "type": "shell",
+     "repo_access": true
+    }
+   ]
+  },
+  {
+   "set": "conflict",
+   "digests": [
+    "0a919e2b2d42c62d867c176d7946e307b345169610232d6de55732479d907f39"
+   ],
+   "commits": [
+    "054989d4834a",
+    "88fc90d52ab8",
+    "431d58c445af"
+   ],
+   "steps": [
+    {
+     "id": "finish_merge",
+     "jump_only": true,
+     "on_success": "test_develop",
+     "on_failure": "resolve_conflicts",
+     "type": "shell"
+    },
+    {
+     "id": "finish_back",
+     "jump_only": true,
+     "on_success": "test_back",
+     "on_failure": "resolve_back",
+     "routes": [
+      {
+       "if": "^DEVELOP_BEHIND:",
+       "goto": "hotfix_done"
+      }
+     ],
+     "type": "shell"
+    },
+    {
+     "id": "check_merge",
+     "description": "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+     "jump_only": true,
+     "on_success": "test_develop",
+     "on_failure": "fail",
+     "max_visits": 3,
+     "type": "shell"
+    },
+    {
+     "id": "check_merge_back",
+     "description": "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+     "jump_only": true,
+     "on_success": "test_back",
+     "on_failure": "fail",
+     "max_visits": 3,
+     "type": "shell"
+    }
+   ]
+  },
+  {
+   "set": "develop",
+   "digests": [
+    "e8fc19f2b5a26145ddd3dc94d97ae1c2569eaa8458ef27ee84e5a973768b2096"
+   ],
+   "commits": [
+    "ceadbb10bdd2",
+    "63c993507321",
+    "4fd4b0c2b932"
+   ],
+   "steps": [
+    {
+     "id": "merge_develop",
+     "description": "Merge the feature branch into develop (one merge at a time); conflicts go to an agent",
+     "jump_only": true,
+     "on_success": "test_develop",
+     "on_failure": "fail",
+     "routes": [
+      {
+       "if": "^CONFLICTS\\s*$",
+       "goto": "resolve_conflicts"
+      },
+      {
+       "if": "^BATCH_LANDED\\s*$",
+       "goto": "push_develop"
+      }
+     ],
+     "max_visits": 10,
+     "timeout_sec": 28800,
+     "type": "shell",
+     "repo_access": true
+    },
+    {
+     "id": "test_develop",
+     "description": "The merged develop must pass the tests before it is pushed",
+     "jump_only": true,
+     "on_success": "risky_gate_develop",
+     "on_failure": "red_develop",
+     "routes": [
+      {
+       "if": "^NOT_ON_DEVELOP\\s*$",
+       "goto": "fail"
+      }
+     ],
+     "max_visits": 10,
+     "timeout_sec": 28800,
+     "type": "shell",
+     "github_tests": true
+    },
+    {
+     "id": "push_develop",
+     "description": "Push develop; if it moved meanwhile, merge again (after 3 moves, wait for a quiet moment first)",
+     "on_success": "report",
+     "on_failure": "fail",
+     "routes": [
+      {
+       "if": "^MOVED\\s*$",
+       "goto": "wait_quiet_develop"
+      },
+      {
+       "if": "^LOCAL_BUSY\\s*$",
+       "goto": "wait_local_tree"
+      },
+      {
+       "if": "^BATCH_CHANGED\\s*$",
+       "goto": "merge_develop"
+      }
+     ],
+     "type": "shell",
+     "repo_access": true
+    }
+   ]
+  },
+  {
+   "set": "develop",
+   "digests": [
+    "503f9239b26e91ec8c966f442377509c5389bca6d7c0a0a8fbbb66f8b695dd86"
+   ],
+   "commits": [
+    "e10d35c83121",
+    "a317947c6c99",
+    "30350ea83d26"
+   ],
+   "steps": [
+    {
+     "id": "merge_develop",
+     "description": "Merge the feature branch into develop (one merge at a time); conflicts go to an agent",
+     "jump_only": true,
+     "on_success": "test_develop",
+     "on_failure": "fail",
+     "routes": [
+      {
+       "if": "^WAIT_DEVELOP\\s*$",
+       "goto": "wait_develop"
+      },
+      {
+       "if": "^CONFLICTS\\s*$",
+       "goto": "resolve_conflicts"
+      },
+      {
+       "if": "^BATCH_LANDED\\s*$",
+       "goto": "push_develop"
+      }
+     ],
+     "max_visits": 20,
+     "timeout_sec": 3600,
+     "type": "shell",
+     "repo_access": true
+    },
+    {
+     "id": "test_develop",
+     "description": "The merged develop must pass the tests before it is pushed",
+     "jump_only": true,
+     "on_success": "risky_gate_develop",
+     "on_failure": "red_develop",
+     "routes": [
+      {
+       "if": "^NOT_ON_DEVELOP\\s*$",
+       "goto": "fail"
+      }
+     ],
+     "max_visits": 10,
+     "timeout_sec": 28800,
+     "type": "shell",
+     "github_tests": true
+    },
+    {
+     "id": "push_develop",
+     "description": "Push develop; if it moved meanwhile, merge again (after 3 moves, wait for a quiet moment first)",
+     "on_success": "report",
+     "on_failure": "fail",
+     "routes": [
+      {
+       "if": "^MOVED\\s*$",
+       "goto": "wait_quiet_develop"
+      },
+      {
+       "if": "^LOCAL_BUSY\\s*$",
+       "goto": "wait_local_tree"
+      },
+      {
+       "if": "^BATCH_CHANGED\\s*$",
+       "goto": "merge_develop"
+      }
+     ],
+     "type": "shell",
+     "repo_access": true
+    }
+   ]
+  },
+  {
+   "set": "conflict",
+   "digests": [
+    "0a919e2b2d42c62d867c176d7946e307b345169610232d6de55732479d907f39"
+   ],
+   "commits": [
+    "0192c97cdaa0",
+    "20db1a79092f",
+    "25f1af87f0eb"
+   ],
+   "steps": [
+    {
+     "id": "finish_merge",
+     "jump_only": true,
+     "on_success": "merged_scan_gate",
+     "on_failure": "resolve_conflicts",
+     "type": "shell"
+    },
+    {
+     "id": "finish_back",
+     "jump_only": true,
+     "on_success": "merged_back_scan_gate",
+     "on_failure": "resolve_back",
+     "routes": [
+      {
+       "if": "^DEVELOP_BEHIND:",
+       "goto": "hotfix_done"
+      }
+     ],
+     "type": "shell"
+    },
+    {
+     "id": "check_merge",
+     "description": "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+     "jump_only": true,
+     "on_success": "merged_scan_gate",
+     "on_failure": "fail",
+     "max_visits": 3,
+     "type": "shell"
+    },
+    {
+     "id": "check_merge_back",
+     "description": "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+     "jump_only": true,
+     "on_success": "merged_back_scan_gate",
+     "on_failure": "fail",
+     "max_visits": 3,
+     "type": "shell"
+    }
+   ]
+  },
+  {
+   "set": "conflict",
+   "digests": [
+    "0a919e2b2d42c62d867c176d7946e307b345169610232d6de55732479d907f39"
+   ],
+   "commits": [
+    "42a42d7a3905"
+   ],
+   "steps": [
+    {
+     "id": "finish_merge",
+     "jump_only": true,
+     "on_success": "test_develop",
+     "on_failure": "resolve_conflicts",
+     "type": "shell",
+     "sign": true
+    },
+    {
+     "id": "finish_back",
+     "jump_only": true,
+     "on_success": "test_back",
+     "on_failure": "resolve_back",
+     "routes": [
+      {
+       "if": "^DEVELOP_BEHIND:",
+       "goto": "hotfix_done"
+      }
+     ],
+     "type": "shell",
+     "sign": true
+    },
+    {
+     "id": "check_merge",
+     "description": "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+     "jump_only": true,
+     "on_success": "test_develop",
+     "on_failure": "fail",
+     "max_visits": 3,
+     "type": "shell",
+     "sign": true
+    },
+    {
+     "id": "check_merge_back",
+     "description": "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+     "jump_only": true,
+     "on_success": "test_back",
+     "on_failure": "fail",
+     "max_visits": 3,
+     "type": "shell",
+     "sign": true
+    }
+   ]
+  },
+  {
+   "set": "develop",
+   "digests": [
+    "24ab328dc34cb6ae31b22b7d837c417a7ce0fa77e85626ac723788620fe772e6"
+   ],
+   "commits": [
+    "5af10e944c88",
+    "ca3ca6faa8c6"
+   ],
+   "steps": [
+    {
+     "id": "merge_develop",
+     "description": "Merge the feature branch into develop (one merge at a time); conflicts go to an agent",
+     "jump_only": true,
+     "on_success": "merged_scan_gate",
+     "on_failure": "fail",
+     "routes": [
+      {
+       "if": "^WAIT_DEVELOP\\s*$",
+       "goto": "wait_develop"
+      },
+      {
+       "if": "^MERGE_CHANGED\\s*$",
+       "goto": "merge_scan_gate"
+      },
+      {
+       "if": "^CONFLICTS\\s*$",
+       "goto": "resolve_conflicts"
+      },
+      {
+       "if": "^BATCH_LANDED\\s*$",
+       "goto": "push_develop"
+      }
+     ],
+     "max_visits": 20,
+     "timeout_sec": 3600,
+     "type": "shell",
+     "repo_access": true,
+     "sign": true
+    },
+    {
+     "id": "test_develop",
+     "description": "The merged develop must pass the tests before it is pushed",
+     "jump_only": true,
+     "on_success": "risky_gate_develop",
+     "on_failure": "red_develop",
+     "routes": [
+      {
+       "if": "^NOT_ON_DEVELOP\\s*$",
+       "goto": "fail"
+      },
+      {
+       "if": "^BATCH_GITHUB\\s*$",
+       "goto": "test_develop"
+      },
+      {
+       "if": "^SIGN_REBUILD\\s*$",
+       "goto": "sign_rebuild"
+      },
+      {
+       "if": "^SIGN_STOP\\s*$",
+       "goto": "fail"
+      },
+      {
+       "if": "^MERGE_RESCAN:",
+       "goto": "batch_scan_gate"
+      }
+     ],
+     "max_visits": 40,
+     "timeout_sec": 28800,
+     "type": "shell",
+     "github_tests": true
+    },
+    {
+     "id": "push_develop",
+     "description": "Push develop; if it moved meanwhile, merge again (after 3 moves, wait for a quiet moment first)",
+     "on_success": "report",
+     "on_failure": "fail",
+     "routes": [
+      {
+       "if": "^MOVED\\s*$",
+       "goto": "wait_quiet_develop"
+      },
+      {
+       "if": "^LOCAL_BUSY\\s*$",
+       "goto": "wait_local_tree"
+      },
+      {
+       "if": "^BATCH_CHANGED\\s*$",
+       "goto": "merge_develop"
+      }
+     ],
+     "type": "shell",
+     "repo_access": true,
+     "sign": true
+    }
+   ]
+  },
+  {
+   "set": "conflict",
+   "digests": [
+    "0a919e2b2d42c62d867c176d7946e307b345169610232d6de55732479d907f39",
+    "9e00f5b2ad1a21f8383c9cfa75ddde9ad647a0027aaaef3b0a12f1be94d605e5"
+   ],
+   "commits": [
+    "5af10e944c88",
+    "15b7e1045e8e",
+    "ca3ca6faa8c6"
+   ],
+   "steps": [
+    {
+     "id": "finish_merge",
+     "jump_only": true,
+     "on_success": "merged_scan_gate",
+     "on_failure": "resolve_conflicts",
+     "type": "shell",
+     "sign": true
+    },
+    {
+     "id": "finish_back",
+     "jump_only": true,
+     "on_success": "merged_back_scan_gate",
+     "on_failure": "resolve_back",
+     "routes": [
+      {
+       "if": "^DEVELOP_BEHIND:",
+       "goto": "hotfix_done"
+      }
+     ],
+     "type": "shell",
+     "sign": true
+    },
+    {
+     "id": "check_merge",
+     "description": "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+     "jump_only": true,
+     "on_success": "merged_scan_gate",
+     "on_failure": "fail",
+     "max_visits": 3,
+     "type": "shell",
+     "sign": true
+    },
+    {
+     "id": "check_merge_back",
+     "description": "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+     "jump_only": true,
+     "on_success": "merged_back_scan_gate",
+     "on_failure": "fail",
+     "max_visits": 3,
+     "type": "shell",
+     "sign": true
+    }
+   ]
+  }
+ ]
+}
