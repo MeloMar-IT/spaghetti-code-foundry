@@ -1,9 +1,11 @@
+// test-budget: each case starts real sh processes (the load check of a test step, or the tests before any change through runShellStepAlone) and a fake vitest; about 30 s alone here, the cost of the real chain.
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
+import { runShellStepAlone } from "../src/flow/step-harness.js";
 
 // The load check in the generated test steps, run for real with a fake `vitest`. No server, no agent, no governor
 // (so nothing is waited for).
@@ -45,7 +47,15 @@ describe("the load check of a test step", () => {
     const r = spawnSync("sh", ["-c", script(id).replaceAll("{{run.dir}}", runDir)], { cwd: work, encoding: "utf8", env: env(extra) });
     return { status: r.status, out: r.stdout + r.stderr };
   };
+  // The tests before any change, through the engine's own harness (#2095): the real command, environment and tools.
+  const baselineAlone = () =>
+    runShellStepAlone({
+      flow, stepId: "baseline_tests", workspace: work, runDir, runId: "r1", fakeTools: join(fake, "bin"), timeoutMs: 60_000,
+      vars: { test_cmd: "vitest run", quick_test_cmd: "", test_slots: "0", reuse_test_results: "no", develop_branch: "develop", test_silence_minutes: "0" },
+      env: { FAKE: fake, FACTORY_ENV_STOP_FILE: join(fake, "env-stop"), FACTORY_TEST_SLOT_WAIT_DIR: "", FACTORY_RED_BASE: "" },
+    });
   const calls = () => (existsSync(join(fake, "calls.log")) ? readFileSync(join(fake, "calls.log"), "utf8").trimEnd().split("\n") : []);
+  const fullRuns = () => calls().filter((c) => c === "run").length;
   const set = (...names: string[]) => names.forEach((n) => writeFileSync(join(fake, n), ""));
   const stop = () => (existsSync(join(fake, "env-stop")) ? readFileSync(join(fake, "env-stop"), "utf8") : undefined);
   const git = (...a: string[]) => spawnSync("git", a, { cwd: work, encoding: "utf8", env: env({}) }).stdout.trim();
@@ -184,6 +194,31 @@ describe("the load check of a test step", () => {
     expect(r.out).not.toContain("running them once more");
   });
 
+  // The tests before any change rerun a failure once, and only once (#2095).
+  it("baseline_tests: a failing run is tried once more and passes the second time", async () => {
+    writeFileSync(join(runDir, "issue-body.md"), "Add a button.\n");
+    set("ASSERT_1");
+    const r = await baselineAlone();
+    expect(r.timedOut || r.cancelled, r.output).toBe(false);
+    expect(r.exitCode, r.output).toBe(0);
+    expect(fullRuns()).toBe(2);
+    expect(r.output.match(/running them once more/g)).toHaveLength(1);
+    expect(r.output).toContain("passed the second time");
+    expect(existsSync(join(runDir, "tests.first.log"))).toBe(true);
+  });
+
+  it("baseline_tests: a second failure ends the step, with no third run", async () => {
+    writeFileSync(join(runDir, "issue-body.md"), "Add a button.\n");
+    set("ASSERT_1", "ASSERT_2");
+    const r = await baselineAlone();
+    expect(r.timedOut || r.cancelled, r.output).toBe(false);
+    expect(r.exitCode, r.output).not.toBe(0);
+    expect(fullRuns()).toBe(2);
+    expect(r.output.match(/running them once more/g)).toHaveLength(1);
+    expect(r.output).not.toContain("passed the second time");
+    expect(existsSync(join(runDir, "tests.first.log"))).toBe(false);
+  });
+
   it("a timeout that fails alone is not run once more", () => {
     set("TIMEOUT_1", "ALONE_FAILS");
     const r = step("test_back");
@@ -233,6 +268,8 @@ describe("the load check of a test step", () => {
     if (!existsSync(dir)) {
       cpSync(TOOLS, dir, { recursive: true });
       writeFileSync(join(dir, "baseline-tests"), "#!/usr/bin/env node\n", { mode: 0o755 });
+      // the checks of tools/ load the built library from ../dist, which is next to the copy's parent: link the real one
+      symlinkSync(resolve("dist"), join(tmp, "dist"));
     }
     return dir;
   }
