@@ -13,8 +13,10 @@ export interface SonarProjectSpec {
   name: string;
 }
 export type SonarCreateResult = { ok: true; existed: boolean } | { ok: false; message: string };
-/** "unknown": the server could not be asked, or gave an answer that says neither. */
-export type SonarProjectFound = "found" | "missing" | "unknown";
+/** Why a recorded project could not be checked: no answer, a time limit, a refused token (HTTP 401 or 403), or no token. */
+export type SonarUncheckedWhy = "no-answer" | "timeout" | "token-refused" | "no-token";
+/** "unknown": the server could not be asked, or gave an answer that says neither. The other reasons name the cause. */
+export type SonarProjectFound = "found" | "missing" | "unknown" | SonarUncheckedWhy;
 
 const authorizationOf = (token: string) => `Basic ${Buffer.from(`${token}:`).toString("base64")}`;
 const showUrl = (base: string, key: string) => `${base}/api/components/show?component=${encodeURIComponent(key)}`;
@@ -22,7 +24,8 @@ const showUrl = (base: string, key: string) => `${base}/api/components/show?comp
 /** Whether the server has the project: one `components/show` call. Only HTTP 404 means it is gone. Never throws. */
 export async function findSonarProject(url: string, token: string | undefined, key: string, opts: SonarCheckOptions = {}): Promise<SonarProjectFound> {
   const base = appBase(url);
-  if (!base || !isSonarUrl(base) || token === undefined) return "unknown";
+  if (!base || !isSonarUrl(base)) return "unknown";
+  if (token === undefined) return "no-token";
   const doFetch: SonarFetch = opts.fetch ?? ((u, init) => fetch(u, init));
   const shown = await sonarCall(
     doFetch,
@@ -30,7 +33,13 @@ export async function findSonarProject(url: string, token: string | undefined, k
     { method: "GET", headers: { accept: "application/json", authorization: authorizationOf(token) } },
     AbortSignal.timeout(opts.timeoutMs ?? SONAR_CHECK_TIMEOUT_MS),
   );
-  if (!shown.ok) return shown.why === "http" && shown.status === 404 ? "missing" : "unknown";
+  if (!shown.ok) {
+    if (shown.why === "refused") return "no-answer";
+    if (shown.why === "timeout") return "timeout";
+    if (shown.why !== "http") return "unknown";
+    if (shown.status === 404) return "missing";
+    return shown.status === 401 || shown.status === 403 ? "token-refused" : "unknown";
+  }
   const component = isSonarObject(shown.data) ? shown.data.component : undefined;
   return isSonarObject(component) && component.key === key ? "found" : "unknown";
 }

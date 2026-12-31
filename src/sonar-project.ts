@@ -8,7 +8,7 @@ import { dataHome, readJsonFile, withAuthLock, writeJsonFile } from "./auth/stor
 import { sonarUrl, type Config } from "./config.js";
 import { appBase } from "./public-url.js";
 import type { SonarCheckOptions, SonarFetch } from "./sonar-check.js";
-import type { SonarCreateResult, SonarProjectFound, SonarProjectSpec } from "./sonar-create.js";
+import type { SonarCreateResult, SonarProjectFound, SonarProjectSpec, SonarUncheckedWhy } from "./sonar-create.js";
 import { createSonarProjectWithToken, findSonarProjectWithToken } from "./sonar.js";
 
 /**
@@ -102,7 +102,7 @@ export interface EnsureOptions {
  * `unverified`: a project recorded as made could not be checked on the server (timeout, refused token, server down). The
  * record is kept and the next call checks again.
  */
-export type SonarEnsureResult = SonarProjectView & { notSaved?: true; unverified?: true };
+export type SonarEnsureResult = SonarProjectView & { notSaved?: true; unverified?: true; uncheckedWhy?: SonarUncheckedWhy };
 
 const inFlight = new Map<string, Promise<SonarEnsureResult>>();
 const background = new Set<Promise<unknown>>();
@@ -155,6 +155,10 @@ export async function ensureSonarProject(rec: RepoRecord, config: SonarConfig, o
         found = await find(url, stored.key, log, callOpts);
       } catch {
         found = "unknown";
+      }
+      if (found === "no-answer" || found === "timeout" || found === "token-refused" || found === "no-token") {
+        log?.(`sonar: project ${rec.id} not checked (${found})`);
+        return { ...entryView(stored), unverified: true, uncheckedWhy: found };
       }
       if (found === "unknown") {
         log?.(`sonar: project ${rec.id} not checked`);

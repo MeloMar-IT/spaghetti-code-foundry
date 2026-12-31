@@ -10,7 +10,9 @@ import type { Flow, Step } from "../flow/schema.js";
 import { appBase } from "../public-url.js";
 import { sonarTokenForScan } from "../sonar.js";
 import { holdInputContent, keptRecords, parseRecordOut, RECORD_MAX_KEYS, RECORD_OUT, RECORDS_IN, type SonarScanRecord } from "../sonar-hold.js";
-import { ensureSonarProject, readSonarProjects, sonarOn, type SonarEnsureResult } from "../sonar-project.js";
+import type { SonarUncheckedWhy } from "../sonar-create.js";
+import { ensureSonarProject, readSonarProjects, sonarOn, sonarProjectName, type SonarEnsureResult } from "../sonar-project.js";
+import { NOTE_NO_ANSWER, NOTE_NO_TOKEN, NOTE_TIMED_OUT, NOTE_TOKEN_REFUSED, recordScanOutcome, scanOutcomeOf } from "../sonar-unscanned.js";
 import { isShippedFlow } from "./guards.js";
 
 /**
@@ -41,6 +43,14 @@ export interface SonarStepDeps {
   ensure?: (rec: RepoRecord, config: Pick<Config, "sonar">) => Promise<SonarEnsureResult>;
   token?: () => string | undefined | Promise<string | undefined>;
 }
+
+/** The note for each reason a recorded project could not be checked: fixed text. */
+const UNCHECKED_NOTE: Record<SonarUncheckedWhy, string> = {
+  "no-answer": NOTE_NO_ANSWER,
+  timeout: NOTE_TIMED_OUT,
+  "token-refused": NOTE_TOKEN_REFUSED,
+  "no-token": NOTE_NO_TOKEN,
+};
 
 const NAMES = ["FOUNDRY_SONAR", "FOUNDRY_SONAR_NOTE", "FOUNDRY_SONAR_URL", "FOUNDRY_SONAR_PROJECT", "FOUNDRY_SONAR_SCANNER", "FOUNDRY_SONAR_IMAGE", "FOUNDRY_SONAR_TOKEN"] as const;
 type Given = Record<(typeof NAMES)[number], string>;
@@ -92,7 +102,7 @@ export async function sonarStepEnv(
     const view = await (deps.ensure ?? ((r, c) => ensureSonarProject(r, c, { ...(log ? { log } : {}) })))(rec, config);
     if (view.state === "failed") return give("fail", view.message);
     if (view.state !== "created") return give("fail", "the SonarQube project could not be made");
-    if (view.unverified === true) return give("fail", "the SonarQube project could not be checked");
+    if (view.unverified === true) return give("fail", view.uncheckedWhy ? UNCHECKED_NOTE[view.uncheckedWhy] : "the SonarQube project could not be checked");
     const token = await (deps.token ?? (() => sonarTokenForScan(log)))();
     if (token === undefined) return give("fail", "no SonarQube token is stored");
     return give("on", "", {
@@ -105,6 +115,39 @@ export async function sonarStepEnv(
   } catch {
     log?.("sonar: the scan could not be prepared");
     return give("fail", "the scan could not be prepared");
+  }
+}
+
+export interface SonarScanAfterDeps {
+  record?: (githubRepo: string, owner: string | undefined) => RepoRecord | undefined;
+  keep?: typeof recordScanOutcome;
+  now?: () => Date;
+}
+
+/**
+ * Records the result of the `sonar_scan` step for its repository (#2123): a recognized "not scanned" line opens or keeps the
+ * period, a recognized "scanned" line closes it, anything else changes nothing. The output is only classified; its text is
+ * never kept. Never throws: a problem is one fixed log line.
+ */
+export function sonarScanAfter(
+  step: Pick<Step, "id">,
+  summary: { vars: Record<string, string>; owner?: string },
+  output: string,
+  log?: (message: string) => void,
+  deps: SonarScanAfterDeps = {},
+): void {
+  try {
+    if (step.id !== SONAR_SCAN_STEP) return;
+    const outcome = scanOutcomeOf(output);
+    if (!outcome) return;
+    const name = summary.vars.github_repo ?? "";
+    const rec = name ? (deps.record ?? recordOf)(name, summary.owner) : undefined;
+    if (!rec) return;
+    const done = (deps.keep ?? recordScanOutcome)(rec.id, sonarProjectName(rec), outcome, (deps.now?.() ?? new Date()), log);
+    if (done === "opened") log?.("sonar: not scanned — an item on Your turn tells the admin");
+    else if (done === "closed") log?.("sonar: scanned — the item on Your turn is gone");
+  } catch {
+    log?.("sonar: the scan result could not be recorded");
   }
 }
 

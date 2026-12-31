@@ -148,6 +148,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("state", "ai-token.json", "notes about the AI token", VERSIONED),
   item("state", "sonar-token.json", "notes about the SonarQube token (when it was set)", VERSIONED),
   item("state", "sonar-projects.json", "the SonarQube project of each repository (made, or why not)", VERSIONED),
+  item("state", "sonar-unscanned.json", "the repositories whose daily release could not be scanned with SonarQube (a cause code and a start time, no text)", VERSIONED),
   item("state", "sonar-records.json", "the open SonarQube findings (key hashes only) at recent scans of each repository, for the release hold", VERSIONED),
   item("machine", "cli-session.json", "the command line's sign-in", { ...SECRET, scope: "user" }),
   item("machine", "codex-logins/*.json", "Codex sign-ins of this computer", { ...PERSONAL, ...VERSIONED }),
