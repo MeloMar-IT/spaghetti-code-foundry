@@ -61,7 +61,7 @@ import { reviewRulesEnv } from "../auth/review-rules.js";
 import { recordRepoImageBase, repoRunImageFor } from "../containers/repo-run-image.js";
 import { KeptStepUnknownError } from "../containers/kept-steps.js";
 import { releaseVersion } from "../containers/run-image.js";
-import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, replaceRunContainer, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
+import { containerImageRefusal, containerRunRefusal, keepsThroughRestart, runContainersOn, socketClient, replaceRunContainer, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
 import { collectDeps, depsBeforeStep, noteContainerDeps, prepareRecorded } from "./run-deps.js";
 import { DOCKER_HOLD_MS, DOCKER_SHARING_STOPPED, forgetRunHeartbeat, holdShellRetry, type HoldResult } from "../containers/heartbeats.js";
 
@@ -1494,7 +1494,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
           res = { ok: false, output: "", error: DOCKER_SHARING_STOPPED, dockerSharing: true };
           ranAndFailed = false; // nothing ran: the failure is not retried
         } else {
-          if (top && (step.type === "claude" || step.type === "shell")) engine.keptStepId = step.id;
+          if (keepsThroughRestart(step, top)) engine.keptStepId = step.id;
           try {
             res = await executeStep(step, scope, engine, logFile, meter);
           } catch (e) {

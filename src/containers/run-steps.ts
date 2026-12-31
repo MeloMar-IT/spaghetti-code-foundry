@@ -70,6 +70,29 @@ export interface ContainerClient {
 
 export const socketClient = (socketPath: ContainerTarget): ContainerClient => ({ request: (req, o) => containerRequest(socketPath, req, o) });
 
+/**
+ * The connector relay of one step (#2126): a small server the step runner starts inside the container, on 127.0.0.1. It writes the
+ * agent's MCP calls as files into the results folder and reads the answers from the requests folder (see src/connectors/container-bridge.ts).
+ * It holds no secret, no broker token and no address of the server.
+ */
+export interface ConnectorRelaySpec {
+  /** 32 hex characters: the subfolder `connector-<dir>` in both exchange folders. */
+  readonly dir: string;
+  /** The port on 127.0.0.1 inside the container. */
+  readonly port: number;
+  /** A random path segment: the relay serves only `/<path>/<connector id>`. */
+  readonly path: string;
+  /** The connectors the relay serves. */
+  readonly connectors: readonly string[];
+}
+
+/** Whether a step keeps running through a restart of the server (#1467). A Claude step with connectors does not: its broker routes and bridge die with the process (#2126). */
+export function keepsThroughRestart(step: { type: string; connectors?: readonly string[] }, top: boolean): boolean {
+  if (!top) return false;
+  if (step.type === "shell") return true;
+  return step.type === "claude" && !(step.connectors && step.connectors.length > 0);
+}
+
 /** One run container as the steps see it: the folders of the exchange and the folders that are mapped into it. */
 /** Whether a shell step runs the tests: its command goes through the test slot (`tools/test-slot`), as every test step of the built-in flows does. */
 export const runsTests = (step: { type: string; run?: string }): boolean => step.type === "shell" && typeof step.run === "string" && step.run.includes("test-slot");
@@ -136,6 +159,13 @@ export interface StepContainer {
    * on the server is involved.
    */
   readonly codexHome?: { readonly push: boolean };
+  /** Set for one step that loads connectors (#2126): the runner starts the relay before the step and stops it after. */
+  readonly connectorRelay?: ConnectorRelaySpec;
+  /**
+   * The container was started by this process, so its tools folder has the connector relay (#2126). A container kept from before a
+   * restart has the older mount: it is not given a relay, and a connector step is refused there.
+   */
+  readonly relayCapable?: boolean;
   /** What the run folder and `<run>/files` looked like when they were last made the same (#1522). */
   readonly files?: RunFilesState;
   /** The GitHub container (#1522): the step's request gets no AI sign-in, and the service starts it there. */
@@ -437,6 +467,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     ...(deps ? { deps } : {}),
     proxy: { host: EGRESS_ALIAS, port: EGRESS_PORT },
     ...(d.keeper ? { restart: d.keeper } : {}),
+    ...(reuse ? {} : { relayCapable: true }),
   };
 }
 
@@ -559,7 +590,8 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
     env.TESTCONTAINERS_RYUK_DISABLED = "true";
   }
   // the container has no route out but its proxy: these replace any proxy variable the step brought (#1468)
-  if (c.proxy) Object.assign(env, proxyEnv(c.proxy.port, env, [], c.proxy.host), { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
+  // only a step with a connector relay reaches 127.0.0.1 inside the container without the proxy (#2126)
+  if (c.proxy) Object.assign(env, proxyEnv(c.proxy.port, env, c.connectorRelay ? ["127.0.0.1"] : [], c.proxy.host), { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
   env.HOME = HOME_IN_CONTAINER;
   if (c.codexHome) env.CODEX_HOME = CODEX_HOME_IN_CONTAINER;
   env.PATH = CONTAINER_PATH;
@@ -568,7 +600,7 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
   if (c.github && env.GH_CONFIG_DIR !== undefined) env.GH_CONFIG_DIR = "/tmp/scf-gh";
   let cmd = mapText(c, o.cmd);
   if (c.commands === "name" && cmd.startsWith("/") && !cmd.startsWith("/work/") && !cmd.startsWith("/scf/") && !SYSTEM_PATH.test(cmd)) cmd = basename(cmd);
-  return { v: REQUEST_VERSION, id, cmd, args: o.args.map((a) => mapText(c, a)), cwd: mapCwd(c, o.cwd), env, stdin: mapText(c, o.stdin), ...(Object.keys(credentials).length > 0 ? { credentials } : {}), ...(c.codexHome ? { codexHome: { push: c.codexHome.push } } : {}) };
+  return { v: REQUEST_VERSION, id, cmd, args: o.args.map((a) => mapText(c, a)), cwd: mapCwd(c, o.cwd), env, stdin: mapText(c, o.stdin), ...(Object.keys(credentials).length > 0 ? { credentials } : {}), ...(c.codexHome ? { codexHome: { push: c.codexHome.push } } : {}), ...(c.connectorRelay ? { connectorRelay: { dir: c.connectorRelay.dir, port: c.connectorRelay.port, path: c.connectorRelay.path, connectors: [...c.connectorRelay.connectors] } } : {}) };
 }
 
 /** The step's files of the run folder go into the container's folder before a step, and come back after it (#1522). */

@@ -2,6 +2,10 @@ import { randomBytes } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, statSync } from "node:fs";
 import { basename, delimiter, dirname, join } from "node:path";
 import { admitSession, openSessionRoutes, type SessionRoutes } from "../connectors/broker.js";
+import { openContainerBridge, type ContainerBridge } from "../connectors/container-bridge.js";
+
+/** A run container's connector step that cannot get a route to the broker (#2126). */
+export const CONNECTOR_ROUTE_REFUSAL = "connectors: this run container cannot carry connector calls (it was started before the upgrade, or a connector has no route); run the step again in a new run container [connector-container-route]";
 import { openPluginUpstreams } from "../connectors/plugin-endpoint.js";
 import { CONNECTOR_DATA_NOTE, claudeConnectorCalls, codexConnectorCalls, connectorCallSink, type ConnectorCallSink } from "../connectors/calls.js";
 import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
@@ -169,6 +173,7 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
   let sandbox: StepSandbox | undefined;
   let commands: StepCommands | undefined;
   let routes: SessionRoutes | undefined;
+  let bridge: ContainerBridge | undefined;
   let plugins: { close(): void } | undefined;
   let admitted: { release(): void } | undefined;
   let sessionDir: string | undefined;
@@ -188,7 +193,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     }
     admitted = admit;
     // A session that loads connectors gets a folder of its own for its MCP config, made before the sandbox is built.
-    if (granted.length) {
+    // (a run container's session has its config in the request folder of the container bridge instead, #2126)
+    if (granted.length && !engine.container) {
       sessionDir = join(engine.summary.runDir, CONNECTORS_DIR, randomBytes(9).toString("base64url"));
       mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
       ownDir(sessionDir);
@@ -205,7 +211,7 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
         return { ok: false, output: ep.refused, error: ep.refused, final: true };
       }
       plugins = ep;
-      const opened = await openSessionRoutes({ runId: engine.summary.runId, servers: granted, approved: engine.config.connectors, log: (m) => engine.log(`    · ${m}`), pluginUpstreams: ep.upstreams, ...(calls ? { onCall: calls } : {}) });
+      const opened = await openSessionRoutes({ runId: engine.summary.runId, servers: granted, approved: engine.config.connectors, log: (m) => engine.log(`    · ${m}`), pluginUpstreams: ep.upstreams, publicOnly: Boolean(engine.container), ...(calls ? { onCall: calls } : {}) });
       if ("refused" in opened) {
         engine.log(`    ! ${opened.refused}`);
         if (opened.busy) return { ok: false, output: opened.refused, error: opened.refused, busy: true };
@@ -213,6 +219,23 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
         return { ok: false, output: opened.refused, error: opened.refused, final: true };
       }
       routes = opened;
+      // in a run container the agent reaches the broker only through the relay (#2126); no fallback to the connector's own address
+      if (engine.container) {
+        const complete = granted.every((s) => routes?.urls.has(s.id));
+        const refused = !complete || !engine.container.relayCapable ? CONNECTOR_ROUTE_REFUSAL : undefined;
+        if (refused) {
+          engine.log(`    ! ${refused}`);
+          engine.accessFailed = true;
+          return { ok: false, output: refused, error: refused, final: true };
+        }
+        try {
+          bridge = openContainerBridge({ container: engine.container, routes: routes.urls, log: (m) => engine.log(`    · ${m}`) });
+        } catch {
+          engine.log(`    ! ${CONNECTOR_ROUTE_REFUSAL}`);
+          engine.accessFailed = true;
+          return { ok: false, output: CONNECTOR_ROUTE_REFUSAL, error: CONNECTOR_ROUTE_REFUSAL, final: true };
+        }
+      }
     }
     const held = heldWorkspace(engine.summary.workspace);
     const extra = agentEnv(scope.ctx.vars.agent_env, Boolean(iso));
@@ -349,7 +372,7 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     // again, after everything that adds to the environment
     env = { ...env, ...noSonarEnv(process.env, env) };
     const extraWritable = [...(commands?.logDir ? [commands.logDir] : []), ...gateChecksScratch(engine.summary.runDir)];
-    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), aiAccount: Boolean(account), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, brokered: routes?.urls, connectorCalls: calls, connectorDir: sessionDir, extraAllowed: commands?.rules, extraWritable: extraWritable.length ? extraWritable : undefined, ...gate });
+    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), aiAccount: Boolean(account), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, brokered: bridge ? bridge.urls : routes?.urls, containerBridge: bridge, connectorCalls: calls, connectorDir: sessionDir, extraAllowed: commands?.rules, extraWritable: extraWritable.length ? extraWritable : undefined, ...gate });
     // what the image gate refused in this try counts as denied (it is a refusal like a permission denial)
     const refused = readGateRefusals(commands?.refusalLog);
     if (!refused.length) return ran;
@@ -357,6 +380,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     for (const d of shown) engine.log(`    ⚠ blocked: ${d}`);
     return { ...ran, denied: [...new Set([...shown, ...(ran.denied ?? [])])].slice(0, 5), refusals: [...refused, ...(ran.refusals ?? [])].slice(0, MAX_REFUSALS) };
   } finally {
+    // the bridge ends first: its calls still running are cut and recorded, before the routes they use close (#2126)
+    await bridge?.close();
     // the step's routes end with its try: a later request with its address gets a 404
     routes?.close();
     plugins?.close();
@@ -409,6 +434,8 @@ interface WithOptions extends Gate {
   /** The broker address of each connector that has a credential, by connector id (#1741), and the folder of this session's MCP config. */
   brokered?: ReadonlyMap<string, string>;
   connectorDir?: string;
+  /** A run container's session (#2126): the relay the step runner starts, and where the MCP config lies. `brokered` then holds the relay addresses. */
+  containerBridge?: Pick<ContainerBridge, "relay" | "configFile">;
   /** Records each connector call the agent's own stream shows (#1742); calls of the brokered connectors are the broker's. */
   connectorCalls?: ConnectorCallSink;
   isolated: boolean;
@@ -739,7 +766,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
       : undefined;
   engine.log(`    · agent ${t.label}${engine.container ? " (in the run container)" : ""}`);
   if (defaulted) engine.log(`    · ${CODEX_DEFAULT_MODEL_LINE}`);
-  if (servers.length) engine.log(`    · connectors: ${t.agent === "codex" ? "Codex" : "Claude Code"} loads ${servers.map((s) => s.id).join(", ")}${o.brokered?.size ? ` (calls through the run's broker: ${[...o.brokered.keys()].join(", ")})` : ""}`);
+  if (servers.length) engine.log(`    · connectors: ${t.agent === "codex" ? "Codex" : "Claude Code"} loads ${servers.map((s) => s.id).join(", ")}${o.containerBridge ? ` (calls through the run container's relay and the run's broker: ${[...(o.brokered?.keys() ?? [])].join(", ")})` : o.brokered?.size ? ` (calls through the run's broker: ${[...o.brokered.keys()].join(", ")})` : ""}`);
   if (t.agent === "codex") logSkills();
 
   if (t.agent === "codex") {
@@ -823,9 +850,11 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     }
     const plainFile = connectorConfigFile(engine.summary.runDir, scope.prefix + step.id, scope.visits[step.id] ?? 1, "claude");
     // a session with a brokered connector keeps its file in a folder of its own, which a sibling step cannot read
-    const configFile = o.connectorDir ? join(o.connectorDir, basename(plainFile)) : plainFile;
+    const hostFile = o.containerBridge ? o.containerBridge.configFile.host : o.connectorDir ? join(o.connectorDir, basename(plainFile)) : plainFile;
+    // in a run container the agent reads the file by its path in the container
+    const configFile = o.containerBridge ? o.containerBridge.configFile.container : hostFile;
     try {
-      writeConnectorConfig(configFile, claudeMcpConfig(servers));
+      writeConnectorConfig(hostFile, claudeMcpConfig(servers));
     } catch (e) {
       const code = e instanceof Error && "code" in e && typeof e.code === "string" ? e.code : "error";
       const refused = `connectors: the MCP config file could not be written (${code})`;
@@ -837,6 +866,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
   }
   const r = await runClaude({
     ...common,
+    ...(o.containerBridge && engine.container ? { container: { ...engine.container, connectorRelay: o.containerBridge.relay } } : {}),
     env,
     cleanEnv: short,
     sandboxProfile: profile,
