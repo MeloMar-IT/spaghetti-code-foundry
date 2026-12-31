@@ -6287,6 +6287,13 @@ therefore holds the other stories of the repository and makes one fix story.
 A held run is stopped at `baseline_failed` before the test command runs, so it does not change
 anything. A false red holds the whole repository until the tests pass again on a new commit.
 
+**Stops that the red base covers.** A stop at `baseline_failed` that names its failing tests, on the
+commit the Foundry has recorded as red, is not counted by the `same-step-failing` finding. The red base
+handling already holds the repository and makes the one fix story, so the finding would only repeat it.
+A stop is covered only when the red base state names the same repository, branch and commit and lists
+every failing test of the stop. Gate stops and stops with more failing tests than the state lists are
+still counted.
+
 #### Labels the Foundry sets
 
 | Label | Means | What you do |
@@ -9819,7 +9826,7 @@ The `skill-write` flow turns an issue of a skill library into a skill on `main`:
    - In the Markdown of the skill (`SKILL.md`, `references/`), a dangerous command, a system path or an install is a note, not a problem: a runbook has to say when `DROP TABLE` is wrong. The reviewer judges these notes. In scripts, data files and fixtures they stay problems, and so do secrets, prompt injection, skipping a safety check and a download run in a shell.
    - An https link in the prose of the Markdown is fine; in code, and in any other file, an address must be local, under `example.com`, or an internal name (`otel-collector`, `*.svc`, `*.internal`).
 4. **Screen.** Each sample task runs once without the skill. A task that passes is too easy and goes back to the writer, at most twice.
-5. **Measure.** The sample tasks run with and without the skill (see [Measure the effect of a skill](#measure-the-effect-of-a-skill)). The first result without effect sends the tasks back to the writer once; the second asks the owner on the issue.
+5. **Measure.** The sample tasks run with and without the skill (see [Measure the effect of a skill](#measure-the-effect-of-a-skill)). The first result without effect sends the tasks back to the writer once; the second asks the owner on the issue. The screen and measure steps start agents, so they get the sign-in an agent step gets: the owner's AI account, else the token stored with `scf auth set-token`. No other shell step gets it.
 6. **Review.** A reviewer sorts its points under **Blocking**, **Worth fixing later** and **For a person**. It approves when nothing blocks. The first review with blocking points goes back to the writer; the second asks the owner.
 7. **Publish.** The measured folder is committed to `main`, and the issue gets the scores and the review notes that did not block, then is closed.
 
@@ -14052,7 +14059,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `watcher-silent` | fixes alone | an enabled watcher finished no check (critical) |
 | `unexplained-failure` | fixes alone | a run failed with an error no rule explains (minor) |
 | `stuck-run` | fixes alone | a running run wrote nothing to its log for too long (major) |
-| `same-step-failing` | fixes alone | the same step ended runs as failed for different issues; runs that waited too long for the merge turn of develop are not counted, `develop-turn-held` reports them (major); a `findings_confirm` stop by the story's own blocking findings (its last line `FINDINGS_STOP: story — …`) is not counted either, while a check stop (`FINDINGS_STOP: check — …`) is |
+| `same-step-failing` | fixes alone | the same step ended runs as failed for different issues; runs that waited too long for the merge turn of develop are not counted, `develop-turn-held` reports them (major); a `findings_confirm` stop by the story's own blocking findings (its last line `FINDINGS_STOP: story — …`) is not counted either, while a check stop (`FINDINGS_STOP: check — …`) is; a `baseline_failed` stop is not counted when the red base state names its commit and every failing test it names (see [A red base branch](#a-red-base-branch)) |
 | `develop-turn-held` | asks you first | a story failed waiting for the merge turn of develop while another run held it; the finding names the holder's issue, flow and step (major) |
 | `label-mismatch` | fixes alone | an issue's status label does not match its newest run (major) |
 | `waiting-unlisted` | fixes alone | an open issue has a waiting label, but Needs you does not list it (minor) |
