@@ -2540,11 +2540,11 @@ export class Watcher {
       const n = issue.number;
       if (issue.labels.some((l) => excluded.has(l.name))) continue;
       const names = issue.labels.map((l) => l.name);
-      const worn = names.filter((l) => this.allStatus.includes(l));
+      let worn = names.filter((l) => this.allStatus.includes(l));
       let status = worn[0];
       let fixedToQueued = false;
       const wl = waitingLabelOf(names, this.L);
-      const mixed = !!wl && names.some((l) => l !== wl && this.allStatus.includes(l));
+      let mixed = !!wl && names.some((l) => l !== wl && this.allStatus.includes(l));
       // The newest run may be older than the cap of latestRuns(): then the uncapped index finds it.
       let run = runs.get(String(n));
       if (!run) {
@@ -2641,6 +2641,24 @@ export class Watcher {
         offNow.delete(n); delete track.labelOff;
         holds.push(this.held("done", issue, { runId: merged.runId }));
         continue;
+      }
+
+      // The needs-info label next to the queued label and nothing else (#2106): the story waits for answers, so the queued
+      // label goes. Only while nothing of the issue runs or waits, and again right before the write.
+      if (names.includes(this.L.needsInfo) && worn.includes(this.L.queued)
+        && worn.every((l) => l === this.L.needsInfo || l === this.L.queued)
+        && !job && queuedId === undefined && !this.issueHasWork(n, run)
+        && (!run || (run.status !== "running" && waitsAs(run, this.L.needsInfo, this.L)))) {
+        const wrote = await this.correctLabel(n, this.L.needsInfo, run?.runId ?? "none", [this.L.queued], {
+          alive, timeoutMs: this.labelFixMs, skipIf: closedNow(n), fresh: async () => !this.issueHasWork(n, run),
+        });
+        alive();
+        if (!wrote) continue;
+        this.act(`#${n} label ${this.L.queued} removed (it waits for answers: ${this.L.needsInfo} stays)`);
+        worn = worn.filter((l) => l !== this.L.queued);
+        status = worn[0];
+        mixed = false;
+        offNow.delete(n); delete track.labelOff;
       }
 
       // The working label, but nothing runs and no job waits, and the Foundry goes on by itself: it waits. Corrected here,
@@ -3485,7 +3503,7 @@ export class Watcher {
     const nums = list.map((i) => i.number);
     const runId = this.queue({
       kind: "run", flow, task: "", repo: this.d.repo,
-      vars: { ...this.cfg.vars, github_repo: this.repo, issues: nums.join(" "), needs_info_label: this.L.needsInfo, ...this.autoDefaultsVar() },
+      vars: { ...this.cfg.vars, github_repo: this.repo, issues: nums.join(" "), needs_info_label: this.L.needsInfo, status_label_names: JSON.stringify(this.allStatus), ...this.autoDefaultsVar() },
     }, { lockKey, source: `watcher ${this.cfg.id} precheck ${nums.map((x) => `#${x}`).join(" ")}`, ...firstMeta(first) });
     this.act(`checking ${nums.map((x) => `#${x}`).join(", ")} for open questions → run ${runId}`);
     hold("checking");
