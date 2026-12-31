@@ -19,7 +19,7 @@ import { toolNameOf } from "../tool-profile/resolve.js";
 export const TELEMETRY_VERSION = 2;
 
 export const TELEMETRY_NAMES = {
-  run: [...RUN_EVENT_TYPES, "run.measured", "context.bundled", "governance.decided"],
+  run: [...RUN_EVENT_TYPES.filter((t) => t !== "run.provenance"), "run.measured", "context.bundled", "governance.decided"],
   step: ["step.started", "step.profiled", "step.retried", "step.denied", "step.approved", "step.failed", "step.completed"],
   model: ["model.routed"],
   policy: ["policy.decided"],
@@ -225,6 +225,8 @@ function parts(body: EvidenceEventBody): { kind: TelemetryKind; name: string; fi
       return { kind: "run", name: type, fields: { outcome: body.outcome === "allowed" ? "ok" : "denied" } };
     // No telemetry: Claude's `onTool` already sends a live `tool.called` for every tool, and an answer's size or hash is not a telemetry field.
     case "connector.called":
+    // No telemetry: versions and hashes are evidence only (#2108).
+    case "run.provenance":
       return { kind: "run", name: "", fields: {} };
     default: {
       const never: never = body;

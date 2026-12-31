@@ -15,8 +15,9 @@
  * 13 adds `reliability` on `step.completed` and `step.failed` (#1128).
  * 14 adds the `connector.called` event (#1742).
  * 15 adds the repo operation `merge` (#1876).
+ * 16 adds the `run.provenance` event and `base` on `run.completed`, `run.failed` and `run.cancelled` (#2108).
  */
-export const EVIDENCE_EVENT_VERSION = 15;
+export const EVIDENCE_EVENT_VERSION = 16;
 /** The version of `evidence.json` (the manifest of a finished run) this Foundry writes. */
 export const RUN_EVIDENCE_VERSION = 1;
 

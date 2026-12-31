@@ -13,7 +13,8 @@ import { combineDecisions, layeredPackIds, type Layer, type LayeredDecision } fr
 import { parsePolicyDecision, parsePolicyPack } from "../policy/parse.js";
 import { explanationLine, logNote, STOPPING_BOUNDARIES } from "../policy/explain.js";
 import { reasonText, type ReasonCode } from "../policy/reasons.js";
-import { evaluatePolicy, policyDenial, policyInputSha256 } from "../policy/evaluate.js";
+import { canonicalJson, evaluatePolicy, policyDenial, policyInputSha256 } from "../policy/evaluate.js";
+import { sha256Hex } from "../evidence/identity.js";
 import { FactsSchema, type Boundary, type FactName, type Facts, type Mode, type PolicyDecision, type PolicyInput, type PolicyPack } from "../policy/schema.js";
 import { POLICY_INPUT_VERSION, PolicySchemaError } from "../policy/version.js";
 import { activeBreakGlass, type BreakGlass } from "./policy-break-glass.js";
@@ -277,6 +278,21 @@ export class RunPolicy {
   private readonly breakGlass: () => BreakGlass | undefined;
   /** How often each decision came in this start of the run, for the "seen" suffix of the log. Capped. */
   private readonly seen = new Map<string, { count: number; first: string }>();
+
+  /**
+   * The id and SHA-256 of every pack of this run, the baseline included, for the `run.provenance` event (#2108). The hash is the
+   * `packSha256` its decisions carry. A pack that could not be read has "unknown". Never throws.
+   */
+  packHashes(): { id: string; sha256: string }[] {
+    return this.packs.map((p) => {
+      if ("problem" in p) return { id: p.id, sha256: UNKNOWN_POLICY_VERSION };
+      try {
+        return { id: p.id, sha256: sha256Hex(canonicalJson(parsePolicyPack(p.pack))) };
+      } catch {
+        return { id: p.id, sha256: UNKNOWN_POLICY_VERSION };
+      }
+    });
+  }
 
   /** Builds the baseline entry for a sub-flow (its own step limits), or without step limits when no scope is given. */
   private readonly scopedBaseline?: (scope?: { flow: Flow; depth: number }) => LayeredPack;

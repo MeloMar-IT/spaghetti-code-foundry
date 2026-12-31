@@ -19,11 +19,22 @@ function cmpVersion(a: string, b: string): number {
   return 0;
 }
 
+/**
+ * Runs a version probe: no shell, a stdin that is closed at once, a hard kill (SIGKILL) at the timeout so a program that
+ * ignores SIGTERM cannot keep the promise pending, and a small output cap. Rejects on any failure.
+ */
+export function runVersionProbe(bin: string, args: readonly string[], timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(bin, [...args], { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 64 * 1024 }, (err, stdout) =>
+      err ? reject(err) : resolve(stdout),
+    );
+    child.stdin?.end();
+  });
+}
+
 /** `claude --version` on PATH: the text it prints. Rejects when it is not there. */
 function claudeVersion(): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile("claude", ["--version"], { encoding: "utf8", timeout: 15_000 }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
-  });
+  return runVersionProbe("claude", ["--version"], 15_000);
 }
 
 /** The one `claude --version` of this process, shared by every caller. The first caller's probe wins. */

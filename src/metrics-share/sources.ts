@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isRefinementRun } from "../auth/run-owner.js";
 import { isService } from "../auth/service-accounts.js";
@@ -6,6 +6,7 @@ import { listUsers, sharingAnswer } from "../auth/users.js";
 import { loadConfig } from "../config.js";
 import { DECIDED_FILE, readDecidedQuestions, type DecidedRound } from "../engine/questions.js";
 import { listRunBriefsAsync, loadRunAsync, type RunBrief, type RunSummary, type StepRecord } from "../engine/state.js";
+import { foundryVersion } from "../evidence/provenance.js";
 import type { EvidenceEvent } from "../evidence/schema.js";
 import { readPlainBytes } from "../evidence/stream.js";
 import { approvalWaitsMs as approvalWaitsMsOf, measureRun } from "../monitor/measures.js";
@@ -77,15 +78,8 @@ export function readUsageSplits(bytes: Buffer): ShareSplit[] {
   return out;
 }
 
-/** The version in package.json, or "unknown". */
-export function foundryVersion(): string {
-  try {
-    const v = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version?: unknown }).version;
-    return typeof v === "string" ? v : "unknown";
-  } catch {
-    return "unknown";
-  }
-}
+// The version in package.json, or "unknown": it moved to evidence/provenance.ts (#2108) and stays importable from here.
+export { foundryVersion };
 
 const safely = <T>(f: () => T, fallback: T): T => {
   try {
