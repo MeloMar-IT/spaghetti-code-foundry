@@ -17,6 +17,7 @@
 // names an issue of this repository is asked (one that names only other repositories' issues needs no commits).
 // Env: FACTORY_VAR_GITHUB_REPO, FACTORY_VAR_ISSUES (the issues that were checked), FACTORY_OWNER_REPOS (set by the engine),
 //      FACTORY_VAR_NEEDS_INFO_LABEL (label for issues with questions), FACTORY_RUN_ID,
+//      FACTORY_VAR_STATUS_LABEL_NAMES (JSON list of the watcher's status labels; the others are removed with the needs-info label),
 //      FACTORY_NEXT_QUESTIONS (the closing sentence of the comment),
 //      FACTORY_FIRST_QUESTIONS (the first line of the comment), FACTORY_GH_BIN (the gh program, for tests),
 //      FACTORY_FIRST_DECIDED (the first line when everything was decided),
@@ -117,8 +118,27 @@ function reconcile(n, key) {
   });
   const labels = Array.isArray(view.labels) ? view.labels : [];
   const labelled = labels.some((l) => String(l?.name ?? "").toLowerCase() === label.toLowerCase());
-  return { posted, labelled };
+  return { posted, labelled, names: labels.map((l) => String(l?.name ?? "")) };
 }
+
+/** The watcher's other status labels (#2106): removed together with the needs-info label. Empty when the variable is missing or invalid. */
+function otherStatusLabels() {
+  const raw = process.env.FACTORY_VAR_STATUS_LABEL_NAMES;
+  if (raw === undefined || raw === "") return [];
+  let list;
+  try {
+    list = JSON.parse(raw);
+  } catch {
+    list = undefined;
+  }
+  const valid = (x) => typeof x === "string" && x.length >= 1 && x.length <= 100 && !/[\u0000-\u001f\u007f]/.test(x);
+  if (!Array.isArray(list) || !list.every(valid)) {
+    console.log("note: status_label_names is not a list of label names; other status labels are left");
+    return [];
+  }
+  return list.filter((x) => x.toLowerCase() !== label.toLowerCase());
+}
+const others = otherStatusLabels();
 
 const text = readFileSync(0, "utf8");
 const sections = new Map();
@@ -223,7 +243,7 @@ for (const [n, lines] of sections) {
     if (!decide) {
       const comment = compose(first, ASKED_INTRO, body, next, [`<!-- claude-factory run=${runId} questions -->`]);
       stories.comment(Number(n), comment);
-      stories.setLabels(Number(n), label, []);
+      stories.setLabels(Number(n), label, others);
       console.log(`#${n}: asked (${count(body)} questions)`);
       asked++;
       continue;
@@ -248,9 +268,13 @@ for (const [n, lines] of sections) {
     if (outcome === "went_on") comment = compose(decidedFirst, DECIDED_INTRO, `${d.body}\n\n${EPIC_NOTE}`, undefined, markers);
     else if (outcome === "asked") comment = compose(first, ASKED_INTRO, `${d.body}\n\n${EPIC_NOTE}`, next, markers);
     else comment = compose(first, ASKED_INTRO, body, next, markers);
-    const { posted, labelled } = reconcile(n, markers[0]);
+    const { posted, labelled, names } = reconcile(n, markers[0]);
     if (!posted) stories.comment(Number(n), comment);
-    if (outcome !== "went_on" && !labelled) stories.setLabels(Number(n), label, []);
+    if (outcome !== "went_on") {
+      const lower = new Set(names.map((x) => x.toLowerCase()));
+      const drop = others.filter((o) => lower.has(o.toLowerCase()));
+      if (!labelled || drop.length) stories.setLabels(Number(n), labelled ? undefined : label, drop);
+    }
     if (id) commitPending(runDir, id);
     const again = posted ? " — already posted" : "";
     if (outcome === "went_on") console.log(`#${n}: decided (${d.decided.length} questions)${again}`);

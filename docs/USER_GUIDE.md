@@ -5654,7 +5654,7 @@ replaced at the next check by `factory:waiting`, so the issue looks like every o
 waits for its turn. When the release pull request holds it, the thing to do (merge it) is on that
 pull request. A run that is answered and starts again shows `factory:working` once it runs, and
 `factory:waiting` while it is queued. The needs-info label comes back only for new, unanswered
-questions. A waiting label on an issue that has no run, or next to another status label, is not changed; the
+questions. When the Foundry asks questions, it removes the other status labels (working, waiting, failed, done) in the same change, so only needs-info is left. An issue that has needs-info and waiting, and nothing else, and no run that is active or waits: the watcher removes `factory:waiting` (`correct-labels`), and the story starts when it is answered. A waiting label on an issue that has no run, or next to another status label, is not changed; the
 issue is listed under **Needs you** on **Today** as waiting for you. Remove the label to start it.
 
 A failed story whose `factory:failed` (`Factory_ERROR`) label you remove to start it over keeps its retry while the start is held (for example by the base check, the limit of new stories per check, a lock or a free slot). It shows `factory:waiting` and starts when the hold ends, also after a server restart. The retry is dropped when the run starts, when another status label is on the issue, or when the issue is closed or loses the trigger label; to take it back, close the issue or remove the trigger label. When the failed label comes back while the run is still failed, the retry is kept and `factory:waiting` is put back.
