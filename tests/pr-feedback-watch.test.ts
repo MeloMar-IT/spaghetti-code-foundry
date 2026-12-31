@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -6,6 +6,7 @@ import {
   FEEDBACK_DEADLINE_MS, FEEDBACK_INTERVAL_MS, MAX_REVIEW_THREADS, checkReviewFeedback, feedbackDue, recoverPostedKinds, reviewedPrs,
   type FeedbackCheckDeps, type FeedbackMark, type PostedKindsDeps,
 } from "../src/queue/pr-feedback-watch.js";
+import type { FeedbackProgress } from "../src/queue/pr-feedback-progress.js";
 import { kindMarker } from "../src/review/acceptance.js";
 import { reviewMarker } from "../src/review/pull-request.js";
 import type { FoldResult } from "../src/repos/review-acceptance.js";
@@ -56,7 +57,7 @@ describe("feedbackDue", () => {
   });
 });
 
-type Thread = { id: string; author: string; body: string; reviewId: number; isResolved: boolean; isOutdated: boolean; up?: string[] };
+type Thread = { id: string; author: string; body: string; reviewId: number; isResolved: boolean; isOutdated: boolean; up?: string[]; down?: string[]; mine?: boolean; resolvedBy?: string };
 const thread = (id: string, o: Partial<Thread> = {}): Thread => ({ id, author: ME, body: `x\n\n${kindMarker("style")}`, reviewId: 11, isResolved: false, isOutdated: false, up: ["alice"], ...o });
 
 function setup(over: { prs?: number[]; open?: number[]; complete?: boolean } = {}) {
@@ -65,8 +66,14 @@ function setup(over: { prs?: number[]; open?: number[]; complete?: boolean } = {
   const marks = new Map<number, FeedbackMark>();
   const folds: { pr: number; outcomes: unknown[]; at: string }[] = [];
   const logs: string[] = [];
-  const calls = { threads: [] as number[], permission: [] as string[], state: [] as number[] };
+  const progress = new Map<number, FeedbackProgress>();
+  const calls = { threads: [] as number[], permission: [] as string[], state: [] as number[], own: [] as number[], pages: [] as (string | undefined)[] };
   const s = {
+    /** The ids ownReviewIds gives (the store has no ownReviewIds when undefined), or the error it throws. */
+    own: undefined as number[] | Error | undefined,
+    /** Set: the store pages its threads, this many a page. */
+    pageSize: undefined as number | undefined,
+    onReviews: undefined as (() => void) | undefined,
     login: ME as string | Error,
     threads: new Map<number, Thread[]>(prs.map((p) => [p, [thread(`T${p}`)]])),
     threadFails: new Set<number>(),
@@ -87,14 +94,39 @@ function setup(over: { prs?: number[]; open?: number[]; complete?: boolean } = {
     hasReceipt: () => true,
     open: { heads: new Map([...s.heads].map((p) => [p, head(p)])), closed: new Set(), complete: s.complete },
     marks,
+    progress,
     busy: (pr) => s.busy.has(pr),
     stopped: () => s.stopped,
     store: {
+      ...(s.own === undefined
+        ? {}
+        : {
+            ownReviewIds: async (pr: number) => {
+              calls.own.push(pr);
+              if (s.own instanceof Error) throw s.own;
+              return s.own ?? [];
+            },
+          }),
+      ...(s.pageSize === undefined
+        ? {}
+        : {
+            reviewThreadPage: async (pr: number, after: string | undefined) => {
+              calls.pages.push(after);
+              if (s.threadFails.has(pr)) throw new Error("gh failed");
+              const list = (s.threads.get(pr) ?? []) as never[];
+              const from = after === undefined ? 0 : Number(after);
+              const to = from + (s.pageSize ?? 100);
+              return { threads: list.slice(from, to), ...(to < list.length ? { next: String(to) } : {}) };
+            },
+          }),
       stepLogin: async () => {
         if (s.login instanceof Error) throw s.login;
         return s.login;
       },
-      changeReviews: async () => [{ body: reviewMarker("r-0", head(7)), commitId: head(7), login: ME, id: 11 }],
+      changeReviews: async () => {
+        s.onReviews?.();
+        return [{ body: reviewMarker("r-0", head(7)), commitId: head(7), login: ME, id: 11 }];
+      },
       reviewThreads: async (pr) => {
         calls.threads.push(pr);
         s.onThreads?.();
@@ -119,7 +151,7 @@ function setup(over: { prs?: number[]; open?: number[]; complete?: boolean } = {
     },
     log: (m) => logs.push(m),
   });
-  return { s, clock, marks, folds, logs, calls, run: () => checkReviewFeedback(deps()) };
+  return { s, clock, marks, progress, folds, logs, calls, run: () => checkReviewFeedback(deps()) };
 }
 
 describe("checkReviewFeedback", () => {
@@ -291,6 +323,169 @@ describe("checkReviewFeedback", () => {
     expect(t.folds).toHaveLength(0);
     expect(t.marks.get(7)).toMatchObject({ at: 0, final: false });
   });
+
+  describe("with no login (a GitHub App)", () => {
+    const app = (o: { open?: number[] } = {}) => {
+      const t = setup(o);
+      t.s.login = "";
+      t.s.own = [11];
+      t.s.threads.set(7, [thread("T7", { author: "app[bot]", mine: true })]);
+      return t;
+    };
+    it("counts by the mine flag and the own review ids", async () => {
+      const t = app();
+      const r = await t.run();
+      expect(r).toEqual({ sampled: [7], final: [] });
+      expect(t.folds).toHaveLength(1);
+      expect(t.folds[0]!.outcomes).toMatchObject([{ thread: "T7", kind: "style", outcome: "accepted" }]);
+      expect(t.calls.own).toEqual([7]);
+    });
+    it("treats a login that cannot be read (an App token: `api user` fails) as no login, not as a failed read", async () => {
+      const t = app();
+      t.s.login = new Error("HTTP 403: Resource not accessible by integration");
+      expect(await t.run()).toEqual({ sampled: [7], final: [] });
+      expect(t.folds[0]!.outcomes).toMatchObject([{ thread: "T7", outcome: "accepted" }]);
+      const u = app();
+      u.s.login = new Error("no gh");
+      u.s.own = undefined;
+      expect(await u.run()).toEqual({ sampled: [], final: [], skipped: "no-login" });
+    });
+    it("counts nothing for a thread that is not marked mine, and does not look up or count who resolved a thread", async () => {
+      const t = app();
+      t.s.threads.set(7, [
+        thread("T1", { author: ME }),
+        thread("T2", { mine: false }),
+        thread("T3", { mine: true, up: [], isResolved: true, resolvedBy: "alice" }),
+      ]);
+      await t.run();
+      expect(t.folds[0]!.outcomes).toEqual([]);
+      expect(t.calls.permission).not.toContain("alice");
+    });
+    it("reads nothing when the store cannot tell its own reviews", async () => {
+      const t = app();
+      t.s.own = undefined;
+      expect(await t.run()).toEqual({ sampled: [], final: [], skipped: "no-login" });
+      expect(t.calls.threads).toEqual([]);
+    });
+    for (const [name, own] of [["finds none", [] as number[]], ["fails", new Error("gh failed")]] as const) {
+      it(`folds nothing and does not make a closed pull request final when the ownership read ${name}`, async () => {
+        const t = app({ open: [] });
+        t.s.own = own;
+        expect(await t.run()).toMatchObject({ final: [] });
+        expect(t.folds).toHaveLength(0);
+        expect(t.marks.get(7)).toMatchObject({ at: 0, final: false });
+        expect(t.logs.join("\n")).not.toContain("gh failed");
+      });
+    }
+    it("starts no ownership request after the deadline passed during the review list", async () => {
+      const t = app();
+      t.s.onReviews = () => {
+        t.clock.now += FEEDBACK_DEADLINE_MS;
+      };
+      await t.run();
+      expect(t.calls.own).toEqual([]);
+      expect(t.folds).toHaveLength(0);
+    });
+  });
+
+  describe("a big pull request", () => {
+    // 1001 threads, 51 people: the first 51 threads have a thumbs up of one person each
+    const big = (open: number[]) => {
+      const t = setup({ open });
+      t.s.pageSize = 100;
+      t.s.threads.set(7, Array.from({ length: 1001 }, (_, i) => thread(`T${i}`, { up: i < 51 ? [`p${i}`] : [] })));
+      return t;
+    };
+    it("is read over several checks, one thread page and at most 50 people each, and folded once, when the last batch is read", async () => {
+      const t = big([]);
+      let checks = 0;
+      let finalAt = 0;
+      for (; checks < 40 && t.folds.length === 0; checks++) {
+        t.clock.now += 1000;
+        const before = t.calls.permission.length;
+        const r = await t.run();
+        expect(t.calls.permission.length - before).toBeLessThanOrEqual(50);
+        expect(t.calls.pages.length).toBeLessThanOrEqual(checks + 1);
+        if (r.final.length > 0) finalAt = checks + 1;
+      }
+      expect(t.folds).toHaveLength(1);
+      expect(t.folds[0]!.outcomes).toHaveLength(51);
+      expect(t.calls.pages).toHaveLength(11);
+      expect(t.calls.permission).toHaveLength(51);
+      expect(finalAt).toBe(checks);
+      expect(checks).toBeGreaterThan(11);
+      expect(t.marks.get(7)).toMatchObject({ final: true });
+      expect(t.progress.has(7)).toBe(false);
+    });
+    it("folds nothing when the sweep is stopped in the middle, and goes on from where it was", async () => {
+      const t = big([7]);
+      for (let i = 0; i < 3; i++) {
+        t.clock.now += 1000;
+        await t.run();
+      }
+      expect(t.folds).toHaveLength(0);
+      expect(t.progress.has(7)).toBe(true);
+      t.s.stopped = true;
+      await t.run();
+      t.s.stopped = false;
+      expect(t.folds).toHaveLength(0);
+      const pagesBefore = t.calls.pages.length;
+      for (let i = 0; i < 40 && t.folds.length === 0; i++) {
+        t.clock.now += 1000;
+        await t.run();
+      }
+      expect(t.folds).toHaveLength(1);
+      expect(t.calls.pages.length - pagesBefore).toBeLessThan(11); // the pages already read are not read again
+    });
+    it("restarts a read begun while the pull request was open when it closes: a change to a page already counted is seen", async () => {
+      const t = big([7]);
+      // the first page is read and counted while the pull request is open; the read is not complete, so nothing is folded
+      for (let i = 0; i < 2; i++) {
+        t.clock.now += 1000;
+        await t.run();
+      }
+      expect(t.progress.get(7)!.outcomes.map((o) => o.thread)).toContain("T0");
+      expect(t.folds).toHaveLength(0);
+      // T0 is rejected by a writer after that, and then the pull request closes
+      t.s.threads.get(7)![0]!.down = ["p0"];
+      t.s.heads.clear();
+      const pagesBefore = t.calls.pages.length;
+      for (let i = 0; i < 40 && t.folds.length === 0; i++) {
+        t.clock.now += 1000;
+        await t.run();
+      }
+      expect(t.folds).toHaveLength(1);
+      expect(t.calls.pages.length - pagesBefore).toBe(11); // the whole list is read again after the closure
+      expect(t.folds[0]!.outcomes).toContainEqual(expect.objectContaining({ thread: "T0", outcome: "rejected" }));
+      expect(t.folds[0]!.outcomes).not.toContainEqual(expect.objectContaining({ thread: "T0", outcome: "accepted" }));
+      expect(t.marks.get(7)).toMatchObject({ final: true });
+    });
+    it("gives each outcome the time its page was read, not the time of the check that folds it", async () => {
+      const t = big([]);
+      t.s.threads.get(7)![1000]!.up = ["p0"]; // the last page: an outcome of a person already looked up
+      const readAt: Record<string, string> = {};
+      for (let i = 0; i < 40 && t.folds.length === 0; i++) {
+        t.clock.now += 1000;
+        const before = t.calls.pages.length;
+        await t.run();
+        if (t.calls.pages.length > before) readAt[String(t.calls.pages.length)] = new Date(t.clock.now).toISOString();
+      }
+      const at = (thread: string) => t.folds[0]!.outcomes.find((o) => (o as { thread: string }).thread === thread) as { at: string };
+      expect(at("T0").at).toBe(readAt["1"]);
+      expect(at("T1000").at).toBe(readAt["11"]);
+      expect(at("T0").at).not.toBe(at("T1000").at);
+    });
+    it("starts the read again when it is older than the interval", async () => {
+      const t = big([7]);
+      t.clock.now += 1000;
+      await t.run();
+      const first = t.progress.get(7)!.startedAt;
+      t.clock.now += FEEDBACK_INTERVAL_MS + 1000;
+      await t.run();
+      expect(t.progress.get(7)!.startedAt).toBeGreaterThan(first);
+      expect(t.calls.pages.filter((p) => p === undefined)).toHaveLength(2);
+    });
+  });
 });
 
 describe("recoverPostedKinds", () => {
@@ -302,24 +497,35 @@ describe("recoverPostedKinds", () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  // a GitHub App token: no login, so the thread's `mine` flag and the review's `mine` flag say what is the Foundry's
-  const deps = (reviewThreads: () => Promise<unknown>, folds: string[]): PostedKindsDeps => ({
+  // a GitHub App token: no login, so ownReviewIds and the thread's `mine` flag say what is the Foundry's
+  const deps = (reviewThreads: () => Promise<unknown>, folds: string[], own: number[] | Error | "none" = [11], extra: Partial<PostedKindsDeps> = {}): PostedKindsDeps => ({
     watcherId: W,
-    clock: () => 0,
+    clock: () => 1000,
     history: [entry(7, "2026-12-01T00:00:00.000Z", { runId: "run-7" })],
     runDir: (id) => (id === "run-7" ? dir : undefined),
     busy: () => false,
     stopped: () => false,
     store: {
       stepLogin: async () => "",
-      changeReviews: async () => [{ body: reviewMarker("r-0", H), commitId: H, login: ME, id: 11, mine: true }] as never,
+      changeReviews: async () => [{ body: reviewMarker("r-0", H), commitId: H, login: ME, id: 11 }] as never,
+      ...(own === "none"
+        ? {}
+        : {
+            ownReviewIds: async () => {
+              if (own instanceof Error) throw own;
+              return own;
+            },
+          }),
       reviewThreads: (async () => reviewThreads()) as never,
     },
+    tried: new Map(),
+    scan: { at: 0 },
     fold: (id) => {
       folds.push(id);
       return "folded";
     },
     log: () => undefined,
+    ...extra,
   });
   const receipt = () => JSON.parse(readFileSync(join(dir, "posted.json"), "utf8")) as Record<string, unknown>;
 
@@ -348,4 +554,119 @@ describe("recoverPostedKinds", () => {
     expect(receipt().kinds).toBeUndefined();
     expect(folds).toEqual([]);
   });
+  it("recovers the kinds when the login cannot be read (an App token), by the review ids GitHub marks as ours", async () => {
+    const folds: string[] = [];
+    const base = deps(async () => [{ ...thread("N1", { reviewId: 11 }), mine: true }], folds);
+    const d: PostedKindsDeps = { ...base, store: { ...base.store, stepLogin: async () => { throw new Error("HTTP 403"); } } };
+    expect(await recoverPostedKinds(d)).toBe(1);
+    expect(receipt().kinds).toEqual({ style: 1 });
+  });
+  it("writes the kinds of the reviews GitHub marks as ours, and forgets the attempt", async () => {
+    const folds: string[] = [];
+    const tried = new Map<string, number>();
+    const threads = async () => [{ ...thread("N1", { reviewId: 11 }), mine: true }, { ...thread("N2", { reviewId: 99 }), mine: true }, thread("N3", { reviewId: 11 })];
+    expect(await recoverPostedKinds(deps(threads, folds, [11], { tried }))).toBe(1);
+    expect(receipt().kinds).toEqual({ style: 1 });
+    expect(tried.has("run-7")).toBe(false);
+  });
+  for (const [name, own] of [["the store cannot tell its own reviews", "none"], ["it finds none of them", []], ["the lookup fails", new Error("gh failed")]] as const) {
+    it(`writes no kinds and no fold when no login is known and ${name}: the receipt stays as it was`, async () => {
+      const folds: string[] = [];
+      const before = readFileSync(join(dir, "posted.json"), "utf8");
+      const logs: string[] = [];
+      const threads = async () => [{ ...thread("N1", { reviewId: 11 }), mine: true }];
+      expect(await recoverPostedKinds(deps(threads, folds, own, { log: (m) => logs.push(m) }))).toBe(0);
+      expect(readFileSync(join(dir, "posted.json"), "utf8")).toBe(before);
+      expect(folds).toEqual([]);
+      expect(logs.join("\n")).not.toContain("gh failed");
+    });
+  }
+  it("keeps the tried stamp of a receipt the deadline stopped before it was attempted", async () => {
+    const clock = { now: 1000 };
+    const tried = new Map<string, number>();
+    const t = receipts([1, 2], clock, tried, () => {
+      clock.now += FEEDBACK_DEADLINE_MS;
+      return [];
+    });
+    try {
+      expect(await recoverPostedKinds(t.deps())).toBe(0);
+      expect(tried.get("run-1")).toBe(1000);
+      expect(tried.has("run-2")).toBe(false);
+    } finally {
+      t.cleanup();
+    }
+  });
+  it("tries the receipt tried longest ago first: three that always fail do not keep a fourth from being read", async () => {
+    const clock = { now: 1000 };
+    const tried = new Map<string, number>();
+    const t = receipts([1, 2, 3, 4], clock, tried, (pr) => {
+      if (pr !== 4) throw new Error("gh failed");
+      return [{ ...thread("N4", { reviewId: 11 }), mine: true }];
+    });
+    try {
+      const scan = { at: 0 };
+      expect(await recoverPostedKinds(t.deps(scan))).toBe(0);
+      clock.now += 1000;
+      expect(await recoverPostedKinds(t.deps(scan))).toBe(1);
+      expect(t.kindsOf(4)).toEqual({ style: 1 });
+      expect(t.kindsOf(1)).toBeUndefined();
+    } finally {
+      t.cleanup();
+    }
+  });
+  it("scans a window of 200 history entries a check, and wraps around to reach a receipt beyond it", async () => {
+    const clock = { now: 1000 };
+    const t = receipts([230], clock, new Map(), () => [{ ...thread("N1", { reviewId: 11 }), mine: true }], 250);
+    try {
+      const scan = { at: 0 };
+      expect(await recoverPostedKinds(t.deps(scan))).toBe(0);
+      expect(scan.at).toBe(200);
+      expect(await recoverPostedKinds(t.deps(scan))).toBe(1);
+      expect(scan.at).toBe(150);
+      expect(t.kindsOf(230)).toEqual({ style: 1 });
+    } finally {
+      t.cleanup();
+    }
+  });
 });
+
+/** Run folders for pull requests `prs` (run-N, head N, its receipt without kinds), inside a history of `total` entries (the others have no folder). */
+function receipts(prs: number[], clock: { now: number }, tried: Map<string, number>, threads: (pr: number) => unknown, total = prs.length) {
+  const root = mkdtempSync(join(tmpdir(), "posted-many-"));
+  const dirs = new Map<string, string>();
+  const history: ReviewHistoryEntry[] = [];
+  // the receipts sit at the place in the history that their number says (pr 230 is entry 230) when the history is longer than the list
+  const ordered: (number | undefined)[] = Array.from({ length: total }, () => undefined);
+  for (const pr of prs) ordered[total > prs.length ? pr : prs.indexOf(pr)] = pr;
+  ordered.forEach((pr, i) => {
+    const n = pr ?? 5000 + i;
+    history.push(entry(n, "2026-12-01T00:00:00.000Z", { runId: `run-${n}` }));
+    if (pr === undefined) return;
+    const d = join(root, `run-${pr}`);
+    mkdirSync(d);
+    writeFileSync(join(d, "posted.json"), JSON.stringify({ head: head(pr), url: "", found: true, counts: {} }));
+    dirs.set(`run-${pr}`, d);
+  });
+  return {
+    deps: (scan: { at: number } = { at: 0 }): PostedKindsDeps => ({
+      watcherId: W,
+      clock: () => clock.now,
+      history,
+      runDir: (id) => dirs.get(id),
+      busy: () => false,
+      stopped: () => false,
+      store: {
+        stepLogin: async () => "",
+        changeReviews: async (pr: number) => [{ body: reviewMarker("r-0", head(pr)), commitId: head(pr), login: ME, id: 11 }] as never,
+        ownReviewIds: async () => [11],
+        reviewThreads: (async (pr: number) => threads(pr)) as never,
+      },
+      tried,
+      scan,
+      fold: () => "folded",
+      log: () => undefined,
+    }),
+    kindsOf: (pr: number) => (JSON.parse(readFileSync(join(dirs.get(`run-${pr}`)!, "posted.json"), "utf8")) as { kinds?: unknown }).kinds,
+    cleanup: () => rmSync(root, { recursive: true, force: true }),
+  };
+}

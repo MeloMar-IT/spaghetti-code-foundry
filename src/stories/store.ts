@@ -185,6 +185,8 @@ export interface StoryStore {
   openChangesForReview?(pages: number, timeoutMs?: number, firstPage?: number): Promise<{ entries: unknown[]; more: boolean }>;
   /** The review threads of a pull request (up to 1000), malformed entries left out. GitHub only. The timeout is not optional. */
   reviewThreads?(pr: number, timeoutMs: number): Promise<ReviewThread[]>;
+  /** One page (up to 100) of the review threads from the cursor `after` (none: the first page); `next` is the cursor of the following page, absent on the last. GitHub only. The timeout is not optional. */
+  reviewThreadPage?(pr: number, after: string | undefined, timeoutMs: number): Promise<{ threads: ReviewThread[]; next?: string }>;
   /** The ids of the reviews of a pull request that the account gh acts as wrote (GitHub's viewerDidAuthor): for a GitHub App token, which has no login. GitHub only. */
   ownReviewIds?(pr: number, timeoutMs?: number): Promise<number[]>;
   /** Marks one review thread as resolved; throws unless GitHub says it is. GitHub only. The timeout is not optional. */

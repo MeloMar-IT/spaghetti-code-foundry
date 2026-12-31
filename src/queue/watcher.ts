@@ -66,6 +66,7 @@ import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { checkFixCommands } from "./pr-fix-watch.js";
 import { checkReviewFeedback, recoverPostedKinds, type FeedbackMark } from "./pr-feedback-watch.js";
+import type { FeedbackProgress } from "./pr-feedback-progress.js";
 import { foldAcceptanceRun, foldObservedOutcomes } from "../repos/review-acceptance.js";
 import { FixBacklogFile, prFixBacklogFile, type FixBacklog } from "./pr-fix-backlog.js";
 import type { JiraPerson } from "./jira-replies.js";
@@ -3991,10 +3992,14 @@ export class Watcher {
 
   /** What the feedback sweep has read per pull request (lost at a restart; the fold is idempotent). */
   private feedbackMarks = new Map<number, FeedbackMark>();
+  /** The batches of the big pull requests being read, when each receipt's kinds were last tried, and where the receipt scan goes on (all memory only). */
+  private feedbackProgress = new Map<number, FeedbackProgress>();
+  private postedKindsTried = new Map<string, number>();
+  private postedKindsScan = { at: 0 };
 
   /** Counts what people did with the Foundry's review comments, apart from review runs (see pr-feedback-watch.ts). A problem here never stops the reviews. */
   private async tickReviewFeedback(token: number, open: OpenHeads, history: ReviewHistoryEntry[]) {
-    const { reviewThreads, stepLogin, changeForFix } = this.store;
+    const { reviewThreads, reviewThreadPage, stepLogin, changeForFix, ownReviewIds } = this.store;
     if (!reviewThreads || !stepLogin) return;
     try {
       const store = this.store;
@@ -4009,6 +4014,7 @@ export class Watcher {
         },
         open,
         marks: this.feedbackMarks,
+        progress: this.feedbackProgress,
         busy: (pr) => this.d.scheduler.isLocked(`${this.repo}#${pr}`),
         stopped: () => token !== this.tickToken || this.retired,
         store: {
@@ -4016,6 +4022,8 @@ export class Watcher {
           stepLogin: (t) => stepLogin.call(store, t),
           changeReviews: (pr, t) => store.changeReviews(pr, t),
           permission: (who, t) => store.permission(who, t),
+          ...(ownReviewIds ? { ownReviewIds: (pr: number, t?: number) => ownReviewIds.call(store, pr, t) } : {}),
+          ...(reviewThreadPage ? { reviewThreadPage: (pr: number, after: string | undefined, t: number) => reviewThreadPage.call(store, pr, after, t) } : {}),
           ...(changeForFix ? { changeForFix: (pr: number, t?: number) => changeForFix.call(store, pr, t) } : {}),
         },
         fold: (pr, outcomes, at) => foldObservedOutcomes(this.repo, pr, outcomes, at, (m) => this.d.log(m)),
@@ -4029,7 +4037,14 @@ export class Watcher {
         runDir: (runId) => runDirs.get(runId),
         busy: (pr) => this.d.scheduler.isLocked(`${this.repo}#${pr}`),
         stopped: () => token !== this.tickToken || this.retired,
-        store: { reviewThreads: (pr, t) => reviewThreads.call(store, pr, t), stepLogin: (t) => stepLogin.call(store, t), changeReviews: (pr, t) => store.changeReviews(pr, t) },
+        store: {
+          reviewThreads: (pr, t) => reviewThreads.call(store, pr, t),
+          stepLogin: (t) => stepLogin.call(store, t),
+          changeReviews: (pr, t) => store.changeReviews(pr, t),
+          ...(ownReviewIds ? { ownReviewIds: (pr: number, t?: number) => ownReviewIds.call(store, pr, t) } : {}),
+        },
+        tried: this.postedKindsTried,
+        scan: this.postedKindsScan,
         fold: (runId) => {
           const dir = runDirs.get(runId);
           if (!dir) return "skipped";

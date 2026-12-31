@@ -113,6 +113,7 @@ function isFixReply(body: string): boolean {
 export function threadOutcome(t: ThreadSignals, login: string, people?: ReadonlySet<string>): Outcome | undefined {
   // `people`: the logins known to have write access. When given, nobody else's feedback counts (an outsider cannot steer what is posted).
   const person = (s: string): boolean => s !== "" && s !== login && !s.endsWith("[bot]") && (people === undefined || people.has(s));
+  // with no login (a GitHub App) nobody can say who resolved a thread: the Foundry's own name is unknown, so resolution is not counted
   if (login && t.isResolved && t.resolvedBy === login) return "accepted";
   if (t.minimized === true) return "rejected";
   if ((t.down ?? []).some(person)) return "rejected";
@@ -120,13 +121,16 @@ export function threadOutcome(t: ThreadSignals, login: string, people?: Readonly
   if (replies.some((r) => hasPhrase(r.body, NEGATIVE))) return "rejected";
   if ((t.up ?? []).some(person)) return "accepted";
   if (replies.some((r) => isFixReply(r.body) || hasPhrase(r.body, POSITIVE))) return "accepted";
-  if (t.isResolved && !t.isOutdated && t.resolvedBy !== undefined && person(t.resolvedBy)) return "rejected";
+  if (login !== "" && t.isResolved && !t.isOutdated && t.resolvedBy !== undefined && person(t.resolvedBy)) return "rejected";
   return undefined;
 }
 
+/** Is this thread's first comment the Foundry's? By login when there is one; otherwise by GitHub's own mark (`mine`, a GitHub App has no login). */
+const ours = (t: { author: string; mine?: boolean }, login: string): boolean => (login ? t.author === login : t.mine === true);
+
 /** `at`: when this outcome was observed; a resumed resolution has its own time. */
 export interface ObservedOutcome { thread: string; kind: ReviewKind; outcome: Outcome; at?: string }
-export interface OutcomeThread extends ThreadSignals { id: string; author: string; body: string; reviewId: number }
+export interface OutcomeThread extends ThreadSignals { id: string; author: string; body: string; reviewId: number; mine?: boolean }
 
 /** The most people one feedback read looks up; more than this makes the read incomplete (the caller must not mark it final). */
 export const MAX_FEEDBACK_PEOPLE = 500;
@@ -140,8 +144,8 @@ export const MAX_FEEDBACK_OUTCOMES = 1000;
 export function feedbackLogins(threads: readonly OutcomeThread[], login: string, trusted: ReadonlySet<number>, max = MAX_FEEDBACK_PEOPLE): { logins: string[]; truncated: boolean } {
   const out = new Set<string>();
   for (const t of threads) {
-    if (!login || t.author !== login || !trusted.has(t.reviewId) || !kindFromBody(t.body)) continue;
-    for (const s of [...(t.up ?? []), ...(t.down ?? []), ...(t.replies ?? []).map((r) => r.author), ...(t.resolvedBy ? [t.resolvedBy] : [])]) {
+    if (!ours(t, login) || !trusted.has(t.reviewId) || !kindFromBody(t.body)) continue;
+    for (const s of [...(t.up ?? []), ...(t.down ?? []), ...(t.replies ?? []).map((r) => r.author), ...(login && t.resolvedBy ? [t.resolvedBy] : [])]) {
       if (s !== "" && s !== login && !s.endsWith("[bot]") && /^[A-Za-z0-9-]{1,39}$/.test(s)) out.add(s);
     }
   }
@@ -152,9 +156,8 @@ export function feedbackLogins(threads: readonly OutcomeThread[], login: string,
 /** The decided outcomes of the Foundry's own comments: first comment by `login`, in a trusted review, with a kind marker. */
 export function observedOutcomes(threads: readonly OutcomeThread[], login: string, trusted: ReadonlySet<number>, people?: ReadonlySet<string>): ObservedOutcome[] {
   const out: ObservedOutcome[] = [];
-  if (!login) return out;
   for (const t of threads) {
-    if (t.author !== login || !trusted.has(t.reviewId)) continue;
+    if (!ours(t, login) || !trusted.has(t.reviewId)) continue;
     const kind = kindFromBody(t.body);
     if (!kind) continue;
     const outcome = threadOutcome(t, login, people);

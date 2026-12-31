@@ -119,6 +119,37 @@ describe("pr-review watcher", { timeout: 120_000 }, () => {
     gh.setPrThreads([]);
   });
 
+  it("with a GitHub App sign-in (no login): recovers the kinds of a receipt and counts a thread, by GitHub's own marks (#2096)", async () => {
+    const run = reviewRuns().find((r) => r.source?.startsWith("watcher rv pr #7 "));
+    const dir = scheduler.briefs().find((b) => b.runId === run?.runId)?.runDir;
+    expect(dir).toBeDefined();
+    const receiptFile = join(dir!, "posted.json");
+    // the receipt as the posting step leaves it when its thread read failed: the review is found, the kinds are missing
+    const receipt = JSON.parse(readFileSync(receiptFile, "utf8")) as Record<string, unknown>;
+    delete receipt.kinds;
+    writeFileSync(receiptFile, JSON.stringify({ ...receipt, head, found: true }));
+    gh.setPrReviews([{ body: reviewMarker("r-0", head), commitId: head, login: "foundry-owner", id: 11 }, { body: "x", commitId: head, login: "someone", id: 12 }]);
+    gh.setPrThreads([
+      fakeThread("T-app", { reviewId: 11, body: `**high** t\n\nd\n\n${kindMarker("style")}`, up: ["alice"] }),
+      fakeThread("T-other", { reviewId: 12, author: "someone", body: `x\n\n${kindMarker("style")}`, up: ["alice"] }),
+    ]);
+    process.env.FAKE_GH_NO_USER = "1";
+    try {
+      listing(head);
+      const w = watcher();
+      await w.tick();
+      await scheduler.idle();
+    } finally {
+      delete process.env.FAKE_GH_NO_USER;
+      gh.setPrReviews([]);
+      gh.setPrThreads([]);
+    }
+    expect(JSON.parse(readFileSync(receiptFile, "utf8"))).toMatchObject({ kinds: { style: 1 } });
+    const found = readAcceptance("acme/app").threads;
+    expect(found["T-app"]).toMatchObject({ kind: "style", outcome: "accepted", pr: 7 });
+    expect(found["T-other"]).toBeUndefined();
+  });
+
   it("starts nothing for a new head while the daily cap is reached, and says why", async () => {
     listing(sha("d"));
     const w = watcher({ max_reviews_per_day: 1 });
