@@ -859,8 +859,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (!retired()) smokeServiceOf(ctx, retired).start();
     // Audit sinks of plugins (#1713) go on where they stopped; before the clean-up, so it knows which lines are not sent yet.
     startAuditDelivery({ off: queueWaits });
-    // a pending switch change is settled before the clean-up, so its line is never removed and written again (#2168)
-    replayAuditIdsChange(ctx.diagLog);
+    // a pending switch change is settled without blocking the start (#2187): the keeper keeps its lines through the clean-up,
+    // and a log replaced by the clean-up leads to a new look
+    replayAuditIdsChange(ctx.diagLog).catch(() => undefined);
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     replayRoleAudits(ctx.diagLog);
