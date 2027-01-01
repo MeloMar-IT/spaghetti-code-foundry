@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { NOT_SONAR } from "../src/sonar-check.js";
-import { createSonarProject } from "../src/sonar-create.js";
+import { createSonarProject, findSonarProject } from "../src/sonar-create.js";
 import { type FakeSonar, startFakeSonar } from "./helpers/fake-sonar.js";
 
 // Built at run time, so this file holds no token-shaped string.
@@ -104,5 +104,45 @@ describe("createSonarProject", () => {
     const bad = await createSonarProject("ftp://example.invalid", token, spec);
     expect(bad).toEqual({ ok: false, message: "the SonarQube server address is not valid" });
     expect(fake.requests.length).toBe(0);
+  });
+});
+
+describe("findSonarProject", () => {
+  const find = (t: string | null = token, base = fake.base, timeoutMs?: number) => findSonarProject(base, t ?? undefined, spec.key, timeoutMs ? { timeoutMs } : {});
+
+  it("answers found, missing and unknown", async () => {
+    expect(await find()).toBe("missing");
+    fake.projects.add(spec.key);
+    expect(await find()).toBe("found");
+    fake.set("/api/components/show", { status: 500 });
+    expect(await find()).toBe("unknown");
+  });
+
+  it("answers token-refused for HTTP 401 and 403", async () => {
+    fake.set("/api/components/show", { status: 401 });
+    expect(await find()).toBe("token-refused");
+    fake.set("/api/components/show", { status: 403 });
+    expect(await find()).toBe("token-refused");
+  });
+
+  it("answers timeout when the server hangs", async () => {
+    fake.set("/api/components/show", { hang: true });
+    expect(await find(token, fake.base, 200)).toBe("timeout");
+  });
+
+  it("answers no-answer when the server is closed", async () => {
+    const gone = await startFakeSonar();
+    const base = gone.base;
+    await gone.close();
+    expect(await find(token, base)).toBe("no-answer");
+  });
+
+  it("answers no-token without a token, and makes no request", async () => {
+    expect(await find(null)).toBe("no-token");
+    expect(fake.requests.length).toBe(0);
+  });
+
+  it("answers unknown for a bad address, even without a token", async () => {
+    expect(await findSonarProject("ftp://example.invalid", undefined, spec.key)).toBe("unknown");
   });
 });
