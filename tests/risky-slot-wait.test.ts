@@ -56,6 +56,18 @@ const labels = labelNames(ConfigSchema.parse({}) as never);
 // The watcher's scheduling of the stopped run is covered by the watcher's own tests for `wait_…` stops (isPaused).
 afterAll(cleanup);
 describe("the real risky_check step with every test slot taken (#2133)", () => {
+  it("starts the test when the slot is free, so the CALLED check below can see a run", async () => {
+    const p = project({ tests: ["a.test.js", "b.test.js"], files: { "b.test.js": "" }, runner: ["vitest", 'touch "$CALLED"'] });
+    const runDir = join(p.root, "runs", "r-1");
+    mkdirSync(runDir, { recursive: true });
+    const r = await runShellStepAlone({
+      flow: loadFlow("issue-gitflow", process.cwd()).flow, stepId: "risky_check", workspace: p.dir, runDir, fakeTools: p.bin,
+      vars: { test_cmd: "npx vitest run", test_slots: "1", develop_branch: "develop" },
+      env: { FACTORY_RISKY_CHECK_SEC: "2", FACTORY_VAR_TEST_SLOTS: "1", CALLED: p.called },
+    });
+    expect(existsSync(p.called), r.output).toBe(true);
+  });
+
   it("says WAIT_TEST_SLOT, runs no test, and records no-slot for the first test and pending for the next", async () => {
     const p = project({ tests: ["a.test.js", "b.test.js"], files: { "b.test.js": "" }, runner: ["vitest", 'touch "$CALLED"'] });
     const runDir = join(p.root, "runs", "r-1");
@@ -66,7 +78,7 @@ describe("the real risky_check step with every test slot taken (#2133)", () => {
     writeFileSync(join(slot, "pid"), String(process.pid));
     const r = await runShellStepAlone({
       flow: loadFlow("issue-gitflow", process.cwd()).flow, stepId: "risky_check", workspace: p.dir, runDir, fakeTools: p.bin,
-      vars: { test_cmd: "npx vitest run", test_slots: "1", develop_branch: "develop" }, env: { FACTORY_RISKY_CHECK_SEC: "2", FACTORY_VAR_TEST_SLOTS: "1" },
+      vars: { test_cmd: "npx vitest run", test_slots: "1", develop_branch: "develop" }, env: { FACTORY_RISKY_CHECK_SEC: "2", FACTORY_VAR_TEST_SLOTS: "1", CALLED: p.called },
     });
     expect(r.output, r.output).toMatch(/^WAIT_TEST_SLOT: /m);
     expect(r.exitCode).toBe(0);
