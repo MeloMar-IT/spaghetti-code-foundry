@@ -35,12 +35,13 @@ describe.concurrent("risky-check: slots and the deadline", () => {
     expect(readTestRuns(waits)).toEqual({});
     expect(readFileSync(join(p.runDir, "risky-check", "0", "output.log"), "utf8")).toContain("waiting for a free slot");
     expect(r.out).toContain("NO SLOT  a.test.js");
-    // the second test gets the reduced wait budget: none left, so no slot at once
-    expect(r.out).toContain("NO SLOT  b.test.js");
-    expect(r.lines.at(-2)).toMatch(/^risky: cannot check — 2 chain test\(s\) got no test slot/);
+    // The first test found no slot: the second is not started and stays pending, and the wait is announced (#2133).
+    expect(r.out).not.toContain("b.test.js");
+    expect(r.lines.at(-3)).toMatch(/^risky: cannot check — /);
+    expect(r.lines.at(-2)).toMatch(/^RISKY_WAIT: /);
     expect(r.lines.at(-1)).toBe("RISKY: cannot-check");
     expect(r.status).toBe(3);
-    expect(p.report().tests[0].result).toBe("no-slot");
+    expect(p.report().tests.map((t: { result: string }) => t.result)).toEqual(["no-slot", "pending"]);
     expect(existsSync(p.called)).toBe(false);
   });
 

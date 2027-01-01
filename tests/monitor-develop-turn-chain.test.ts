@@ -25,11 +25,11 @@ const SHORT_WAIT_SEC = "0.2";
 const GITFLOW = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
 
 /** The real wait_develop, with its one --wait-sec made short. Throws when the step no longer has exactly one. */
-function shortWait(): ShellStep {
+function waitStep(sec: string): ShellStep {
   const step = GITFLOW.steps.find((x) => x.id === "wait_develop");
   if (step?.type !== "shell") throw new Error('issue-gitflow has no shell step "wait_develop"');
   if ((step.run.match(/--wait-sec \d+/g) ?? []).length !== 1) throw new Error('wait_develop must have exactly one "--wait-sec N"');
-  return { ...step, run: step.run.replace(/--wait-sec \d+/, `--wait-sec ${SHORT_WAIT_SEC}`), jump_only: false, on_success: "merged" };
+  return { ...step, run: step.run.replace(/--wait-sec \d+/, `--wait-sec ${sec}`), jump_only: false, on_success: "merged" };
 }
 
 // The holder lives far longer than the whole case (30 s); the case releases it, and afterEach cancels it.
@@ -44,7 +44,11 @@ const HOLD_FLOW: Flow = parseFlow(
   }),
 );
 const DEVELOP_FLOW: Flow = parseFlow(
-  JSON.stringify({ name: "chain-develop-turn", workspace: "empty", steps: [shortWait(), { id: "merged", type: "shell", run: "echo merged" }] }),
+  JSON.stringify({ name: "chain-develop-turn", workspace: "empty", steps: [waitStep(SHORT_WAIT_SEC), { id: "merged", type: "shell", run: "echo merged" }] }),
+);
+// A waiter that waits long enough to be still waiting when the monitor looks, and gets the turn once the holder lets go.
+const LONG_DEVELOP_FLOW: Flow = parseFlow(
+  JSON.stringify({ name: "chain-develop-turn-long", workspace: "empty", steps: [waitStep("20"), { id: "merged", type: "shell", run: "echo merged" }] }),
 );
 
 const lock = (...args: string[]) =>
@@ -180,5 +184,66 @@ describe("develop-turn-held and same-step-failing with a real holder and real fa
     expect(String((ended.evidence.lines as string[] | undefined)?.[0])).toContain("its run ended (succeeded)");
     expect(String((ended.evidence.lines as string[] | undefined)?.[0])).toContain("#7");
     expect(second.filter((f) => f.detector === "same-step-failing"), "still no same-step-failing finding").toEqual([]);
+  });
+
+  it("reports develop-turn-long for a real holder with a real waiter, and closes it when the turn is free", async () => {
+    vi.stubEnv("AREA_LOCK_POLL_MS", "50");
+    const data = mkdtempSync(join(tmpdir(), "develop-turn-long-"));
+    const release = join(data, "release");
+    const file = join(data, "monitor-findings.json");
+    const config = ConfigSchema.parse({ protected_branches: [], concurrency: 4 });
+    const s = new Scheduler({ runsDir: join(data, "runs"), config: () => config });
+    scheduler = s;
+
+    holderId = s.submit({ kind: "run", flow: HOLD_FLOW, task: "t", repo: data, vars: { github_repo: REPO, issue: "8", release } });
+    ids.push(holderId);
+    const holder = holderId;
+    await vi.waitFor(
+      () => {
+        expect(lock("list").stdout, "the holder has the merge turn").toContain(holder);
+        expect(s.get(holder)?.state?.next, "the holder is at its hold step").toBe("hold");
+      },
+      { timeout: 10_000, interval: 50 },
+    );
+    const waiter = s.submit({ kind: "run", flow: LONG_DEVELOP_FLOW, task: "t", repo: data, vars: { github_repo: REPO, issue: "9" } });
+    ids.push(waiter);
+    await vi.waitFor(
+      () => {
+        expect(s.get(waiter)?.state?.next, "the waiter is at wait_develop").toBe("wait_develop");
+        expect(lock("waiting", holder, "@develop").stdout, "the waiter is in the queue for the turn").toContain(waiter);
+      },
+      { timeout: 10_000, interval: 50 },
+    );
+
+    let offset = 0;
+    const detectors = ALL_DETECTORS.filter((d) => d.name === "develop-turn-long");
+    expect(detectors, "the detector exists").toHaveLength(1);
+    const monitor = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+      scheduler: s, watchers: () => [], thresholds: () => config.monitor, log: () => {}, file, now: () => new Date(Date.now() + offset), detectors,
+    });
+    const check = async () => {
+      await monitor.tick(true);
+      expect(monitor.status.lastError, "the monitor check ran").toBeUndefined();
+      return loadFindings(file).findings;
+    };
+    const fingerprint = `develop-turn-long|${REPO}`;
+
+    offset = 115 * 60_000;
+    expect((await check()).find((f) => f.fingerprint === fingerprint), "115 minutes is not long enough").toBeUndefined();
+
+    offset = 125 * 60_000;
+    const found = need((await check()).find((f) => f.fingerprint === fingerprint), "the develop-turn-long finding");
+    const lines = (found.evidence.lines as string[] | undefined) ?? [];
+    expect(lines.join("\n")).toContain("#8");
+    expect(lines.join("\n")).toContain("flow develop-holder");
+    expect(lines.join("\n")).toContain("at step hold");
+    expect(found.summary).toContain("#9");
+    expect(JSON.stringify(found), "no run id in the finding").not.toMatch(new RegExp(`${holder}|${waiter}`));
+
+    writeFileSync(release, "go");
+    expect((await waitRun(s, holder)).status, "the holder succeeded").toBe("succeeded");
+    expect((await waitRun(s, waiter)).status, "the waiter got the turn").toBe("succeeded");
+    const after = need((await check()).find((f) => f.fingerprint === fingerprint), "the finding after the turn was free");
+    expect(after.gone, "the finding closed").toBe(true);
   });
 });

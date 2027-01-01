@@ -8,7 +8,7 @@ import type { Incident } from "../src/monitor/incidents.js";
 import { runDigest } from "../src/ops/cli.js";
 import type { OutcomeFacts } from "../src/outcome-facts.js";
 import { readWeekReport, saveWeekReport, weekDigestLines, weekFile } from "../src/reliability/week-record.js";
-import { changeText, finishedStories, MAX_ROWS, mondayOf, reportDue, weekReport, type WeekReportInput } from "../src/reliability/week-report.js";
+import { changeText, finishedStories, storiesNote, MAX_ROWS, mondayOf, reportDue, weekReport, type WeekReportInput } from "../src/reliability/week-report.js";
 import { DEFAULT_SETTINGS, type ReliabilityInput } from "../src/reliability/targets.js";
 
 const HOUR = 3_600_000;
@@ -45,6 +45,23 @@ describe("the targets against last week", () => {
     expect(changeText(0.95, 0.96)).toBe("last week 96%, down 1 point");
     expect(changeText(0.9, 0.9)).toBe("last week 90%, the same");
     expect(changeText(null, 0.9)).toBe("last week: no data");
+  });
+
+  it("names the date the stories rule changed, and the stories that count as helped only because no maker is recorded (#2169)", () => {
+    const storiesLine = (r: ReturnType<typeof report>) => r.lines.find((l) => l.includes("Stories done without help"))!;
+    // the week of 7 December 2026 is before the rule: no note
+    expect(storiesLine(report())).not.toContain("rule of");
+    // a week that spans 1 January 2027
+    const later = new Date(2027, 0, 4, 6, 30);
+    expect(storiesLine(weekReport({ now: later, settings: DEFAULT_SETTINGS, input: { ...inputOf(), now: later }, incidents: [] }))).toContain("rule of 2027-01-01");
+    // a delivered run whose evidence is damaged, with a resume of no recorded maker
+    const old = run(1, 2 * DAY, { resumes: 1 });
+    const fx = facts([old]);
+    fx.get(old.runId)!.evidence.incomplete = true;
+    const r = report({ input: { ...inputOf([old]), facts: fx } });
+    expect(storiesLine(r)).toContain("1 this week and 0 last week count as helped only because their runs do not record who resumed them");
+    expect(r.targets.find((t) => t.id === "stories_unaided")).not.toHaveProperty("assumed"); // the saved format does not change
+    expect(storiesNote(NOW.getTime() - 7 * DAY, NOW.getTime(), { now: 0, before: 0 })).toBe("");
   });
 
   it("shows no data instead of a number when nothing was counted", () => {

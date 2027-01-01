@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 // @ts-expect-error a plain .mjs tool without types
-import { backstopLate, budgetsAfter, cannotCheckReason, classify, deadlineOf, goTestsIn, javaReportDir, pausedNow, proofOf, reportCommand, startedAtOf, waitBudgetOf, watchTick } from "../tools/risky-check.mjs";
+import { backstopLate, budgetsAfter, cannotCheckReason, classify, deadlineOf, goTestsIn, javaReportDir, pausedNow, proofOf, reportCommand, startedAtOf, waitBudgetOf, waitsForSlot, watchTick } from "../tools/risky-check.mjs";
 import { outputErrorLines } from "../src/errors.js";
 import { readTestRuns } from "../src/steps/slot-waits.js";
 import { cleanup, project, temp } from "./helpers/risky.js";
@@ -46,7 +46,14 @@ describe("risky-check: pure parts", () => {
     [{ late: true, queued: true, status: 75 }, "no-slot"],
     [{ error: new Error("x") }, "no-proof"],
     [{ status: null, signal: "SIGTERM" }, "timeout"],
-    [{ status: 75 }, "no-slot"],
+    // Only a test-slot line that says it waited and found no slot is a wait: the machine slot, a workspace slot, the machine slot of a workspace.
+    [{ status: 75, lastLine: "test-slot: no free slot after 5 s and FACTORY_TEST_SLOT_STRICT is set — not running" }, "no-slot"],
+    [{ status: 75, lastLine: "test-slot: no free workspace w-1 slot after 5 s — not running" }, "no-slot"],
+    [{ status: 75, lastLine: "test-slot: no free machine slot after 5 s — not running" }, "no-slot"],
+    [{ status: 75 }, "no-proof"],
+    [{ status: 75, lastLine: "test-slot: the slots folder cannot be used (EACCES) and FACTORY_TEST_SLOT_STRICT is set — not running" }, "no-proof"],
+    // The output of a test that started can say anything.
+    [{ status: 75, started: true, lastLine: "test-slot: no free slot after 5 s and FACTORY_TEST_SLOT_STRICT is set — not running" }, "no-proof"],
     [{ status: 124, lastLine: "test-slot: stopped after 2 s — the time limit is 2 s" }, "timeout"],
     [{ status: 124, lastLine: "other" }, "failed"],
     [{ status: 127 }, "no-proof"],
@@ -58,6 +65,16 @@ describe("risky-check: pure parts", () => {
     [{ status: 0, proof: { report: true, result: "passed" } }, "passed"],
   ])("classifies %j as %s", (run, result) => {
     expect(classify(run).result).toBe(result);
+  });
+
+  it.each([
+    [["passed", "no-slot", "pending"], true],
+    [["failed", "no-slot"], true],
+    [["no-slot", "no-proof"], false],
+    [["timeout", "no-slot"], false],
+    [["passed"], false],
+  ])("waitsForSlot %j is %s", (results, wait) => {
+    expect(waitsForSlot(results.map((result) => ({ result })))).toBe(wait);
   });
 
   it("reads the deadline", () => {
@@ -242,6 +259,8 @@ describe.concurrent("risky-check: the tool with fake runners", () => {
     const c = await p.run("npx vitest run", { env: { FACTORY_TEST_SLOT_WAIT_DIR: blocked } });
     expect(existsSync(p.called)).toBe(false);
     expect(c.lines.at(-1)).toBe("RISKY: cannot-check");
+    // a run that cannot be recorded is no wait for a slot: it would end at once again and again
+    expect(c.out).not.toContain("RISKY_WAIT");
     expect(c.status).toBe(3);
 
     const waits = join(p.root, "waits");

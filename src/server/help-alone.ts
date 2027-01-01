@@ -7,6 +7,7 @@ import { loadFlow } from "../flow/load.js";
 import { asksFor, ownWords, reserveAlone, type AloneAction } from "../help/alone.js";
 import { ACTIONS, type About, type RunAbout, type StoryAbout } from "../help/contract.js";
 import { grantsOf } from "../help/grants.js";
+import { ALONE_FLOWS, runMayGoAlone } from "../help/self-heal-runs.js";
 import { getConversation, sayAlone, type Message } from "../help/store.js";
 import type { Asker } from "../help/turn.js";
 import { recordRepair } from "../monitor/repair-log.js";
@@ -30,16 +31,8 @@ import type { ApiContext } from "./server.js";
  * - the run or story was not acted on twice already.
  */
 
-/** The built-in flows whose runs are story work: none of them releases. Another or a changed flow keeps the button. */
-export const ALONE_FLOWS: readonly string[] = ["issue-gitflow", "issue-code-daily", "issue-plan", "daily-pr", "repo-review"];
-
-/** Whether a failed run is one that may be started again without a press. */
-export function runMayGoAlone(run: RunSummary | undefined, config: { hotfix_to_main?: boolean }, flows: (run: RunSummary) => boolean = storyFlow): boolean {
-  if (!run || run.status !== "failed" || run.waiting || run.heldContent || run.refused) return false;
-  return config.hotfix_to_main !== true && flows(run);
-}
-
-const storyFlow = (run: RunSummary): boolean => !!run.flowDef && ALONE_FLOWS.includes(run.flowDef.name) && isShippedFlow(run.flowDef);
+// the pure checks moved to help/self-heal-runs.ts (the record builder needs them); the old names stay
+export { ALONE_FLOWS, runMayGoAlone };
 
 const RUN_PAGE = /^#\/runs\/([\w-]{1,128})(?:\/changes)?$/;
 /** A page of one thing: "#/repos/abc". What follows the second slash says which. */

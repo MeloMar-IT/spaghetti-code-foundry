@@ -2245,17 +2245,19 @@ steps:
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       out="{{run.dir}}/risky-step.out"; rm -f "$out" "$out.code"
       { node "$FACTORY_TOOLS/risky-check.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" 2>&1; echo "$?" > "$out.code"; } | tee "$out"
-      code=$(cat "$out.code" 2>/dev/null); last=$(grep '^RISKY: ' "$out" 2>/dev/null | tail -1); rm -f "$out" "$out.code"
+      code=$(cat "$out.code" 2>/dev/null); last=$(grep '^RISKY: ' "$out" 2>/dev/null | tail -1); slot=$(grep -c '^RISKY_WAIT: ' "$out" 2>/dev/null || true); rm -f "$out" "$out.code"
       case "${code:-x}:$last" in
         "0:RISKY: none"|"0:RISKY: ok") exit 0 ;;
         "1:RISKY: missing") [ ! -f "{{run.dir}}/risky-return" ] || echo "NEXT: risky_round"; exit 0 ;;
-        "3:RISKY: cannot-check") echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;
+        "3:RISKY: cannot-check") if [ "${slot:-0}" -gt 0 ]; then echo "WAIT_TEST_SLOT: no test slot came free for the chain tests — the run steps aside and runs them again later"; exit 0; fi; echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;
         *) echo "risky check: the check gave no verdict (exit ${code:-unknown}) — the run stops here" ;;
       esac
       exit 1
     routes:
       - if: "^NEXT: risky_round\\s*$"
         goto: risky_round
+      - if: "^WAIT_TEST_SLOT:"
+        goto: wait_for_test_slot
       - if: "^RISKY: ok\\s*$"
         goto: reliability_review
       - if: "^RISKY: none\\s*$"
@@ -2263,6 +2265,15 @@ steps:
       - if: "^RISKY: missing\\s*$"
         goto: reliability_review
     on_success: docs
+  - id: wait_for_test_slot
+    type: shell
+    jump_only: true
+    on_failure: fail
+    resume_from: risky_check
+    max_visits: 1000
+    description: "No test slot came free for the chain tests: stop without holding a slot; the run goes on with the chain tests later (gitflow takes its code areas back first)"
+    run: 'echo "waiting for a test slot: no test slot came free for the chain tests; the run steps aside and runs them again when it goes on"'
+    on_success: stop
   - id: risky_round
     type: shell
     jump_only: true

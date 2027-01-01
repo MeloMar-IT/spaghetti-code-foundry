@@ -59,6 +59,8 @@ export function groupOf(entry) {
   if (n.kind === "failed" && (n.issueClosed || n.notNow)) return null;
   // A split that made all its parts is finished, though its last step failed.
   if (n.kind === "failed" && n.splitMade === "all") return "done";
+  // Self-healing looks into it: the Foundry's turn, so it counts as being built even before it has a step to show.
+  if (n.kind === "failed" && n.healing && !needsUser(n)) return "building";
   if (needsUser(n)) return "check";
   if (n.kind === "done" || n.kind === "release") return "done";
   if (n.kind === "running" || (entry.run?.history?.length ?? 0) > 0) return "building";

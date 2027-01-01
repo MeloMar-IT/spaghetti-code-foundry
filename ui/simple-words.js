@@ -367,6 +367,8 @@ export function kindWords(kind, who) {
   const w = KIND_WORDS[kind];
   const mine = who === "You" || who === "Something is wrong";
   if (!w) return NEEDS_YOU;
+  // A failed record that is not the person's turn is one self-healing looks into: no "got stuck", no button.
+  if (kind === "failed" && !mine) return { line: "The Foundry looks into it by itself." };
   if (mine && !w.todo) return { todo: NEEDS_YOU.todo, line: w.line && !w.line.includes("by itself") && !w.line.includes("later") ? w.line : NEEDS_YOU.line };
   return w;
 }

@@ -21,7 +21,7 @@ import type { RunSkillPlan } from "../skills/run-plan.js";
 import type { SessionToolGrant } from "../skills/tool-policy.js";
 import type { PlanPoint } from "./plan-points.js";
 import type { DecidedRound } from "./questions.js";
-import type { RunHealing } from "../monitor/healing.js";
+import type { ResumesBy, RunHealing } from "../monitor/healing.js";
 import type { OutputLabel } from "./untrusted.js";
 
 export type RunStatus = "running" | "succeeded" | "failed" | "cancelled" | "stopped" | "waiting";
@@ -132,6 +132,9 @@ export interface TimeLimitEvent { at: string; step: string; attempt: number; of:
 
 /** The history entry of a workspace fix a person approved in Ask Foundry (#951). Not a step of any flow. */
 export const OWNER_FIX_STEP = "owner_fix";
+
+/** The step where a story's chain tests found no free test slot: the run stops there and goes on later (#2133). */
+export const TEST_SLOT_WAIT_STEP = "wait_for_test_slot";
 
 /** The folder in a run folder with the read-only reference copies (#878): the server alone writes it. */
 export const REFERENCE_DIR = "reference";
@@ -245,6 +248,8 @@ export interface RunSummary {
   failureNote?: FailureNote;
   /** How many times the run was resumed. */
   resumes?: number;
+  /** Who made the resumes (#2163), counted from this version on: whole only when rule + owner equals resumes. Absent on older runs. */
+  resumesBy?: ResumesBy;
   /** How many times a watcher restarted the run by itself after a failure of the environment (a cut network). At most 3 (see queue/env-restart.ts). */
   envRestarts?: number;
   /** The run ended because its workspace could not be made: nothing ran, so a watcher may replace it with a new run. Absent on older runs. */
@@ -261,7 +266,10 @@ export interface RunSummary {
    */
   pausedForUpdate?: { at: string; step: string };
   /** The last 50 resumes (when, and the step each restarted at); the monitor reads it to find restart loops. */
-  resumeLog?: { at: string; from: string }[];
+  resumeLog?: { at: string; from: string; /** Who made the resume (#2169). Absent on older runs: the maker is not known. */ by?: "owner" | "rule" }[];
+  /** #2169: how many resumes the Foundry made itself (`by: "rule"`) and how many a person made, over the whole run (the log keeps only 50). Absent on older runs. */
+  resumesByRule?: number;
+  resumesByOwner?: number;
   /** When each run container was started and how long it took in ms, the last 50 (#1451). */
   containerStarts?: { at: string; ms: number }[];
   /** #1462: the image of the first run container (name and Docker's image id). Later containers of the run use it while Docker has it. Absent on older runs. */
@@ -369,6 +377,18 @@ export const TASK_MAX_BYTES = 100_000;
 export const ANSWERS_HEADING = "## Answers to the questions of this run (oldest first)";
 
 /** The task as the steps read it: the typed task, then all answers under one fixed heading. */
+/**
+ * The resume record of a run after one more resume (#2169): the log's last 50 entries, each with who made the resume, and the
+ * counts of the rule's and the person's resumes over the whole run. Pure: the caller saves the result.
+ */
+export function withResume(prev: Pick<RunSummary, "resumeLog" | "resumesByRule" | "resumesByOwner">, entry: { at: string; from: string; by: "owner" | "rule" }): Pick<RunSummary, "resumeLog" | "resumesByRule" | "resumesByOwner"> {
+  return {
+    resumeLog: [...(prev.resumeLog ?? []), entry].slice(-50),
+    resumesByRule: (prev.resumesByRule ?? 0) + (entry.by === "rule" ? 1 : 0),
+    resumesByOwner: (prev.resumesByOwner ?? 0) + (entry.by === "owner" ? 1 : 0),
+  };
+}
+
 export function taskWithAnswers(s: { task: string; answers?: RunAnswer[] }): string {
   const answers = Array.isArray(s.answers) ? s.answers : [];
   if (!answers.length) return s.task;
