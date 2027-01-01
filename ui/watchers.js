@@ -86,7 +86,7 @@ export const describeWatcher = (w) => {
     "pr-feedback": `PR review comments → ${flow}`,
     "pr-review": `pull requests by people → ${flow}${w.max_reviews_per_day ? ` · at most ${w.max_reviews_per_day} a day` : ""}`,
     jira: `Jira tickets ${w.jira_assignee ? `assigned to ${w.jira_assignee}` : `labelled “${w.label}”`} → ${flow}`,
-    linear: `Linear issues ${w.linear_assignee ? `assigned to ${w.linear_assignee}` : `labelled “${w.label}”`} → ${flow}`,
+    linear: `Linear tasks ${w.linear_assignee ? `assigned to ${w.linear_assignee}` : `labelled “${w.label}”`} → ${flow}`,
     "ci-failures": `CI failures on ${w.branch ?? "the default branch"} → ${flow}`,
     schedule: `${w.at ? `daily at ${w.at}${w.timezone ? ` ${w.timezone}` : ""}` : `every ${w.every}`}: ${(w.task ?? "").slice(0, 60)}${(w.task ?? "").length > 60 ? "…" : ""} → ${flow}`,
   }[w.source];

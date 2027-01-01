@@ -194,8 +194,8 @@ describe("pure functions", () => {
   });
 
   it("describeWatcher has a line for a linear watcher with a label and with an assignee", () => {
-    expect(watchersMod.describeWatcher({ source: "linear", flow: "default", label: "Foundry go" })).toBe("Linear issues labelled “Foundry go” → jira-story");
-    expect(watchersMod.describeWatcher({ source: "linear", flow: "default", label: "factory", linear_assignee: "user-1" })).toBe("Linear issues assigned to user-1 → jira-story");
+    expect(watchersMod.describeWatcher({ source: "linear", flow: "default", label: "Foundry go" })).toBe("Linear tasks labelled “Foundry go” → jira-story");
+    expect(watchersMod.describeWatcher({ source: "linear", flow: "default", label: "factory", linear_assignee: "user-1" })).toBe("Linear tasks assigned to user-1 → jira-story");
   });
 
   it("parseVars reads lines, keeps '=' in a value, and names a bad line", () => {
