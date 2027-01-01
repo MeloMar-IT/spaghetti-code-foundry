@@ -6,6 +6,7 @@ import type { RunSummary } from "../engine/state.js";
 import type { Finding } from "../monitor/findings.js";
 import type { Incident } from "../monitor/incidents.js";
 import type { OutcomeFacts } from "../outcome-facts.js";
+import { healingOf, healingReadInFull, healingRunOf, linkedCaseOf, openCase } from "../monitor/healing.js";
 import { endOfRun, firstDeliveries, round4 } from "../outcomes.js";
 import { downBetween, upMinutes, type ReleaseRecord, type UpRecord } from "./record.js";
 
@@ -47,7 +48,7 @@ export interface TargetDefinition {
 export const TARGET_DEFINITIONS: readonly TargetDefinition[] = [
   {
     id: "stories_unaided", label: "Stories done without help", counts: "stories", setting: "reliability.stories_unaided", owner: "admin",
-    definition: "The share of stories (GitHub issues the Foundry worked on) that reached done with no help: delivered by a run, with no earlier run that failed, no resume by a person and no approval by a person. Resumes the Foundry made itself (after a restart, an update, a limit or an outage) are no help; a resume whose maker the evidence does not show counts as help. A story that ended failed counts as not done. Counted by when it was delivered or failed.",
+    definition: "The share of stories (GitHub issues the Foundry worked on) that reached done with no help: delivered by a run, with no earlier run that failed, no resume by a person and no approval by a person. Resumes the Foundry made itself (after a restart, an update, a limit or an outage) are no help; so is a new run the Foundry started itself after a failure (the network, a usage limit, a failure before the work), as its record of repairs shows; a resume whose maker the evidence does not show counts as help. A story that ended failed counts as not done. Counted by when it was delivered or failed.",
     exclusions: "Stories still in progress, cancelled or stopped. Refinement runs. Runs without readable evidence cannot show a delivery.",
   },
   {
@@ -132,6 +133,33 @@ function helpResumes(r: RunSummary, f: OutcomeFacts | undefined): number {
   return Math.max(f?.resumes ?? 0, recorded);
 }
 
+/**
+ * Whether an earlier run that did not succeed means the story needed help (#2174). A failed run is no help when a later
+ * run of the story took up its open failure case with a start by a rule and no copy of the case has a start by a person.
+ * Anything else, and anything that cannot be read in full, is help. Pure, never throws.
+ */
+export function failureNeededHelp(failed: RunSummary, story: readonly RunSummary[]): boolean {
+  try {
+    if (failed.status !== "failed") return true;
+    if (!story.every((r) => healingReadInFull(r.healing))) return true;
+    const open = openCase(healingOf(failed.healing));
+    const endedAt = Date.parse(failed.finishedAt ?? "");
+    if (!open || !Number.isFinite(endedAt)) return true;
+    const linked = linkedCaseOf(story.map((r) => healingRunOf(r)), open.id);
+    if (!linked || linked.c.owner !== undefined) return true;
+    return !story.some((r) => linked.runs.has(r.runId) && Date.parse(r.startedAt) >= endedAt && startedByRule(r, linked.ids));
+  } catch {
+    return true;
+  }
+}
+
+/** Whether a run holds a start by a fixed rule on the case: in a copy of it, or an unlinked start that the figures linked to it. */
+function startedByRule(r: RunSummary, ids: ReadonlySet<string>): boolean {
+  const h = healingOf(r.healing);
+  if (!h) return false;
+  return h.cases.some((c) => ids.has(c.id) && (c.rules ?? 0) > 0) || (h.unlinked?.starts.some((s) => s.by === "rule") ?? false);
+}
+
 /** The stories of the runs, each with the time it was delivered or failed and whether it needed help. Pure. */
 export function storyEvents(runsIn: readonly RunSummary[], facts: ReadonlyMap<string, OutcomeFacts>): Counted {
   const runs = runsIn.filter((r) => !!r && typeof r === "object" && !isRefinementRun(r.source));
@@ -145,7 +173,7 @@ export function storyEvents(runsIn: readonly RunSummary[], facts: ReadonlyMap<st
     if (delivered) {
       const end = endOfRun(delivered);
       const before = list.filter((r) => Number.isFinite(endOfRun(r)) && endOfRun(r) <= end);
-      const helped = before.some((r) => r !== delivered && r.status !== "succeeded")
+      const helped = before.some((r) => r !== delivered && r.status !== "succeeded" && failureNeededHelp(r, before))
         || before.some((r) => helpResumes(r, fx(r)) > 0 || (fx(r)?.approvals.decided ?? 0) > 0);
       events.push({ at: end, good: !helped });
       continue;
@@ -182,7 +210,7 @@ export function pendingAnalysis(runsIn: readonly RunSummary[], facts: ReadonlyMa
       const ended = (r: RunSummary) => Number.isFinite(endOfRun(r));
       if (list.every(ended)) continue;
       openKeys.push(key);
-      const helped = list.some((r) => ended(r) && r.status !== "succeeded")
+      const helped = list.some((r) => ended(r) && r.status !== "succeeded" && failureNeededHelp(r, list))
         || list.some((r) => helpResumes(r, fx(r)) > 0)
         || list.some((r) => ended(r) && (fx(r)?.approvals.decided ?? 0) > 0);
       if (!helped) continue;

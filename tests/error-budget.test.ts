@@ -8,6 +8,7 @@ import type { RunSummary } from "../src/engine/state.js";
 import { auditPath } from "../src/auth/audit.js";
 import { backText, budgetOf, burnPercent, burningTargets, burnText, daysLeft, edgeTargets, edgeText, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, pendingTargets, pendingText, SHRINK_DAYS, shrinkTargets, shrinkText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
 import { backLines, readBudgetFile, setOverride, settleBudget } from "../src/reliability/budget-record.js";
+import { healingAtEnd, healingRunOf, inheritedHealing, storyKeyOf } from "../src/monitor/healing.js";
 import { markUp, type UpRecord } from "../src/reliability/record.js";
 import { DEFAULT_SETTINGS, computeReliability, pendingAnalysis, pendingBadStories, type ReliabilityInput } from "../src/reliability/targets.js";
 import { deliveryEvidenceUncertain } from "../src/server/budget-service.js";
@@ -143,6 +144,22 @@ describe("stories still running that already needed help (#2036)", () => {
 
   it("finds a story with a failed run and a stopped run", () => {
     expect(pendingOf([failedRun(10), openRun(10, "stopped")])).toEqual({ count: 1, issues: [10] });
+  });
+
+  it("does not list a running story whose failure a rule restarted, but lists one a person restarted (#2174)", () => {
+    const FAILED_AT = ago(8 * HOUR);
+    const build = (by: "rule" | "owner"): RunSummary[] => {
+      const r0 = story(50, { status: "failed", startedAt: ago(9 * HOUR), finishedAt: FAILED_AT });
+      r0.healing = healingAtEnd(undefined, { outcome: "failed", envFailed: true }, { at: FAILED_AT, runId: r0.runId, interrupted: false });
+      const r1 = openRun(50, "running", { startedAt: ago(7 * HOUR) });
+      r1.healing = inheritedHealing([healingRunOf(r0)], storyKeyOf(healingRunOf(r0)) ?? "", { at: ago(7 * HOUR), by });
+      return [r0, r1];
+    };
+    const byRule = build("rule");
+    const rule = pendingAnalysis(byRule, factsFor(byRule));
+    expect(rule.count).toBe(0);
+    expect(rule.openKeys).toHaveLength(1);
+    expect(pendingOf(build("owner"))).toEqual({ count: 1, issues: [50] });
   });
 
   it("finds a story with a cancelled run and a running run", () => {
