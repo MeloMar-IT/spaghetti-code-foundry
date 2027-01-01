@@ -4,6 +4,9 @@ let csrf = "";
 export const CAMPAIGN_READ_MS = 15_000;
 export const CAMPAIGN_WRITE_MS = 30_000;
 export const CAMPAIGN_START_MS = 600_000;
+// The take-back preview: the server waits up to 30 s for run information. Stop and take-back make GitHub calls per story.
+export const CAMPAIGN_PREVIEW_MS = 45_000;
+export const CAMPAIGN_END_MS = 600_000;
 
 // The version of config.yaml that each answer came from (X-Config-Version), kept by the answer object.
 const configVersions = new WeakMap();
@@ -330,6 +333,11 @@ export const api = {
   // A start files one story per repository of the dry run, each with GitHub calls of up to 15 s: 10 minutes is above the worst case.
   startCampaign: (id, body) => req("POST", `/api/campaigns/${enc(id)}/start`, body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_START_MS)),
   approveCampaign: (id, body) => req("POST", `/api/campaigns/${enc(id)}/approve`, body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),
+  pauseCampaign: (id) => req("POST", `/api/campaigns/${enc(id)}/pause`, {}, false, false, undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),
+  resumeCampaign: (id) => req("POST", `/api/campaigns/${enc(id)}/resume`, {}, false, false, undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),
+  stopCampaign: (id) => req("POST", `/api/campaigns/${enc(id)}/stop`, {}, false, false, undefined, AbortSignal.timeout(CAMPAIGN_END_MS)),
+  takeBackPreview: (id) => req("POST", `/api/campaigns/${enc(id)}/take-back`, { dryRun: true }, false, false, undefined, AbortSignal.timeout(CAMPAIGN_PREVIEW_MS)),
+  takeBackCampaign: (id, token) => req("POST", `/api/campaigns/${enc(id)}/take-back`, { confirm: token }, false, false, undefined, AbortSignal.timeout(CAMPAIGN_END_MS)),
   repoMethods: () => req("GET", "/api/repos/methods"),
   addRepo: (body) => req("POST", "/api/repos", body),
   setRepoAuth: (id, body) => req("PUT", `/api/repos/${enc(id)}/auth`, body),
@@ -512,6 +520,8 @@ export const api = {
   setBusy: (hours) => req("POST", "/api/busy", hours ? { hours } : {}),
   endBusy: () => req("DELETE", "/api/busy"),
   restartState: () => req("GET", "/api/restart"),
+  /** The skills published or imported that no run can select, and problem lines. `signal` (optional) sets a time limit. */
+  skillLibrary: (signal) => req("GET", "/api/skills/library", undefined, false, false, undefined, signal),
   requestRestart: () => req("POST", "/api/restart"),
   cancelRestart: () => req("DELETE", "/api/restart"),
   saveConfig: (config, version = configVersions.get(config), reason) => req("PUT", withReason("/api/config", reason), config, false, false, version ? { "x-config-version": version } : undefined),

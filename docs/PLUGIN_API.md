@@ -395,6 +395,11 @@ export function register(api) {
 - **Failure.** A throw, a rejection, a timeout or an invalid answer signs nobody in. The problem is listed
   once, in fixed words (`scf plugins`, `GET /api/plugins`). No text from your provider reaches logs,
   problems or responses.
+- **A refused sign-in is not a fault (#2150).** A throw from `resolve`, `redirect` or `finish` that has an own
+  data property `signInRefused: true` means the person's request was refused (a made-up, resent or altered
+  answer). It signs nobody in, but it is not listed as a problem and does not change the health. Use it only
+  for a refusal; a provider that cannot be reached, is misconfigured or times out must throw without the mark.
+  The problem list is read live: a later call that works removes the reasons of that function.
 - **Wrong use stops the start.** A second `identityProvider` call (in this plugin or another), a call after
   `register(api)` has ended, or a provider without `resolve` gives a `PluginLoadError` that names the plugin.
   A call after the whole start has finished is only listed as a problem.
@@ -646,7 +651,7 @@ The source has seven functions. Each may return a value or a promise.
   `"closed"`; `listOpen` only accepts `"open"`), and optional `createdAt` and `updatedAt` (dates).
 - **Comment.** `id` (a string, up to 100 characters), `author`, `body`, `createdAt` (a date) and
   `mine` (`true` for a comment the Foundry wrote through this source). A `read` answer has at most 5000 comments.
-  Optional `authorId` (#1947): the source's id of the author, such as a Jira account id. It is 1 to 128 letters, digits, `:`, `_` or `-`; a value outside that is an invalid answer. The Jira plugin fills it from `author.accountId` and leaves it out when the id does not fit.
+  Optional `authorId` (#1947): the source's id of the author, such as a Jira account id. It is 1 to 128 letters, digits, `:`, `_` or `-`; a value outside that is an invalid answer. The Jira plugin fills it from `author.accountId` and leaves it out when the id does not fit. The Linear plugin fills it from the user id of the author (a UUID), and leaves it out when the id does not fit.
 - **Ids are numbers.** A comment id is a string. Names are text up to 100 characters with no control
   characters.
 - **Limits.** Each call has 30 seconds. The `signal` is aborted at the deadline; stop your work when it
@@ -872,6 +877,30 @@ contract suites (`workSourceContract` and `codePlatformContract`) against its ow
 
 Its options, the start rules and the user steps are in the user guide under "GitLab work source and code
 platform".
+
+### The Linear plugin
+
+`plugins/linear/` supplies a work source named `linear`. Its tests run the work-source contract suite
+against its own fake, `tests/fixtures/fake-linear.ts`, which answers Linear's GraphQL requests over a
+loopback server in the chain test. Its mapping of Linear to the Foundry's terms:
+
+| Foundry | Linear |
+|---|---|
+| work item | issue; id is the issue `number`, title `ENG-123: <title>` |
+| `statuses` | labels, the workflow state name, and `assignee:<user id>` (read only) |
+| `authorId` | the user id of the comment's author |
+| `mine` | a comment the plugin's own key wrote |
+| `addStatus` / `removeStatus` | a known state name moves the issue; any other name is a label |
+
+- **Options.** `token_secret` (the stored token), `team` (one team key), `api_url` (https only), and the
+  optional `status_in_progress` and `status_done` names. A key is refused as an option.
+- **Paging.** `listOpen` reads at most 10 pages, and fails past that rather than returning a partial list.
+  Label lookups are capped the same way.
+- **Writes.** A write is sent once. If its answer is lost or partly failed, the caller gets "outcome unknown".
+- **Token.** Sent only in the `authorization` header to the configured address; never in an error, a log
+  or the returned data.
+
+The user steps are in the user guide under "Linear work source".
 
 ## Secrets
 
@@ -1147,6 +1176,7 @@ export function register(api) {
 }
 ```
 
+- The config entry has no `credential`. It may leave out `hosts`, as above (`hosts: []` is the same); a list with a host is refused. An older Foundry refuses an entry without `hosts`, so write `hosts: []` there.
 - Every tool has `access: "read"`. A tool that writes is refused, and so is a connector with no tool.
   A tool name is 1 to 100 letters, digits, `.`, `_` or `-`; a name may be listed once.
 - The name is a connector id: 1 to 100 lower-case letters, digits, `.`, `_` or `-`, starting with a letter or a digit.
@@ -1181,6 +1211,10 @@ Options: `site` (an `https` address of a public host, or plain `http` for `local
 user, query or fragment) and `token_secret` (the name of a stored token, sent as a bearer token). Its tools are
 `search` and `read_page` (both `read`). Read it as a model for a read-only connector.
 
+`search` asks for `<site>search?q=<query>`, so the site must serve that address; a static site without a search
+endpoint answers `search` with an error, and `read_page` still works. Write `site` with a trailing `/`, because a
+relative address is resolved against it.
+
 ## Audit sinks
 
 `api.auditSink(sink)` supplies a sink that gets each line of the audit log (`audit.jsonl`) after it is
@@ -1210,12 +1244,21 @@ export function register(api) {
 - **The answer.** `send` answers `true` (delivered) or `false`, directly or as a promise. Anything else,
   a throw, or a timeout counts as not delivered. The batch is then tried again after 1 second, and the
   wait doubles up to 60 seconds. The place moves on only after `true`.
+- **Refused.** `send(lines, signal, answers)` gets a third argument, `answers`, which lists `"refused"`. Answer
+  `"refused"` only when the receiver refuses the lines for good (a wrong or expired token, a permanent 4xx
+  error); it is shown as a problem after the first try, and the batch is still tried again. Your sink must not
+  answer `"refused"` unless `answers` lists it: an older Foundry passes no list. A refusal stays shown until a
+  send works, so answer `false` for temporary failures (5xx, timeouts, network errors).
 - **Deadline.** Each send has 10 seconds. The `signal` is aborted at the deadline and when the plugin is
   disposed, so pass it to your HTTP call.
 - **Never blocking.** The audit write does not wait for a sink, and a sink cannot fail a write. Only the
   running server sends; a command that only loads the plugins sends nothing.
 - **At least once.** A line can arrive twice, for example after a restart or a crash before the place was
-  saved. Make the receiving side tolerate a repeat, for example with the line's `time` and `action`.
+  saved. When the admin has turned audit ids on (`scf audit ids on --older-versions-read-ids`), a line carries
+  an `id` (a UUID) that is the same on each send, so the receiver drops a repeat by `id`. Without an `id` (ids
+  off, or a line written before they were turned on), the receiver has no reliable key: keep the line, and do
+  not drop it by its body or `time` (two different events can look alike). A line written again by the role or
+  SCIM replay after a crash gets a new `id`.
 - **Lines removed first.** When the audit clean-up (`audit.retention_days`) removes lines before the sink
   sent them, they are not delivered. They are counted, and the problem list shows the count.
 - **Place.** Each sink keeps its place in `audit-sink-<name>.json` in the data folder. The file holds a
@@ -1259,6 +1302,13 @@ export function register(api) {
   `ignored` (an event that is not a fault: `{ ok, ignored }`), `invalid` (a body that is not a usable
   report: 400), `settings` (the repository's settings are not usable: 503), or `fault` with a report.
   Anything else counts as a failure (503). It may return a promise.
+- **Resolved (#1802).** `{ kind: "resolved", key }` says that the fault with that source key is resolved. The
+  core notes it (`{ ok, id, resolved: true, noted }`) and does not change the fault; a key the core does not
+  know is answered `{ ok, ignored }`. The core fills `request.answers` with the kinds it accepts
+  (`FAULT_WEBHOOK_ANSWERS` in `src/fault-sources/contract.ts`), so answer `resolved` only when that list
+  includes it; on an older core, answer `ignored`. A `resolved` answer for a fault that was never reported
+  is lost, because nothing is stored for it. Notes are kept in `product-faults.resolved.json`. The bundled
+  `plugins/pagerduty` plugin is the example: `incident.triggered` is a `fault`, `incident.resolved` a `resolved`.
 - **The report.** `key` is the source's own id of the fault (the same key is the same fault; at most 200
   characters and no control characters). `title` (up to 2000 characters) and `text` (up to 8000) are
   required; `frame` (1000), `culprit` (1000) and `link` (2000) are optional. The core redacts every text

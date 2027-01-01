@@ -3,7 +3,7 @@
 // past the baseline with the body the Foundry wrote, and merges → develop moves → the watcher clears the red state and the
 // stopped stories start again → the incident ends. Nothing sets a commit id: the fake gh reads the head from the fake remote.
 // (red-branch-chain.test.ts covers the same incident without flow runs, with its postmortem.)
-// test-budget: three real issue-gitflow runs (two stops and one fix with its merge); about 30 s on a heavily loaded machine.
+// test-budget: three real issue-gitflow runs (two stops and one fix with its merge); about 30 s on a heavily loaded machine, so the case has its own 3-minute timeout (three real flow runs while other suites run).
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -181,5 +181,5 @@ describe("the red branch chain, with the fix story run for real", () => {
     await check(at(63));
     expect(incidents().map((i) => i.end), "step 7: the incident ends").toEqual([at(63).toISOString()]);
     expect(acts.some((a) => a.startsWith("incident over (red-branch)")), "step 7: the end is announced").toBe(true);
-  });
+  }, 180_000);
 });

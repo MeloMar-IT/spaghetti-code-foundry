@@ -260,6 +260,9 @@ export function toHold(next: NextStep): Hold {
   return { issue: next.issue, title: next.title || undefined, reason: next.text, url: next.where.url, next };
 }
 
+/** Hold kinds that keep a bug story from going: it cannot take a code area while one of them holds (#2176). */
+const CANNOT_GO_KINDS: ReadonlySet<string> = new Set(["dependency", "usage_limit", "daily_budget", "user_limit", "project_limit", "sign_in", "capped", "parked"]);
+
 /** Every non-excluded issue a tick saw. */
 export interface TrackedIssue {
   issue: number; title: string; runId?: string; done?: boolean;
@@ -2367,9 +2370,19 @@ export class Watcher {
     let firstStarted = 0; // bug stories started or queued in this check
     // Code areas bug stories wait for: the runs that hold them (of this watcher, and of other watchers of this repository).
     const firstWaits = new Set<string>();
+    const peerReady = new Set<string>(); // areas a peer's bug story waits for and can take as soon as they are free
     for (const p of this.d.peers?.() ?? []) {
       if (p.watcher.id === this.cfg.id || p.watcher.github_repo !== this.repo || p.status.lastError) continue;
-      for (const t of p.issues) if (t.priority && t.claims && t.runId && this.stillClaims(t.runId, t.claims)) firstWaits.add(t.claims);
+      for (const t of p.issues) {
+        if (!t.priority || !t.claims || !t.runId || !this.stillClaims(t.runId, t.claims)) continue;
+        // A bug story its own watcher holds for a dependency or a limit cannot take the area: it does not claim it (#2176).
+        const last = (p.status.holds ?? []).find((h) => h.issue === t.issue);
+        if (last && CANNOT_GO_KINDS.has(last.next.kind)) continue;
+        firstWaits.add(t.claims);
+        // Its watcher last held it only for the area (a live holder, or a wait for the area): it goes as soon as the area
+        // is free, so the area is still its claim (#2176).
+        if (last && (last.next.kind === "one_at_a_time" || last.next.kind === "bug_first" || last.next.kind === "area_lock")) peerReady.add(t.claims);
+      }
     }
     const excluded = new Set(this.cfg.exclude_labels);
     const paused = await this.pausingPr();
@@ -2540,11 +2553,11 @@ export class Watcher {
       const n = issue.number;
       if (issue.labels.some((l) => excluded.has(l.name))) continue;
       const names = issue.labels.map((l) => l.name);
-      const worn = names.filter((l) => this.allStatus.includes(l));
+      let worn = names.filter((l) => this.allStatus.includes(l));
       let status = worn[0];
       let fixedToQueued = false;
       const wl = waitingLabelOf(names, this.L);
-      const mixed = !!wl && names.some((l) => l !== wl && this.allStatus.includes(l));
+      let mixed = !!wl && names.some((l) => l !== wl && this.allStatus.includes(l));
       // The newest run may be older than the cap of latestRuns(): then the uncapped index finds it.
       let run = runs.get(String(n));
       if (!run) {
@@ -2641,6 +2654,24 @@ export class Watcher {
         offNow.delete(n); delete track.labelOff;
         holds.push(this.held("done", issue, { runId: merged.runId }));
         continue;
+      }
+
+      // The needs-info label next to the queued label and nothing else (#2106): the story waits for answers, so the queued
+      // label goes. Only while nothing of the issue runs or waits, and again right before the write.
+      if (names.includes(this.L.needsInfo) && worn.includes(this.L.queued)
+        && worn.every((l) => l === this.L.needsInfo || l === this.L.queued)
+        && !job && queuedId === undefined && !this.issueHasWork(n, run)
+        && (!run || (run.status !== "running" && waitsAs(run, this.L.needsInfo, this.L)))) {
+        const wrote = await this.correctLabel(n, this.L.needsInfo, run?.runId ?? "none", [this.L.queued], {
+          alive, timeoutMs: this.labelFixMs, skipIf: closedNow(n), fresh: async () => !this.issueHasWork(n, run),
+        });
+        alive();
+        if (!wrote) continue;
+        this.act(`#${n} label ${this.L.queued} removed (it waits for answers: ${this.L.needsInfo} stays)`);
+        worn = worn.filter((l) => l !== this.L.queued);
+        status = worn[0];
+        mixed = false;
+        offNow.delete(n); delete track.labelOff;
       }
 
       // The working label, but nothing runs and no job waits, and the Foundry goes on by itself: it waits. Corrected here,
@@ -3039,15 +3070,18 @@ export class Watcher {
           this.act(`#${n} label → ${this.L.queued} (its run waits for its turn)`);
         }
         const holder = steppedAsideFor(run);
+        if ((resumable || lateDecision || lateAnswers.length) && (await holdForDeps(issue, run.runId))) { offNow.delete(n); delete track.labelOff; delete track.claims; continue; }
+        // A bug story claims the area only after its dependency check let it through (#2176).
         if (isFirst && holder && !paused) { firstWaits.add(holder); track.claims = holder; }
-        if ((resumable || lateDecision || lateAnswers.length) && (await holdForDeps(issue, run.runId))) { offNow.delete(n); delete track.labelOff; continue; }
-        if (resumable && !isFirst && holder && firstWaits.has(holder)) {
+        const areaQueue = this.d.scheduler.queue();
+        if (resumable && !isFirst && holder && firstWaits.has(holder) && (runIsLive(areaQueue, holder) || bugStoryLive(areaQueue, this.repo) || peerReady.has(holder))) {
           // A bug story waits for the same code area: it gets the area first. While the run that holds the area is still
-          // queued or running, that run is the known reason; without it, the bug story is (or is not) the reason.
-          const q = this.d.scheduler.queue();
+          // queued or running, that run is the known reason; else a live bug story is. With neither, nothing holds this
+          // story and it goes on (#2176).
+          const q = areaQueue;
           holds.push(runIsLive(q, holder)
             ? this.held("one_at_a_time", issue, { runId: run.runId, blockingRun: holder })
-            : this.bugFirst(issue, { runId: run.runId }));
+            : peerReady.has(holder) ? this.held("bug_first", issue, { runId: run.runId }) : this.bugFirst(issue, { runId: run.runId }));
         } else if (resumable && !projectLeft) {
           // the project reached its daily cap: the run would stop at its first step (#792)
           holds.push(this.held("project_limit", issue, { runId: run.runId }));
@@ -3485,7 +3519,7 @@ export class Watcher {
     const nums = list.map((i) => i.number);
     const runId = this.queue({
       kind: "run", flow, task: "", repo: this.d.repo,
-      vars: { ...this.cfg.vars, github_repo: this.repo, issues: nums.join(" "), needs_info_label: this.L.needsInfo, ...this.autoDefaultsVar() },
+      vars: { ...this.cfg.vars, github_repo: this.repo, issues: nums.join(" "), needs_info_label: this.L.needsInfo, status_label_names: JSON.stringify(this.allStatus), ...this.autoDefaultsVar() },
     }, { lockKey, source: `watcher ${this.cfg.id} precheck ${nums.map((x) => `#${x}`).join(" ")}`, ...firstMeta(first) });
     this.act(`checking ${nums.map((x) => `#${x}`).join(", ")} for open questions → run ${runId}`);
     hold("checking");

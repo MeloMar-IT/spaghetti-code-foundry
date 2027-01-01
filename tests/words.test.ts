@@ -8,8 +8,8 @@ const BANNED = ["hold", "precheck", "area lock", "jump_only"];
 const EXPLAIN = "how risky it is to create the smaller issues without you looking, 0–100";
 
 describe("glossary", () => {
-  it("has 47 distinct kinds", () => {
-    expect(new Set(KINDS).size).toBe(47);
+  it("has 48 distinct kinds", () => {
+    expect(new Set(KINDS).size).toBe(48);
   });
 
   const rows: [NextKind, WordFacts, string][] = [
@@ -41,6 +41,7 @@ describe("glossary", () => {
     ["bug_first", {}, "waiting — a bug story goes first"],
     ["budget_first", {}, "waiting — reliability work goes first"],
     ["queued", {}, "queued"],
+    ["queued", { testSlot: true }, "waiting for a test slot"],
     ["running", {}, "working"],
     ["interrupted", {}, "interrupted"],
     ["cancelled", {}, "cancelled"],
@@ -57,6 +58,7 @@ describe("glossary", () => {
     ["monitor_needs_you", { hotfix: true }, "waiting for you — approve a hotfix"],
     ["monitor_needs_you", { faultPerson: true }, "waiting for you — only a person can fix it"],
     ["home_changed", {}, "waiting for you — tests changed this computer"],
+    ["sonar_unscanned", {}, "waiting for you — SonarQube did not scan"],
     ["import_paused", {}, "waiting for you — confirm the import"],
     ["install_retired", {}, "retired — the work moved to another computer"],
     ["other_install", {}, "waiting for you — another Foundry is at work"],

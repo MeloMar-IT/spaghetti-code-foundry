@@ -1,5 +1,6 @@
 import type { MonitorConfig } from "../config.js";
 import type { RepairClass } from "./repairs.js";
+import { redStopRuns } from "./red-stops.js";
 import { cleanLine, outputErrorLines } from "../errors.js";
 import { stepVisits } from "../estimate.js";
 import { baselineVerdict, baselineReason, isKnownRedStop, isStoryFindingsStop } from "../failure.js";
@@ -11,7 +12,7 @@ import { branchRed, redFixBlocked, redFixFailed, redFixWaiting } from "./branch-
 import { deadChains } from "./chains.js";
 import { alikeParts, batchRed, firstOwnFix, redVisitKeys, staticChecksFailed, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
-import { developTurnHeld, developTurnTimeout } from "./develop-turn.js";
+import { developTurnHeld, developTurnLong, developTurnTimeout } from "./develop-turn.js";
 import { DETECTORS, failure, HOUR, rootFailure, iso, latest, nthOldest, ownerRepo, plural, reportable, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
 import type { Finding, FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
@@ -109,9 +110,10 @@ const stuckRun: Detector = {
 const sameStepFailing: Detector = {
   name: "same-step-failing",
   repair: "auto",
-  description: "The same step failed the run for several different issues in a short time, so the cause is probably the step or the project. A stop for a known red base, a held develop turn or the story's own findings is not counted.",
-  run({ now, config, runs }) {
+  description: "The same step failed the run for several different issues in a short time, so the cause is probably the step or the project. A red base (known, or judged from named tests), a held develop turn or the story's own findings is not counted.",
+  run({ now, config, runs, baseStops, baseReds }) {
     const { issues, within_hours } = config.same_step_failing;
+    const redRuns = redStopRuns(baseStops ?? [], baseReds);
     const from = now.getTime() - within_hours * HOUR;
     const groups = new Map<string, { flow: string; step: string; repo: string; issues: Set<string>; runs: number; times: number[]; firstOf: Map<string, number>; line: string; more: string[]; newest: number }>();
     for (const run of runs) {
@@ -121,6 +123,8 @@ const sameStepFailing: Detector = {
       if (/interrupted/.test(reason) || /^run budget of /.test(reason) || /^rejected\b/.test(failure(run).error)) continue;
       // The base branch is already known to be red: the red-base fix story and `branch-red` report it.
       if (isKnownRedStop(run.history)) continue;
+      // It named its failing tests on a commit judged red: the red-base handling took it over (#2107).
+      if (redRuns.has(run.runId)) continue;
       const issue = run.vars?.issue;
       if (!issue) continue;
       const { step, error, type, output } = rootFailure(run);
@@ -298,6 +302,10 @@ const orphanLock: Detector = {
   name: "orphan-lock",
   repair: "auto",
   description: "A lock is held by a run that is not running any more. Other runs wait for it and nothing frees it by itself.",
+  // While the lock read is unsure (cut, or with gaps), an area finding that is not listed is kept: the read failing is not a release.
+  // Otherwise, and for a run-lock finding, the 24-hour rule applies as before (abandoned).
+  clears: () => false,
+  abandoned: ({ asleep, areaLocksUnsure }, fingerprint) => !(fingerprint.startsWith("orphan-lock|area|") && areaLocksUnsure && !asleep),
   run({ now, asleep, config, areaLocks, active, queue, wokeAt }) {
     if (asleep) return [];
     const t = now.getTime();
@@ -792,7 +800,7 @@ const longWait: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, developTurnHeld, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed, redFixWaiting];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, developTurnHeld, developTurnLong, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed, redFixWaiting];
 
 export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS, rollbackProposed];
 

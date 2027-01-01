@@ -34,22 +34,34 @@ export interface FaultReport {
   link?: string;
 }
 
-/** What the plugin gets: a frozen request. `body` is a copy of the raw bytes, `secret` the stored signing secret. */
+/**
+ * The answer kinds this core accepts from webhook() (#1802). The core hands the list to every plugin in `request.answers`, so a newer
+ * plugin on an older core can tell that a kind (`resolved`) is not accepted and answers `ignored` instead.
+ */
+export const FAULT_WEBHOOK_ANSWERS = Object.freeze(["refused", "ignored", "invalid", "settings", "fault", "resolved"] as const);
+export type FaultWebhookAnswerKind = (typeof FAULT_WEBHOOK_ANSWERS)[number];
+
+/**
+ * What the plugin gets: a frozen request. `body` is a copy of the raw bytes, `secret` the stored signing secret. `answers` is the list
+ * of answer kinds the core accepts; the core always sets it, and a missing list (an older core) means the part-3 kinds without `resolved`.
+ */
 export interface FaultWebhookRequest {
   readonly repo: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly body: Buffer;
   readonly secret: string;
   readonly settings: Readonly<Record<string, string>>;
+  readonly answers?: readonly FaultWebhookAnswerKind[];
 }
 
-/** What the plugin answers. */
+/** What the plugin answers. `resolved`: the source says the fault with this key is resolved; the core notes it (an unknown key is ignored). */
 export type FaultWebhookAnswer =
   | { kind: "refused" }
   | { kind: "ignored" }
   | { kind: "invalid" }
   | { kind: "settings" }
-  | { kind: "fault"; fault: FaultReport };
+  | { kind: "fault"; fault: FaultReport }
+  | { kind: "resolved"; key: string };
 
 /**
  * What a polling plugin gets (#2038): a frozen request. `token` is the stored credential named by `fault_source.credential`, in memory
@@ -142,8 +154,9 @@ export function readFaultSource(source: unknown): { source: FaultSource } | { pr
 }
 
 const noControl = (s: string): boolean => !CONTROL.test(s);
+const KeySchema = z.string().min(1).max(MAX_REPORT_KEY).refine(noControl, "has a control character");
 const ReportSchema = z.object({
-  key: z.string().min(1).max(MAX_REPORT_KEY).refine(noControl, "has a control character"),
+  key: KeySchema,
   title: z.string().min(1).max(MAX_REPORT_TITLE).refine(noControl, "has a control character"),
   text: z.string().min(1).max(MAX_REPORT_TEXT).refine((s) => !TEXT_CONTROL.test(s), "has a control character"),
   frame: z.string().max(MAX_REPORT_FRAME).refine((s) => !TEXT_CONTROL.test(s), "has a control character").optional(),
@@ -156,6 +169,7 @@ const AnswerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("invalid") }),
   z.object({ kind: z.literal("settings") }),
   z.object({ kind: z.literal("fault"), fault: ReportSchema }),
+  z.object({ kind: z.literal("resolved"), key: KeySchema }),
 ]);
 
 /** A copy of a valid answer (extra fields dropped); undefined when `v` is not one. Never throws. */
@@ -164,6 +178,7 @@ export function checkFaultAnswer(v: unknown): FaultWebhookAnswer | undefined {
     const p = AnswerSchema.safeParse(v);
     if (!p.success) return undefined;
     const d = p.data;
+    if (d.kind === "resolved") return { kind: "resolved", key: d.key };
     if (d.kind !== "fault") return { kind: d.kind };
     const f = d.fault;
     return {
@@ -274,6 +289,8 @@ function frozenRequest(r: FaultWebhookRequest): FaultWebhookRequest {
     body: Buffer.from(r.body),
     secret: r.secret,
     settings: Object.freeze({ ...r.settings }),
+    // always the core's own list, never the caller's
+    answers: FAULT_WEBHOOK_ANSWERS,
   });
 }
 

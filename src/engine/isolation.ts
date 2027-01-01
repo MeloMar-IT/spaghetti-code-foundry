@@ -1,6 +1,7 @@
 import { hasStoredSignIn } from "../auth/repos.js";
 import { getUser } from "../auth/users.js";
 import type { Config } from "../config.js";
+import { onPlatformHost } from "../code-platforms/project.js";
 import type { Engine } from "./execute.js";
 import { DEFAULT_WORKSPACE } from "../workspaces/list.js";
 import { NO_COMMIT_IDENTITY } from "./guards.js";
@@ -22,8 +23,15 @@ export function heldWorkspace(workspace: string | undefined): boolean {
 }
 
 /** Does a run of this owner on this repository run without the machine's login? A team's run never has it. Fails closed. */
-export function stepIsolated(owner: string | undefined, githubRepo: string | undefined, workspace?: string): boolean {
+export function stepIsolated(
+  owner: string | undefined,
+  githubRepo: string | undefined,
+  workspace?: string,
+  config?: Partial<Pick<Config, "code_platform" | "code_platform_hosts">>,
+): boolean {
   if (heldWorkspace(workspace)) return true;
+  // a repository on a plugin platform host never uses the machine's login (#2008)
+  if (config && onPlatformHost(config, githubRepo)) return true;
   if (!owner) return false;
   try {
     const user = getUser(owner);
@@ -190,7 +198,7 @@ export function stepIsolation(
   holds = false,
 ): { who: CommitIdentity } | { refused: string } | undefined {
   const { owner } = engine.summary;
-  if (!holds && !stepIsolated(owner, vars.github_repo, engine.summary.workspace)) return undefined;
+  if (!holds && !stepIsolated(owner, vars.github_repo, engine.summary.workspace, engine.config)) return undefined;
   const who = commitIdentity(engine.config, owner);
   return who ? { who } : { refused: NO_COMMIT_IDENTITY };
 }

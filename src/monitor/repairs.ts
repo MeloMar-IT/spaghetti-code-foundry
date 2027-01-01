@@ -21,7 +21,7 @@ export const REPAIRS: readonly Repair[] = [
   { name: "start-service", repair: "auto", where: "src/services/supervisor.ts", description: "A managed service that is not running is started again." },
   { name: "restart-wedged-server", repair: "auto", where: "src/ops/watchdog.ts", description: "When the queue or the watchers stand still while work is ready, the watchdog restarts the server, at most once in 24 hours." },
   { name: "safe-restart", repair: "auto", where: "src/server/api-restart.ts", description: "After a new version, a moved data folder or a changed setting, the server restarts once no run is active." },
-  { name: "correct-labels", repair: "auto", where: "src/queue/watcher.ts", description: "An issue's status label that does not match its newest run is corrected." },
+  { name: "correct-labels", repair: "auto", where: "src/queue/watcher.ts", description: "An issue's status label that does not match its newest run is corrected, and a needs-info label next to the queued label keeps only needs-info." },
   { name: "completed-dependency", repair: "auto", where: "src/queue/deps.ts", description: "A dependency on an issue closed as completed counts as done." },
   { name: "memory-restart", repair: "auto", where: "src/memory-watch.ts", description: "When the server's memory stays above its limit, it restarts at the next safe moment." },
   { name: "hotfix-merge", repair: "auto", where: "scripts/build-flows.mjs", description: "With Hotfixes on, a bug story is merged into main and then into develop." },
@@ -36,7 +36,7 @@ export const REPAIRS: readonly Repair[] = [
   { name: "close-bot-pr", repair: "auto", where: "src/bot-prs.ts", description: "A pull request of a dependency-update bot is closed and its branch deleted, in a repository set to close them." },
   { name: "release-held", repair: "auto", where: "scripts/build-flows.mjs", description: "When develop's tests or GitHub CI are red, the release to main is held and one fix story is filed for the red commit." },
   { name: "ask-foundry-action", repair: "auto", where: "src/server/help-alone.ts", description: "With acting alone on, Ask Foundry resumes a failed run or restarts a failed story that a person asked it to, without a press." },
-  { name: "self-heal-action", repair: "auto", where: "src/server/help-self-heal-act.ts", description: "With acting alone on, the Foundry resumes or retries a failed run it looked into, corrects its story's label or files a story." },
+  { name: "self-heal-action", repair: "auto", where: "src/server/help-self-heal-act.ts", description: "With acting alone on, the Foundry resumes (also from an earlier step) or retries a failed run it looked into, corrects its label or files a story." },
 ];
 
 export const isRepairName = (x: unknown): x is RepairName => REPAIRS.some((r) => r.name === x);

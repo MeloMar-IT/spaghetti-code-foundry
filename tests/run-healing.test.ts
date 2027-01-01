@@ -10,7 +10,7 @@ import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { loadRun, saveRun, type RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { healingReport } from "../src/monitor/healing-history.js";
-import { askedRuns, failureOf, healerOfQueued, healerOfResume, healingDigestLines, healingFigures, healingOf, healingRunOf, noteFailure, noteStart, noteSuccess, type HealingRun, type RunHealing } from "../src/monitor/healing.js";
+import { addResume, askedRuns, wholeResumesBy, failureOf, healerOfQueued, healerOfResume, healingDigestLines, healingFigures, healingOf, healingRunOf, noteFailure, noteStart, noteSuccess, type HealingRun, type RunHealing } from "../src/monitor/healing.js";
 import { runDigest } from "../src/ops/cli.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 
@@ -150,6 +150,29 @@ describe("the figures", () => {
   });
 });
 
+describe("who made the resumes (#2163)", () => {
+  it("adds one resume to the record", () => {
+    expect(addResume(undefined, "rule")).toEqual({ rule: 1, owner: 0 });
+    expect(addResume({ rule: 1, owner: 0 }, "owner")).toEqual({ rule: 1, owner: 1 });
+  });
+
+  it("starts from zero on a malformed record", () => {
+    for (const bad of [{ rule: -1, owner: 0 }, "x", { rule: 1.5, owner: 0 }, null, [1, 2]]) expect(addResume(bad, "owner")).toEqual({ rule: 0, owner: 1 });
+  });
+
+  it("trusts the record only when it covers every resume", () => {
+    expect(wholeResumesBy({ resumes: 2, resumesBy: { rule: 1, owner: 1 } })).toEqual({ rule: 1, owner: 1 });
+    expect(wholeResumesBy({ resumesBy: { rule: 0, owner: 0 } })).toEqual({ rule: 0, owner: 0 });
+    expect(wholeResumesBy({ resumes: 2, resumesBy: { rule: 1, owner: 0 } })).toBeUndefined(); // an older version resumed it too
+    expect(wholeResumesBy({ resumes: 1, resumesBy: { rule: 1, owner: 1 } })).toBeUndefined();
+    expect(wholeResumesBy({ resumes: 1 })).toBeUndefined();
+    expect(wholeResumesBy({ resumes: 1.5, resumesBy: { rule: 1, owner: 0 } })).toBeUndefined();
+    expect(wholeResumesBy({ resumes: 1, resumesBy: { rule: "1", owner: 0 } })).toBeUndefined();
+    expect(wholeResumesBy({ resumes: 0, resumesBy: { rule: -1, owner: 1 } })).toBeUndefined();
+    expect(wholeResumesBy({ resumes: 1, resumesBy: "x" })).toBeUndefined();
+  });
+});
+
 describe("the engine records it", () => {
   let tmp: string;
   let repo: string;
@@ -184,6 +207,15 @@ describe("the engine records it", () => {
     expect(done.status).toBe("succeeded");
     expect(only(done)).toMatchObject({ owner: { at: expect.any(String) }, endedAt: expect.any(String) });
     expect(await report()).toMatchObject({ failed: 1, owner: 1 });
+  });
+
+  it("records who made each resume in the same save as the count (#2163)", async () => {
+    const s = await go();
+    await again(s.runId, { healer: "rule" }); // still fails
+    expect(loadRun(runsDir, s.runId)).toMatchObject({ resumes: 1, resumesBy: { rule: 1, owner: 0 } });
+    fix();
+    await again(s.runId, { actor: { kind: "cli" } });
+    expect(loadRun(runsDir, s.runId)).toMatchObject({ resumes: 2, resumesBy: { rule: 1, owner: 1 } });
   });
 
   it.each([

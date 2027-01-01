@@ -120,6 +120,13 @@ export function stepsOf(run: RunSummary): string[] {
   return [...new Set((run.history ?? []).map((h) => h.id))].filter((id) => STEP_ID.test(id) && inFlow.has(id));
 }
 
+/** The steps of `stepsOf(run)` that come before the failed step; none when the failed step is not among them. */
+export function stepsBefore(run: RunSummary, failed: string): string[] {
+  const all = stepsOf(run);
+  const i = all.indexOf(failed);
+  return i < 0 ? [] : all.slice(0, i);
+}
+
 /** Whether the action would still make sense for the run now. */
 export function applies(action: string, run: RunSummary | undefined, scheduler: Scheduler): boolean {
   if (!run) return false;

@@ -2,7 +2,7 @@ import type { BotPrsAsk } from "../bot-prs.js";
 import type { RollbackInput } from "../environments/watch-store.js";
 import type { CiMainRed, CiRed } from "../ci-watch.js";
 import type { LiveRed } from "../red-base.js";
-import type { BurningTarget, EdgeTarget, LowTarget, PendingTarget } from "../reliability/budget.js";
+import type { BurningTarget, EdgeTarget, LowTarget, PendingTarget, ShrinkTarget } from "../reliability/budget.js";
 import type { TargetId } from "../reliability/targets.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
@@ -21,6 +21,7 @@ import type { SelfTests } from "../self-tests.js";
 import type { Evidence, Finding, FindingInput, Severity } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import type { RepairClass } from "./repairs.js";
+import type { RunStop } from "./red-stops.js";
 import type { RepairSubject } from "./repair-state.js";
 import type { EvidenceState, MeasuredRun } from "./slo-input.js";
 import type { TestTimeSample } from "./test-times.js";
@@ -47,6 +48,12 @@ export interface FixRun {
 /** A lock the lock tool honours. `orphanSince` is set while its owner is not running. No run id. */
 export interface AreaLock { repo: string; areas: string[]; at: string; orphanSince?: string }
 
+/** A lock file of the lock tool that holds `@develop` (the merge turn), with the workspace of its lock folder. The run id is only to find the run: never in a finding. */
+export interface DevelopLock { repo: string; runId: string; at: string; workspace: string }
+
+/** What the lock read could not see: `all` counts whole lists that could not be read (or cut), `folders` are lock folders (`workspace/folder`, or `workspace/*` for a whole workspace that was not read to the end) with a file that could not be read. */
+export interface LockGaps { all: number; folders: string[] }
+
 /** Everything a detector may look at. Plain data: no detector calls an AI or GitHub. */
 export interface DetectorInput {
   now: Date;
@@ -57,6 +64,8 @@ export interface DetectorInput {
   runs: RunSummary[];
   watchers: { cfg: WatcherConfig; status: WatcherStatus; issues?: TrackedIssue[] }[];
   log: LogLine[];
+  /** Baseline stop records of the failed runs (baseline-stop.json); undefined: not read. */
+  baseStops?: RunStop[];
   rate?: RateReading;
   /** The queue as it is now. */
   queue: ReturnType<Scheduler["queue"]>;
@@ -70,8 +79,18 @@ export interface DetectorInput {
   wokeAt?: string;
   /** Runs that run now. */
   active?: ActiveRun[];
+  /** The `@develop` locks, story runs included, as far as they were read; undefined: no lock read at all, nothing is judged and nothing is closed. */
+  developLocks?: DevelopLock[];
+  /** Where some lock, holder or waiter could not be read, so nothing is closed: `workspace/folder`, `workspace/*` (a whole workspace) or `*` (everywhere). */
+  developUnsure?: string[];
+  /** Live holders that could not be read (another process drives them): reported without a name. */
+  developAnonymous?: DevelopLock[];
+  /** Live holders that this server does not run (another process drives them), loaded from the run folder. */
+  developExternal?: ActiveRun[];
   /** Area locks that the lock tool honours. */
   areaLocks?: AreaLock[];
+  /** The lock read was cut or had gaps: an area lock that is not listed may still be there, so no area finding is closed by its absence. */
+  areaLocksUnsure?: boolean;
   /** When a job last started (or the scheduler was created). */
   lastStart?: string;
   /** When a story-lane job last started since the process began (not refinement runs or chores); undefined: none yet. */
@@ -128,6 +147,8 @@ export interface ErrorBudgetReading {
   burning?: BurningTarget[];
   /** Targets one bad event from a used-up budget (#1527). */
   edge?: EdgeTarget[];
+  /** Targets used up at the 24-hour mark as old events leave the window (#2154). */
+  shrink?: ShrinkTarget[];
   /** Targets that running stories which already needed help would use up (#2036). */
   pending?: PendingTarget[];
   /** The pending stories cannot be judged now: an open pending finding stays (#2036). */

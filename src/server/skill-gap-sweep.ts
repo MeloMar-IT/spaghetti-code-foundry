@@ -15,7 +15,8 @@ import { improveSignals, libraryNamesOf, mergeLibrary, publishedLibrarySkills, t
 import { sourceQualifiedId } from "../skills/normalize.js";
 import { discoverSkills } from "../skills/registry.js";
 import { readSkillSelections, SELECTIONS_FILE } from "../skills/selections.js";
-import { readSources, SOURCES_FILE } from "../skills/sources.js";
+import { libraryNote, librarySource, withLibrarySource } from "../skills/library-source.js";
+import { readSources, SOURCES_FILE, type SkillLibrarySource } from "../skills/sources.js";
 import { storeFor, type StoryStore } from "../stories/store.js";
 
 // The sweeper for skill gaps (#776): an hourly in-process tick (and a kick when a run stops for skills). It turns the runs and the
@@ -34,10 +35,19 @@ export const GAP_FAILED = "the skill gap check failed; nothing more was opened";
 export interface LibraryInput { names: readonly string[]; digests: ReadonlyMap<string, string>; qualify: (name: string) => string }
 
 /** The selections of the source whose repository is `repo`, read from the source and selection files of the working folder. Never throws; no source: nothing. */
-export function libraryInputFromFiles(repo: string, cwd: string = process.cwd(), today: string = new Date().toISOString().slice(0, 10)): LibraryInput {
+export function libraryInputFromFiles(
+  repo: string,
+  cwd: string = process.cwd(),
+  today: string = new Date().toISOString().slice(0, 10),
+  library?: SkillLibrarySource,
+  say?: (line: string) => void,
+): LibraryInput {
   const none: LibraryInput = { names: [], digests: new Map(), qualify: (n) => n };
   try {
-    const src = readSources(resolve(cwd, SOURCES_FILE));
+    const read = readSources(resolve(cwd, SOURCES_FILE));
+    const note = libraryNote(read, library);
+    if (note !== undefined) say?.(`NOTE ${note}`);
+    const src = withLibrarySource(read, library);
     if (src.state !== "ok") return none;
     const want = repo.toLowerCase();
     const source = src.manifest.sources.find((x) => x.status === "enabled" && githubNameOf(x.repository)?.toLowerCase() === want);
@@ -106,8 +116,7 @@ export function skillGapSweeper(d: SkillGapSweeperDeps): SkillGapSweeper {
   });
 
   /** The administrator's record of the skill library, or a fixed sentence why there is none. */
-  function recordFor(repo: string): { rec: RepoRecord } | { problem: string } {
-    const records = (d.repos ?? listAllRepos)();
+  function recordFor(repo: string, records: readonly RepoRecord[]): { rec: RepoRecord } | { problem: string } {
     if (!skillLibraryFor(repo, records)) return { problem: GAP_NOT_LIBRARY };
     const want = githubNameOf(`https://github.com/${repo}`);
     const rec = records.find((r) => githubNameOf(r.url) === want && r.settings?.kind === "skill-library" && !userAccount(r.owner));
@@ -144,7 +153,8 @@ export function skillGapSweeper(d: SkillGapSweeperDeps): SkillGapSweeper {
   async function body(): Promise<void> {
     const cfg = d.config().skills.authoring;
     if (!cfg?.repository) return;
-    const found = recordFor(cfg.repository);
+    const records = (d.repos ?? listAllRepos)();
+    const found = recordFor(cfg.repository, records);
     if ("problem" in found) return sayOnce(found.problem);
     const runs = d.runs();
     const skills = d.skills?.() ?? [];
@@ -154,7 +164,10 @@ export function skillGapSweeper(d: SkillGapSweeperDeps): SkillGapSweeper {
     if (merged.changed) {
       try { writeGapLedger({ ...old, repository: cfg.repository.toLowerCase(), library: merged.library }, file); } catch { /* the next tick tries again */ }
     }
-    const lib = libraryNamesOf({ ...(d.libraryNames ?? libraryInputFromFiles)(cfg.repository), ledger: Object.keys(merged.library) });
+    const names = d.libraryNames
+      ? d.libraryNames(cfg.repository)
+      : libraryInputFromFiles(cfg.repository, undefined, undefined, librarySource(d.config().skills, records), say);
+    const lib = libraryNamesOf({ ...names, ledger: Object.keys(merged.library) });
     const installed = skills.filter((s): s is SweepSkill & LibSkill => typeof s.key === "string" && typeof s.digest === "string" && typeof s.version === "string");
     const signals = [
       ...gapSignals({ now: now(), runs, findings: d.findings?.() ?? [], skills }),

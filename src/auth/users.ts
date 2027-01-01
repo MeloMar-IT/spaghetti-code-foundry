@@ -22,7 +22,7 @@ import { dataHome, readJsonFile, withAuthLock, writeJsonFile, type StoreError } 
 import { RESET_MAIL_BOOT, ResetMailNotKept, addResetMailLocked, dropResetMail, holdResetMail, otherResetMailsLocked, readResetMails, releaseResetMail, storeResetMailToken } from "./reset-mails.js";
 import { passwordFingerprint, readResetLinks, writeResetLinks, type ResetLink } from "./reset-links.js";
 
-export type UserErrorCode = "bad-name" | "bad-email" | "bad-password" | "email-taken" | "admin-exists" | "not-found" | "last-admin" | "bad-role" | "has-password" | "wrong-password" | "no-password" | "bad-limits" | "provider-account" | "service-account" | "name-taken" | "bad-answer" | "blocked" | "break-glass" | "changed" | "bad-jira-account" | "jira-account-taken";
+export type UserErrorCode = "bad-name" | "bad-email" | "bad-password" | "email-taken" | "admin-exists" | "not-found" | "last-admin" | "bad-role" | "has-password" | "wrong-password" | "no-password" | "bad-limits" | "provider-account" | "service-account" | "name-taken" | "bad-answer" | "blocked" | "break-glass" | "changed" | "bad-jira-account" | "jira-account-taken" | "bad-linear-user" | "linear-user-taken";
 
 /** A problem with what the caller asked for (not with the file). The message is safe to show. */
 export class UserError extends Error {
@@ -185,6 +185,8 @@ const UserSchema = z
       .optional(),
     /** Only a person: the Jira account id an admin mapped to it (#1947). Written only when set. */
     jiraAccountId: z.string().regex(WORK_AUTHOR_ID_RE).optional(),
+    /** Only a person: the Linear user id an admin mapped to it (#2100). Written only when set. */
+    linearUserId: z.string().regex(WORK_AUTHOR_ID_RE).optional(),
     /**
      * Only a provider account the company directory changed through SCIM (#1709). `change`: the id of its latest change, so a cut-off
      * change is known to have reached this file or not. `blocked`: the directory made the block that stands now; every other change of
@@ -201,7 +203,7 @@ const UserSchema = z
 export function accountProblem(u: z.infer<typeof UserSchema>): string | undefined {
   if (u.kind === "service") {
     if (u.role !== "user") return "service with a role";
-    if (u.passwordHash !== undefined || u.passwordLink || u.source !== undefined || u.workspace !== undefined || u.breakGlass || u.view !== undefined || u.metricsSharing !== undefined || u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.jiraAccountId !== undefined) return "service with person fields";
+    if (u.passwordHash !== undefined || u.passwordLink || u.source !== undefined || u.workspace !== undefined || u.breakGlass || u.view !== undefined || u.metricsSharing !== undefined || u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.jiraAccountId !== undefined || u.linearUserId !== undefined) return "service with person fields";
     if (u.scope === undefined) return "service without scope";
     if (u.email !== `${u.id}@${SERVICE_EMAIL_DOMAIN}`) return "service with a wrong e-mail";
     return undefined;
@@ -222,6 +224,7 @@ const FileSchema = z
     const emails = new Set<string>();
     const links = new Set<string>();
     const jira = new Set<string>();
+    const linear = new Set<string>();
     let marks = 0;
     f.users.forEach((u, i) => {
       if (u.breakGlass && u.source === "provider") ctx.addIssue({ code: "custom", message: "break-glass on provider", path: ["users", i, "breakGlass"] });
@@ -240,6 +243,10 @@ const FileSchema = z
         if (jira.has(u.jiraAccountId)) ctx.addIssue({ code: "custom", message: "duplicate", path: ["users", i, "jiraAccountId"] });
         jira.add(u.jiraAccountId);
       }
+      if (u.linearUserId !== undefined) {
+        if (linear.has(u.linearUserId)) ctx.addIssue({ code: "custom", message: "duplicate", path: ["users", i, "linearUserId"] });
+        linear.add(u.linearUserId);
+      }
       const problem = accountProblem(u);
       if (problem) ctx.addIssue({ code: "custom", message: problem, path: ["users", i, "kind"] });
       if (ids.has(u.id)) ctx.addIssue({ code: "custom", message: "duplicate", path: ["users", i, "id"] });
@@ -251,7 +258,7 @@ const FileSchema = z
 
 export type User = z.infer<typeof UserSchema>;
 /** The account fields that only newer versions know (grants, group access, hand grants, SCIM state, Jira account); see users-downgrade.ts. */
-export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true, owedAudit: true, scim: true, jiraAccountId: true });
+export const NewerAccountFieldsSchema = UserSchema.pick({ grants: true, groupAccess: true, handGrants: true, owedAudit: true, scim: true, jiraAccountId: true, linearUserId: true });
 /** Every key of an account record. */
 export const ACCOUNT_FIELDS: readonly string[] = Object.keys(UserSchema.shape);
 /** Why `file` is not a valid users.json, or undefined. */
@@ -275,7 +282,7 @@ export const holdsAccessFields = (u: Pick<User, "grants" | "groupAccess" | "hand
   u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined || u.owedAudit !== undefined || u.scim !== undefined;
 
 /** True for an account that holds a field the older version does not know (grants, group access, hand grants, owed audit lines, SCIM state, Jira account). */
-export const holdsNewerFields = (u: User): boolean => holdsAccessFields(u) || u.jiraAccountId !== undefined;
+export const holdsNewerFields = (u: User): boolean => holdsAccessFields(u) || u.jiraAccountId !== undefined || u.linearUserId !== undefined;
 
 /** True when the file holds data the older version rejects: an account with a newer field, or a pending Jira audit line. */
 export const holdsNewerData = (file: Pick<UsersFile, "users" | "pendingJiraAudit">): boolean =>
@@ -486,19 +493,33 @@ export function checkJiraAccountId(input: unknown): string | null {
  * and the removal writes the line twice (with the same time), never zero times.
  */
 export function setJiraAccount(id: string, accountId: string | null, opts?: ChangeOptions): { user: User; changed: boolean } {
-  const wanted = checkJiraAccountId(accountId);
+  return setMapping("jiraAccountId", id, checkJiraAccountId(accountId), {
+    changedText: "users.json is prepared for an older version: Jira accounts cannot be changed until scf user downgrade-undo has put the saved fields back",
+    taken: "jira-account-taken",
+    takenText: "this Jira account is mapped to another account",
+  }, opts);
+}
+
+/** The shared body of setJiraAccount and setLinearUser (the crash-safe order is described at setJiraAccount). */
+function setMapping(
+  field: "jiraAccountId" | "linearUserId",
+  id: string,
+  wanted: string | null,
+  words: { changedText: string; taken: UserErrorCode; takenText: string },
+  opts?: ChangeOptions,
+): { user: User; changed: boolean } {
   const by = opts?.by;
   return withAuthLock(() => {
     // An older version rejects this field and the owed mark: nothing is written while users.json is prepared for it.
-    if (downgradeCompatLocked()) throw new UserError("changed", "users.json is prepared for an older version: Jira accounts cannot be changed until scf user downgrade-undo has put the saved fields back");
+    if (downgradeCompatLocked()) throw new UserError("changed", words.changedText);
     const file = settleJiraAuditLocked();
     const u = file.users.find((o) => o.id === id);
     if (!u) throw new UserError("not-found", "no such account");
     noService(u);
-    if (wanted !== null && file.users.some((o) => o.id !== id && o.jiraAccountId === wanted)) throw new UserError("jira-account-taken", "this Jira account is mapped to another account");
-    if (u.jiraAccountId === (wanted ?? undefined)) return { user: u, changed: false };
-    const { jiraAccountId: _old, ...rest } = u;
-    const user: User = wanted === null ? rest : { ...rest, jiraAccountId: wanted };
+    if (wanted !== null && file.users.some((o) => o.id !== id && o[field] === wanted)) throw new UserError(words.taken, words.takenText);
+    if (u[field] === (wanted ?? undefined)) return { user: u, changed: false };
+    const { [field]: _old, ...rest } = u;
+    const user: User = wanted === null ? rest : { ...rest, [field]: wanted };
     const next: UsersFile = { ...file, users: file.users.map((o) => (o.id === id ? user : o)) };
     if (by === undefined) {
       writeUsersFileLocked(next);
@@ -554,6 +575,37 @@ export function userByJiraAccount(accountId: string): User | undefined {
 export function listJiraAccounts(): { id: string; name: string; accountId: string }[] {
   const out: { id: string; name: string; accountId: string }[] = [];
   for (const u of listUsers()) if (u.jiraAccountId !== undefined) out.push({ id: u.id, name: u.name, accountId: u.jiraAccountId });
+  return out;
+}
+
+// ---- Linear users (#2100) --------------------------------------------------------------------------
+
+/** `null` passes; a Linear user id is returned; anything else is a `bad-linear-user` error. */
+export function checkLinearUserId(input: unknown): string | null {
+  if (input === null) return null;
+  if (typeof input === "string" && WORK_AUTHOR_ID_RE.test(input)) return input;
+  throw new UserError("bad-linear-user", "the Linear user id must be 1 to 128 letters, digits, colons, dashes or underscores");
+}
+
+/** Maps a Linear user id to a person account, or removes it (`null`). Works like setJiraAccount (one id, one account; the audit line never holds the id). */
+export function setLinearUser(id: string, linearUserId: string | null, opts?: ChangeOptions): { user: User; changed: boolean } {
+  return setMapping("linearUserId", id, checkLinearUserId(linearUserId), {
+    changedText: "users.json is prepared for an older version: Linear users cannot be changed until scf user downgrade-undo has put the saved fields back",
+    taken: "linear-user-taken",
+    takenText: "this Linear user is mapped to another account",
+  }, opts);
+}
+
+/** The person account a Linear user id is mapped to; undefined for no mapping or a value that is not an id. */
+export function userByLinearUser(linearUserId: string): User | undefined {
+  if (typeof linearUserId !== "string" || !WORK_AUTHOR_ID_RE.test(linearUserId)) return undefined;
+  return listUsers().find((u) => u.kind !== "service" && u.linearUserId === linearUserId);
+}
+
+/** The accounts that have a Linear user id, in file order. */
+export function listLinearUsers(): { id: string; name: string; linearUserId: string }[] {
+  const out: { id: string; name: string; linearUserId: string }[] = [];
+  for (const u of listUsers()) if (u.linearUserId !== undefined) out.push({ id: u.id, name: u.name, linearUserId: u.linearUserId });
   return out;
 }
 

@@ -2,7 +2,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LOGOUT_RESERVE,
   MAX_REDIRECTING,
+  REASON_BAD,
   REASON_BUSY,
+  REASON_FINISH_BAD,
+  REASON_TAKEN,
+  REASON_THREW,
+  finishIdentity,
+  identityProblems,
+  reportIdentityProblem,
   REASON_REDIRECT_BAD,
   REASON_REDIRECT_BUSY,
   REASON_REDIRECT_THREW,
@@ -190,5 +197,116 @@ describe("redirectIdentity", () => {
     expect(reasons).not.toContain(REASON_BUSY);
     for (const r of release) r();
     for (const w of await Promise.all(waiting)) expect(w.kind).toBe("ok");
+  });
+});
+
+describe("a refused or unproven call, and clearing (#2150)", () => {
+  const refusal = () => Object.assign(new Error("no"), { signInRefused: true });
+  const fresh = (p: Partial<IdentityProvider>): IdentityProvider => ({ resolve: () => null, ...p });
+  const reasonsNow = () => identityProblems().map((p) => p.reason);
+
+  it("a refusal mark gives no report, for redirect (sync and async), finish and resolve", async () => {
+    let mode: "sync" | "async" = "sync";
+    supply(
+      fresh({
+        resolve: () => {
+          throw refusal();
+        },
+        redirect: () => {
+          if (mode === "sync") throw refusal();
+          return Promise.reject(refusal());
+        },
+        finish: () => {
+          throw refusal();
+        },
+      }),
+    );
+    expect((await redirectIdentity("callback", REQ)).kind).toBe("error");
+    mode = "async";
+    expect((await redirectIdentity("callback", REQ)).kind).toBe("error");
+    expect((await finishIdentity(REQ, {})).kind).toBe("error");
+    expect((await resolveIdentity(REQ)).kind).toBe("error");
+    expect(reasons).toEqual([]);
+    expect(identityProblems()).toEqual([]);
+  });
+
+  it("a mark as a getter, as a non-true value, or on a Proxy (no trap runs) is a fault", async () => {
+    let traps = 0;
+    const handler = new Proxy({}, { get: () => () => void traps++ }) as ProxyHandler<object>;
+    const thrown: unknown[] = [
+      Object.defineProperty(new Error("x"), "signInRefused", { get: () => true }),
+      Object.assign(new Error("x"), { signInRefused: "yes" }),
+      new Proxy(refusal(), handler),
+    ];
+    let i = 0;
+    supply(
+      fresh({
+        redirect: () => {
+          throw thrown[i++];
+        },
+      }),
+    );
+    for (let n = 0; n < thrown.length; n++) expect((await redirectIdentity("callback", REQ)).kind).toBe("error");
+    expect(reasons).toEqual([REASON_REDIRECT_THREW]);
+    expect(traps).toBe(0);
+  });
+
+  it("a proven redirect clears the redirect reasons only; unproven clears nothing; a fault that comes back is reported again", async () => {
+    let step: "throw" | "good" | "unproven" = "throw";
+    supply(
+      fresh({
+        resolve: () => {
+          throw new Error("x");
+        },
+        redirect: () => {
+          if (step === "throw") throw new Error("x");
+          return step === "good" ? { location: "/" } : { location: "/", unproven: true };
+        },
+      }),
+    );
+    await resolveIdentity(REQ);
+    await redirectIdentity("callback", REQ);
+    expect(identityProblems()).toEqual([
+      { plugin: "t", reason: REASON_THREW },
+      { plugin: "t", reason: REASON_REDIRECT_THREW },
+    ]);
+    step = "unproven";
+    expect((await redirectIdentity("callback", REQ)).kind).toBe("ok");
+    expect(reasonsNow()).toContain(REASON_REDIRECT_THREW);
+    step = "good";
+    expect((await redirectIdentity("callback", REQ)).kind).toBe("ok");
+    expect(reasonsNow()).toEqual([REASON_THREW]); // the reason of resolve stays: another function
+    step = "throw";
+    await redirectIdentity("callback", REQ);
+    expect(reasons).toEqual([REASON_THREW, REASON_REDIRECT_THREW, REASON_REDIRECT_THREW]);
+  });
+
+  it("resolve and finish clear their own reasons; TAKEN stays", async () => {
+    let bad = true;
+    supply(fresh({ resolve: () => (bad ? ({ id: "x" } as never) : null), finish: () => (bad ? { location: "https://idp.example.invalid/a" } : { location: "/a" }) }));
+    await resolveIdentity(REQ);
+    await finishIdentity(REQ, {});
+    reportIdentityProblem(REASON_TAKEN);
+    expect(reasonsNow()).toEqual([REASON_BAD, REASON_FINISH_BAD, REASON_TAKEN]);
+    bad = false;
+    expect((await resolveIdentity(REQ)).kind).toBe("none");
+    expect(reasonsNow()).toEqual([REASON_FINISH_BAD, REASON_TAKEN]);
+    expect((await finishIdentity(REQ, {})).kind).toBe("ok");
+    expect(reasonsNow()).toEqual([REASON_TAKEN]);
+  });
+
+  it("refused calls free their places, and with no provider there are no problems", async () => {
+    expect(identityProblems()).toEqual([]);
+    supply(
+      fresh({
+        redirect: () => {
+          throw refusal();
+        },
+      }),
+    );
+    for (let n = 0; n < MAX_REDIRECTING + 2; n++) expect((await redirectIdentity("callback", REQ)).kind).toBe("error");
+    expect(reasons).toEqual([]);
+    disposeIdentity("t");
+    expect(identityProblems()).toEqual([]);
   });
 });

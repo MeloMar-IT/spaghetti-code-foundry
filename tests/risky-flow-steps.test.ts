@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { loadFlow } from "../src/flow/load.js";
 import type { ClaudeStep, ShellStep } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
-import { cleanup, project } from "./helpers/risky.js";
+import { cleanup, project, temp } from "./helpers/risky.js";
 
 afterAll(cleanup);
 
@@ -25,9 +25,9 @@ describe("the risky-area steps in the story flows", () => {
     const at = ids.indexOf("risky_check");
     expect(ids[ids.indexOf("security_settle") + 1]).toBe("risky_check");
     expect(ids.indexOf("run_tests_2")).toBeLessThan(at);
-    const risky = ["risky_check", "risky_round", "reliability_review", "reliability_question", "reliability_reread", "reliability_pass_over", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve"];
+    const risky = ["risky_check", "wait_for_test_slot", "risky_round", "reliability_review", "reliability_question", "reliability_reread", "reliability_pass_over", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve"];
     // issue-gitflow (#1755): risky_collect follows the review; the list, the one fix step and the confirm pass follow the approval
-    const gitflow = ["risky_check", "risky_round", "reliability_review", "risky_collect", "reliability_question", "reliability_reread", "reliability_pass_over", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve",
+    const gitflow = ["risky_check", "wait_for_test_slot", "risky_round", "reliability_review", "risky_collect", "reliability_question", "reliability_reread", "reliability_pass_over", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve",
       "findings_list", "rule_fix", "fix_findings", "run_tests_1", "test_budget_2", "review_2", "findings_confirm"];
     expect(ids.slice(at, ids.indexOf("docs"))).toEqual(name === "issue-gitflow" ? gitflow : risky);
   });
@@ -71,7 +71,9 @@ describe("the risky-area steps in the story flows", () => {
     expect(check.on_success).toBe("docs");
     // 3 passes for the story's own rounds, 3 more for rechecks after the code changed again (#1130)
     expect(check.max_visits).toBe(6);
-    expect(check.routes?.map((r) => r.goto)).toEqual(name === "issue-gitflow" ? ["risky_round", "reliability_review", "risky_approve", "reliability_review"] : ["reliability_review", "risky_approve", "risky_round"]);
+    expect(check.routes?.map((r) => r.goto)).toEqual(name === "issue-gitflow" ? ["risky_round", "wait_for_test_slot", "reliability_review", "risky_approve", "reliability_review"] : ["wait_for_test_slot", "reliability_review", "risky_approve", "risky_round"]);
+    // no test slot: the run steps aside and goes on with the chain tests later (#2133)
+    expect(stepOf(name, "wait_for_test_slot")).toMatchObject({ type: "shell", jump_only: true, on_success: "stop", on_failure: "fail", resume_from: "risky_check" });
     const round = stepOf(name, "risky_round") as ShellStep;
     expect(round).toMatchObject({ max_visits: 2, jump_only: true, on_success: "address_reliability" });
     expect(round.routes?.map((r) => r.goto)).toEqual(["fix_chain"]);
@@ -266,5 +268,40 @@ describe.concurrent("the generated risky_check script", () => {
     expect(withTool("console.log('RISKY: ok'); process.exitCode = 1;").status).toBe(1);
     expect(withTool("console.log('RISKY: missing'); process.exitCode = 0;").status).toBe(1);
     expect(withTool("console.log('RISKY: ok');").status).toBe(0);
+  });
+
+  it.each(FLOWS)("%s: a check that only lacked a test slot goes to wait_for_test_slot (#2133)", async (name) => {
+    const dir = temp();
+    const tools = join(dir, "tools");
+    const runDir = join(dir, "runs", "r-1");
+    const workspace = join(dir, "work");
+    mkdirSync(tools, { recursive: true });
+    mkdirSync(runDir, { recursive: true });
+    mkdirSync(workspace);
+    const step = stepOf(name, "risky_check") as ShellStep;
+    // a fake tool folder (FACTORY_TOOLS): the wrapper reads the tool's line and exit code, and the harness runs the step alone
+    const withTool = (body: string) => {
+      writeFileSync(join(tools, "risky-check.mjs"), body);
+      return runShellStepAlone({ flow: load(name), stepId: "risky_check", workspace, runDir, vars: { test_cmd: "true", test_slots: "0", develop_branch: "develop" }, env: { FACTORY_TOOLS: tools } });
+    };
+    const wait = await withTool("console.log('RISKY_WAIT: x'); console.log('RISKY: cannot-check'); process.exitCode = 3;");
+    expect(wait.exitCode).toBe(0);
+    expect(wait.output).toMatch(/^WAIT_TEST_SLOT: /m);
+    // the first route that matches the output goes to the wait step
+    expect(step.routes?.find((r) => new RegExp(r.if, "m").test(wait.output))?.goto).toBe("wait_for_test_slot");
+    // without the wait line, no verdict still fails the run and goes nowhere
+    const plain = await withTool("console.log('RISKY: cannot-check'); process.exitCode = 3;");
+    expect(plain.exitCode).toBe(1);
+    expect(plain.output).not.toContain("WAIT_TEST_SLOT");
+    // a wait line with a verdict that is not cannot-check is no wait
+    const ok = await withTool("console.log('RISKY_WAIT: x'); console.log('RISKY: ok');");
+    expect(ok.exitCode).toBe(0);
+    expect(ok.output).not.toContain("WAIT_TEST_SLOT");
+  });
+
+  it("gitflow: the hotfix recheck does not wait for a test slot", () => {
+    const back = stepOf("issue-gitflow", "risky_check_back") as ShellStep;
+    expect(back.run).not.toContain("WAIT_TEST_SLOT");
+    expect(back.routes?.map((r) => r.goto)).not.toContain("wait_for_test_slot");
   });
 });

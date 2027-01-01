@@ -71,6 +71,8 @@ beforeEach(() => {
     if (found === "GET /api/admin/sonar" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ tokenSet: false }) };
     // the "Deploy token" card of Settings loads its status by itself (#1789)
     if (found === "GET /api/admin/deploy" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ tokenSet: false }) };
+    // the "Skills not used by runs" group of the Skills card loads by itself (#2148)
+    if (found === "GET /api/skills/library" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ skills: [], problems: [] }) };
     if (!(found in routes)) throw new Error(`unexpected call: ${key}`);
     const version = versions[found]?.shift();
     return { ok: true, status: 200, statusText: "OK", headers: { get: (n: string) => (n === "x-config-version" ? (version ?? null) : null) }, json: async () => routes[found] };

@@ -28,6 +28,8 @@ export interface WordFacts {
   redProblem?: boolean;
   /** The Foundry itself failed, not the code. */
   factory?: boolean;
+  /** `failed`: self-healing looks into the failure, or repaired it. */
+  healing?: boolean;
   /** The words are for a user: no money, no setup. */
   user?: boolean;
   /** `failed`: a limit of the administrator stopped the run. */
@@ -58,6 +60,8 @@ export interface WordFacts {
   restart?: boolean;
   /** `area_lock`: the run waits for the develop branch (its merge turn), not for a code area. */
   develop?: boolean;
+  /** `queued`: the run stepped aside because no test slot came free for its chain tests (#2133). */
+  testSlot?: boolean;
 }
 
 interface Words {
@@ -190,7 +194,12 @@ const GLOSSARY: Record<NextKind, Words> = {
   capped: { status: "waiting — fewer runs at once for now", help: "A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near, or this computer has room for fewer run containers. Nothing to do — it starts by itself when there is room." },
   decision: { status: "waits for your decision", help: "Autonomy or a policy refused an action, and the next run would be refused the same way. Make the change shown on Your turn, or archive the refused runs, and the work goes on by itself." },
   held_unknown: { status: "held, reason unknown", help: "The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page." },
-  queued: { status: "queued", help: "It waits in the queue until a run finishes. Nothing to do — it starts by itself." },
+  queued: {
+    status: (f) => (f.testSlot ? "waiting for a test slot" : "queued"),
+    help: (f) => (f.testSlot
+      ? "No test slot was free for the chain tests of this story, so the run stepped aside. Nothing to do — it goes on with the chain tests by itself."
+      : "It waits in the queue until a run finishes. Nothing to do — it starts by itself."),
+  },
   running: { status: "working", help: "The Foundry is working on it right now. Nothing to do — you can follow it on the run page." },
   interrupted: { status: "interrupted", help: "The run was cut off, for example by a restart of the server. A watched issue, and a chore, CI, pull request, release-build or pre-check run that a watcher started, resumes by itself at the next check; any other run you resume on its page." },
   cancelled: {
@@ -206,8 +215,9 @@ const GLOSSARY: Record<NextKind, Words> = {
   parked: { status: "parked — not tracked by a watcher", help: "The issue no longer has the trigger label, so no watcher follows it and nothing continues the run. Nothing to do — add the trigger label again and the story starts over with a new run." },
   epic: { status: "epic — its stories are built one by one", help: "The issue has the epic label or a list of stories, so the Foundry builds its stories and starts no run for the epic itself. Nothing to do — if it is not an epic, remove the epic label or the list of stories." },
   failed: {
-    status: (f) => (f.user && f.limit ? "stopped — the administrator's limit was reached" : "failed"),
+    status: (f) => (f.healing ? "failed — the Foundry looks into it" : f.user && f.limit ? "stopped — the administrator's limit was reached" : "failed"),
     help: (f) => {
+      if (f.healing) return "A step failed. The Foundry looks into the failure by itself and asks you only if it needs you.";
       if (f.user && f.limit) return "The administrator's limit for one run was reached, so the run stopped. Ask the administrator, then start a new run.";
       if (f.user && f.factory) return "The Foundry itself failed, not the code. Ask the administrator, then start over or resume the run.";
       return f.factory
@@ -238,6 +248,7 @@ const GLOSSARY: Record<NextKind, Words> = {
   install_retired: { status: "retired — the work moved to another computer", help: "This install was retired: watchers, schedules, queued runs and helpers do not run and the data is read-only. An administrator can make it active again." },
   campaign: { status: "waiting for you — a campaign", help: "A campaign waits for you: its dry run is finished, or it reached its spending cap. Approve it or raise its cap, and it files the next stories by itself." },
   other_install: { status: "waiting for you — another Foundry is at work", help: "A recent status comment on a watched repository was written by another install. The watchers wait until an administrator has stopped one of the two, so that two Foundries never work on the same repositories." },
+  sonar_unscanned: { status: "waiting for you — SonarQube did not scan", help: "The daily release could not scan develop with SonarQube, so it went on without a scan. Do what the item says in Settings; the next release that is scanned removes the item." },
   home_changed: { status: "waiting for you — tests changed this computer", help: "Tests of this repository changed the home folder or the Keychain in three runs in a row. Make the tests use a temporary home folder and a fake Keychain; a run that changes nothing removes the item." },
   watcher_stale: { status: "watcher silent", help: "The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page." },
   closed_elsewhere: { status: "closed on GitHub, run still busy", help: "The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted." },

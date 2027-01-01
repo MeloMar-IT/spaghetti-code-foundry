@@ -1,5 +1,6 @@
-// A Sentry issue webhook over a real server with the real Sentry plugin loaded from config.yaml (#1801). One server for all cases; the details are
-// in fault-source-store.test.ts, fault-source-webhook.test.ts and sentry-plugin.test.ts.
+// A Sentry and a PagerDuty webhook over a real server with the real plugins loaded from config.yaml (#1801, #1802). One server for all cases; the details are
+// in fault-source-store.test.ts, fault-source-webhook.test.ts, sentry-plugin.test.ts and pagerduty-plugin.test.ts.
+// test-budget: this is the one end-to-end file (a real server, one start for all cases); its cases take about 12 s, and the rest is vitest transforming the server modules it imports, which took most of the 60 s measured on this machine.
 import { createHmac } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,6 +8,7 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { addCredential } from "../src/credentials/store.js";
 import { sourceFingerprint } from "../src/product-faults/model.js";
+import { FAKE_PD_INCIDENT, FAKE_PD_SERVICE, fakePagerDuty, pagerDutyEvent } from "./fixtures/fake-pagerduty.js";
 import { fakeSentry, installationPayload, sentryIssuePayload } from "./fixtures/fake-sentry.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
@@ -26,12 +28,23 @@ const SHOP_SECRET = "placeholder-sentry-shop-secret-0001";
 const APP_SECRET = "placeholder-sentry-app-secret-0002";
 const TOKEN = "placeholder-sentry-auth-token-0003";
 const ALERT_TOKEN = "placeholder-alert-token-not-real-0004";
+const PD_SECRET = "placeholder-pagerduty-signing-0005";
+const PD_TOKEN = "placeholder-pagerduty-token-0006";
+let pagerduty: ReturnType<typeof fakePagerDuty>;
 const idOf = (key: string, repo = "acme/shop") => sourceFingerprint(repo, "sentry", key);
 
-const yaml = (module: string) => `plugins:
+const yaml = (module: string, pagerduty: string) => `plugins:
   - module: ${JSON.stringify(module)}
+  - module: ${JSON.stringify(pagerduty)}
 product_signals:
   repositories:
+    acme/ops:
+      fault_source:
+        source: pagerduty
+        webhook_secret: pagerduty-ops-signing
+        credential: pagerduty-token
+        settings:
+          service_id: ${FAKE_PD_SERVICE}
     acme/shop:
       webhook:
         secret: shop-alerts
@@ -76,7 +89,7 @@ beforeAll(async () => {
   home = join(tmp, "home");
   mkdirSync(home, { recursive: true });
   process.env.FACTORY_HOME = home;
-  writeFileSync(join(home, "config.yaml"), yaml(resolve("plugins/sentry/sentry-plugin.mjs")));
+  writeFileSync(join(home, "config.yaml"), yaml(resolve("plugins/sentry/sentry-plugin.mjs"), resolve("plugins/pagerduty/pagerduty-plugin.mjs")));
   kc = fakeKeychain();
   ({ close, base } = await startTestServer({
     repo: tmp,
@@ -87,10 +100,11 @@ beforeAll(async () => {
     log: (m) => void logs.push(m),
   }));
   admin = await signInAs(base);
-  for (const [name, secret] of [["sentry-shop-client", SHOP_SECRET], ["sentry-app-client", APP_SECRET], ["sentry-token", TOKEN], ["shop-alerts", ALERT_TOKEN]] as const) {
+  for (const [name, secret] of [["sentry-shop-client", SHOP_SECRET], ["sentry-app-client", APP_SECRET], ["sentry-token", TOKEN], ["shop-alerts", ALERT_TOKEN], ["pagerduty-ops-signing", PD_SECRET], ["pagerduty-token", PD_TOKEN]] as const) {
     addCredential({ userId: admin.user.id, type: "token", name, secret });
   }
   sentry = fakeSentry({ base, secret: SHOP_SECRET });
+  pagerduty = fakePagerDuty({ base, secret: PD_SECRET });
 });
 afterAll(() => {
   close();
@@ -171,7 +185,17 @@ describe("a Sentry issue webhook", () => {
     const stored = readdirSync(home).filter((n) => n.startsWith("product-faults")).map((n) => readFileSync(join(home, n), "utf8")).join("\n");
     const all = [a.text, logs.join("\n"), stored, (await get(`/api/product-faults/${idOf("7000001")}`)).text].join("\n");
     expect(stored).toContain(idOf("7000001"));
-    for (const secret of [SHOP_SECRET, APP_SECRET, TOKEN, ALERT_TOKEN]) expect(all).not.toContain(secret);
+    for (const secret of [SHOP_SECRET, APP_SECRET, TOKEN, ALERT_TOKEN, PD_SECRET, PD_TOKEN]) expect(all).not.toContain(secret);
+  });
+
+  it("keeps the PagerDuty secrets out of the answers, the log, the stored files and the detail (#1802)", async () => {
+    const a = await pagerduty.send("acme/ops", pagerDutyEvent("incident.triggered", { data: { id: "QSECRET0001" } }));
+    const id = sourceFingerprint("acme/ops", "pagerduty", "QSECRET0001");
+    const r = await pagerduty.send("acme/ops", pagerDutyEvent("incident.resolved", { data: { id: "QSECRET0001" } }));
+    const stored = readdirSync(home).filter((n) => n.startsWith("product-faults")).map((n) => readFileSync(join(home, n), "utf8")).join("\n");
+    const all = [a.text, r.text, logs.join("\n"), stored, (await get(`/api/product-faults/${id}`)).text].join("\n");
+    expect(stored).toContain(id);
+    for (const secret of [PD_SECRET, PD_TOKEN]) expect(all).not.toContain(secret);
   });
 
   it("leaves out a stored link when a credential added later holds it", async () => {
@@ -182,5 +206,60 @@ describe("a Sentry issue webhook", () => {
     const after = (await detail(idOf("8000001"))).source as { name: string; link?: string; culprit?: string };
     expect(after).toMatchObject({ name: "sentry", culprit: "app/cart.js in addItem" });
     expect(after).not.toHaveProperty("link");
+  });
+});
+
+describe("a PagerDuty incident webhook (#1802)", () => {
+  const pdId = (key = FAKE_PD_INCIDENT) => sourceFingerprint("acme/ops", "pagerduty", key);
+  it("records a triggered incident with its link, and does not count a resend", async () => {
+    const a = await pagerduty.send("acme/ops", pagerDutyEvent());
+    expect(a.status).toBe(200);
+    expect(JSON.parse(a.text)).toEqual({ ok: true, id: pdId(), count: 1, created: true });
+    const own = async () => (await list("acme/ops")).filter((f) => f.id === pdId());
+    expect(await own()).toMatchObject([{ id: pdId(), count: 1 }]);
+    expect(await detail(pdId())).toMatchObject({ source: { name: "pagerduty", link: `https://example.invalid/incidents/${FAKE_PD_INCIDENT}` } });
+    const again = await pagerduty.send("acme/ops", pagerDutyEvent());
+    expect(JSON.parse(again.text)).toMatchObject({ created: false, count: 1 });
+    expect(await own()).toHaveLength(1);
+  });
+
+  it("notes a resolved incident once and shows it in the detail", async () => {
+    const before = (await detail(pdId())).source as Record<string, unknown>;
+    expect(before).not.toHaveProperty("resolvedAt");
+    const r = await pagerduty.send("acme/ops", pagerDutyEvent("incident.resolved"));
+    expect([r.status, JSON.parse(r.text)]).toEqual([200, { ok: true, id: pdId(), resolved: true, noted: true }]);
+    const after = (await detail(pdId())).source as { resolvedAt?: string; name: string };
+    expect(after.name).toBe("pagerduty");
+    expect(Number.isNaN(Date.parse(after.resolvedAt ?? ""))).toBe(false);
+    expect(JSON.parse((await pagerduty.send("acme/ops", pagerDutyEvent("incident.resolved"))).text)).toMatchObject({ resolved: true, noted: false });
+  });
+
+  it("ignores an unknown incident, a ping, an acknowledge and another service, and stores nothing", async () => {
+    const before = (await list("acme/ops")).length;
+    const answers = [
+      await pagerduty.send("acme/ops", pagerDutyEvent("incident.resolved", { data: { id: "QUNKNOWN001" } })),
+      await pagerduty.send("acme/ops", pagerDutyEvent("pagey.ping", { event: { resource_type: "pagey", data: undefined } })),
+      await pagerduty.send("acme/ops", pagerDutyEvent("incident.acknowledged")),
+      await pagerduty.send("acme/ops", pagerDutyEvent("incident.triggered", { data: { id: "QOTHER00001", service: { id: "POTHER1" } } })),
+    ];
+    for (const a of answers) expect([a.status, JSON.parse(a.text)]).toEqual([200, { ok: true, ignored: true }]);
+    expect(await list("acme/ops")).toHaveLength(before);
+  });
+
+  it("answers a wrong, missing or malformed signature like an unknown repository, and stores nothing", async () => {
+    const event = pagerDutyEvent("incident.triggered", { data: { id: "QWRONG00001" } });
+    const wrong = await fakePagerDuty({ base, secret: "another-secret" }).send("acme/ops", event);
+    const missing = await pagerduty.send("acme/ops", event, { headers: { "x-pagerduty-signature": "" } });
+    const malformed = await pagerduty.send("acme/ops", event, { headers: { "x-pagerduty-signature": "sha256=abc" } });
+    const unknown = await pagerduty.send("acme/unknown", event);
+    expect([wrong.status, missing.status, malformed.status, unknown.status]).toEqual([401, 401, 401, 401]);
+    expect(new Set([wrong.text, missing.text, malformed.text, unknown.text]).size).toBe(1);
+    expect((await list("acme/ops")).map((f) => f.id)).not.toContain(pdId("QWRONG00001"));
+  });
+
+  it("accepts a header with an old and a right signature (secret rotation)", async () => {
+    const a = await pagerduty.send("acme/ops", pagerDutyEvent("incident.triggered", { data: { id: "QROTATE0001" } }), { secrets: ["old-secret", PD_SECRET] });
+    expect(a.status).toBe(200);
+    expect(JSON.parse(a.text)).toMatchObject({ created: true });
   });
 });

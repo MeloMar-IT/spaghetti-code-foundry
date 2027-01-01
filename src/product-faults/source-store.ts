@@ -7,8 +7,8 @@ import { BLOCKED, liveRedactor } from "../credentials/redact.js";
 import { writeAtomic } from "../engine/policy-store.js";
 import { FAULT_SOURCE_NAME_RE, MAX_REPORT_KEY, type FaultReport } from "../fault-sources/contract.js";
 import { safeSentence } from "../failure.js";
-import { mergeSourceReport, type ProductFault } from "./model.js";
-import { isObject, keepDamaged, loadProductFaults, productFaultsFile, RedactionUnavailableError } from "./store.js";
+import { mergeSourceReport, sourceFingerprint, type ProductFault } from "./model.js";
+import { isObject, keepDamaged, loadProductFaults, productFaultsFile, readProductFaults, RedactionUnavailableError } from "./store.js";
 
 export const MAX_SOURCE_CULPRIT = 300;
 export const MAX_SOURCE_LINK = 500;
@@ -77,6 +77,91 @@ export function readFaultSources(file: string = productFaultsFile()): { map: Map
 /** The entry of one fault; undefined when there is none. Throws when the file cannot be read. */
 export function readFaultSourceEntry(id: string, file: string = productFaultsFile()): FaultSourceEntry | undefined {
   return readFaultSources(file).map.get(id);
+}
+
+// ---- resolved notes (#1802) ----
+// A fault source may say that a fault is resolved (a resolved PagerDuty incident). The note lives in its own file,
+// `<name>.resolved.json`, which an older Foundry never reads or writes. The fault record itself does not change.
+
+/** That a fault source said the fault is resolved: the source and the time the Foundry got the message (an ISO time). */
+export interface FaultResolvedNote {
+  source: string;
+  at: string;
+}
+
+const MAX_NOTE_TIME = 40;
+const FAULT_ID_RE = /^[0-9a-f]{64}$/;
+
+export const resolvedFile = (file: string): string => `${file.replace(/\.json$/, "")}.resolved.json`;
+
+function tidyNote(v: unknown): FaultResolvedNote | undefined {
+  if (!isObject(v)) return undefined;
+  const { source, at } = v;
+  if (typeof source !== "string" || !FAULT_SOURCE_NAME_RE.test(source)) return undefined;
+  if (typeof at !== "string" || at.length === 0 || at.length > MAX_NOTE_TIME || Number.isNaN(Date.parse(at))) return undefined;
+  return { source, at };
+}
+
+/**
+ * The stored resolved notes by fault id. Missing: none. Not JSON or not version 1: none, and `broken`. A malformed entry is left out
+ * (`partial`). Other read errors throw. A reader only reads; a writer keeps a damaged file first (see keepDamaged).
+ */
+export function readFaultResolutions(file: string = productFaultsFile()): { map: Map<string, FaultResolvedNote>; broken: boolean; partial: boolean } {
+  const map = new Map<string, FaultResolvedNote>();
+  let text: string;
+  try {
+    text = readFileSync(resolvedFile(file), "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { map, broken: false, partial: false };
+    throw e;
+  }
+  let j: unknown;
+  try {
+    j = JSON.parse(text);
+  } catch {
+    return { map, broken: true, partial: false };
+  }
+  if (!isObject(j) || j.version !== 1 || !isObject(j.resolved)) return { map, broken: true, partial: false };
+  const entries = Object.entries(j.resolved);
+  for (const [id, v] of entries) {
+    const n = FAULT_ID_RE.test(id) ? tidyNote(v) : undefined;
+    if (n) map.set(id, n);
+  }
+  return { map, broken: false, partial: map.size < entries.length };
+}
+
+/** The note of one fault; undefined when there is none. Throws when the file cannot be read. */
+export function readFaultResolved(id: string, file: string = productFaultsFile()): FaultResolvedNote | undefined {
+  return readFaultResolutions(file).map.get(id);
+}
+
+/**
+ * Notes that the fault with this source key is resolved. The caller holds withAuthLock; there is no await between read and write.
+ * `unknown`: no such fault (nothing is stored). `unreadable`: the fault record cannot be read whole, so nothing can be said (nothing
+ * is stored). `already`: noted before (nothing is written). `noted`: written now. A write error throws.
+ */
+export function recordSourceResolved(
+  a: { repo: string; source: string; key: string; now: Date },
+  file: string = productFaultsFile(),
+): { id: string; state: "unknown" | "unreadable" | "noted" | "already"; at?: string } {
+  const id = sourceFingerprint(a.repo.toLowerCase(), a.source, a.key);
+  const faults = readProductFaults(file);
+  if (faults.broken) return { id, state: "unreadable" };
+  const partial = faults.partial === true;
+  const known = faults.file.faults.some((f) => f.id === id);
+  // a damaged read drops records: an id that is absent from it proves nothing
+  if (!known) return { id, state: partial ? "unreadable" : "unknown" };
+  const side = readFaultResolutions(file);
+  const have = side.map.get(id);
+  if (have) return { id, state: "already", at: have.at };
+  keepDamaged(resolvedFile(file), side.broken, side.partial, a.now);
+  const at = a.now.toISOString();
+  const all = side.map;
+  all.set(id, { source: a.source, at });
+  const live = new Set(faults.file.faults.map((f) => f.id));
+  const resolved = Object.fromEntries([...all].filter(([k]) => partial || live.has(k)));
+  writeAtomic(resolvedFile(file), JSON.stringify({ version: 1, resolved }, null, 2) + "\n");
+  return { id, state: "noted", at };
 }
 
 /** The fault was recorded, but its details (link, culprit) were not saved. The fault is kept; a resend of the same report fills them in. */

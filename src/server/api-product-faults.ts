@@ -13,7 +13,7 @@ import { cleanValues, collectNames } from "../monitor/clean.js";
 import type { FaultSourceConfig } from "../config.js";
 import { BLOCKED, liveRedactor } from "../credentials/redact.js";
 import { faultSourceFor, MAX_SOURCE_BODY_BYTES } from "../fault-sources/contract.js";
-import { readFaultSourceEntry, safeLink } from "../product-faults/source-store.js";
+import { readFaultResolved, readFaultSourceEntry, safeLink } from "../product-faults/source-store.js";
 import { answerSourceWebhook } from "./fault-source-webhook.js";
 import { localGateway } from "./gateway.js";
 import { approvalRefusal } from "./four-eyes.js";
@@ -416,6 +416,13 @@ async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: s
   } catch {
     origin = undefined;
   }
+  // That the source said the fault is resolved (#1802); a note that cannot be read is left out.
+  let resolved: ReturnType<typeof readFaultResolved>;
+  try {
+    resolved = readFaultResolved(id);
+  } catch {
+    resolved = undefined;
+  }
   const heads = await cleanValues([fault.title, fault.frame ?? "", origin?.culprit ?? ""], names);
   if (text === undefined || !heads) {
     ctx.opts.log?.("product-signals: the text of a fault could not be cleaned; nothing was sent");
@@ -432,7 +439,9 @@ async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: s
       ...shown,
       title: heads[0] ?? `Product fault ${id.slice(0, 12)}`,
       ...(heads[1] ? { frame: heads[1] } : {}),
-      ...(origin ? { source: { name: origin.source, ...(link !== undefined ? { link } : {}), ...(culprit !== undefined ? { culprit } : {}) } } : {}),
+      ...(origin || resolved
+        ? { source: { name: origin?.source ?? resolved?.source, ...(link !== undefined ? { link } : {}), ...(culprit !== undefined ? { culprit } : {}), ...(resolved ? { resolvedAt: resolved.at } : {}) } }
+        : {}),
       text,
       ...(fault.investigation ? { investigation: fault.investigation } : {}),
       ...(refused !== undefined ? { approveRefused: refused } : {}),

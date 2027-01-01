@@ -237,6 +237,38 @@ describe("same step failing", () => {
     it("still counts a stop of red mode", () => {
       expect(find("same-step-failing", { runs: ids.map((i) => stopOf(i, "BASELINE: stopped — the issue names no failing tests to fix\n")) })).toHaveLength(1);
     });
+
+    const RED = "BASELINE: stopped — the issue names no failing tests to fix\n";
+    const C = "a".repeat(40);
+    const stopFor = (r: RunSummary, over: Partial<{ clean: boolean; failing: string[]; commit: string }> = {}) => ({
+      repo: "acme/app",
+      stop: { runId: r.runId, issue: Number(r.vars?.issue), branch: "develop", commit: over.commit ?? C, clean: over.clean ?? true, at: ago(MIN), failing: over.failing ?? ["a.B.c"], assertions: [] },
+    });
+
+    const liveRed = { repo: "acme/app", branch: "develop", commit: C, since: ago(HOUR), failing: ["a.B.c"] };
+
+    it("does not count red-mode stops that the recorded red state covers (#2107)", () => {
+      const runs = ids.map((i) => stopOf(i, RED));
+      expect(find("same-step-failing", { runs, baseStops: runs.map((r) => stopFor(r)), baseReds: [liveRed] })).toEqual([]);
+    });
+
+    it("still counts those stops when no red state was recorded, or it cannot be read", () => {
+      const runs = ids.map((i) => stopOf(i, RED));
+      const stops = runs.map((r) => stopFor(r));
+      expect(find("same-step-failing", { runs, baseStops: stops, baseReds: [] })).toHaveLength(1);
+      expect(find("same-step-failing", { runs, baseStops: stops })).toHaveLength(1);
+    });
+
+    it("still counts named stops that the red state does not cover (other failing tests, unclean lists)", () => {
+      const runs = ids.map((i) => stopOf(i, RED));
+      const f = find("same-step-failing", { runs, baseStops: runs.map((r, i) => stopFor(r, { clean: false, failing: [`t.T${i}`] })), baseReds: [liveRed] });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("same-step-failing|acme/app|issue-gitflow|baseline_tests");
+      // the covered issue 1 is left out; the three uncovered issues 2, 3 and 4 are counted
+      const all = [...runs, stopOf("4", RED)];
+      const uncovered = [stopFor(all[1]!, { failing: ["a.B.c", "x.Y.z"] }), stopFor(all[2]!, { failing: ["x.Y.z"] }), stopFor(all[3]!, { failing: ["x.Y.z"] })];
+      expect(find("same-step-failing", { runs: all, baseStops: [stopFor(all[0]!), ...uncovered], baseReds: [liveRed] })).toHaveLength(1);
+    });
   });
 
   // The real findings_confirm through the engine and the monitor is in tests/findings-stop-monitor-chain.test.ts (#2010).
@@ -1722,7 +1754,7 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the ten of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "develop-turn-held", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "repair-failed", "repeated-tool-denial", "rollback-proposed", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "develop-turn-held", "develop-turn-long", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "repair-failed", "repeated-tool-denial", "rollback-proposed", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
@@ -1754,8 +1786,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(45); // with the 9 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed, red-fix-waiting, disk-low and rollback-proposed
-    expect(new Set(info.map((d) => d.name)).size).toBe(45);
+    expect(info).toHaveLength(47); // with the 10 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed, red-fix-waiting, disk-low and rollback-proposed
+    expect(new Set(info.map((d) => d.name)).size).toBe(47);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

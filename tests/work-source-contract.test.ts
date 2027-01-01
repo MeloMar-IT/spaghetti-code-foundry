@@ -15,6 +15,8 @@ import {
   type WorkSource,
 } from "../src/work-sources/contract.js";
 import { fakeWorkSource, workItem } from "./fixtures/fake-work-source.js";
+import { fakeLinear, fakeUuid } from "./fixtures/fake-linear.js";
+import { createLinearSource, parseLinearOptions } from "../plugins/linear/linear-plugin.mjs";
 
 // The deadline tests run on a fake setTimeout; the synchronous overrun is driven by a controlled performance.now().
 afterEach(() => {
@@ -314,5 +316,42 @@ describe("the guard", () => {
       expect(await rejection(p)).toBeInstanceOf(TypeError);
     }
     expect(f.calls).toEqual([]);
+  });
+});
+
+describe("the Linear plugin against the fake Linear (#2101)", () => {
+  const KEY = "fake-linear-key-for-tests";
+  const user = fakeUuid(6, 2);
+  it("answers all seven functions through the handle with answers the guard accepts", async () => {
+    const fake = fakeLinear({
+      token: KEY,
+      team: "ENG",
+      issues: [
+        { number: 1, title: "One", state: "Todo", labels: ["factory"], assignee: user, comments: [{ body: "old", createdAt: "2026-02-01T10:00:00.000Z", user: fakeUuid(6, 1) }, { body: "new", createdAt: "2026-02-02T10:00:00.000Z", user }] },
+        { number: 2, title: "Two", state: "Todo", labels: ["factory"] },
+      ],
+    });
+    const source = createLinearSource(parseLinearOptions({ token_secret: "linear-key", team: "ENG" }), { token: () => KEY, fetch: fake.fetch });
+    expect(supply(source, "linear-plugin").r).toBe("ok");
+    const h = suppliedWorkSource("linear")!;
+    expect((await h.listOpen("factory", 10)).map((i) => i.id)).toEqual([1, 2]);
+    const first = (await h.listOpen("factory", 10))[0]!;
+    expect((await h.listOpen("factory", 10, { createdAt: first.createdAt!, ids: [1] })).map((i) => i.id)).toEqual([2]);
+    const got = (await h.read(1))!;
+    expect(got.item.title).toBe("ENG-1: One");
+    expect(got.comments.map((c) => [c.body, c.mine, c.authorId])).toEqual([["old", true, fakeUuid(6, 1)], ["new", false, user]]);
+    expect(await h.read(99)).toBeNull();
+    const id = await h.postComment(1, "hello");
+    await h.editComment(1, id, "changed");
+    expect(fake.issues[0]!.comments!.at(-1)!.body).toBe("changed");
+    await h.addStatus(1, "In Progress");
+    expect(fake.issues[0]!.state).toBe("In Progress");
+    await h.addStatus(1, "ready");
+    await h.removeStatus(1, "ready");
+    expect(fake.issues[0]!.labels).toEqual(["factory"]);
+    expect(await h.isClosed(1)).toBe(false);
+    await h.addStatus(1, "Done");
+    expect(await h.isClosed(1)).toBe(true);
+    expect(fake.requests.every((r) => r.headers.authorization === KEY && !JSON.stringify(r.variables).includes(KEY))).toBe(true);
   });
 });

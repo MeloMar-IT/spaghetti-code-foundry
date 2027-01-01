@@ -198,6 +198,7 @@ describe("next-step records, one per kind", () => {
     ["install_retired", { retiredAs: "retired, moved to newmac on 2026-06-02", keptUntil: "2026-07-02" }, "You", "Use the Foundry on the new computer; keep this data until 2026-07-02 as the way back", "#/settings"],
     ["other_install", {}, "You", "Stop or retire one of the two, then start the watchers on the Settings page", "#/settings"],
     ["home_changed", { homeSummary: "acme/app: tests changed ~/.x, 3 runs in a row", lastRun: "r9" }, "You", "Make the tests use a temporary home folder and a fake Keychain", "#/runs/r9"],
+    ["sonar_unscanned", { sonarCause: "token" }, "You", "Store a new token of the scanner user in Settings, with Execute Analysis and Create Projects, then press Check connection", "#/settings"],
     ["running", data, "Foundry", "Nothing — it continues by itself", ISSUE],
     ["queued", {}, "Foundry", "Nothing — it continues by itself", "#/runs/r1"],
     ["checking", data, "Foundry", "Nothing — it continues by itself", ISSUE],
@@ -442,7 +443,18 @@ describe("next-step records, one per kind", () => {
   });
 
   it("has a kind in the table for every kind", () => {
-    expect(new Set(cases.map((c) => c[0])).size).toBe(37);
+    expect(new Set(cases.map((c) => c[0])).size).toBe(38);
+  });
+
+  it("words an unscanned release by its cause code only, and reads an unknown code as other", () => {
+    const n = (sonarCause?: string) => nextStep("sonar_unscanned", { repo: "acme/app" }, sonarCause === undefined ? {} : { sonarCause });
+    expect(n("no-answer").why).toBe("The daily release of acme/app was not scanned with SonarQube: the SonarQube server does not answer");
+    expect(n("timeout").action).toMatch(/^Find out why the SonarQube server answers slowly/);
+    for (const unknown of [undefined, "from-the-future", "the server said https://sonar.example.invalid"]) {
+      expect(n(unknown).action).toBe("Press Check connection in the SonarQube settings and fix what it says");
+      expect(n(unknown).why).toContain("the scan could not be made");
+      expect(n(unknown).text).not.toContain("example.invalid");
+    }
   });
 
   it("words a late schedule run by its reason", () => {
@@ -763,6 +775,14 @@ describe("runNextStep: a story waiting for another story", () => {
   const entry = (output: string) => ({ id: "wait_for_story", type: "shell" as const, visit: 1, ok: true, output });
   const stoppedAt = (id: string, history: ReturnType<typeof entry>[]) =>
     runNextStep(run({ status: "stopped", reason: `stopped at step "${id}" — needs attention`, history }), watched);
+
+  it("a run that stepped aside for a test slot is queued, and only when a watcher follows it (#2133)", () => {
+    const n = stoppedAt("wait_for_test_slot", []);
+    expect(n).toMatchObject({ kind: "queued", status: "waiting for a test slot", who: "Foundry" });
+    expect(n.why).toContain("test slot");
+    expect(runNextStep(run({ status: "stopped", reason: 'stopped at step "wait_for_test_slot" — needs attention', history: [] })).kind).toBe("stopped");
+    expect(stoppedAt("wait_for_merge", []).kind).toBe("release");
+  });
 
   it("is a dependency whose blockers come from the step output", () => {
     const n = stoppedAt("wait_for_story", [entry("WAITS_FOR: #12, #13\nRecorded in Depends on of #7.\nPARKED")]);

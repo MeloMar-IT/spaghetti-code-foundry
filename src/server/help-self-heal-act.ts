@@ -10,7 +10,8 @@ import type { Outcome } from "../help/outcome.js";
 import { FILED_BY_HEAL, healStoryDraft, hintComment, holdsPath, type CleanAnswer, type HealAction } from "../help/self-heal-answer.js";
 import { UNCONFIRMED_NOTE, dropAct, finishAct, intendAct } from "../help/self-heal-acts.js";
 import { helpPaused, type Asker } from "../help/turn.js";
-import { ActionRefused, type ActionDeps, type ProposalSource, type ProposedAction } from "./help-actions.js";
+import { unexplainedFailure } from "../monitor/detectors.js";
+import { ActionRefused, stepsBefore, type ActionDeps, type ProposalSource, type ProposedAction } from "./help-actions.js";
 import { aloneKeys, countsFor, runMayGoAlone, watchersRunStoryFlows } from "./help-alone.js";
 import { currentAccount } from "./help-context.js";
 import { filedText } from "./help-file-story.js";
@@ -57,10 +58,17 @@ export interface HealActed {
 
 const PHRASE: Record<HealAction, string> = {
   "resume-run": "resume the run",
+  "resume-from-step": "resume the run from an earlier step",
   "retry-hint": "retry the story with a hint",
   "correct-label": "correct the status label of the story",
   "file-story": "file a story about the failure",
 };
+
+/** The words for an action; the step is one the server itself listed. */
+const phraseOf = (name: HealAction, step?: string): string => (name === "resume-from-step" && step ? `resume the run from step "${step}"` : PHRASE[name]);
+
+/** The step of the failure a key stands for. */
+const failedStepOf = (run: RunSummary, key: string): string => key.slice(run.runId.length + 1);
 
 /** What came of a change. */
 interface Done {
@@ -109,13 +117,14 @@ export async function actOnHeal(ctx: ApiContext, attempt: HealAttempt, deps: Hea
       cause: holdsPath(answer.cause) ? "" : answer.cause,
       confirmed: answer.confirmed,
       result: "started",
-      note: "",
-      repair: { what: `self-healing: ${PHRASE[name]}`, where: story ?? `run ${run.runId}`, subject: keys[0]! },
+      // a step stays in the record even if the server stops before the outcome
+      note: name === "resume-from-step" ? `It started to ${phraseOf(name, answer.step)}.` : "",
+      repair: { what: `self-healing: ${phraseOf(name, answer.step)}`, where: story ?? `run ${run.runId}`, subject: keys[0]! },
       logged: false,
     };
     // no change without a saved intent and a record that nobody pressed for it
     if (!intendAct(entry, now)) return REFUSED;
-    if (!audited(ctx, run, deps, "ok", `${name}; run ${run.runId}; alone, self-heal: started without a press; as ${account.id}`)) {
+    if (!audited(ctx, run, deps, "ok", `${name}${name === "resume-from-step" ? `; step ${answer.step}` : ""}; run ${run.runId}; alone, self-heal: started without a press; as ${account.id}`)) {
       return { result: "refused", settle: () => dropAct(key) };
     }
     let done: Done;
@@ -126,7 +135,7 @@ export async function actOnHeal(ctx: ApiContext, attempt: HealAttempt, deps: Hea
       ctx.diagLog?.("help: an action of self-healing did not end cleanly");
       done = { result: "unconfirmed", words: UNCONFIRMED_NOTE };
     }
-    const note = (SUCCESS.includes(done.result) ? done.words : `It tried to ${PHRASE[name]}. ${done.words}`).slice(0, 600);
+    const note = (SUCCESS.includes(done.result) ? done.words : `It tried to ${phraseOf(name, answer.step)}. ${done.words}`).slice(0, 600);
     return { result: done.result, settle: () => finishAct(key, { result: done.result, note }) };
   } catch (e) {
     // only the steps before the change can get here
@@ -160,15 +169,21 @@ async function prepare(ctx: ApiContext, attempt: HealAttempt, account: User, nam
     }
   };
 
+  const failed = failedStepOf(run, attempt.key);
+  /** Whether the step is still one before the failed step, and the run still failed at the step that was looked into. */
+  const stepHolds = (now: RunSummary | undefined): boolean =>
+    !!answer.step && !!now && stepsBefore(now, failed).includes(answer.step) && unexplainedFailure(now)?.step === failed;
+
   /** Whether the action may still be done: asked after every wait and before each write. Synchronous. */
   const may = (): boolean => {
     const config = ctx.config();
     if (!healActOn(config) || currentAccount(attempt.account)?.role !== "admin") return false;
-    if (name !== "resume-run" && name !== "retry-hint") return true;
+    if (name !== "resume-run" && name !== "resume-from-step" && name !== "retry-hint") return true;
     const now = current();
     if (!runMayGoAlone(now, config, deps.flows)) return false;
     const owner = ctx.scheduler.ownerOf(run.runId);
     if (owner && owner !== account.id) return false;
+    if (name === "resume-from-step" && !stepHolds(now)) return false;
     return name !== "retry-hint" || (!!repo && watchersRunStoryFlows(config.watchers, repo, ctx.opts.repo));
   };
 
@@ -178,7 +193,11 @@ async function prepare(ctx: ApiContext, attempt: HealAttempt, account: User, nam
   let about: About;
   let draft: { title: string; text: string } | undefined;
   if (name === "resume-run") about = { kind: "run", id: run.runId };
-  else if (name === "retry-hint") {
+  else if (name === "resume-from-step") {
+    // the failure the step rests on must still be the current one, before any preview
+    if (!stepHolds(current())) return undefined;
+    about = { kind: "run", id: run.runId };
+  } else if (name === "retry-hint") {
     if (!story || answer.hint === undefined) return undefined;
     about = story;
   } else {
@@ -219,27 +238,28 @@ async function prepare(ctx: ApiContext, attempt: HealAttempt, account: User, nam
 
   const conversation = randomUUID();
   const message = randomUUID();
-  const text = name === "retry-hint" ? { text: hintComment(answer.hint!) } : {};
+  const text = name === "retry-hint" ? { text: hintComment(answer.hint!) } : name === "resume-from-step" ? { step: answer.step } : {};
   const { token } = await prepareAnyAction(ctx, account, conversation, { message, index: 0, ...text }, actionDeps);
   if (!token) return undefined;
 
   return {
     check: async () => {
       if (name === "file-story") return may();
-      const keys = await countsFor(ctx, account, name === "resume-run" ? "resume-run" : "restart-story", about, { ...actionDeps, ...(deps.flows ? { flows: deps.flows } : {}) });
+      const keys = await countsFor(ctx, account, name === "resume-run" || name === "resume-from-step" ? "resume-run" : "restart-story", about, { ...actionDeps, ...(deps.flows ? { flows: deps.flows } : {}) });
       // the story's restart must be the one of this very run
       return !!keys && keys.includes(`run:${run.runId}`) && may();
     },
     run: async () => {
       const { outcome } = await confirmAnyAction(ctx, account, conversation, async () => ({ token, message, index: 0, ...text }), actionDeps);
-      return { result: outcome.result, words: wordsOf(name, outcome) };
+      return { result: outcome.result, words: wordsOf(name, outcome, answer.step) };
     },
     drop: () => void grants.cancel(token, account.id, conversation),
   };
 }
 
-function wordsOf(name: HealAction, outcome: Outcome): string {
+function wordsOf(name: HealAction, outcome: Outcome, step?: string): string {
   if (!SUCCESS.includes(outcome.result)) return `${outcome.words} ${outcome.recovery}`;
+  if (name === "resume-from-step") return `It resumed the run from step "${step}".${outcome.result === "queued" ? " The run waits for a free slot." : ""}`;
   if (name === "resume-run") return outcome.result === "queued" ? "It resumed the run. The run waits for a free slot." : "It resumed the run.";
   if (name === "retry-hint") return "It posted a hint on the story and removed the failed label, so the story is tried again.";
   return outcome.about.kind === "story" ? `It filed the story ${outcome.about.repo}#${outcome.about.issue} about the failure.` : "It filed a story about the failure.";

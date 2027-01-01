@@ -61,7 +61,7 @@ import { reviewRulesEnv } from "../auth/review-rules.js";
 import { recordRepoImageBase, repoRunImageFor } from "../containers/repo-run-image.js";
 import { KeptStepUnknownError } from "../containers/kept-steps.js";
 import { releaseVersion } from "../containers/run-image.js";
-import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, replaceRunContainer, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
+import { containerImageRefusal, containerRunRefusal, keepsThroughRestart, runContainersOn, socketClient, replaceRunContainer, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
 import { collectDeps, depsBeforeStep, noteContainerDeps, prepareRecorded } from "./run-deps.js";
 import { DOCKER_HOLD_MS, DOCKER_SHARING_STOPPED, forgetRunHeartbeat, holdShellRetry, type HoldResult } from "../containers/heartbeats.js";
 
@@ -78,15 +78,16 @@ import { sweepHeldRun } from "./held-run.js";
 import { codePlatformLine, codePlatformRefused, platformHostOf } from "../code-platforms/project.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { PLATFORM_HOST_NO_CONTAINER, githubHostRefused, githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
+import { subFlowHostRefused } from "./sub-flow-host.js";
 import { keptStepUncollected, keptStepWaitsLine, runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
-import { failureOf, healerOfResume, healingAtEnd, healingOf, noteFailure, noteStart, storyKeyOf, type HealedBy, type RunHealing } from "../monitor/healing.js";
+import { addResume, failureOf, healerOfResume, healingAtEnd, healingOf, noteFailure, noteStart, storyKeyOf, type HealedBy, type RunHealing } from "../monitor/healing.js";
 import { healingBeforeResume, healingForNewRun } from "../monitor/healing-history.js";
 import { releaseReservedPlace, reserveKeptPlace } from "../agents/model-places.js";
 import { lockRoot, markRunning, recoverRunBeforeRead, restartInterrupted, runAwaitsResume, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
-import { isStoryRun,markRetryStart, pauseEntry, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
+import { isStoryRun,markRetryStart, pauseEntry, pendingRetry, retryEntry, splitAnswered, stopEntry, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
-import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isPausedForUpdate, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, replaceRunFile, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, runUpdatedAt, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
+import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isPausedForUpdate, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, replaceRunFile, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, runUpdatedAt, STOPPED_CANCEL_REASON, taskWithAnswers, withResume, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
 import { outsideGateStep, outsideRequestBase, resolveGateName, type OutsideOutcome } from "./outside-gate.js";
 import { approveExactCommit, prepareExactCommit, recordApprovalOutcome, verifyChange } from "../merge-approval.js";
 import { gateCommands } from "../merge-scan-gate.js";
@@ -106,6 +107,7 @@ import type { Actor } from "../evidence/identity.js";
 import { logAutonomyProblems, recordRunAutonomy, runAutonomyAtStart, runAutonomyOnResume } from "../governance/run-autonomy.js";
 import { AutonomyLevelSchema, autonomyOfRun, autonomyRefuses } from "../governance/autonomy.js";
 import { dropRunEvidence, finalizeRunEvidence } from "../evidence/finalize.js";
+import { gatherProvenance, startProvenanceProbes } from "../evidence/provenance.js";
 import { homeWatchEnv, recordHomeChanges } from "../test-home.js";
 import { governanceCheckFailed, isProductionRun, type GovernanceDecision } from "../promotion/governance.js";
 import { flowFileId } from "../promotion/flow-id.js";
@@ -287,6 +289,7 @@ export function effectiveVars(flow: Flow, repo: string, given: Record<string, st
 
 /** Start a new run of a flow. */
 export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary> {
+  startProvenanceProbes(); // the versions a run records are asked for in the background, once per process (#2108)
   const config = opts.config ?? loadConfig();
   configureTelemetry(config);
   const unknownConnectors = unknownFlowConnectors(flow.steps, config.connectors);
@@ -299,13 +302,15 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
   const earlyRefused = workspaceRefused(flow.workspace, owner, opts.workspace) ?? skillWriteRefused(flow.name, owner);
   // a user's run never works in the server's folder or a branch of it: refused before the folder's settings are read or a worktree or a branch is made
   const vars = earlyRefused ? { ...flow.vars, ...opts.vars } : opts.frozenVars ? { ...opts.vars } : effectiveVars(flow, opts.repo, opts.vars, opts.log);
-  const autonomy = runAutonomyAtStart({ githubRepo: vars.github_repo, flow: flow.name });
+  // on a plugin platform host (#2008) only the records on that host decide the level and the workspace
+  const platformHost = platformHostOf(config, vars.github_repo)?.host;
+  const autonomy = runAutonomyAtStart({ githubRepo: vars.github_repo, flow: flow.name, host: platformHost });
   // the flow's own `workspace` setting plays no part: "empty" only means "no checkout" (#816)
-  const workspace = validWorkspaceId(opts.workspace) ? opts.workspace : workspaceForJob({ githubRepo: vars.github_repo, owner });
+  const workspace = validWorkspaceId(opts.workspace) ? opts.workspace : workspaceForJob({ githubRepo: vars.github_repo, owner, host: platformHost });
   // a workspace that is not in the list is read-only: nothing is written for a new run
   if (!knownWorkspace(workspace)) throw new Error(WORKSPACE_REMOVED);
   // a team's run (also one whose workspace came from the repository) never works in the server's folder or a branch of it
-  const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace) ?? githubHostRefused(vars, owner, undefined, opts.source, platformHostOf(config, vars.github_repo)?.host);
+  const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace) ?? githubHostRefused(vars, owner, undefined, opts.source, platformHostOf(config, vars.github_repo)?.host) ?? subFlowHostRefused(flow, vars, config, opts.repo);
   const runDir = join(workspaceRunsDir(opts.runsDir, workspace), runId);
   const referenceRepos = checkedReferences(opts.references);
   const watcherConnectors = checkedConnectorIds(opts.connectors);
@@ -412,8 +417,9 @@ async function startClaimed(flow: Flow, opts: RunOptions, config: Config, summar
     const ws = prepareWorkspace(flow.workspace, opts.repo, runDir, runId);
     summary.workdir = ws.workdir;
     summary.branch = ws.branch;
-    // a run in a container with an empty workspace has no repository yet, and the host never runs git in its folder (#1469)
-    if (!(runContainersOn(config) && flow.workspace === "empty")) {
+    // An empty workspace has no repository yet: a run in a container never has git run in its folder on the host (#1469), and on the
+    // host `git rev-parse` there could find the repository that holds the run folder. Its base is read after its first checkout (#2108).
+    if (flow.workspace !== "empty") {
       try {
         summary.baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ws.workdir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
       } catch {
@@ -482,6 +488,7 @@ async function promotionRefused(summary: RunSummary, opts: RunOptions, config: C
 
 /** Continue a stopped, failed, cancelled, interrupted or waiting run. */
 export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
+  startProvenanceProbes();
   const config = opts.config ?? loadConfig();
   configureTelemetry(config);
   recoverRunBeforeRead(opts.runsDir, opts.runId);
@@ -557,7 +564,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   // one issue cannot both use the last retry.
   // The level is worked out again from the stores as they are now: a raise or a demotion since the stop counts.
   delete summary.refused; // a later failure for another reason is never taken for a refusal
-  const autonomy = runAutonomyOnResume(summary);
+  const autonomy = runAutonomyOnResume(summary, platformHostOf(config, summary.vars?.github_repo)?.host);
   summary.autonomy = autonomy.autonomy;
   const retry = pendingRetry(summary, from, summary.state.next);
   const retryOver = retry && timeLimitsUsed(summary, listRunBriefs(opts.runsDir)) >= retry.of ? retry : undefined;
@@ -570,7 +577,8 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   if (!(restartInterrupted(summary) || summary.status === "running") || !validKeptStep(summary.containerStep)) delete summary.containerStep;
   // going on after a planned pause is not a repair (#1568); a status "running" means the process died, which is one
   if (!keepVisits || summary.status === "running") recordResume(opts, summary, beforeHeal, healingAt); // before the status below replaces the stored one
-  Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), ...(opts.dependencyRetry ? { dependencyRetriedAt: new Date().toISOString() } : {}), resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
+  const by = resumeHealer(opts);
+  Object.assign(summary, { ...withResume(summary, { at: new Date().toISOString(), from, by }), status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, resumesBy: addResume(summary.resumesBy, by), ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), ...(opts.dependencyRetry ? { dependencyRetriedAt: new Date().toISOString() } : {}), });
   summary.pid = process.pid;
   summary.stepStartedAt = undefined; // an old step time must not show on the resumed run
   summary.modelWait = undefined;
@@ -582,7 +590,11 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   dropRunEvidence(summary.runDir); // the run is no longer at the end its manifest describes
   const evidence = runRecorder(summary);
   evidence.queued(opts.queuedAt);
-  evidence.resumed(from, opts.actor ?? SYSTEM_ACTOR, resumeHealer(opts));
+  evidence.resumed(from, opts.actor ?? SYSTEM_ACTOR, by);
+  // the setup of this start (#2108), right after the resume: the policy is built here once, and `drive` goes on with it
+  const packs = loadRunPacks(summary, config);
+  const policy = runPolicy(summary, config, liveLog(summary, opts), evidence, undefined, packs);
+  evidence.provenance(gatherProvenance(summary, { inContainer: runContainersOn(config), policy }));
   // a risky check that the end of its process cut off: its record and its end event are finished before any step runs (#1128)
   const pending = recoverRiskyStep(summary);
   if (pending) {
@@ -610,7 +622,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
     summary.retryStep = undefined;
     return finish(summary, opts, config, { outcome: "failed", reason: `step "${retryOver.step}" failed: timed out`, next: summary.state.next, lastOutput: "", problem: { cause: "time-limit", step: retryOver.step } });
   }
-  return drive(summary, opts, config, { startAt: cloneFrom ?? sourceFrom ?? from, decision });
+  return drive(summary, opts, config, { startAt: cloneFrom ?? sourceFrom ?? from, decision }, { policy, packs });
 }
 
 /** The healing record of a resume (#1568): an interruption nobody saved yet, then who started the run again. Saved with the resumed run. */
@@ -640,8 +652,11 @@ async function drive(
   opts: CommonOptions,
   config: Config,
   resume: { startAt: string; decision?: Engine["decision"] } | null,
-  /** A new run has asked `run.start` already (before its workspace was made): its policy goes on here. */
-  early?: { policy: RunPolicy },
+  /**
+   * A new run has asked `run.start` already (before its workspace was made): its policy goes on here. A resume builds its policy
+   * and reads its packs before (for `run.provenance`): it gives both, and `run.start` is asked here.
+   */
+  early?: { policy: RunPolicy; packs?: LoadedPack[] },
 ): Promise<RunSummary> {
   const log = liveLog(summary, opts);
   const lost = () => opts.driver?.lost() ?? false;
@@ -649,7 +664,7 @@ async function drive(
   evidence.muted = lost;
   // before anything else of this start, also before the early failure paths below
   // a resume reads the packs once: the policy and the governance check use the same list
-  const packs = early ? undefined : loadRunPacks(summary, config);
+  const packs = early ? early.packs : loadRunPacks(summary, config);
   const policy = early ? early.policy : runPolicy(summary, config, log, evidence, undefined, packs);
   if (packs) {
     const start = policy?.at("run.start");
@@ -663,7 +678,7 @@ async function drive(
   // Linux: what a step made of the server's files in a run that was cut off is removed before the run goes on (held-run.ts)
   sweepHeldRun(summary.runDir, process.env.FACTORY_HOME ?? factoryHome());
   // a user's run in the server's own folder or a branch of it never runs a step (start, resume, approve, reject, answer and the queue all pass here)
-  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner) ?? githubHostRefused(summary.vars, summary.owner, undefined, summary.source, platformHostOf(config, summary.vars.github_repo)?.host) ?? codePlatformRefused(config, summary.vars.github_repo);
+  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner) ?? githubHostRefused(summary.vars, summary.owner, undefined, summary.source, platformHostOf(config, summary.vars.github_repo)?.host) ?? (summary.flowDef ? subFlowHostRefused(summary.flowDef, summary.vars, config, summary.repo) : undefined) ?? codePlatformRefused(config, summary.vars.github_repo);
   if (refused) return finish(summary, opts, config, { outcome: "failed", reason: refused, next: summary.state.next, lastOutput: "" });
   // a user's run that cannot be held in an OS sandbox never runs a step (also on resume), unless an admin allowed it; a team's run always needs it
   // With containers.runs on, the run's container holds every step: the OS sandbox and its refusals do not apply. A run that cannot
@@ -758,7 +773,7 @@ async function drive(
     // fails before any step, as before, when the run starts with the machine's login and has a step that uses the token
     // (shell, or a sub-flow whose steps are not known yet) — unless a mandatory policy cannot be used: then every step
     // with that login is denied, and no token is fetched at all
-    if (!stepIsolated(summary.owner, summary.vars.github_repo, summary.workspace) && !policy.mandatoryUnusable && flowUsesBot(summary.flowDef)) await botEnv();
+    if (!stepIsolated(summary.owner, summary.vars.github_repo, summary.workspace, config) && !policy.mandatoryUnusable && flowUsesBot(summary.flowDef)) await botEnv();
   } catch (e) {
     return startRefused(e);
   }
@@ -875,7 +890,10 @@ async function drive(
   const marker = markRunning(summary.runId, summary.workspace);
   if (!marker) log("! the running marker could not be written; area locks of this run follow its run.json");
   let result: LoopResult;
-  if (!resume) engine.evidence?.started(summary);
+  if (!resume) {
+    engine.evidence?.started(summary);
+    engine.evidence?.provenance(gatherProvenance(summary, { inContainer, policy }));
+  }
   const client = opts.containerClient ?? socketClient(target);
   let box: StepContainer | undefined;
   try {
@@ -1494,7 +1512,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
           res = { ok: false, output: "", error: DOCKER_SHARING_STOPPED, dockerSharing: true };
           ranAndFailed = false; // nothing ran: the failure is not retried
         } else {
-          if (top && (step.type === "claude" || step.type === "shell")) engine.keptStepId = step.id;
+          if (keepsThroughRestart(step, top)) engine.keptStepId = step.id;
           try {
             res = await executeStep(step, scope, engine, logFile, meter);
           } catch (e) {
@@ -1713,7 +1731,11 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       return { outcome: "failed", reason: `step "${scope.prefix}${step.id}" failed${res.error ? `: ${res.error}` : ""}`, ...here(), failedStep: identity, ...(res.envFailed ? { envFailed: true } : {}), ...(res.problem ? { problem: res.problem } : {}) };
     }
     if (target === "stop") {
-      if (top) summary.state.next = resumePoint(step, scope, engine);
+      if (top) {
+        const entry = stopEntry(flow, summary.history, step.id, resumePoint(step, scope, engine));
+        summary.state.next = entry.next;
+        if (entry.retryStep) summary.retryStep = entry.retryStep;
+      }
       // a failed step that its own `on_failure: stop` ends is a failure in the record; a planned stop (the step succeeded) is not (#1568)
       const failure = res.ok ? undefined : res.problem ?? failureOf({ outcome: "failed", ...(res.envFailed ? { envFailed: true } : {}), failedStep: identity }, false);
       return { outcome: "stopped", reason: `stopped at step "${scope.prefix}${step.id}" — needs attention`, ...here(), ...(failure ? { problem: failure } : {}) };

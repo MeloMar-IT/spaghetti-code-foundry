@@ -46,15 +46,25 @@ const WRITTEN = {
   bytes: 1200,
   omitted: { missing: 0, stale: 0, ambiguous: 0, "over-budget": 2, classification: 0, generated: 1, unsupported: 0 },
 };
+const PROVENANCE = {
+  foundry: { version: "0.17.0", commit: C1 },
+  node: "22.11.0",
+  agents: { claude: "2.1.0", codex: "0.46.0-alpha.1" },
+  flow: { name: "issue-gitflow", sha256: H1 },
+  blocks: [{ id: "pull-ticket", sha256: H2 }],
+  skillLocks: [{ file: "skill-lock.json", sha256: H1 }, { file: "skills.lock.json", sha256: "unknown" }],
+  policyPacks: [{ id: "mandatory-baseline", sha256: H2 }],
+} as const;
 const EVENTS: Record<EvidenceEventType, Record<string, unknown>> = {
   "run.created": { ...base, type: "run.created", flow: { name: "issue-gitflow", version: 3 }, by: { kind: "watcher", id: "main-issues" } },
   "run.queued": { ...base, type: "run.queued" },
   "run.started": { ...base, type: "run.started", base: { commit: C1, branch: "feature/7-shop", repository: "acme/shop" } },
   "run.stopped": { ...base, type: "run.stopped", at: "test" },
   "run.resumed": { ...base, type: "run.resumed", from: "test", by: { kind: "cli" } },
-  "run.cancelled": { ...base, type: "run.cancelled", by: user },
-  "run.failed": { ...base, type: "run.failed", step: shell },
-  "run.completed": { ...base, type: "run.completed", final: { commit: C2 }, pullRequest: pr },
+  "run.provenance": { ...base, type: "run.provenance", ...PROVENANCE },
+  "run.cancelled": { ...base, type: "run.cancelled", by: user, base: { commit: C1 } },
+  "run.failed": { ...base, type: "run.failed", step: shell, base: { commit: C1 } },
+  "run.completed": { ...base, type: "run.completed", final: { commit: C2 }, pullRequest: pr, base: { commit: C1 } },
   "step.started": { ...base, type: "step.started", step: agent },
   "step.routed": { ...base, type: "step.routed", step: agent, model, fallbackFrom: { agent: "claude", provider: "anthropic", model: "opus", effort: "high" } },
   "step.profiled": {
@@ -216,8 +226,22 @@ describe("evidence events", () => {
   it("names the events that end a run, and the file names", () => {
     expect(TERMINAL_EVENT_TYPES).toEqual(["run.cancelled", "run.failed", "run.completed"]);
     expect([EVIDENCE_EVENTS_FILE, EVIDENCE_MANIFEST_FILE]).toEqual(["evidence.jsonl", "evidence.json"]);
-    expect([EVIDENCE_EVENT_VERSION, RUN_EVIDENCE_VERSION]).toEqual([15, 1]);
+    expect([EVIDENCE_EVENT_VERSION, RUN_EVIDENCE_VERSION]).toEqual([16, 1]);
     expect(STEP_TYPES).toEqual(["claude", "shell", "approval", "parallel", "flow"]);
+  });
+
+  it("takes a run.provenance of known or unknown values, and refuses anything else (#2108)", () => {
+    const ok = (over: Record<string, unknown>) => EvidenceEventSchema.safeParse({ ...EVENTS["run.provenance"], ...over }).success;
+    expect(ok({})).toBe(true);
+    expect(ok({ foundry: { version: "unknown", commit: "unknown" }, node: "unknown", agents: { claude: "unknown", codex: "unknown" }, flow: { name: "x", sha256: "unknown" }, blocks: "unknown", skillLocks: "unknown", policyPacks: "unknown" })).toBe(true);
+    expect(ok({ extra: 1 })).toBe(false);
+    expect(ok({ node: "v22" })).toBe(false);
+    expect(ok({ skillLocks: [{ file: "other.json", sha256: H1 }] })).toBe(false);
+    expect(ok({ blocks: Array.from({ length: 201 }, (_, i) => ({ id: `b${i}`, sha256: H1 })) })).toBe(false);
+    expect(ok({ blocks: [{ id: "b", sha256: "A".repeat(64) }] })).toBe(false);
+    expect(ok({ policyPacks: [{ id: "has space", sha256: H1 }] })).toBe(false);
+    // the base on the end events is a full commit
+    expect(EvidenceEventSchema.safeParse({ ...EVENTS["run.failed"], base: { commit: "abc" } }).success).toBe(false);
   });
 
   it("takes leftovers on a step's end: at least one stopped process, at most 10 plain program names", () => {
@@ -418,9 +442,9 @@ describe("the run manifest", () => {
 
 describe("versions and migration", () => {
   it("refuses a version it does not support, in one clear sentence", () => {
-    const e = problems(() => parseEvidenceEvent({ ...EVENTS["run.queued"], version: 16 }));
+    const e = problems(() => parseEvidenceEvent({ ...EVENTS["run.queued"], version: 17 }));
     expect([e.kind, e.code]).toEqual(["event", "unsupported-version"]);
-    expect(e.message).toBe("evidence event: version 16 is not supported; this Foundry reads versions 1 to 15. It was written by a newer Foundry: update to read it");
+    expect(e.message).toBe("evidence event: version 17 is not supported; this Foundry reads versions 1 to 16. It was written by a newer Foundry: update to read it");
     expect(problems(() => upgradeEvidence({ version: 9 }, "manifest", 3, {})).message).toContain("this Foundry reads versions 1 to 3");
   });
 
@@ -453,9 +477,12 @@ describe("versions and migration", () => {
   });
 
   it("checks a migrated record against the current schema", () => {
-    // A version 15 record is current, so the step table is only used for lower versions.
+    // A version 16 record is current, so the step table is only used for lower versions.
     const typed: EvidenceEvent = parseEvidenceEvent(EVENTS["run.queued"], { 1: () => ({ version: 2 }) });
-    expect(typed.version).toBe(15);
+    expect(typed.version).toBe(16);
+    // a version 15 line of an older Foundry reads as 16 (#2108): only the version changes
+    expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 15 })).toEqual(EVENTS["run.queued"]);
+    expect(parseEvidenceEvent({ ...EVENTS["run.completed"], version: 15 })).toEqual(EVENTS["run.completed"]);
     // a version 14 line of an older Foundry reads as 15 (#1876): only the version changes
     expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 14 })).toEqual(EVENTS["run.queued"]);
     // version 1, 2, 6, 7 and 8 lines of an older Foundry read as version 13 (the real migrations only set the version)

@@ -25,6 +25,8 @@ import { campaignsDir } from "../src/campaigns/store.js";
 import { turnMine } from "../src/server/turn-actions.js";
 import type { ApiContext } from "../src/server/server.js";
 import { recordHomeChanges } from "../src/test-home.js";
+import { addRepo } from "../src/auth/repos.js";
+import { recordScanOutcome } from "../src/sonar-unscanned.js";
 
 // The Your turn rules against a stub context (no server, no GitHub).
 
@@ -931,6 +933,40 @@ describe("Your turn notifications", () => {
       expect(t.sent).toHaveLength(1);
       expect(t.sent[0]!.title).toBe("Foundry · 2 things need you");
       expect(t.sent[0]!.message).toContain("~/.made-by-tests");
+    });
+  });
+
+  describe("a release SonarQube could not scan", () => {
+    const SECRET = "FakeTokenValue0123456789";
+    let id: string;
+    beforeEach(() => {
+      id = addRepo("11111111-1111-4111-8111-111111111111", "acme/app", { ownerOk: () => true }).id;
+    });
+    const open = (cause: "token" | "timeout", at: Date) => recordScanOutcome(id, "acme/app", { kind: "not-scanned", cause }, at);
+
+    it("gives the admin one item with the fixed words of its cause, until a scanned release removes it", () => {
+      expect(items(stub())).toEqual([]);
+      open("token", min(0));
+      expect(items(stub())).toMatchObject([
+        { key: `sonar-unscanned|${id}`, dismissable: true, since: min(0).toISOString(), next: { kind: "sonar_unscanned", who: "You", repo: "acme/app", where: { url: "#/settings" } } },
+      ]);
+      expect(items(stub())[0]!.next.action).toMatch(/^Store a new token/);
+      recordScanOutcome(id, "acme/app", { kind: "scanned" }, min(5));
+      expect(items(stub())).toEqual([]);
+    });
+
+    it("sends one notice, not a second one after another failed release, and no e-mail", async () => {
+      const t = rig();
+      open("token", min(0));
+      await t.notifier.check(min(10));
+      expect(t.sent).toHaveLength(1);
+      expect(t.sent[0]!.message).toContain("acme/app");
+      expect(t.sent[0]!.message).toContain("store a new token");
+      expect(t.sent[0]!.message).not.toContain(SECRET);
+      expect(t.sent[0]!.message).not.toContain("http");
+      open("token", min(20));
+      await t.notifier.check(min(40));
+      expect(t.sent).toHaveLength(1);
     });
   });
 

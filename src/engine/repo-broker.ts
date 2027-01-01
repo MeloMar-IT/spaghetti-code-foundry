@@ -325,7 +325,7 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
   }
 
   // 6. the commit identity
-  const isolated = cred.level === "repository" || stepIsolated(owner, vars.github_repo);
+  const isolated = cred.level === "repository" || stepIsolated(owner, vars.github_repo, undefined, engine.config);
   let who: { name: string; email: string } | undefined;
   if (req.op !== "clone" && req.op !== "fetch" && req.op !== "status") {
     const iso = stepIsolation(engine, vars, cred.level === "repository");

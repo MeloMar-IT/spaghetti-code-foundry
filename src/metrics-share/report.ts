@@ -27,6 +27,12 @@ export const SHIPPED_FLOWS = [
   "base-check", "contracts-nightly", "daily-pr", "deps-weekly", "epic-questions", "issue-code-daily", "issue-gitflow", "issue-plan", "jira-story", "nightly-slow-tests", "pr-fix", "pr-review", "refine-brief", "refine-round", "release-build", "release-daily", "repo-review", "skill-write",
 ] as const;
 
+/**
+ * Step ids of the shipped flows that the report does not name yet. An older collector rejects a whole report that has a step key it
+ * does not know, so a new step is reported as `custom` until the collector accepts its key; then it moves to SHIPPED_STEPS.
+ */
+export const UNSHIPPED_STEPS: readonly string[] = ["fit_plan", "wait_for_test_slot"];
+
 /** The step ids of the shipped flows. */
 export const SHIPPED_STEPS = [
   "actions", "address_review_1", "address_review_2", "after_review", "approve_plan", "approve_split", "approve_stories", "ask", "ask_for_info", "baseline_failed", "baseline_main", "baseline_tests",

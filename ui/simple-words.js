@@ -324,6 +324,7 @@ export const KIND_WORDS = {
   install_retired: { todo: "Use the new computer", line: "This Foundry moved. Nothing starts here." },
   campaign: { todo: "Approve the campaign", line: "A campaign waits for your go-ahead or a higher cap." },
   other_install: { todo: "Stop one Foundry", line: "Two Foundries work on the same projects." },
+  sonar_unscanned: { todo: "Take a look", line: "SonarQube could not check the code today." },
   home_changed: { todo: "Take a look", line: "Tests changed your home folder or Keychain." },
   red_base: { todo: "See what it needs", line: "It waits until the project's checks pass again." },
   queued: { line: "It starts soon." },
@@ -366,6 +367,8 @@ export function kindWords(kind, who) {
   const w = KIND_WORDS[kind];
   const mine = who === "You" || who === "Something is wrong";
   if (!w) return NEEDS_YOU;
+  // A failed record that is not the person's turn is one self-healing looks into: no "got stuck", no button.
+  if (kind === "failed" && !mine) return { line: "The Foundry looks into it by itself." };
   if (mine && !w.todo) return { todo: NEEDS_YOU.todo, line: w.line && !w.line.includes("by itself") && !w.line.includes("later") ? w.line : NEEDS_YOU.line };
   return w;
 }

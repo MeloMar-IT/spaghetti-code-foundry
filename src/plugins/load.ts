@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { factoryHome } from "../flow/load.js";
-import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/identity.js";
+import { disposeIdentity, identityProblems, supplyIdentity, type IdentityProvider } from "../auth/identity.js";
 import { disposeDirectory, supplyDirectory, type Directory } from "../auth/directory.js";
 import { disposeAccessDecider, readAccessDecider, supplyAccessDecider, type AccessDecider } from "../auth/access-decider.js";
 import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform, type CodePlatform } from "../code-platforms/contract.js";
@@ -148,7 +148,7 @@ export interface PluginApi {
   readonly connector: (server: PluginConnector) => void;
   /**
    * Supplies an audit sink (#1713): `sink.send(lines, signal)` gets each line of audit.jsonl after it is written, by the server or
-   * a command, as the exact JSON text, in file order, in batches, and answers true (delivered) or false. A slow sink never delays an
+   * a command, as the exact JSON text, in file order, in batches, and answers true (delivered) or false; it may answer "refused" (a wrong token or address) only when its third argument lists it. A slow sink never delays an
    * audit write: lines wait in audit.jsonl and are retried, also after a restart, so a line can come twice; lines that the clean-up
    * removes first are counted and reported. Only the running server sends. Once per plugin, and only while register(api) runs; an
    * invalid sink stops the start. Detect it with `typeof api.auditSink === "function"`.
@@ -488,8 +488,8 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
           owner,
           plugin: label,
           provider,
+          // the problem list reads identityProblems() live; a reason that cleared and came back is logged again
           report: (reason) => {
-            problems.push({ plugin: label, reason });
             deps.log?.(`plugin ${label}: ${reason}`);
           },
         });
@@ -833,7 +833,7 @@ export function readFilePlugins(path = join(process.env.FACTORY_HOME ?? factoryH
 
 /** The plugin problems: those recorded at runtime, and a difference between the loaded list and the file. Never file content or options. */
 export function pluginProblems(reg: PluginRegistry, inFile: readonly PluginEntry[] | undefined): PluginProblem[] {
-  const out = [...reg.problems, ...auditSinkProblems()];
+  const out = [...reg.problems, ...identityProblems(), ...auditSinkProblems()];
   if (inFile === undefined) out.push({ plugin: "config.yaml", reason: "cannot be read; the plugin list could not be checked" });
   else if (!isDeepStrictEqual(reg.entries, inFile)) out.push({ plugin: "config.yaml", reason: "lists other plugins than the ones loaded at the start; restart the server to load them" });
   return out;

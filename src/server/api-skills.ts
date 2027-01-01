@@ -5,6 +5,15 @@ import { parseSkillKey } from "../skills/lock.js";
 import { applyAllowance, applyTransition, type ApplyFail } from "../skills/lifecycle-cli.js";
 import { clearSkillRegistryCache, discoverSkills } from "../skills/registry.js";
 import { workspaceSkillsDir } from "../home.js";
+import type { Config } from "../config.js";
+import type { RepoRecord } from "../auth/repos.js";
+import { approvedReleases } from "../skills/approvals.js";
+import { readAutoUpdates } from "../skills/auto-updates.js";
+import { gapLedgerFile, readGapLedgerChecked } from "../skills/gap-issues.js";
+import { libraryProblems, listStagedRecords, unusedSkills, type LibraryStatusInput } from "../skills/library-status.js";
+import { ownLibrarySource } from "../skills/library-source.js";
+import { MAX_RELEASE_V2_BYTES, readRelease, type ReleaseRead } from "../skills/release.js";
+import { listStoredReleases } from "../skills/release-store.js";
 import { HttpError, readJson, send } from "./http.js";
 import type { Route } from "./server.js";
 import { compareCodeUnits } from "../code-unit-order.js";
@@ -44,8 +53,33 @@ function storeFailure(e: unknown): never {
   throw e;
 }
 
+/** Everything `unusedSkills` needs, read from the data folder. Reads only; every reader here never throws. `repos` is for tests. */
+export function libraryStatusInput(skills: Config["skills"], config: () => Config, repos?: () => readonly RepoRecord[]): LibraryStatusInput {
+  const lib = ownLibrarySource({ config, ...(repos ? { repos } : {}) });
+  const releases = listStoredReleases();
+  const manifests = new Map<string, ReleaseRead>();
+  for (const r of releases.releases) manifests.set(`${r.catalogue}@${r.version}`, readRelease(r.dir, MAX_RELEASE_V2_BYTES));
+  const repo = skills.authoring.repository.trim();
+  const checked = repo ? readGapLedgerChecked(gapLedgerFile(), repo, { allLibrary: true }) : undefined;
+  return {
+    ...(lib ? { library: { id: lib.id, repositoryKey: lib.repositoryKey } } : {}),
+    ledger: { names: Object.keys(checked?.ledger.library ?? {}), ...(checked?.problem ? { problem: checked.problem } : {}) },
+    autoUpdates: readAutoUpdates(),
+    releases,
+    manifests,
+    approvals: approvedReleases(skills.releases),
+    staged: listStagedRecords(),
+    registry: discoverSkills(skills),
+  };
+}
+
 export const skillRoutes: Route = async (ctx, req, res, seg, method, user) => {
-  if (seg[0] !== "skills" || seg[1] !== "lifecycle") return false;
+  if (seg[0] !== "skills") return false;
+  if (seg[1] === "library" && !seg[2] && method === "GET") {
+    const i = libraryStatusInput(ctx.config().skills, ctx.config);
+    return send(res, 200, { skills: unusedSkills(i), problems: libraryProblems(i) }), true;
+  }
+  if (seg[1] !== "lifecycle") return false;
   const reg = () => discoverSkills(ctx.config().skills);
   if (!seg[2] && method === "GET") {
     const r = reg();

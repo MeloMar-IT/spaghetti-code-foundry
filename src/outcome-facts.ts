@@ -33,6 +33,11 @@ export interface OutcomeFacts {
   policies: string[];
   approvals: { decided: number; totalMs: number; maxMs: number };
   resumes: number;
+  /** The resumes made by a person, or by a maker the evidence does not tell (no `healer`, older evidence) (#2139).
+   *  Set only when the stream holds every resume of the run (no skipped line, not incomplete, ends as the run did). */
+  personResumes?: number;
+  /** Of `personResumes`, those whose `run.resumed` event has no `healer`: the maker is not recorded (#2169). Set together with it. */
+  unknownResumes?: number;
   /** Send-back rounds after the first build, by cause. Set only for a story run whose evidence was read whole. */
   rounds?: RoundCounts;
   /** Waits for a person. Set together with `rounds`. */
@@ -112,6 +117,8 @@ export function outcomeFactsOf(run: RunSummary, events: readonly EvidenceEvent[]
     // Damaged evidence (lines skipped, cut short) may have lost an approval or a resume: the run is left out, not counted as "no wait".
     // A file cut at a line end has no skipped line and no marker, so the stream must also end the way the final run state says.
     if (evs.length > 0 && out.linesSkipped === 0 && !evidence.incomplete && endsAsRunDid(run, evs)) {
+      out.personResumes = evs.filter((e) => e.type === "run.resumed" && e.healer !== "rule").length;
+      out.unknownResumes = evs.filter((e) => e.type === "run.resumed" && e.healer === undefined).length;
       const rounds = sendBackRounds(run, evs);
       if (rounds) {
         out.rounds = rounds;

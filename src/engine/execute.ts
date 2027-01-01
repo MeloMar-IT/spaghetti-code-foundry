@@ -36,7 +36,8 @@ import { raiseCommand } from "../governance/run-autonomy.js";
 import { autonomyRecord, policyRecord } from "../governance/refusals.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
 import { lockRoot, type RestartPauseIntent } from "./running.js";
-import { sonarHoldAfter, sonarHoldBefore, sonarStepEnv } from "./sonar-step.js";
+import { sonarHoldAfter, sonarHoldBefore, sonarScanAfter, sonarStepEnv } from "./sonar-step.js";
+import { skillMeasureSignIn } from "./skill-measure-step.js";
 import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./sonar-launch.js";
 import { platformStepEnv, startPlatformChannel, type PlatformChannel, type PlatformEnv } from "./platform-requests.js";
 import { SECURITY_NAMES_OFF, securityChannelStep, securityStepEnv, startSecurityChannel } from "./security-requests.js";
@@ -534,11 +535,11 @@ export function refuseByPolicy(engine: Engine, step: StepIdentity, denied: Polic
  * fixed sentence and the denial goes into the evidence. Undefined when the action is allowed. Unlike `refuseByPolicy` it does not
  * stop the run: the flow's own `on_failure` path runs.
  */
-export function autonomyStop(engine: Pick<Engine, "summary" | "log" | "evidence">, step: StepIdentity, action: AutonomyAction): StepResult | undefined {
+export function autonomyStop(engine: Pick<Engine, "summary" | "log" | "evidence"> & Partial<Pick<Engine, "config">>, step: StepIdentity, action: AutonomyAction): StepResult | undefined {
   const level = autonomyOfRun(engine.summary);
   if (!autonomyRefuses(level, action)) return undefined;
   const sentence = autonomyRefusal(level, action);
-  const cmd = action === "push" || action === "pull-request" ? raiseCommand(engine.summary ?? {}) : undefined;
+  const cmd = action === "push" || action === "pull-request" ? raiseCommand(engine.summary ?? {}, engine.config ? platformHostOf(engine.config, engine.summary?.vars?.github_repo)?.host : undefined) : undefined;
   const reason = cmd ? `${sentence}: ${cmd}, then approve it and resume this run` : sentence;
   engine.evidence?.stepDenied(step, { kind: "policy", policy: AUTONOMY_POLICY, reasonCode: AUTONOMY_DENIED });
   if (engine.summary) noteRefusal(engine.summary, autonomyRecord(engine.summary, action, stepAt(step)));
@@ -764,6 +765,10 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // The SonarQube grant (#1224): only the step sonar_scan of the unchanged built-in release-daily, at the top level.
       const sonar = await sonarStepEnv(step, scope.depth, scope.flow, engine.summary, engine.config, engine.log);
       if (sonar) Object.assign(env, sonar);
+      // The AI sign-in of the skill measurement (#2137): only the steps screen and measure of the unchanged built-in skill-write.
+      const measure = skillMeasureSignIn(step, scope.depth, scope.flow, engine.summary, engine.config, Boolean(engine.container), engine.log);
+      if (measure && "refused" in measure) return { ok: false, output: measure.refused, error: measure.refused };
+      if (measure) Object.assign(env, measure.env);
       // The release hold (#1536): the built-in step sonar_draft gets the switch and the scan records as a file of the run folder.
       const hold = sonarHoldBefore(step, scope.depth, scope.flow, engine.summary, engine.config, engine.summary.runDir, engine.log);
       // The GitHub App: a new token limited to this repository, for this step only (never stored).
@@ -894,7 +899,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         } else if (step.run.includes("test-slot")) {
           engine.log(`    · ${step.id}: ${uncheckedLeftoversLine(step.sandbox && image ? "the step runs in a Docker container, which ends its processes itself" : "the folder for the report could not be made")}`);
         }
-        const pinned = [...(tokenAccess ? [tokenAccess.token, ...(tokenAccess.caFile ? [tokenAccess.caFile] : [])] : keyAccess ? [keyAccess.key] : []), ...(signing.kind === "on" ? [signing.key] : [])];
+        const pinned = [...(tokenAccess ? [tokenAccess.token, ...(tokenAccess.caFile ? [tokenAccess.caFile] : [])] : keyAccess ? [keyAccess.key] : []), ...(signing.kind === "on" ? [signing.key] : []), ...(measure?.secrets ?? [])];
         const command: Parameters<typeof runShell>[0] = {
           slotWaits,
           command: renderTrusted(step.run, ctx, stepTypesOf(scope.flow), SHELL_TEMPLATE_ROOTS),
@@ -1008,6 +1013,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // only a command that ended with a failure code: a time limit or a cancel keeps its own reason
       const noEnv = !r.ok && r.error?.startsWith("exit code") ? readEnvStop(envStop) : undefined;
       if (hold && r.ok) sonarHoldAfter(hold, engine.summary.runDir, engine.log);
+      if (sonar && r.ok) sonarScanAfter(step, engine.summary, r.output, engine.log);
       return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error, exitCode: r.exitCode, ...(r.dockerSharing ? { dockerSharing: true } : {}), ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
     }
 

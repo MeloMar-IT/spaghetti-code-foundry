@@ -63,6 +63,8 @@ export function isolateTestEnv(root?: string): void {
   process.env.FACTORY_NO_SIGN_IN_PROBE = "1";
   // No server of a test starts claude, codex or gh for the health report (#1598); its tests pass fakes.
   process.env.FACTORY_NO_DEPENDENCY_PROBE = "1";
+  // No run of a test asks the real claude, codex or git for its version for `run.provenance` (#2108); its tests inject their probes.
+  process.env.FACTORY_NO_VERSION_PROBE = "1";
   // No server of a test starts a real system service or stops containers (#1599); the repair tests pass a fake service control.
   process.env.FACTORY_NO_SELF_REPAIR = "1";
   process.env.FACTORY_TRANSIENT_RETRY_MS = "20,20"; // retries of a briefly unavailable service: quick in tests

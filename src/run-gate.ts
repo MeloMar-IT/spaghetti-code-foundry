@@ -1,8 +1,8 @@
 import { githubKey, githubNameOf, validGithubName } from "./auth/repo-url.js";
 import type { RepoAccess } from "./auth/repos.js";
-import { onPlatformHost } from "./code-platforms/project.js";
+import { onPlatformHost, platformHostOf } from "./code-platforms/project.js";
 import type { Config } from "./config.js";
-import { appTokenAccess, ghConfigDir, removeGhConfigDir, repoTokenEnv, stepRepoAccess } from "./engine/repo-access.js";
+import { appTokenAccess, ghConfigDir, githubHostRefused, removeGhConfigDir, repoTokenEnv, stepRepoAccess } from "./engine/repo-access.js";
 import type { RunSummary } from "./engine/state.js";
 import { flowFiles } from "./flow/load.js";
 import { storeFor } from "./stories/store.js";
@@ -17,7 +17,8 @@ export const retiredMessage = (flow: string): string =>
   `The flow "${flow}" is retired — this run cannot be resumed. Start the work again with a current flow.`;
 
 export type GateRun = Pick<RunSummary, "vars" | "owner" | "source" | "flow"> & { repo?: string };
-export type GateResult = { ok: true; unchecked?: true } | { ok: false; reason: "issue_closed" | "flow_retired"; message: string };
+export const PLATFORM_UNCHECKED_MESSAGE = "This run cannot be checked on the code platform yet, so it cannot be resumed, approved or rejected until plugin checks exist.";
+export type GateResult = { ok: true; unchecked?: true } | { ok: false; reason: "issue_closed" | "flow_retired" | "platform_unchecked"; message: string };
 export type RetiredRun = { flow?: string; repo?: string; source?: string };
 
 // Any file name part: only path separators and NUL are out, so no path can be built from it.
@@ -112,7 +113,8 @@ const NO_API =() => Promise.reject(new Error("no API access"));
 /**
  * The gate for a run: reads the issue with the access of the run's owner (stored token or GitHub App), or with the server's
  * gh when the run has no owner. A deploy key, a refusal or a failed setup cannot call the API: the check is then unchecked
- * (a stored "closed" still refuses). No token or GitHub text is returned.
+ * (a stored "closed" still refuses). No token or GitHub text is returned. A run with an issue on a code platform host is refused
+ * without any read (#2008).
  */
 export async function gateRun(run: GateRun, config: GateConfig, o: Pick<GateOptions, "timeoutMs" | "read"> = {}): Promise<GateResult> {
   // The live closed check comes first; the retired flow only counts when the issue is not closed.
@@ -126,11 +128,15 @@ async function issueGate(run: GateRun, config: GateConfig, o: Pick<GateOptions, 
   if (!target) return { ok: true };
   const watcher = issuesWatcher(config.watchers, target.repo);
   const base: GateOptions = { ...o, store: !!watcher, storeRepo: watcher?.github_repo };
-  // a run on a code platform host never asks GitHub, and never reads the GitHub states of the store (#2007)
-  const hosted = onPlatformHost(config, run.vars.github_repo);
-  const offline: GateOptions = { ...base, store: false, read: NO_API, ...(hosted ? { noCache: true as const } : {}) };
-  // a run on a code platform host never asks GitHub (#2007): with no owner the check is offline, not the server's own access
-  if (!run.owner) return resumeGate(run, hosted ? offline : base);
+  // a run on a code platform host never asks GitHub, reads no credential and no stored GitHub state (#2007, #2008):
+  // until the checks are routed through the plugin, the gate fails closed
+  if (onPlatformHost(config, run.vars.github_repo)) {
+    // a github_host naming another host is the answer first, the same one the engine gives on resume (#2008)
+    const mismatch = githubHostRefused(run.vars, run.owner, undefined, run.source, platformHostOf(config, run.vars.github_repo)?.host);
+    return { ok: false, reason: "platform_unchecked", message: mismatch ?? PLATFORM_UNCHECKED_MESSAGE };
+  }
+  const offline: GateOptions = { ...base, store: false, read: NO_API };
+  if (!run.owner) return resumeGate(run, base);
   let ghDir: string | undefined;
   try {
     const access = stepRepoAccess({ id: "resume-gate", type: "shell", repo_access: true }, 0, run.flow, run, run.vars, config);

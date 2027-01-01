@@ -22,6 +22,7 @@ import {
 } from "../skills/run-lock.js";
 import { checkSkillTools, type SessionTools, type SkillToolNeed, type ToolCheck } from "../skills/tool-policy.js";
 import type { Engine } from "./execute.js";
+import { gatherProvenance } from "../evidence/provenance.js";
 import { DRIVER_LOST } from "./run-driver.js";
 
 // The skill lock of a run, made at the first agent step after a checked plan (or a plan record carried at plan_check) and verified before every agent session.
@@ -135,7 +136,7 @@ function riskRequest(engine: Pick<Engine, "summary" | "log">, asked: SkillReques
 }
 
 /** Undefined: go on. A string: the reason the agent session must not start. Synchronous; never throws. */
-export function ensureSkillLock(engine: Pick<Engine, "summary" | "config" | "log" | "save">, deps: SkillLockDeps = {}): string | undefined {
+export function ensureSkillLock(engine: LockEngine, deps: SkillLockDeps = {}): string | undefined {
   try {
     return ensure(engine, deps);
   } catch {
@@ -165,7 +166,10 @@ function verifyLock(engine: Pick<Engine, "config" | "log">, lock: RunSkillLock, 
   return undefined;
 }
 
-function ensure(engine: Pick<Engine, "summary" | "config" | "log" | "save">, deps: SkillLockDeps, out?: EnsureOut): string | undefined {
+/** What the lock needs of the engine. `evidence`, `policy` and `container` only say what the setup event (`run.provenance`) records when the lock is written. */
+type LockEngine = Pick<Engine, "summary" | "config" | "log" | "save"> & Partial<Pick<Engine, "evidence" | "policy" | "container">>;
+
+function ensure(engine: LockEngine, deps: SkillLockDeps, out?: EnsureOut): string | undefined {
   const s = engine.summary;
   const src = flowSkillSource(s.flowDef);
   if (src.mode === "off") return undefined;
@@ -270,6 +274,8 @@ function ensure(engine: Pick<Engine, "summary" | "config" | "log" | "save">, dep
     const { lockDigest } = writeRunSkillLock(s.runDir, built);
     s.skillLock = runSkillLockSummary(built, lockDigest);
     engine.save();
+    // the lock this run uses was made or replaced: the setup is recorded again with its hash (#2108); never throws
+    engine.evidence?.provenance(gatherProvenance(s, { inContainer: engine.container !== undefined, ...(engine.policy ? { policy: engine.policy } : {}) }));
     engine.log(
       built.skills.length === 0
         ? "    · skill lock: no skills"
@@ -291,7 +297,7 @@ export type SkillSession =
   /** `draft`: The block is for a draft plan under review; the run has no lock for it. */
   | { payload?: SkillPayload; draft?: true; tools?: ToolCheck };
 
-type SessionEngine = Pick<Engine, "summary" | "config" | "log" | "save" | "lost">;
+type SessionEngine = LockEngine & Pick<Engine, "lost">;
 
 /** The payload skills of a lock; a package that is gone is an integrity refusal. */
 function lockList(lock: RunSkillLock, reg: EnsureOut["reg"]): PayloadSkill[] | { refused: string } {
