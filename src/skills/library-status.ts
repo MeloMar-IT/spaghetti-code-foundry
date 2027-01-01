@@ -2,7 +2,6 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, read
 import { join } from "node:path";
 import { dataHome } from "../auth/store.js";
 import { compareCodeUnits } from "../code-unit-order.js";
-import { failureIssueTitle } from "../skill-import/update-issues.js";
 import type { MergedApprovals } from "./approvals.js";
 import type { AutoUpdatesRead } from "./auto-updates.js";
 import { credentialProblem } from "./credential-scan.js";
@@ -62,6 +61,13 @@ export interface LibraryStatusInput {
     revoked?: ReadonlyMap<string, { by: string }>;
   };
 }
+
+/**
+ * The title of the issue the automatic update opens for a blocked skill. It is the sentence of `failureIssueTitle` in
+ * src/skill-import/update-issues.ts; skill code does not import from src/skill-import/ (tests/skill-no-network.test.ts),
+ * so tests/skill-library-status.test.ts keeps the two equal.
+ */
+export const blockedIssueTitle = (f: { skill: string; gate: string }): string => `Skill ${f.skill} failed the ${f.gate} gate`;
 
 // ---- the staged lister
 
@@ -252,7 +258,7 @@ function evaluate(input: LibraryStatusInput): { rows: UnusedSkill[]; problems: s
       for (const f of input.autoUpdates.sources[id]?.failed ?? []) {
         if (standing(reg, f.skill).kind === "selectable") continue;
         blocked.add(f.skill);
-        add({ name: f.skill, source: id, state: "blocked", next: `${f.message} (${f.gate} gate); see the issue "${failureIssueTitle(f)}" in the source's repository` });
+        add({ name: f.skill, source: id, state: "blocked", next: `${f.message} (${f.gate} gate); see the issue "${blockedIssueTitle(f)}" in the source's repository` });
       }
     }
   }

@@ -5,7 +5,8 @@ import { describe, expect, it } from "vitest";
 import { autoFailure } from "../src/skills/auto-updates.js";
 import { importDigest } from "../src/skills/import-plan.js";
 import { QUARANTINE_DIR } from "../src/skills/import-stage.js";
-import { libraryProblems, listStagedRecords, UNUSED_STATES, unusedSkills, type LibraryStatusInput, type UnusedState } from "../src/skills/library-status.js";
+import { failureIssueTitle } from "../src/skill-import/update-issues.js";
+import { blockedIssueTitle, libraryProblems, listStagedRecords, UNUSED_STATES, unusedSkills, type LibraryStatusInput, type UnusedState } from "../src/skills/library-status.js";
 import type { ReleaseRead } from "../src/skills/release.js";
 
 // The decision of "Skills not used by runs" is pure: every case builds its input by hand. The staged lister uses a temporary folder.
@@ -56,6 +57,14 @@ const load = (i: LibraryStatusInput, ...skills: Reg[]): void => {
   }
 };
 const byState = (i: LibraryStatusInput): Map<UnusedState, ReturnType<typeof unusedSkills>[number]> => new Map(unusedSkills(i).map((r) => [r.state, r]));
+
+describe("the blocked issue title", () => {
+  it("is the title the automatic update gives the issue", () => {
+    for (const gate of ["normalize", "licence", "scan", "profile", "evaluation", "package", "version", "source"] as const) {
+      expect(blockedIssueTitle({ skill: "delta", gate })).toBe(failureIssueTitle({ skill: "delta", gate }));
+    }
+  });
+});
 
 describe("unusedSkills: the seven states", () => {
   it("gives one row for each state, with its next step", () => {
