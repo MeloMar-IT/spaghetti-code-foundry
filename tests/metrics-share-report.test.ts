@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { shareReportFrom } from "../src/metrics-share/build.js";
 import {
-  CUSTOM, DEFAULT_MODEL, DURATION_EDGES_MS, KNOWN_MODELS, NO_INSTALL, SHARE_SOURCES, SHIPPED_FLOWS, SHIPPED_STEPS, ShareReportSchema, UNSHARED_STEPS, bucketOf, flowKeyOf, modelKeyOf, stepKeyOf,
+  CUSTOM, DEFAULT_MODEL, DURATION_EDGES_MS, KNOWN_MODELS, NO_INSTALL, SHARE_SOURCES, SHIPPED_FLOWS, SHIPPED_STEPS, ShareReportSchema, UNSHIPPED_STEPS, bucketOf, flowKeyOf, modelKeyOf, stepKeyOf,
 } from "../src/metrics-share/report.js";
 import { watcherSources } from "../src/metrics-share/sources.js";
 import { WATCHER_SOURCES } from "../src/telemetry/envelope.js";
@@ -22,6 +22,17 @@ describe("ShareReportSchema", () => {
     expect(ShareReportSchema.safeParse(r).success).toBe(true);
     expect(ShareReportSchema.safeParse({ ...clone(r), version: 2 }).success).toBe(false);
     expect(ShareReportSchema.safeParse({ ...clone(r), version: undefined }).success).toBe(false);
+  });
+
+  it("reports the unshipped fit_plan step as custom, so a collector with the older key list still accepts the report", () => {
+    const r = empty();
+    r.speed.stepTime = { custom: H() };
+    expect(UNSHIPPED_STEPS).toContain("fit_plan");
+    expect(SHIPPED_STEPS).not.toContain("fit_plan");
+    expect(stepKeyOf("fit_plan", "issue-gitflow")).toBe(CUSTOM);
+    expect(ShareReportSchema.safeParse(r).success).toBe(true);
+    // The same report with the new key is refused by the schema this build ships: the older collectors would refuse it too.
+    expect(ShareReportSchema.safeParse({ ...clone(r), speed: { ...r.speed, stepTime: { fit_plan: H() } } }).success).toBe(false);
   });
 
   it("refuses an unknown field at every level", () => {
@@ -87,7 +98,7 @@ describe("the fixed lists", () => {
       walk(y.steps);
     }
     expect([...SHIPPED_FLOWS].sort()).toEqual(flows.sort());
-    expect([...SHIPPED_STEPS, ...UNSHARED_STEPS].sort()).toEqual([...steps].sort());
+    expect([...SHIPPED_STEPS].sort()).toEqual([...steps].filter((s) => !UNSHIPPED_STEPS.includes(s)).sort());
   });
 
   it("a step that receivers do not know yet is shared as custom (an older collector rejects an unknown key)", () => {

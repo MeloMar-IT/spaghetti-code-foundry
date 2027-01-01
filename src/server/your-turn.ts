@@ -31,6 +31,7 @@ import { isWatcherReleaseBuild } from "../release/auto-build.js";
 import { hiddenRuns } from "../release/superseded.js";
 import { asksOwner, nextStep, releaseWatchersFor, trackingWatcher, type NextData, type NextStep } from "../next-step.js";
 import { knownIssueState } from "../issue-states.js";
+import { unscannedNotices, unscannedTitle } from "../sonar-unscanned.js";
 import { homeChangeLine, homeChangeSummary, homeChangeTitle, homeNotices } from "../test-home.js";
 import { buildTurn, listedIssues, runOrigin, soonest, type ReleaseTime, type TurnSource, type YourTurn } from "../your-turn.js";
 import { HttpError, readJson, send, str } from "./http.js";
@@ -351,6 +352,12 @@ export function turnFor(ctx: ApiContext, now = new Date(), viewer?: Pick<User, "
   // Tests of a repository changed this computer in three runs in a row: one item for the admin, until a clean run ends it.
   for (const n of homeNotices()) {
     const next = nextStep("home_changed", { repo: n.repo, title: homeChangeTitle(n) }, { homeSummary: homeChangeSummary(n), evidence: n.changes.slice(0, 5).map(homeChangeLine), lastRun: n.lastRunId });
+    sources.push({ key: n.key, next, since: n.since, stamp: n.since, dismissable: true });
+  }
+
+  // A release SonarQube could not scan: one item for the admin until a scanned release ends it (#2123).
+  for (const n of unscannedNotices()) {
+    const next = nextStep("sonar_unscanned", { repo: n.repo, title: unscannedTitle(n.repo) }, { sonarCause: n.cause });
     sources.push({ key: n.key, next, since: n.since, stamp: n.since, dismissable: true });
   }
 

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { disposeIdentity, REASON_REDIRECT_THREW, redirectIdentity, supplyIdentity } from "../src/auth/identity.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { runReadCount, saveRun, spentToday, type RunSummary } from "../src/engine/state.js";
 import { briefsOf } from "./helpers/briefs.js";
@@ -170,6 +171,38 @@ describe("health(): plugins", () => {
     expect(h.pluginProblems).toEqual([{ plugin: "acme", reason: "late failure" }]);
     expect(h.ok).toBe(false);
     expect(h.summary).toBe("1 problem");
+  });
+  it("a refused sign-in keeps the health green; a fault turns it red until a proven call works (#2150)", async () => {
+    let step: "refuse" | "throw" | "unproven" | "good" = "refuse";
+    const provider = {
+      resolve: () => null,
+      redirect: () => {
+        if (step === "refuse") throw Object.assign(new Error("no"), { signInRefused: true });
+        if (step === "throw") throw new Error("down");
+        return step === "unproven" ? { location: "/", unproven: true } : { location: "/" };
+      },
+    };
+    expect(supplyIdentity({ owner: "h", plugin: "idp", provider, report: () => undefined })).toBe("ok");
+    try {
+      const c = ctxOf();
+      c.plugins = { entries: [], plugins: [], problems: [] };
+      const req = { method: "GET", url: "/", headers: {}, remoteAddress: "127.0.0.1" };
+      await redirectIdentity("callback", req);
+      expect(health(c).ok).toBe(true);
+      expect(health(c)).not.toHaveProperty("pluginProblems");
+      step = "throw";
+      await redirectIdentity("callback", req);
+      expect(health(c).ok).toBe(false);
+      expect(health(c).pluginProblems).toEqual([{ plugin: "idp", reason: REASON_REDIRECT_THREW }]);
+      step = "unproven";
+      await redirectIdentity("callback", req);
+      expect(health(c).ok).toBe(false);
+      step = "good";
+      await redirectIdentity("callback", req);
+      expect(health(c).ok).toBe(true);
+    } finally {
+      disposeIdentity("h");
+    }
   });
 });
 

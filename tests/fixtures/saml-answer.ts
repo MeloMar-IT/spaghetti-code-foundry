@@ -42,6 +42,8 @@ export interface AnswerParts {
   subjectNotOnOrAfterMs?: number;
   nameIdFormat?: string;
   attributes?: Record<string, string[]>;
+  /** The top-level status URN; Success when left out (a Responder status is a provider fault, #2150) */
+  status?: string;
   recipient?: string;
 }
 
@@ -61,11 +63,11 @@ export function answerXml(idp: TestIdp, p: AnswerParts): string {
     .join("");
   const nameId = p.nameId === undefined ? "person-1" : p.nameId;
   const nameIdXml = nameId === null ? "" : `<saml:NameID${p.nameIdFormat ? ` Format="${esc(p.nameIdFormat)}"` : ""}>${esc(nameId)}</saml:NameID>`;
-  return (
-    `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp${id}" Version="2.0" IssueInstant="${iso(0)}" Destination="${esc(FINISH_URL)}" InResponseTo="${esc(p.inResponseTo)}">` +
-    `<saml:Issuer>${esc(idp.issuer)}</saml:Issuer>` +
-    `<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>` +
-    `<saml:Assertion ID="${id}" Version="2.0" IssueInstant="${iso(0)}">` +
+  // a provider's error status comes without an assertion (node-saml reads the status only then), so it has none (#2150)
+  const failed = p.status !== undefined && p.status !== "urn:oasis:names:tc:SAML:2.0:status:Success";
+  const assertion = failed
+    ? ""
+    : `<saml:Assertion ID="${id}" Version="2.0" IssueInstant="${iso(0)}">` +
     `<saml:Issuer>${esc(issuer ?? "")}</saml:Issuer>` +
     `<saml:Subject>${nameIdXml}<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">` +
     `<saml:SubjectConfirmationData InResponseTo="${esc(p.inResponseTo)}" Recipient="${esc(p.recipient ?? FINISH_URL)}" NotOnOrAfter="${iso(p.subjectNotOnOrAfterMs ?? 300_000)}"/>` +
@@ -73,7 +75,13 @@ export function answerXml(idp: TestIdp, p: AnswerParts): string {
     `<saml:Conditions NotBefore="${iso(p.notBeforeMs ?? -5_000)}" NotOnOrAfter="${iso(p.notOnOrAfterMs ?? 300_000)}"><saml:AudienceRestriction><saml:Audience>${esc(p.audience ?? ENTITY_ID)}</saml:Audience></saml:AudienceRestriction></saml:Conditions>` +
     `<saml:AuthnStatement AuthnInstant="${iso(-1_000)}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>` +
     (attrs ? `<saml:AttributeStatement>${attrs}</saml:AttributeStatement>` : "") +
-    `</saml:Assertion></samlp:Response>`
+    `</saml:Assertion>`;
+  return (
+    `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp${id}" Version="2.0" IssueInstant="${iso(0)}" Destination="${esc(FINISH_URL)}" InResponseTo="${esc(p.inResponseTo)}">` +
+    `<saml:Issuer>${esc(idp.issuer)}</saml:Issuer>` +
+    `<samlp:Status><samlp:StatusCode Value="${esc(p.status ?? "urn:oasis:names:tc:SAML:2.0:status:Success")}"/></samlp:Status>` +
+    assertion +
+    `</samlp:Response>`
   );
 }
 

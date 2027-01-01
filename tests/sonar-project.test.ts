@@ -136,6 +136,33 @@ describe("ensureSonarProject", () => {
     expect(logs).toContain(`sonar: project ${rec.id} not checked`);
   });
 
+  it("names why a recorded project could not be checked, with the real check and the fake server", async () => {
+    const rec = add();
+    const made = await ensureSonarProject(rec, cfg(fake.base), { log });
+    expect(made).toMatchObject({ state: "created" });
+    const stored = readSonarProjects()[rec.id];
+    const makes = creates(fake);
+    fake.set("/api/components/show", { status: 401 });
+    expect(await ensureSonarProject(rec, cfg(fake.base), { log })).toEqual({ ...made, unverified: true, uncheckedWhy: "token-refused" });
+    fake.set("/api/components/show", { hang: true });
+    expect(await ensureSonarProject(rec, cfg(fake.base), { log, timeoutMs: 200 })).toEqual({ ...made, unverified: true, uncheckedWhy: "timeout" });
+    expect(logs).toContain(`sonar: project ${rec.id} not checked (token-refused)`);
+    expect(logs).toContain(`sonar: project ${rec.id} not checked (timeout)`);
+    expect(readSonarProjects()[rec.id]).toEqual(stored);
+    expect(creates(fake)).toBe(makes);
+
+    // a server that was there when the project was made, and is closed now
+    const gone = await startFakeSonar();
+    try {
+      const madeThere = await ensureSonarProject(rec, cfg(gone.base), { log });
+      await gone.close();
+      expect(await ensureSonarProject(rec, cfg(gone.base), { log })).toEqual({ ...madeThere, unverified: true, uncheckedWhy: "no-answer" });
+    } finally {
+      // closing twice is harmless: the callback runs with an error and the promise still resolves
+      await gone.close();
+    }
+  });
+
   it("checks again on the next call after an unverified one", async () => {
     const rec = add();
     let makes = 0;

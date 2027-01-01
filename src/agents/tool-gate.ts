@@ -212,7 +212,7 @@ export function connectorTargetRefusal(o: {
   approved: readonly Connector[];
   /** The allow rules the session really gets: the step's, or the flow's when the step has none. */
   allowedRules: readonly string[];
-  /** In a run container: which granted connectors' hosts are on the proxy's list (#1743). */
+  /** In a run container: which granted connectors' hosts are on the proxy's list (#1743). Not known in a container: refused (#2126). */
   hosts?: ConnectorListing;
 }): string | undefined {
   if (o.requested.length === 0) return undefined;
@@ -220,7 +220,12 @@ export function connectorTargetRefusal(o: {
   const plugin = o.requested.filter((id) => o.approved.find((c) => c.id === id)?.transport.type === "plugin" && !o.grant.connectors.includes(id));
   if (plugin.length) return `connectors: ${plugin.slice(0, 10).join(", ")}${plugin.length > 10 ? ` (+${plugin.length - 10} more)` : ""} is supplied by a plugin that is not loaded, or that offers none of its read tools [connector-plugin]`;
   if (o.via) return "connectors: the API runner cannot load connectors [connector-api]";
-  if (o.container && o.hosts) {
+  if (o.container) {
+    // plugin code runs in the server with full rights, so the container's host list does not limit it (#2126)
+    const plugged = o.grant.connectors.filter((id) => o.approved.find((c) => c.id === id)?.transport.type === "plugin");
+    if (plugged.length) return `connectors: ${plugged.slice(0, 10).join(", ")}${plugged.length > 10 ? ` (+${plugged.length - 10} more)` : ""} is supplied by a plugin, which a run container cannot use yet [connector-container-plugin]`;
+    if (o.agent === "codex") return "connectors: Codex cannot load connectors in a run container yet; run the step on Claude Code [connector-container-codex]";
+    if (!o.hosts) return "connectors: the hosts of the run container's list are not known, so the connectors cannot be checked against it [connector-host]";
     const listed = o.hosts.listed;
     const off = o.grant.connectors.filter((id) => !listed.includes(id));
     if (off.length) {
@@ -228,7 +233,6 @@ export function connectorTargetRefusal(o: {
       return `connectors: ${shown.join(", ")}${off.length > 10 ? ` (+${off.length - 10} more)` : ""} cannot be reached from the run container [connector-host]`;
     }
   }
-  if (o.container) return "connectors: a run container cannot load connectors yet [connector-container]";
   const none = o.requested.filter((id) => !o.grant.connectors.includes(id));
   if (none.length) return `connectors: ${none.slice(0, 10).join(", ")}${none.length > 10 ? ` (+${none.length - 10} more)` : ""} has no granted tool [connector-none]`;
   const stdio = o.grant.connectors.filter((id) => o.approved.find((c) => c.id === id)?.transport.type === "stdio");

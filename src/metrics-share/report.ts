@@ -28,10 +28,10 @@ export const SHIPPED_FLOWS = [
 ] as const;
 
 /**
- * Step ids of the shipped flows that the report does not name yet: they are shared as `custom`, because a collector that knows
- * the older list rejects a report with an unknown step key. Move an id to SHIPPED_STEPS once the receivers accept it.
+ * Step ids of the shipped flows that the report does not name yet. An older collector rejects a whole report that has a step key it
+ * does not know, so a new step is reported as `custom` until the collector accepts its key; then it moves to SHIPPED_STEPS.
  */
-export const UNSHARED_STEPS: readonly string[] = ["wait_for_test_slot"];
+export const UNSHIPPED_STEPS: readonly string[] = ["fit_plan", "wait_for_test_slot"];
 
 /** The step ids of the shipped flows. */
 export const SHIPPED_STEPS = [

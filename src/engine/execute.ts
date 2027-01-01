@@ -36,7 +36,7 @@ import { raiseCommand } from "../governance/run-autonomy.js";
 import { autonomyRecord, policyRecord } from "../governance/refusals.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
 import { lockRoot, type RestartPauseIntent } from "./running.js";
-import { sonarHoldAfter, sonarHoldBefore, sonarStepEnv } from "./sonar-step.js";
+import { sonarHoldAfter, sonarHoldBefore, sonarScanAfter, sonarStepEnv } from "./sonar-step.js";
 import { skillMeasureSignIn } from "./skill-measure-step.js";
 import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./sonar-launch.js";
 import { platformStepEnv, startPlatformChannel, type PlatformChannel, type PlatformEnv } from "./platform-requests.js";
@@ -1013,6 +1013,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // only a command that ended with a failure code: a time limit or a cancel keeps its own reason
       const noEnv = !r.ok && r.error?.startsWith("exit code") ? readEnvStop(envStop) : undefined;
       if (hold && r.ok) sonarHoldAfter(hold, engine.summary.runDir, engine.log);
+      if (sonar && r.ok) sonarScanAfter(step, engine.summary, r.output, engine.log);
       return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error, exitCode: r.exitCode, ...(r.dockerSharing ? { dockerSharing: true } : {}), ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
     }
 

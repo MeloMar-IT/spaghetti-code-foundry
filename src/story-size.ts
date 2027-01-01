@@ -67,7 +67,7 @@ export function planPartOfComment(body: string): string {
   return at < 0 ? body : lines.slice(0, at).join("\n");
 }
 
-/** The plan of a run, chosen as the size_gate step chooses it: a READY revision newer than the last draft, else the last draft. */
+/** The plan of a run, chosen as the size_gate step chooses it: a READY fitted plan (fit_plan) newer than the draft and the revision, else a READY revision newer than the last draft, else the last draft. */
 export function planOfRun(run: Pick<RunSummary, "history">): string | undefined {
   const history = Array.isArray(run.history) ? run.history : [];
   const last = (id: string) => {
@@ -76,6 +76,8 @@ export function planOfRun(run: Pick<RunSummary, "history">): string | undefined 
   };
   const plan = last("plan");
   const revise = last("revise_plan");
+  const fit = last("fit_plan");
+  if (fit >= 0 && fit > plan && fit > revise && READY.test(history[fit]?.output ?? "")) return history[fit]?.output;
   if (revise >= 0 && revise > plan && READY.test(history[revise]?.output ?? "")) return history[revise]?.output;
   return plan >= 0 ? history[plan]?.output : undefined;
 }

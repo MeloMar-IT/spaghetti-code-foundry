@@ -43,15 +43,18 @@ export function parseSiemOptions(raw) {
 
 /**
  * The audit sink: POSTs the lines as JSON lines with a bearer token. `token` is a function that gives the token for each send.
- * Answers true only for a 2xx answer; any error (also an abort) answers false. A 4xx answer needs a person (a wrong token or
- * address), so its status is given to `warn` once until a send works; no text of an error or of the receiver reaches a log.
+ * Answers true only for a 2xx answer. A missing token or a 4xx answer other than 408 and 429 needs a person (a wrong token or
+ * address): it answers "refused" when the core lists it in `answers`, else false, and its status is given to `warn` once per
+ * status until a send works. Any other failure (5xx, 408, 429, a redirect, an error, an abort) answers false; no text of an error or of the receiver reaches a log.
  * A line can be sent twice (an answer that got lost): `idempotency-key` is the SHA-256 of the body, the same for each retry.
  */
 export function createSiemSink(opts, { token, fetchImpl = fetch, warn = () => undefined }) {
-  let warned = 0;
+  const warned = new Set();
   return {
     name: "siem-https",
-    async send(lines, signal) {
+    async send(lines, signal, answers) {
+      // "refused" only when the core lists it; an older core passes no list and would call it invalid
+      const refusal = Array.isArray(answers) && answers.includes("refused") ? "refused" : false;
       // one controller for the caller's signal and the own deadline (AbortSignal.any is missing on early Node 20 releases)
       const controller = new AbortController();
       const onAbort = () => controller.abort();
@@ -61,7 +64,7 @@ export function createSiemSink(opts, { token, fetchImpl = fetch, warn = () => un
       else signal.addEventListener("abort", onAbort, { once: true });
       try {
         const secret = token();
-        if (typeof secret !== "string" || secret === "") return false;
+        if (typeof secret !== "string" || secret === "") return refusal;
         const body = `${lines.join("\n")}\n`;
         const res = await fetchImpl(opts.url, {
           method: "POST",
@@ -75,12 +78,17 @@ export function createSiemSink(opts, { token, fetchImpl = fetch, warn = () => un
           signal: controller.signal,
         });
         await res.body?.cancel().catch(() => undefined);
-        if (res.ok) warned = 0;
-        else if (res.status >= 400 && res.status < 500 && res.status !== warned) {
-          warned = res.status;
+        if (res.ok) {
+          warned.clear();
+          return true;
+        }
+        const permanent = res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
+        if (!permanent) return false;
+        if (!warned.has(res.status)) {
+          warned.add(res.status);
           warn(`siem plugin: the collector refuses the audit lines (HTTP ${res.status}); check the url and the token`);
         }
-        return res.ok;
+        return refusal;
       } catch {
         return false;
       } finally {

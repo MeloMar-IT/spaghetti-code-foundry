@@ -157,6 +157,16 @@ describe("planOfRun", () => {
     expect(planOfRun(run("r", [rec("plan", draft), rec("revise_plan", "SIZE: 9 files, 9 lines\nPLAN_STATUS: TOO_BIG")]))).toBe(draft);
     expect(planOfRun(run("r", []))).toBeUndefined();
   });
+  it("takes a READY fitted plan that is newer than the draft and the revision, and ignores an older or unfinished one", () => {
+    const draft = plan("SIZE: 30 files, 3000 lines");
+    const rev = plan("SIZE: 31 files, 3100 lines");
+    const fit = plan("SIZE: 18 files, 1000 lines");
+    expect(planOfRun(run("r", [rec("plan", draft), rec("fit_plan", fit)]))).toBe(fit);
+    expect(planOfRun(run("r", [rec("plan", draft), rec("revise_plan", rev), rec("fit_plan", fit)]))).toBe(fit);
+    expect(planOfRun(run("r", [rec("fit_plan", fit), rec("plan", draft)]))).toBe(draft);
+    expect(planOfRun(run("r", [rec("plan", draft), rec("revise_plan", rev), rec("fit_plan", fit), rec("revise_plan", rev)]))).toBe(rev);
+    expect(planOfRun(run("r", [rec("plan", draft), rec("fit_plan", "SIZE: 1 files, 1 lines\nPLAN_STATUS: NEEDS_INFO")]))).toBe(draft);
+  });
 });
 
 describe("scf size: a run and an issue", () => {

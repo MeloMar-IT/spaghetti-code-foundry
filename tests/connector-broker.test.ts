@@ -3,7 +3,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { admitSession, closeRunBroker, isolationRefusal, openSessionRoutes, RESULT_READ_BYTES, runBroker, startConnectorBroker, type BrokerRoute, type ConnectorBroker } from "../src/connectors/broker.js";
+import { admitSession, closeRunBroker, isolationRefusal, openSessionRoutes, publicLookup, RESULT_READ_BYTES, runBroker, startConnectorBroker, type BrokerRoute, type ConnectorBroker } from "../src/connectors/broker.js";
 import { createHash } from "node:crypto";
 import type { BrokerCall, ConnectorCall } from "../src/connectors/calls.js";
 import { setConnectorSecret } from "../src/connectors/credentials.js";
@@ -523,5 +523,83 @@ describe("the call record of the broker (#1742)", () => {
     expect(r.status).toBe(200);
     await r.text();
     expect(fake.seen[0]!.headers.authorization).toBeUndefined();
+  });
+});
+
+describe("a route that may reach public addresses only (#2126)", () => {
+  const calls: BrokerCall[] = [];
+  /** A broker with a resolver that answers `addresses` for every host name. */
+  async function publicRoute(addresses: string[], upstream?: string) {
+    fake = await startFakeMcpServer();
+    broker = await startConnectorBroker({ log, lookup: () => Promise.resolve(addresses) });
+    calls.length = 0;
+    const opened = broker.open({ connectorId: "jira", upstream: upstream ?? `http://upstream.example.invalid:${fake.port}/mcp`, secret: SECRET, tools: ["search"], publicOnly: true, onCall: (c) => calls.push(c) });
+    return opened.url;
+  }
+
+  it("refuses a host name that resolves to a loopback or private address: 502, a failed record, EADDRBLOCKED in the log", async () => {
+    for (const addresses of [["127.0.0.1"], ["93.184.216.34", "10.0.0.1"], []]) {
+      logs.length = 0;
+      await broker?.close();
+      await fake?.close();
+      const url = await publicRoute(addresses);
+      const r = await post(url, CALL("search"));
+      expect([r.status, await r.text()], addresses.join()).toEqual([502, "connector unreachable"]);
+      await until(() => calls.length > 0);
+      expect(calls[0]!.outcome).toBe("failed");
+      expect(logs.join("\n")).toContain("(EADDRBLOCKED)");
+      expect(fake!.seen).toEqual([]);
+    }
+  });
+
+  it("refuses an IP literal of a private or loopback address without a lookup", async () => {
+    const url = await publicRoute(["93.184.216.34"], "http://127.0.0.1:1/mcp");
+    expect((await post(url, CALL("search"))).status).toBe(502);
+    await until(() => calls.length > 0);
+    expect(calls[0]!.outcome).toBe("failed");
+    expect(logs.join("\n")).toContain("(EADDRBLOCKED)");
+  });
+
+  it("does not reuse a connection an unrestricted route opened to the same host name: the lookup is checked again (#2126)", async () => {
+    fake = await startFakeMcpServer();
+    broker = await startConnectorBroker({ log, lookup: () => Promise.resolve(["10.0.0.1"]) });
+    const open = broker.open({ connectorId: "a", upstream: `http://localhost:${fake.port}/mcp`, secret: "", tools: ["search"] });
+    const first = await post(open.url, CALL("search"));
+    expect(first.status).toBe(200);
+    await first.text();
+    const checked = broker.open({ connectorId: "jira", upstream: `http://localhost:${fake.port}/mcp`, secret: SECRET, tools: ["search"], publicOnly: true });
+    expect((await post(checked.url, CALL("search"))).status).toBe(502);
+    // the one call the unrestricted route made is all the upstream saw
+    expect(fake.seen).toHaveLength(1);
+    expect(logs.join("\n")).toContain("(EADDRBLOCKED)");
+  });
+
+  it("does not limit a route that is not marked, as before", async () => {
+    const s = await setUp();
+    expect((await post(s.url, CALL("search"))).status).toBe(200);
+  });
+
+  it("marks the http routes of a session as public-only", async () => {
+    fake = await startFakeMcpServer();
+    const approved = [ConnectorSchema.parse({ id: "jira", title: "Jira", transport: { type: "http", url: fake.url }, hosts: [], tools: [{ name: "jira/search", access: "read" }] })];
+    const servers = grantedServers({ connectors: ["jira"], mcp: ["jira/search"], withheld: [] }, approved);
+    const opened = await openSessionRoutes({ runId: "r-public", servers, approved, log, publicOnly: true });
+    if ("refused" in opened) throw new Error(opened.refused);
+    // the fake server is on 127.0.0.1, so a route that is public-only cannot reach it
+    expect((await post(opened.urls.get("jira")!, CALL("search"))).status).toBe(502);
+    expect(fake.seen).toEqual([]);
+    opened.close();
+    await closeRunBroker("r-public");
+  });
+
+  it("publicLookup gives only checked addresses, with and without `all`, and an error code for the rest", async () => {
+    const lookup = publicLookup(() => Promise.resolve(["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]));
+    const one = await new Promise<unknown[]>((resolve) => lookup("h.example.invalid", {}, (e, a, f) => resolve([e, a, f])));
+    expect(one).toEqual([null, "93.184.216.34", 4]);
+    const all = await new Promise<unknown[]>((resolve) => lookup("h.example.invalid", { all: true }, (e, a) => resolve([e, a])));
+    expect(all).toEqual([null, [{ address: "93.184.216.34", family: 4 }, { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 }]]);
+    const blocked = publicLookup(() => Promise.resolve(["::1"]));
+    const err = await new Promise<{ code?: string } | null>((resolve) => blocked("h.example.invalid", {}, (e) => resolve(e as { code?: string } | null)));
+    expect(err?.code).toBe("EADDRBLOCKED");
   });
 });
