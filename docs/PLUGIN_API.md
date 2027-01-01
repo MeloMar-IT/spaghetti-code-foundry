@@ -1244,7 +1244,11 @@ export function register(api) {
 - **Never blocking.** The audit write does not wait for a sink, and a sink cannot fail a write. Only the
   running server sends; a command that only loads the plugins sends nothing.
 - **At least once.** A line can arrive twice, for example after a restart or a crash before the place was
-  saved. Make the receiving side tolerate a repeat, for example with the line's `time` and `action`.
+  saved. When the admin has turned audit ids on (`scf audit ids on --older-versions-read-ids`), a line carries
+  an `id` (a UUID) that is the same on each send, so the receiver drops a repeat by `id`. Without an `id` (ids
+  off, or a line written before they were turned on), the receiver has no reliable key: keep the line, and do
+  not drop it by its body or `time` (two different events can look alike). A line written again by the role or
+  SCIM replay after a crash gets a new `id`.
 - **Lines removed first.** When the audit clean-up (`audit.retention_days`) removes lines before the sink
   sent them, they are not delivered. They are counted, and the problem list shows the count.
 - **Place.** Each sink keeps its place in `audit-sink-<name>.json` in the data folder. The file holds a

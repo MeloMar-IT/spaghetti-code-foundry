@@ -4,6 +4,17 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Added (#2132, part of #2033): each new line of `audit.jsonl` can carry an `id`, a random UUID that stays the same across retries and restarts of a SIEM sink, so a receiver can drop repeats without dropping two identical events.
+  - **Off by default.** `scf audit ids on --older-versions-read-ids` turns it on, `scf audit ids off` turns it off, and `scf audit ids status` shows the state. Turn it on only when no older version reads this data folder: an older version skips a line that has an `id`. Without `--older-versions-read-ids` the command changes nothing and says why.
+  - **The switch.** It is `audit-ids.json` in the data folder (`{version, on, changed}`, no secret). A damaged or unreadable file counts as off and is left as it is; `on` refuses to overwrite it. Each change writes one `settings-change` line (`target` `audit-ids`, `detail` `off -> on` or `on -> off`). Asking for the state it already has writes nothing.
+  - **Two identical events, two ids.** Each line gets its own `randomUUID()`, so two byte-identical events in one batch keep two different ids. With the switch off, lines are written byte for byte as before.
+  - **Reader.** The reader accepts an optional `id` on every line kind. An `id` that is not a UUID makes the reader skip that line.
+  - **SIEM plugin.** `plugins/siem-https` sends each line as written, so the `id` reaches the receiver. The receiver must drop repeats by `id`, not by the body or the time. A line without an `id` has no reliable key and must be kept. The plugin's sending code and the plugin API (`0.17`) are unchanged.
+  - **Known gap.** A line that the role or SCIM replay writes again after a crash gets a new id. A repeat of such a line is not dropped by `id`. Not fixed here.
+  - Code: `src/auth/audit-ids.ts` (new: the switch file), `src/auth/audit-ids-cli.ts` (new: `setAuditIds`, `auditCommand`), `src/auth/audit.ts` (`entryOf`, `withAuditIds`, `auditRecord`, `AuditIdSchema`), `src/cli.ts` and `src/remote/cli.ts` (the command), `src/data/catalogue.ts` (`audit-ids.json`), `plugins/siem-https/siem-plugin.js` (JSDoc only).
+  - Tests: `tests/audit-ids.test.ts` (new: ids off and on, two identical events, a mixed-version read with a frozen older schema in `tests/fixtures/audit-schema-before-2132.ts`, a damaged switch file, the switch audit line, the command), `tests/siem-plugin.test.ts` (the same id in the 503 try, the retry and the file), `tests/remote.test.ts`.
+  - Not covered by a test: a crash between the switch's audit line and its file write; a restart of the sink that reads the same id back from the file.
+  - Docs: `docs/USER_GUIDE.md` (the audit log and SIEM paragraphs, the command table), `docs/PLUGIN_API.md` ("Audit sinks").
 - Fixed (#2139): a resume the Foundry made itself (after a restart, an update, a limit or an outage) no longer counts as help for Stories done without help. A resume by a person, or one whose maker the evidence does not show, still counts, and so does a story whose evidence lost a resume. Code: `src/outcome-facts.ts` (`personResumes`, set only when the evidence is whole), `src/reliability/targets.ts` (`helpResumes`, used by `storyEvents` and `pendingAnalysis`; the target's definition text). Tests: `tests/outcome-facts.test.ts`, `tests/reliability.test.ts`, `tests/error-budget.test.ts`. Docs: `docs/USER_GUIDE.md` (the target table, the error budget detectors).
 
 ## 0.18.0 — 2026-12-31
