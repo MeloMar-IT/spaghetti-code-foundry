@@ -5770,7 +5770,7 @@ watchers:
 | `wait_for_dependencies` | On by default: an issue with a **Depends on** / **Blocked by** section waits until those issues are done: closed (an issue closed as *not planned* is not done, so the story keeps waiting and Your turn shows it), a `dependency_done_labels` label, or in gitflow (a `develop_branch` is set) the done label (`Factory_done`, set when the run succeeds after the merge into develop; a hotfix can finish while develop is behind, so check the fix is there). This also holds a stopped run: it is not resumed and gets no auto `/defaults` until they are done. Off: only the Foundry's marked dependencies hold an issue. An `owner/name#N` in **Depends on** names an issue of another repository, which holds the story while it is open, as described under *It waits for another issue* |
 | `dependency_done_labels` | Labels that also count as "done" for dependencies, e.g. `Factory_done` |
 | `precheck_flow` | Run this flow once over all new labelled issues before any is started (`epic-questions` asks every owner decision up front) |
-| `auto_defaults` | `true`: the watcher answers the Foundry's questions itself with the recommendations (it posts `/defaults` on the issue), so nothing waits for a person. Its question comments then say "Nothing needed from you", and the questions are not in **Your turn**: an issue that waits for other issues is answered when it can start, and you may answer first. At most twice per issue; if the planner still asks after that, a person answers. Default `false` |
+| `auto_defaults` | `true`: the watcher answers the Foundry's questions itself with the recommendations (it posts `/defaults` on the issue), so nothing waits for a person. Its question comments then say "Nothing needed from you", and the questions are not in **Your turn**: an issue that waits for other issues is answered when it can start, and you may answer first. At most twice per issue; if the planner still asks after that, the technical questions are investigated in the code once (see "Investigation once per issue" under "Questions the Foundry decides itself") and only then a person answers what remains. Default `false` |
 | `pause_while_pr_open` | Start nothing while a PR from a branch with this prefix is open (for the older two-label pipeline) |
 | `comment_on_failure` | On by default: post the failure reason and output on the issue |
 | `restart_on_environment_failure` | On by default: when a run fails because of the network or the machine, not the code (a cut `git fetch`, a TLS time-out, a lost connection), the watcher restarts the same run by itself after 5, 15 and 45 minutes, at most 3 times. Before each restart it checks that GitHub can be reached; if not, the try is not used up. The run page shows how many restarts were used. After the third failed restart the story keeps its failed label and gets a comment that says it tried 3 times and why it stopped (if that comment cannot be posted, a later check posts it). A failure of the code is never restarted. A run that failed before the work started (workspace or branch setup) is also tried again, as a new run when its workspace was never made; a usage limit is tried again 3 times, after longer waits for a stopped run (30 minutes, 2 and 6 hours); after the third try that stops on the limit too, the story keeps its failed label and gets a comment. When the tests are still red before the change after 3 more tries, the story keeps its failed label for a person. Off: nothing restarts by itself, except a usage limit: it is tried again every 30 minutes, with no cap on the tries |
@@ -6033,8 +6033,19 @@ a key or secret, or money. A file you must add (a question with `**Needs:** file
   **Full question**. The card is hidden when a run has no such rounds.
 - **The limit:** the Foundry replans at most twice in a row. After two rounds that went on, the next round
   that could be decided gives up instead. A round also gives up at once when a question title was already
-  decided earlier in this issue. Giving up posts the planner's questions as a plain comment, and the run waits
-  for you. Answer them on the issue.
+  decided earlier in this issue.
+- **Investigation once per issue:** when a round would give up, or the planner asks again after the
+  watcher already answered twice with `/defaults` (`auto_defaults`), the Foundry does not ask you at once. It
+  first investigates the technical questions in the code, once per issue. The investigation is read-only: it
+  reads the code, the planner's questions and the Foundry's earlier decisions on the issue, and writes each
+  technical question again with a recommendation. It has a cost limit. If it answers every technical question,
+  the Foundry posts one comment under **Decided by the Foundry**, with the line "decided once after an
+  investigation of the code", and the plan goes on. Product, policy and owner action questions are not decided
+  this way: they keep the planner's text and still wait for you, as before. Owner action questions are never
+  investigated.
+- **If it still needs you:** when the investigation fails or does not answer every technical question, or when a
+  question comes back after the investigation, the run waits for you as before. Giving up posts the planner's
+  questions as a plain comment. Answer them on the issue.
 
 #### Stories that fix failing tests
 

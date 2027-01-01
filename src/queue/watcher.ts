@@ -291,8 +291,8 @@ const firstMeta = (first?: { storyAt?: string; outsideShare?: boolean }) =>
   first ? { priority: true, ...(first.storyAt ? { storyAt: first.storyAt } : {}), ...(first.outsideShare ? { outsideShare: true } : {}) } : {};
 
 /** The hidden mark of a `/defaults` comment the watcher wrote itself (auto_defaults), and how many it writes per issue. */
-const AUTO_DEFAULTS_MARK = "<!-- spaghetti-code-foundry auto-defaults -->";
-const AUTO_DEFAULTS_MAX = 2;
+export const AUTO_DEFAULTS_MARK = "<!-- spaghetti-code-foundry auto-defaults -->";
+export const AUTO_DEFAULTS_MAX = 2;
 
 /** owner_action questions that wait for a file: how often a found file resumes one issue, and the limits of the file checks per check. */
 const OWNER_FILE_MAX = 2;
