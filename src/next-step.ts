@@ -4,6 +4,7 @@ import type { WatcherConfig } from "./config.js";
 import { explainError, isRestartStop, isSignInStop, matchesRule, NO_AI_SIGN_IN, RESTART_STOP_WHAT, SIGN_IN_STEPS } from "./errors.js";
 import { isIssueLimitStop, isPausedForUpdate, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, type RunSummary } from "./engine/state.js";
 import { classifyFailure, failureSummary, isEnvironmentFailure, type FailureCause, type FailureSummary } from "./failure.js";
+import { refusedStop } from "./queue/blocked-stop.js";
 import { parseWaitsFor } from "./queue/waits-for.js";
 import { CAUSE_REASON, isSonarCause, type SonarCause } from "./sonar-unscanned.js";
 import { statusHelp, statusName } from "./words.js";
@@ -78,6 +79,8 @@ export interface NextStep {
   asked?: { lead: string; block: string };
   /** The last check of the issue on GitHub failed and nothing is stored. */
   issueUnchecked?: true;
+  /** `stopped`: the step a refused command blocks; the card offers to retry from it. */
+  refusedStep?: string;
   /** The flow of the run is gone: it cannot be resumed. */
   retired?: true;
   /** `failed`: the issue is closed, but the run closed it itself earlier (the failure is still real). */
@@ -453,6 +456,12 @@ const sentence = (why: string, say: string) => `${why} — ${say}.`;
 /** A `cancelled` run that the Foundry itself stopped for an update or a restart, and that goes on. */
 const PAUSED_WHY = "The run is paused for an update";
 const PAUSED_SAY = "nothing to do, it goes on with its next step by itself";
+
+/** The step a refused command blocks when the story did not ask for the command; only then a retry helps. */
+function stopRefusal(reason: string | undefined): string | undefined {
+  const r = refusedStop(reason);
+  return r && !r.storyAsks ? r.step : undefined;
+}
 
 const restartStopped = (kind: NextKind, d: NextData): boolean => kind === "cancelled" && !d.ended && !d.retired && isRestartStop(d.reason);
 
@@ -1071,6 +1080,14 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
         w = runWhere ?? where;
         break;
       }
+      const refused = d.retired ? undefined : refusedStop(d.reason);
+      if (refused) {
+        why = `Step "${refused.step}" is blocked by a refused command`;
+        action = refused.storyAsks ? "Change the story, then start it again" : "Allow the command, then retry from the failing step";
+        say = refused.storyAsks ? "change the story so it does not ask for the command, then start it again" : "allow the command in the flow or install the tool, then press Retry from the failing step on the run page";
+        w = runWhere ?? where;
+        break;
+      }
       action = d.retired ? "Look at the run and start a new run" : "Look at the run and resume it";
       say = d.retired ? "look at the run and start a new run" : "look at the run and resume it";
       w = runWhere ?? where;
@@ -1105,6 +1122,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
     text: sentence(why.replace(/(?<![.!?])[.!?]+$/, ""), say.replace(/(?<![.!?])[.!?]+$/, "")),
+    ...(kind === "stopped" && !d.retired && stopRefusal(d.reason) ? { refusedStep: stopRefusal(d.reason) } : {}),
     ...(kind === "one_at_a_time" && d.blockingRun ? { afterRun: d.blockingRun } : {}),
     ...(kind === "area_lock" && d.areaWait?.runId ? { afterRun: d.areaWait.runId } : {}),
     ...(kind === "dependency" ? { blockers: (d.blockers ?? []).map(withBlockerUrl) } : {}),
@@ -1286,6 +1304,8 @@ export function runNextStep(run: RunSummary, o: RunNextOptions = {}): NextStep {
       if (asksQuestions(run) && run.parkedAt) return make("parked");
       // A retired run is not continued by a limit, a answer or a release: only an interruption keeps its own record.
       if (d.retired && !/interrupted/.test(reason)) return make("stopped");
+      // A refused command: its text is agent output, so no word in it may pick another kind.
+      if (refusedStop(reason)) return make("stopped");
       // a step ran out of time and the Foundry tries again by itself
       if (isTimeLimitStop(reason)) return !o.watched ? make("stopped") : o.pr ? make("release") : make("queued");
       if (isProjectBudgetStop(reason)) return make("project_limit");

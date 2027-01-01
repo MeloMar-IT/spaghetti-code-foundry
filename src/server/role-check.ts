@@ -127,15 +127,17 @@ function loadRoles(ctx: ApiContext): RoleMap {
  * The place a rule is about. A missing record, or one that is not the caller's, is the workspace level: the check never
  * skips a call, and the handler still answers for the object itself. A failed read throws (checkGrants fails closed).
  */
+function targetOfRun(ctx: ApiContext, user: Pick<User, "id">, id: string): GrantTarget {
+  const workspace = ctx.scheduler.workspaceOf(id);
+  const name = ctx.scheduler.repoOf(id); // not caught: a failed read must not widen the answer
+  const rec = name === undefined ? undefined : findOwnedProject(user.id, name);
+  return rec ? targetOfRepo(rec) : { workspace };
+}
+
 function targetFor(ctx: ApiContext, user: User, rule: Rule, seg: string[]): GrantTarget {
   switch (rule.scope) {
-    case "run": {
-      const id = seg[1] ?? "";
-      const workspace = ctx.scheduler.workspaceOf(id);
-      const name = ctx.scheduler.repoOf(id); // not caught: a failed read must not widen the answer
-      const rec = name === undefined ? undefined : findOwnedProject(user.id, name);
-      return rec ? targetOfRepo(rec) : { workspace };
-    }
+    case "run":
+      return targetOfRun(ctx, user, seg[1] ?? "");
     case "repo": {
       const rec = getRepo(seg[1] ?? "");
       return rec && rec.owner === user.id ? targetOfRepo(rec) : WORKSPACE_LEVEL;
@@ -193,11 +195,21 @@ export function checkGrants(ctx: ApiContext, user: User, rule: Rule, seg: string
  * throws 403 unless the account holds every permission in `needed` there. Returns for an admin, a service account and an
  * account without grants.
  */
-export function requirePermission(ctx: ApiContext, user: User, needed: readonly Permission[], target: GrantTarget): void {
+export function requirePermission(ctx: ApiContext, user: Pick<User, "id" | "role" | "kind" | "grants">, needed: readonly Permission[], target: GrantTarget): void {
   if (user.role === "admin" || user.kind === "service" || !user.grants?.length) return;
   try {
     const held = permissionsAt(user, target, loadRoles(ctx));
     if (!needed.every((p) => held.has(p))) throw new HttpError(403, DENIED);
+  } catch (e) {
+    throw failClosed(ctx, e);
+  }
+}
+
+/** `requirePermission` at the place of a run, as the run routes check it (for an act that does what a run route does). */
+export function requireAtRun(ctx: ApiContext, user: Pick<User, "id" | "role" | "kind" | "grants">, needed: readonly Permission[], runId: string): void {
+  if (user.role === "admin" || user.kind === "service" || !user.grants?.length) return;
+  try {
+    requirePermission(ctx, user, needed, targetOfRun(ctx, user, runId));
   } catch (e) {
     throw failClosed(ctx, e);
   }

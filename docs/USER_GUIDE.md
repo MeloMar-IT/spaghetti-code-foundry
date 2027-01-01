@@ -733,7 +733,8 @@ means nothing was refused.
 - **Claude Code:** the line stops the run only when that command really was refused. When the named command is one the
   step's own rules allow (such as `git diff HEAD --name-only` under the read-only set, which allows `git diff`), only a
   refusal of that same command counts, not another command of the same program (#1326). A refused image-tool call stops
-  the run even without the line.
+  the run even without the line, except a probe of the tool (the tool alone, or with `--version`, `-version`, `-v`, `-V`,
+  `--help`, `-help` or `-h`; redirections such as `2>&1` are left out) in a step that ended ok.
 - **Codex:** the line alone stops the run.
 - A refusal the agent worked around does not stop the run, also when it happens again in a later visit. It stays listed
   as blocked on the step.
@@ -742,7 +743,10 @@ means nothing was refused.
 - Claude Code refuses `NAME=value command` even when `command` is allowed. Such a refusal of an allowed command does
   not count. Commands with `;`, `|`, `&&`, `$` and the like, `gh` and the image tools are always counted.
 
-A run that stops waits as needs you, and the reason names the command, for example
+A run that a refused command stops asks nothing, so it is not shown as waiting for you. Its issue gets `factory:failed`
+(`Factory_ERROR`), and its status comment says that the run stopped, why, and what to do: allow the command or install the
+tool, then **Retry from the failing step**. **Your turn** shows that one button, and no questions. A `/defaults` on such an
+issue gets one short note that there is nothing to answer, once per run. The reason names the command, for example
 `step "implement" is blocked by a refused command: magick photo.jpg photo.png. Allow it in the flow or install the tool, then resume the run.`
 A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
 stops the parent run too.
@@ -5635,7 +5639,7 @@ in GitHub:
 | `factory:needs-info` | Waiting for you — questions: reply on the issue, or reply `/defaults` |
 | `factory:waiting-approval` | Waiting for you — approval: reply `/approve` or `/reject` on the issue |
 | `factory:done` | Done — nothing to do |
-| `factory:failed` | Failed; the comment on the issue starts with what you need to do, then says what happened, why, the kind of problem, what was already tried and your options, with the failing output. Remove the label to start over, or resume the run on its page to continue at the failed step. If the Foundry itself failed, the comment says so and names the fix |
+| `factory:failed` | Failed; the comment on the issue starts with what you need to do, then says what happened, why, the kind of problem, what was already tried and your options, with the failing output. Remove the label to start over, or resume the run on its page to continue at the failed step. If the Foundry itself failed, the comment says so and names the fix. A run that a refused command stopped has this label too, but no failure comment: its status comment says what to do, and the card offers **Retry from the failing step** |
 
 The descriptions on GitHub say the same in short. They are set when the labels are created and
 refreshed at every server start. The trigger label and the review label (`vars.review_plan_label`)
@@ -6348,6 +6352,7 @@ Issues with an excluded label (e.g. `geni`) are never picked up, whatever other 
 | Check a plan before it is coded | Add `Factory_review_plan` before (or together with) `Factory_go` |
 | Approve / reject a risky plan | `/approve` (+ notes), or `/reject` + what to change — or in the app, on **Today** |
 | Retry after an error | Remove `Factory_ERROR` to start over, or resume the run on its page to continue at the failed step |
+| Retry a run that a refused command stopped | Allow the command in the flow or install the tool, then press **Retry from the failing step** on **Today**, or on the run's page. Nothing to answer: `/defaults` only gets a note saying so |
 | Stop the Foundry from touching an issue | Remove `Factory_go`, or add an excluded label |
 | Get the work into `main` | Merge the release pull request `develop` → `main` (gitflow), or the rolling Foundry pull request |
 
