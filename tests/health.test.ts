@@ -10,6 +10,7 @@ import { findingsFile, saveFindings, type Finding } from "../src/monitor/finding
 import { saveGuard } from "../src/monitor/guard.js";
 import { nextStep } from "../src/next-step.js";
 import { toHold } from "../src/queue/watcher.js";
+import { auditIdsPath } from "../src/auth/audit-ids.js";
 import { health, RUN_INDEX_BUILDING } from "../src/server/health.js";
 import { nextFor, runSince } from "../src/server/next.js";
 import { putAside } from "../src/server/your-turn.js";
@@ -152,6 +153,25 @@ describe("health(): services (#867)", () => {
     expect(h.ok).toBe(false);
     c.services = { view: () => [view("a", "running")] as never, stop: async () => undefined, stopNow: () => undefined };
     expect(health(c).ok).toBe(true);
+  });
+});
+
+describe("health(): audit ids switch (#2168)", () => {
+  it("shows a damaged switch file as a problem, and clears it when the file is fixed or removed", () => {
+    const file = auditIdsPath();
+    writeFileSync(file, "{");
+    const h = health(ctxOf(), NOW);
+    expect(h.auditIdsProblem?.reason).toContain("audit-ids.json cannot be used (not-json)");
+    expect(h.ok).toBe(false);
+    expect(h.summary).toBe("1 problem");
+    writeFileSync(file, JSON.stringify({ version: 1, on: true, changed: "2026-10-01T12:00:00.000Z" }));
+    expect(health(ctxOf(), NOW)).not.toHaveProperty("auditIdsProblem");
+    writeFileSync(file, "{");
+    expect(health(ctxOf(), NOW).ok).toBe(false);
+    rmSync(file);
+    const fixed = health(ctxOf(), NOW);
+    expect(fixed).not.toHaveProperty("auditIdsProblem");
+    expect(fixed.ok).toBe(true);
   });
 });
 

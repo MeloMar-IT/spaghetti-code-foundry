@@ -203,6 +203,91 @@ describe("sign-in on a code platform host (#2007)", () => {
     expect(existsSync(marker())).toBe(true);
   });
 
+  it("refuses a resume after the configured host changed, before the step after the gate (#2008)", async () => {
+    const first = await hostedRun(gated(), { vars: { github_host: "gitlab.example.com" } });
+    expect(first.status).toBe("waiting");
+    expect(first.history).toEqual([]);
+    const moved = hostedConfig({ code_platform_hosts: [{ platform: "fake", host: "gitlab2.example.com", ca_file: ca }] });
+    const again = await resumeRun({ runsDir: runsDir(), runId: first.runId, claudeBin, config: moved, decision: { approved: true, by: "x" } });
+    expect(again.status).toBe("failed");
+    expect(again.reason).toBe(PLATFORM_HOST_MISMATCH);
+    expect(again.history).toEqual([]);
+    expect(existsSync(marker())).toBe(false);
+  });
+
+  it("refuses a sub-flow whose variables name another host, and never runs its step (#2008)", async () => {
+    const dir = join(gh.tmp, ".claude-factory", "flows");
+    mkdirSync(dir, { recursive: true });
+    const sub = `name: child\nworkspace: empty\nsteps:\n  - { id: c, type: shell, run: "touch ${marker()}" }\n`;
+    writeFileSync(join(dir, "child.yaml"), sub);
+    try {
+      // a shell step runs before the sub-flow step: it must not run, because the refusal comes before any step
+      const parent = `${header}  - { id: before, type: shell, run: "touch ${marker()}" }\n  - { id: p, type: flow, flow: child, vars: { github_host: other.example.com } }\n`;
+      const s = await hostedRun(parent);
+      expect(s.status).toBe("failed");
+      expect(s.reason).toBe(PLATFORM_HOST_MISMATCH);
+      expect(s.history).toEqual([]);
+      expect(existsSync(marker())).toBe(false);
+    } finally {
+      rmSync(join(dir, "child.yaml"), { force: true });
+    }
+  });
+
+  it("refuses a sub-flow with another host before any step, also with an unrelated value the run cannot know yet (#2008)", async () => {
+    const dir = join(gh.tmp, ".claude-factory", "flows");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "child.yaml"), `name: child\nworkspace: empty\nsteps:\n  - { id: c, type: shell, run: "touch ${marker()}" }\n`);
+    try {
+      const parent = `${header}  - { id: before, type: shell, run: "touch ${marker()}" }\n  - { id: p, type: flow, flow: child, vars: { github_host: other.example.com, directory: "{{workdir}}" } }\n`;
+      const s = await hostedRun(parent);
+      expect(s.status).toBe("failed");
+      expect(s.reason).toBe(PLATFORM_HOST_MISMATCH);
+      expect(s.history).toEqual([]);
+      expect(existsSync(marker())).toBe(false);
+    } finally {
+      rmSync(join(dir, "child.yaml"), { force: true });
+    }
+  });
+
+  it("refuses a resumed run whose sub-flow names another host, before any step (#2008)", async () => {
+    const dir = join(gh.tmp, ".claude-factory", "flows");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "child.yaml"), `name: child\nworkspace: empty\nsteps:\n  - { id: c, type: shell, run: "touch ${marker()}" }\n`);
+    try {
+      // the sub-flow names the host of the start; the host changes while the run waits, so the resume refuses it
+      const waiting = await hostedRun(`${header}  - { id: gate, type: approval, message: ok }\n  - { id: p, type: flow, flow: child, vars: { github_host: gitlab.example.com } }\n`);
+      expect(waiting.status).toBe("waiting");
+      const moved = hostedConfig({ code_platform_hosts: [{ platform: "fake", host: "gitlab2.example.com", ca_file: ca }] });
+      const resumed = await resumeRun({ runsDir: runsDir(), runId: waiting.runId, claudeBin, config: moved, decision: { approved: true, by: "x" } });
+      expect(resumed.status).toBe("failed");
+      expect(resumed.reason).toBe(PLATFORM_HOST_MISMATCH);
+      expect(resumed.history).toEqual([]);
+      expect(existsSync(marker())).toBe(false);
+    } finally {
+      rmSync(join(dir, "child.yaml"), { force: true });
+    }
+  });
+
+  it("runs and resumes a sub-flow whose template fills in the configured host (#2008)", async () => {
+    const dir = join(gh.tmp, ".claude-factory", "flows");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "child.yaml"), `name: child\nworkspace: empty\nsteps:\n  - { id: c, type: shell, run: "touch ${marker()}" }\n`);
+    try {
+      const sub = `  - { id: p, type: flow, flow: child, vars: { github_host: "{{vars.github_host}}" } }\n`;
+      const started = await hostedRun(`${header}${sub}`, { vars: { github_host: "gitlab.example.com" } });
+      expect(started.status).toBe("succeeded");
+      expect(existsSync(marker())).toBe(true);
+      rmSync(marker(), { force: true });
+      const waiting = await hostedRun(`${header}  - { id: gate, type: approval, message: ok }\n${sub}`, { vars: { github_host: "gitlab.example.com" } });
+      expect(waiting.status).toBe("waiting");
+      const resumed = await resumeRun({ runsDir: runsDir(), runId: waiting.runId, claudeBin, config: hostedConfig(), decision: { approved: true, by: "x" } });
+      expect(resumed.status).toBe("succeeded");
+      expect(existsSync(marker())).toBe(true);
+    } finally {
+      rmSync(join(dir, "child.yaml"), { force: true });
+    }
+  });
+
   it("gives a step the git-only token: no GH_TOKEN, a helper for the host, the token and the CA path hidden", async () => {
     // the github.com namesake: an https-token record with a fake token, which must never be used
     addRepo(ann.id, { url: "https://github.com/acme/app", method: "https-token", username: "ann", token: "fake-namesake-token-1" });

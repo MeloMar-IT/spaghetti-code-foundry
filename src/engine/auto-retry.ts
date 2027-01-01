@@ -1,7 +1,7 @@
 import type { Flow, Step } from "../flow/schema.js";
 import { isTimedOut } from "../errors.js";
 import { isFoundryComment, type Comment } from "../github.js";
-import { isTimeLimitStop, type RunBrief, type RunSummary, type StepRecord, type TimeLimitEvent } from "./state.js";
+import { isTimeLimitStop, TEST_SLOT_WAIT_STEP, type RunBrief, type RunSummary, type StepRecord, type TimeLimitEvent } from "./state.js";
 
 /**
  * Retries by themselves (auto_retry.timeouts): a step of a watcher story run that ran out of time stops the run
@@ -133,6 +133,14 @@ export function pauseEntry(flow: Pick<Flow, "steps">, history: readonly StepReco
   if (!c?.ok || /^WAIT_AREA\s*$/m.test(c.output ?? "")) return { next: stepId };
   if (top.slice(claim + 1).some(releasedAreas)) return { next: stepId };
   return { next: "claim_areas", retryStep: stepId };
+}
+
+/**
+ * Where a run that stopped at `stepId` starts again (#2133). A stop at `wait_for_test_slot` gave up its code areas, so it takes
+ * them again (pauseEntry) before the chain tests run again. Every other stop goes on at `resumeAt`, the step's own resume point.
+ */
+export function stopEntry(flow: Pick<Flow, "steps">, history: readonly StepRecord[], stepId: string, resumeAt: string): { next: string; retryStep?: string } {
+  return stepId === TEST_SLOT_WAIT_STEP ? pauseEntry(flow, history, resumeAt) : { next: resumeAt };
 }
 
 /** On a resume: remembers when a retry began (once), or drops `retryStep` when the resume starts somewhere else. */

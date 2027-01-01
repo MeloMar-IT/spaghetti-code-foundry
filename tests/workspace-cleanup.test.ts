@@ -7,6 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DRIVER_LOCK_FILE, RunHeldError, takeRunDriver } from "../src/engine/run-driver.js";
 import { acquireLock, releaseLock } from "../src/home-migrate.js";
 import { cleanWorkspaces, keepDays, WORKSPACE_REMOVING_DIR, WorkspaceCleaner, type WorkspaceCleanerOptions, type WorkspaceCleanupOptions } from "../src/engine/workspace-cleanup.js";
+import type { LockGaps } from "../src/monitor/detectors.js";
+import { lockReadComplete, MAX_LOCK_BYTES } from "../src/monitor/lock-scan.js";
+import { readAllAreaLocks } from "../src/monitor/monitor.js";
 import { listRunBriefs, loadRun, saveRun, type RunStatus, type RunSummary } from "../src/engine/state.js";
 
 const NOW = Date.parse("2026-12-10T12:00:00Z");
@@ -191,6 +194,36 @@ describe("cleanWorkspaces", () => {
     expect(r.removed).toEqual([free.runId]);
     expect(hasWorkspace(byId)).toBe(true);
     expect(hasWorkspace(byDir)).toBe(true);
+  });
+
+  it("keeps every workspace while a lock folder could not be read, and removes again once the lock is readable", async () => {
+    const run = makeRun("failed", 10);
+    const lockDir = join(tmp, "locks");
+    mkdirSync(join(lockDir, "acme_app"), { recursive: true });
+    // an oversized lock that names the run's area: it is not parsed, so the run cannot be seen as a holder
+    const body = JSON.stringify({ runId: run.runId, runDir: run.runDir, areas: ["src"], at: ago(0), pad: "x".repeat(MAX_LOCK_BYTES) });
+    writeFileSync(join(lockDir, "acme_app", "big.json"), body);
+    const saved = process.env.FACTORY_LOCK_DIR;
+    process.env.FACTORY_LOCK_DIR = lockDir;
+    try {
+      const holders = () => {
+        const gaps: LockGaps = { all: 0, folders: [] };
+        const locks = readAllAreaLocks(gaps);
+        return { ids: new Set(locks.flatMap((l) => [l.runId, resolve(l.runDir)])), complete: lockReadComplete(locks, gaps) };
+      };
+      const kept = await cleanWorkspaces(opts({ holders }));
+      expect(kept.removed).toEqual([]);
+      expect(kept.kept).toEqual([{ runId: run.runId, why: "a lock folder could not be read" }]);
+      expect(hasWorkspace(run)).toBe(true);
+      writeFileSync(join(lockDir, "acme_app", "big.json"), JSON.stringify({ runId: run.runId, runDir: run.runDir, areas: ["src"], at: ago(0) }));
+      const holding = await cleanWorkspaces(opts({ holders }));
+      expect(holding.kept).toEqual([{ runId: run.runId, why: "holds a code area" }]);
+      rmSync(join(lockDir, "acme_app", "big.json"));
+      expect((await cleanWorkspaces(opts({ holders }))).removed).toEqual([run.runId]);
+    } finally {
+      if (saved === undefined) delete process.env.FACTORY_LOCK_DIR;
+      else process.env.FACTORY_LOCK_DIR = saved;
+    }
   });
 
   it("never touches a folder that is not the run's own workspace folder (a local project's own folder)", async () => {

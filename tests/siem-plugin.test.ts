@@ -309,7 +309,7 @@ describe("end to end: loadPlugins, writeAudit, a fake receiver", () => {
       secret: () => TOKEN,
       log: () => undefined,
     });
-    setAuditIds(true);
+    await setAuditIds(true);
     startAuditDelivery({ limits: { retryFirstMs: 5 } });
     const by = randomUUID();
     const twin = { action: "sign-in", result: "ok", target: "a1" } as const;

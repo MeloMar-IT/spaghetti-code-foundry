@@ -344,3 +344,65 @@ describe("skillsSection", () => {
     expect(all.every((c: FakeElement) => c.disabled || "disabled" in c.attrs)).toBe(true);
   });
 });
+
+describe("the group of skills not used by runs", () => {
+  const row = (state: string) => ({ name: `skill-${state}`, source: `from-${state}`, state, next: `do ${state} next` });
+  const STATES = ["published", "blocked", "staged", "unapproved", "missing", "unpinned", "ineligible"];
+  const liOf = (el: FakeElement) => el.all("li");
+
+  it("shows one item for each row, with the state words, the source and the next step, and no button", () => {
+    const el = m.unusedSkillsGroup({ skills: STATES.map(row), problems: ["A problem line."] });
+    expect(el.textContent).toContain(m.UNUSED_TITLE);
+    const items = liOf(el);
+    expect(items).toHaveLength(7);
+    for (const [n, state] of STATES.entries()) {
+      expect(items[n]!.textContent).toContain(`skill-${state}`);
+      expect(items[n]!.textContent).toContain(m.UNUSED_WORDS[state]);
+      expect(items[n]!.textContent).toContain(`From from-${state}.`);
+      expect(items[n]!.textContent).toContain(`Next: do ${state} next`);
+    }
+    expect(el.textContent).toContain("A problem line.");
+    expect(el.textContent).not.toContain("Every published or imported skill can be used by runs.");
+    expect(el.all("button")).toEqual([]);
+    expect(audit(el)).toEqual([]);
+  });
+
+  it("says every skill can be used only when there are no rows and no problems", () => {
+    expect(m.unusedSkillsGroup({ skills: [], problems: [] }).textContent).toContain("Every published or imported skill can be used by runs.");
+    const withProblem = m.unusedSkillsGroup({ skills: [], problems: ["skill-gaps.json in the data folder cannot be read"] });
+    expect(withProblem.textContent).toContain("skill-gaps.json in the data folder cannot be read");
+    expect(withProblem.textContent).not.toContain("Every published or imported skill can be used by runs.");
+  });
+
+  it("drops a malformed row and an answer without lists", () => {
+    const el = m.unusedSkillsGroup({ skills: [row("staged"), { name: 1, source: "s", state: "staged", next: "n" }, { ...row("staged"), state: "weird" }, null], problems: [] });
+    expect(liOf(el)).toHaveLength(1);
+    for (const bad of [undefined, null, "x", {}, { skills: [] }]) {
+      expect(m.unusedSkillsGroup(bad).textContent).toContain("The server gave no list of skills.");
+    }
+  });
+
+  it("shows a failed or timed-out load as an alert", () => {
+    for (const e of [Object.assign(new Error("boom"), { status: 500 }), Object.assign(new Error("the call took too long"), { name: "TimeoutError" })]) {
+      const el = m.unusedSkillsGroup(undefined, e);
+      const alert = el.all("p").find((p: FakeElement) => p.attrs.role === "alert");
+      expect(alert?.attrs.class).toBe("status bad");
+      expect(alert?.textContent).toContain("could not be loaded");
+      expect(liOf(el)).toEqual([]);
+    }
+  });
+
+  it("replaces the loading state in the card when the answer arrives", () => {
+    const s = m.skillsSection(descriptions(), skills());
+    expect(s.el.textContent).toContain("Loading the skills not used by runs");
+    s.showUnused({ skills: [row("unapproved")], problems: [] });
+    expect(s.el.textContent).not.toContain("Loading the skills not used by runs");
+    expect(s.el.textContent).toContain("skill-unapproved");
+    s.showUnused(undefined, new Error("boom"));
+    expect(s.el.textContent).not.toContain("skill-unapproved");
+    expect(s.el.textContent).toContain("could not be loaded");
+    const empty = m.skillsSection(undefined, skills());
+    empty.showUnused({ skills: [], problems: [] });
+    expect(empty.el.textContent).toContain("Every published or imported skill can be used by runs.");
+  });
+});

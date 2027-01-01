@@ -13,6 +13,7 @@ import { HttpError } from "./http.js";
 import type { Rule } from "./permissions.js";
 import type { ApiContext } from "./server.js";
 import { userWorkspaces } from "./workspace-scope.js";
+import { ownedRunRecord } from "./run-record.js";
 
 /**
  * Roles and grants on the server (#1702). `authorize()` calls `checkGrants` after the role, ownership and workspace checks. It
@@ -133,7 +134,8 @@ function targetFor(ctx: ApiContext, user: User, rule: Rule, seg: string[]): Gran
       const id = seg[1] ?? "";
       const workspace = ctx.scheduler.workspaceOf(id);
       const name = ctx.scheduler.repoOf(id); // not caught: a failed read must not widen the answer
-      const rec = name === undefined ? undefined : findOwnedProject(user.id, name);
+      // on a plugin platform host (#2008) the record of that host decides, not a github.com namesake's
+      const rec = name === undefined ? undefined : ownedRunRecord(user.id, name);
       return rec ? targetOfRepo(rec) : { workspace };
     }
     case "repo": {
