@@ -4,6 +4,15 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2186, related #2181): **Your turn in numbers** no longer counts a failed or stopped run whose story is already being retried, and it no longer shows a total that only goes up.
+  - **Retried runs are not missed.** A failed or stopped run is left out when its own resume, or another job of the same story, is queued or running, or a later run of that story is running, waiting or succeeded. A failed run that Your turn should show and does not is still counted.
+  - **Two numbers.** The card and `scf turn clarity` show "Missing from Your turn now" (items missing at this moment) and "Times something was missing from Your turn, last 30 days" (or "since YYYY-MM-DD"). Both use the UTC days, and the 30-day count drops days older than the window.
+  - **Count started again.** `clarity.json` has `countSince` and per-day counts (`missedDays`). When they are missing or invalid, the old total, incidents and suspects are dropped on the first sample; the waits are kept. The file stays at version 1 and still writes the numeric `missed`, so older readers accept it.
+  - **API.** `GET /api/clarity` returns `missedNow`, `missedRecent` and `countSince` (only when it is less than 30 days old). The `missed` total is no longer returned.
+  - Code: `src/server/clarity.ts` (`retriedLater`, `candidatesFor`), `src/clarity.ts` (`countSince`, `missedDays`, the restart and day pruning), `src/remote/areas/work.ts` (`scf turn clarity`), `ui/dashboard.js` (`clarityCard`).
+  - Tests: `tests/clarity.test.ts` (the queued retry, a real miss, the restart, the bad fields, the file compatibility, the card wording).
+  - Docs: `docs/USER_GUIDE.md` ("Your turn in numbers" on the Dashboard, the API table row for `GET /api/clarity`).
+  - Not covered: a check in a running Dashboard after an upgrade; it is left to a person.
 - Docs (#2165, follow-up of the reliability review of #2143): the user guide ("Resume from a step", and the actions Ask Foundry takes without a press) now says that only self-healing acting alone may pick the step to resume from, before the failed step. The space between the sentences of a self-healing failure note was already in place; `tests/help-self-heal-act.test.ts` now checks it. No product change.
 - Added (#2147, part 2 of 4 of #2124): a new commit of the owner's skill library (`skill-library`) is checked and published as a catalogue release that waits for the owner's approval. Nothing reaches runs until the owner approves it.
   - **Update.** `scf skills update skill-library` and the server's due sweep (`skills.update_check`) take the commit of `ref.track`, stage it and run the automatic update's gates (`gateReleaseSkills`), plus the catalogue's evaluation suite when it has one. They publish a release `skill-library@1.0.<n>` into `skill-releases/` with `publishRelease`. Nothing is approved, signed, or recorded as approved: the release never gets `skill-approvals.json` or `skills.releases.approved`.

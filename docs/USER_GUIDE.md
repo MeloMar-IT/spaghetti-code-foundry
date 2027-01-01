@@ -8958,7 +8958,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/your-turn/act` | yes | yes | inbox | answer, approve, reject or retry an item, as a comment on the issue (on a local project: on the story, with no GitHub call); retry of a closed issue is 409, as for resume; a user: only on an item of a project they own, not with the server's own GitHub login (any other item: 404), and the answer is that of `your-turn/mine` |
 | `POST /api/your-turn/change` | yes | yes | inbox | the one-off repository change that a question of an item names (`key`, `stamp`, `digest`): without `shown`, the commands, the branch and the files they change in a fresh clone; with the `shown` of that answer, exactly that is committed, pushed (only the develop branch or a feature branch, never forced) and the question is answered. Only the owner of the repository's watcher may do it (an admin gets no exception; for a watcher of config.yaml, an admin); the repository's autonomy level must allow a push; writes an audit line; any other item: 404 |
 | `GET /api/your-turn/mine` | yes | yes | inbox | the items you may answer, approve or retry: `{ items: [{ key, kind, runId?, campaign?, acts }] }` with opaque keys (a user: only items of projects they own, not with the server's own GitHub login, and the campaigns they own that wait for approval, with `campaign` set and no acts; an admin: all); no repository name and no comment text |
-| `GET /api/clarity` | yes | no | inbox | how long items waited for you, and what Your turn missed |
+| `GET /api/clarity` | yes | no | inbox | how long items waited for you; `missedNow` (items missing from Your turn now) and `missedRecent` (times something was missing in the last 30 days); `countSince` (the day the count started, only when it is less than 30 days old). The old `missed` total is no longer returned |
 | `POST /api/password` | yes | yes | secret | change your own password (the other sessions of the account end) |
 | `GET /api/me/view` | yes | yes | admin | your view (Simple, Advanced or Admin) and the views your role may choose; without a choice an admin gets Admin and a user Advanced; also the contact text of the Help page (`helpContact`, empty when not set) |
 | `PUT /api/me/view` | yes | yes | admin | choose your view (`view`: `simple`, `advanced` or `admin`); it is kept for your account and used at the next sign-in on any device; a view your role may not use is refused with 403. The view changes only what the display shows, never what the server allows |
@@ -12632,8 +12632,11 @@ the steps where runs fail most, and eval results. If one part cannot be loaded, 
 
 - *Half waited X or less* and *the longest* — measured to the minute, and only while the server runs. A wait ends when you act in the app (the item moves to "Done — continuing") or the item leaves the page.
 - *Dismissed items are not counted* — they are counted apart.
-- *Waiting for you without being on Your turn* — 0 is normal. A higher number lists what was missing; "still missing" means it is missing now.
+- *Missing from Your turn now* — items that wait for you but are not on Your turn at this moment. 0 is normal. Each is listed below the numbers, and "(still missing)" marks the ones that are still missing.
+- *Times something was missing from Your turn, last 30 days* — how many times that happened in the last 30 days (UTC days). It is not a count of items waiting now. When the count was started again (after an upgrade from a version that counted differently, or when the stored data was unreadable), the line says "since YYYY-MM-DD" and counts from that day.
+- A failed or stopped run does not count as missing when its story is already being retried: a newer run or a resume of the same story is queued, running or waiting, or a later run of it succeeded. A failed run that Your turn should show and does not is still counted.
 - The data is in `clarity.json` in the data folder and never leaves the computer.
+- On the command line, `scf turn clarity` shows the same numbers as "missing from Your turn now", "missed (last 30 days)" and "counting since".
 
 A server that waits to restart shows in the
 [health line](#the-health-line), not on the Dashboard.

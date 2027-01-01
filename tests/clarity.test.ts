@@ -7,7 +7,7 @@ import {
   type Candidate, type ClarityState, type SampleItem, type Wait,
 } from "../src/clarity.js";
 import { nextStep, type NextStep } from "../src/next-step.js";
-import { ClarityRecorder, candidatesFor, clarityFor, sampleClarity } from "../src/server/clarity.js";
+import { ClarityRecorder, candidatesFor, clarityFor, retriedLater, sampleClarity } from "../src/server/clarity.js";
 import { turnFor } from "../src/server/your-turn.js";
 import { FakeElement, installFakeDom } from "./helpers/fake-dom.js";
 import { NOW, REPO, SCENARIOS, ago, cfg, hold, issuesWatcher, run, scenarioCtx, track, type World } from "./helpers/scenarios.js";
@@ -227,10 +227,134 @@ describe("parse and summarize", () => {
     const s = waitMs([5]);
     s.waits.push({ key: "old", repo: REPO, kind: "q", since: ago(60), until: ago(40), ms: 99 * MIN, stamp: "" });
     s.missed = 7;
+    s.countSince = ago(60);
+    s.missedDays = { [ago(0).slice(0, 10)]: 2, [ago(10).slice(0, 10)]: 1, [ago(40).slice(0, 10)]: 5 };
     s.misses = Array.from({ length: 7 }, (_, i) => ({ id: `m${i}`, status: "s", since: iso(0), lastSeen: iso(0), ...(i < 6 ? { until: iso(1) } : {}) }));
     const sum = summarize(s, NOW);
-    expect(sum).toMatchObject({ count: 1, longestMs: 5 * MIN, missed: 7, missedNow: 1 });
+    expect(sum).toMatchObject({ count: 1, longestMs: 5 * MIN, missedRecent: 3, missedNow: 1 });
+    expect(sum.countSince).toBeUndefined();
+    expect(sum).not.toHaveProperty("missed");
     expect(sum.misses.map((m) => m.id)).toEqual(["m6", "m5", "m4", "m3", "m2"]);
+  });
+
+  it("gives countSince only when it is less than 30 days old, and zero without a count start", () => {
+    const s: ClarityState = { ...emptyClarity(), countSince: ago(5), missedDays: {} };
+    expect(summarize(s, NOW).countSince).toBe(ago(5));
+    expect(summarize({ ...s, countSince: ago(40) }, NOW).countSince).toBeUndefined();
+    const old: ClarityState = { ...emptyClarity(), missed: 372, misses: [{ id: "x", status: "s", since: iso(0), lastSeen: iso(0) }] };
+    expect(summarize(old, NOW)).toMatchObject({ missedRecent: 0, missedNow: 0, misses: [] });
+  });
+
+  it("does not list misses closed more than 30 days ago", () => {
+    const s: ClarityState = { ...emptyClarity(), countSince: ago(60), missedDays: {}, misses: [{ id: "old", status: "s", since: ago(50), lastSeen: ago(50), until: ago(45) }] };
+    expect(summarize(s, NOW).misses).toEqual([]);
+  });
+
+  it("counts only days up to today and inside the window", () => {
+    const day = (d: number) => ago(d).slice(0, 10);
+    const s: ClarityState = { ...emptyClarity(), countSince: ago(60), missedDays: { [day(-1)]: 4, [day(0)]: 1, [day(29)]: 1, [day(30)]: 8 } };
+    expect(summarize(s, NOW).missedRecent).toBe(2);
+  });
+});
+
+describe("the count restarts", () => {
+  const oldState = (): ClarityState => ({
+    ...emptyClarity(), missed: 372,
+    misses: [{ id: "a#1", status: "s", since: iso(-9), lastSeen: iso(-9), until: iso(-8) }, { id: "a#2", status: "s", since: iso(-9), lastSeen: iso(-9) }],
+    suspects: { "a#3": { status: "s", since: iso(-1) } },
+    waits: [{ key: "w", repo: REPO, kind: "q", since: iso(-5), stamp: "s" }],
+  });
+
+  it("the first sample clears the old total, incidents and suspects, keeps the waits, and sets countSince", () => {
+    const s = sample(oldState(), [item("w", { stamp: "s" })], 0);
+    expect(s).toMatchObject({ missed: 0, misses: [], suspects: {}, countSince: iso(0), missedDays: {} });
+    expect(s.waits).toHaveLength(1);
+    expect(sample(s, [], 1).countSince).toBe(iso(0));
+  });
+
+  it("a bad countSince or missedDays drops both, keeps the waits, and the sample restarts the count (with an open incident)", () => {
+    const base = JSON.parse(JSON.stringify({ ...oldState(), countSince: iso(-1), missedDays: { [iso(0).slice(0, 10)]: 1 } }));
+    expect(parseClarity(base)).toMatchObject({ countSince: iso(-1), missedDays: { [iso(0).slice(0, 10)]: 1 } });
+    for (const bad of [{ countSince: 5 }, { countSince: "nonsense" }, { missedDays: { x: 1 } }, { missedDays: { "2026-02-31": 1 } }, { missedDays: { "2026-02-01": -1 } }, { missedDays: [] }, { countSince: undefined }]) {
+      const p = parseClarity({ ...base, ...bad });
+      expect(p.countSince).toBeUndefined();
+      expect(p.missedDays).toBeUndefined();
+      expect(p.waits).toHaveLength(1);
+      const s = sample(p, [item("w", { stamp: "s" })], 0, { missing: [{ id: "a#2", status: "s" }] });
+      expect(s).toMatchObject({ missed: 0, countSince: iso(0) });
+      expect(s.misses).toEqual([]);
+      expect(summarize(s, at(0)).missedNow).toBe(0);
+    }
+  });
+
+  it("a file from an older writer (no new fields) restarts the count at the next sample and keeps the waits", () => {
+    let s = sample(emptyClarity(), [item("w", { stamp: "s" })], 0);
+    s = sample(s, [], 1, { missing: [{ id: "a#2", status: "s" }] });
+    s = sample(s, [], 2, { missing: [{ id: "a#2", status: "s" }] });
+    expect(s.missed).toBe(1);
+    // what version 1 without these fields writes: JSON drops the undefined values
+    const older = JSON.parse(JSON.stringify({ ...s, countSince: undefined, missedDays: undefined }));
+    expect(older.countSince).toBeUndefined();
+    const next = sample(parseClarity(older), [item("w", { stamp: "s" })], 3);
+    expect(next).toMatchObject({ missed: 0, misses: [], countSince: iso(3) });
+    expect(next.waits[0]).toEqual(s.waits[0]);
+  });
+
+  it("an old file without the new fields parses with countSince undefined", () => {
+    expect(parseClarity(JSON.parse(JSON.stringify(oldState()))).countSince).toBeUndefined();
+  });
+
+  it("a real miss is counted on its day; days outside the window are pruned", () => {
+    const day = (d: number) => at(-d * 24 * 60).toISOString().slice(0, 10);
+    let s: ClarityState = { ...emptyClarity(), countSince: iso(-40 * 24 * 60), missedDays: { [day(31)]: 2, [day(29)]: 3, [day(-1)]: 9 } };
+    const gone = [{ id: "acme/app#9", status: "s" }];
+    s = sample(s, [], 0, { missing: gone });
+    s = sample(s, [], 1, { missing: gone });
+    expect(s.missed).toBe(1);
+    expect(s.missedDays).toEqual({ [day(29)]: 3, [day(0)]: 1 });
+  });
+
+  it("the written file stays readable by the current reader: version 1, numeric missed, arrays", () => {
+    const s = sample(emptyClarity(), [], 0);
+    const raw = JSON.parse(JSON.stringify(s));
+    expect(raw).toMatchObject({ version: 1, missed: 0, waits: [], misses: [], suspects: {} });
+    expect(typeof raw.countSince).toBe("string");
+  });
+});
+
+describe("retriedLater", () => {
+  type Brief = Parameters<typeof retriedLater>[0][number];
+  type Queue = Parameters<typeof retriedLater>[1];
+  const b = (runId: string, status: Brief["status"], min: number, issue: string | undefined = "9", githubRepo = REPO): Brief =>
+    ({ runId, status, startedAt: iso(min), githubRepo, ...(issue ? { issue } : {}) });
+  const failed = b("f", "failed", -60);
+  const check = (briefs: Brief[], pending: Queue["pending"] = [], active: Queue["active"] = [], target: Brief = failed) =>
+    retriedLater([target, ...briefs], { pending, active })(target);
+
+  it("is true for a resume of the run, a queued job of the story, or a later running, waiting or succeeded run", () => {
+    expect(check([], [{ runId: "f" }])).toBe(true);
+    expect(check([], [], [{ runId: "f" }])).toBe(true);
+    expect(check([], [{ runId: "n", githubRepo: REPO.toUpperCase(), issue: "9" }])).toBe(true);
+    const live: Brief["status"][] = ["running", "waiting", "succeeded"];
+    for (const status of live) expect(check([b("n", status, -30)])).toBe(true);
+  });
+
+  it("is false for a later failed or stopped run, an earlier success, another issue or repo, or a run without an issue", () => {
+    expect(check([b("n", "failed", -30)])).toBe(false);
+    expect(check([b("n", "stopped", -30)])).toBe(false);
+    expect(check([b("n", "succeeded", -120)])).toBe(false);
+    expect(check([b("n", "running", -30, "10")])).toBe(false);
+    expect(check([b("n", "running", -30, "9", "other/repo")])).toBe(false);
+    const noIssue = b("g", "failed", -60, "");
+    expect(check([b("n", "running", -30, "")], [{ runId: "x", githubRepo: REPO, issue: "9" }], [], noIssue)).toBe(false);
+    expect(check([b("n", "running", -30, "")], [{ runId: "g" }], [], noIssue)).toBe(true);
+  });
+
+  it("is false when the start time cannot be read and nothing is busy", () => {
+    const bad = { ...failed, startedAt: "nonsense" };
+    expect(check([b("n", "succeeded", -30)], [], [], bad)).toBe(true);
+    expect(check([], [], [], bad)).toBe(false);
+    expect(check([{ ...b("n", "succeeded", 0), startedAt: "nonsense" }])).toBe(false);
   });
 });
 
@@ -253,6 +377,7 @@ const file = () => join(home, "clarity.json");
 const c0 = cfg([issuesWatcher]);
 const ids = (w: World) => candidatesFor(scenarioCtx(w), NOW).map(candidateId);
 const handFailed = (id: string, days: number, over: Record<string, unknown> = {}) => run(id, { vars: {}, source: "ui", status: "failed", finishedAt: ago(days), startedAt: ago(days), ...over });
+const watcherFailed = () => run("f9", { vars: { github_repo: REPO, issue: "9" }, source: "watcher a issues", status: "failed", finishedAt: ago(1 / 24), startedAt: ago(1 / 24) });
 const releaseHold = hold(nextStep("release", { repo: REPO, title: "" }, { watched: true, pr: { number: 9, url: `https://github.com/${REPO}/pull/9` } }), { since: ago(1) });
 
 describe("the sample", () => {
@@ -342,6 +467,33 @@ describe("the candidates", () => {
     const waiting = run("w1", { vars: { github_repo: REPO, issue: "9" }, source: "watcher a issues", status: "waiting", finishedAt: undefined, waiting: { stepId: "gate", message: "ok?", since: ago(1) } });
     expect(ids({ config: c0, runs: [waiting], tracked: [track(c0, [], [], { lastOk: undefined })] })).toEqual([]);
   });
+
+  it("leave out a failed run whose story is queued again or whose run is resumed, and keep it otherwise (#2186)", () => {
+    const story = { config: c0, runs: [watcherFailed()], tracked: [track(c0, [], [])] };
+    const needing = (w: World) => missing(candidatesFor(scenarioCtx(w), NOW), []).map((m) => m.id);
+    expect(needing(story)).toContain(`${REPO}#9`);
+    expect(needing({ ...story, pendingJobs: [{ runId: "n9", githubRepo: REPO, issue: "9" }] })).not.toContain(`${REPO}#9`);
+    expect(needing({ config: c0, runs: [handFailed("h1", 1 / 24)], tracked: [] })).toEqual(["run h1"]);
+    expect(needing({ config: c0, runs: [handFailed("h1", 1 / 24)], tracked: [], pending: ["h1"] })).toEqual([]);
+  });
+
+  it("a queued retry is not a miss, a failed run nobody shows is (two samples)", () => {
+    const real = { config: c0, runs: [watcherFailed()], tracked: [track(c0, [], [])] };
+    const cutOf = (ctx: ReturnType<typeof scenarioCtx>) => {
+      const t = turnFor(ctx, NOW);
+      return { ...t, all: [] as typeof t.all, data: { ...t.data, count: 0, groups: [], continuing: [] } };
+    };
+    const queued = scenarioCtx({ ...real, pendingJobs: [{ runId: "n9", githubRepo: REPO, issue: "9" }] });
+    sampleClarity(queued, NOW, cutOf(queued));
+    expect(sampleClarity(queued, at(1), cutOf(queued))).toMatchObject({ missed: 0, misses: [] });
+    rmSync(file());
+    const plain = scenarioCtx(real);
+    sampleClarity(plain, NOW, cutOf(plain));
+    const state = sampleClarity(plain, at(1), cutOf(plain))!;
+    expect(state.missed).toBe(1);
+    expect(state.misses[0]!.id).toBe(`${REPO}#9`);
+    expect(state.missedDays).toEqual({ [at(1).toISOString().slice(0, 10)]: 1 });
+  });
 });
 
 describe("a deliberate omission is caught, the real Your turn is not", () => {
@@ -364,6 +516,7 @@ describe("a deliberate omission is caught, the real Your turn is not", () => {
     rmSync(file());
     sampleClarity(ctx, NOW);
     expect(sampleClarity(ctx, at(1))!.missed).toBe(0);
+    expect(sampleClarity(ctx, at(2))!.missedDays).toEqual({});
   });
 });
 
@@ -379,7 +532,7 @@ describe("Your turn in numbers", () => {
   afterAll(() => restoreDom());
 
   const text = (el: FakeElement) => el.textContent;
-  const base = { sampled: true, count: 0, dismissed: 0, missed: 0, missedNow: 0, misses: [], waitingNow: 0 };
+  const base = { sampled: true, count: 0, dismissed: 0, missedRecent: 0, missedNow: 0, misses: [], waitingNow: 0 };
 
   it("durationText at the boundaries, rounded and rounded up", () => {
     const d = ui.durationText;
@@ -406,8 +559,14 @@ describe("Your turn in numbers", () => {
     const zero = text(ui.clarityCard(base));
     expect(zero).toContain("Your turn in numbers");
     expect(zero).toContain("No item has waited for you yet");
-    expect(zero).toContain("without being on Your turn: 0.");
+    expect(zero).toContain("Missing from Your turn now: 0.");
+    expect(zero).toContain("Times something was missing from Your turn, last 30 days: 0.");
     expect(zero).not.toContain("should be 0");
+    expect(zero).not.toContain("without being on Your turn");
+    const some = text(ui.clarityCard({ ...base, missedNow: 2, missedRecent: 5 }));
+    expect(some).toContain("Missing from Your turn now: 2 (should be 0).");
+    expect(some).toContain("last 30 days: 5.");
+    expect(text(ui.clarityCard({ ...base, countSince: "2026-09-25T10:00:00.000Z", missedRecent: 1 }))).toContain("since 2026-09-25: 1.");
     expect(text(ui.clarityCard({ ...base, count: 1, halfMs: 5 * MIN, longestMs: 5 * MIN }))).toContain("1 item waited for you, for 5 min.");
   });
 
@@ -423,10 +582,10 @@ describe("Your turn in numbers", () => {
 
   it("with misses: lists them, and says still missing", () => {
     const miss = { id: "acme/app#7", status: "waiting for you — questions" };
-    const gone = text(ui.clarityCard({ ...base, missed: 1, misses: [miss] }));
+    const gone = text(ui.clarityCard({ ...base, missedRecent: 1, misses: [{ ...miss, until: "2026-09-25T10:00:00.000Z" }] }));
     expect(gone).toContain("acme/app#7 — waiting for you — questions");
-    expect(gone).not.toContain("still missing");
-    expect(text(ui.clarityCard({ ...base, missed: 1, missedNow: 1, misses: [miss] }))).toContain("still missing");
+    expect(gone).not.toContain("(still missing)");
+    expect(text(ui.clarityCard({ ...base, missedRecent: 1, missedNow: 1, misses: [miss] }))).toContain("acme/app#7 — waiting for you — questions (still missing)");
   });
 
   describe("the Dashboard", () => {
