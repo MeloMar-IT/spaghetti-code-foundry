@@ -36,7 +36,7 @@ export const REPAIRS: readonly Repair[] = [
   { name: "close-bot-pr", repair: "auto", where: "src/bot-prs.ts", description: "A pull request of a dependency-update bot is closed and its branch deleted, in a repository set to close them." },
   { name: "release-held", repair: "auto", where: "scripts/build-flows.mjs", description: "When develop's tests or GitHub CI are red, the release to main is held and one fix story is filed for the red commit." },
   { name: "ask-foundry-action", repair: "auto", where: "src/server/help-alone.ts", description: "With acting alone on, Ask Foundry resumes a failed run or restarts a failed story that a person asked it to, without a press." },
-  { name: "self-heal-action", repair: "auto", where: "src/server/help-self-heal-act.ts", description: "With acting alone on, the Foundry resumes (from the failed step or an earlier one) or retries a failed run it looked into, corrects its story's label or files a story." },
+  { name: "self-heal-action", repair: "auto", where: "src/server/help-self-heal-act.ts", description: "With acting alone on, the Foundry resumes (also from an earlier step) or retries a failed run it looked into, corrects its label or files a story." },
 ];
 
 export const isRepairName = (x: unknown): x is RepairName => REPAIRS.some((r) => r.name === x);
