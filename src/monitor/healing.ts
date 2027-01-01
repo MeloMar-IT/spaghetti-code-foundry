@@ -204,7 +204,7 @@ export function healerOfResume(o: { decision: boolean; healer?: HealedBy; envRes
 }
 
 /** A repository watcher queues with the owner's account, so the actor alone would say "person": its jobs are a rule unless it says otherwise. */
-export function healerOfQueued(jobHealer: "owner" | undefined, watcherSource: boolean): HealedBy | undefined {
+export function healerOfQueued(jobHealer: HealedBy | undefined, watcherSource: boolean): HealedBy | undefined {
   return jobHealer ?? (watcherSource ? "rule" : undefined);
 }
 

@@ -264,7 +264,10 @@ export interface RunSummary {
    */
   pausedForUpdate?: { at: string; step: string };
   /** The last 50 resumes (when, and the step each restarted at); the monitor reads it to find restart loops. */
-  resumeLog?: { at: string; from: string }[];
+  resumeLog?: { at: string; from: string; /** Who made the resume (#2169). Absent on older runs: the maker is not known. */ by?: "owner" | "rule" }[];
+  /** #2169: how many resumes the Foundry made itself (`by: "rule"`) and how many a person made, over the whole run (the log keeps only 50). Absent on older runs. */
+  resumesByRule?: number;
+  resumesByOwner?: number;
   /** When each run container was started and how long it took in ms, the last 50 (#1451). */
   containerStarts?: { at: string; ms: number }[];
   /** #1462: the image of the first run container (name and Docker's image id). Later containers of the run use it while Docker has it. Absent on older runs. */
@@ -372,6 +375,18 @@ export const TASK_MAX_BYTES = 100_000;
 export const ANSWERS_HEADING = "## Answers to the questions of this run (oldest first)";
 
 /** The task as the steps read it: the typed task, then all answers under one fixed heading. */
+/**
+ * The resume record of a run after one more resume (#2169): the log's last 50 entries, each with who made the resume, and the
+ * counts of the rule's and the person's resumes over the whole run. Pure: the caller saves the result.
+ */
+export function withResume(prev: Pick<RunSummary, "resumeLog" | "resumesByRule" | "resumesByOwner">, entry: { at: string; from: string; by: "owner" | "rule" }): Pick<RunSummary, "resumeLog" | "resumesByRule" | "resumesByOwner"> {
+  return {
+    resumeLog: [...(prev.resumeLog ?? []), entry].slice(-50),
+    resumesByRule: (prev.resumesByRule ?? 0) + (entry.by === "rule" ? 1 : 0),
+    resumesByOwner: (prev.resumesByOwner ?? 0) + (entry.by === "owner" ? 1 : 0),
+  };
+}
+
 export function taskWithAnswers(s: { task: string; answers?: RunAnswer[] }): string {
   const answers = Array.isArray(s.answers) ? s.answers : [];
   if (!answers.length) return s.task;

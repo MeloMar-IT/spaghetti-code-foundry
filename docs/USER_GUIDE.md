@@ -12499,11 +12499,17 @@ counted, 2 may be bad; if 1 was, half of the budget is left. A target with no ev
 
 | Target | What counts as good | Default objective |
 |---|---|---|
-| Stories done without help | A story (a GitHub issue) delivered by one run: no earlier run failed, and no resume or approval by a person. A resume the Foundry made itself (after a restart, an update, a limit or an outage) does not count. A story whose newest run failed is bad. | 90% |
+| Stories done without help | A story (a GitHub issue) delivered by one run: no earlier run of it failed, was cancelled or was stopped (also when the Foundry started the next run by itself), and no help by a person in any of its runs: a resume or restart by a person, an approval or a rejection, or an answer to a question. A resume the Foundry made by itself does not count, whatever the reason: a wait for a code area, a restart or update, a usage or time limit, a network failure, or dependencies that are done. A resume whose maker is not recorded (runs of older versions) counts as help. A story whose newest run failed is bad. | 90% |
 | Release installed in time | A commit of `main` that the self-update installed within 24 hours of first seeing it. An install holds every earlier commit, so it ends their wait too. | 95% |
 | develop and main not red | A minute in which no watched repository had a develop or main branch red for more than 1 hour. | 99% |
 | Fault found in time | A fault the monitor found within 60 minutes of when it could first be found. | 90% |
 | Server answers its health route | A minute in which the server's heartbeat was written at least once. | 99.5% |
+
+- **The rule of stories done without help changed on 1 January 2027.** Before that date every resume counted as help, so
+  the numbers of earlier weeks are higher than the rule now gives. The weekly report says so next to the stories line when
+  its two weeks span that date. Where a run does not record who resumed it (runs of older versions), the story counts as
+  helped; the target shows this as `assumed` in `GET /api/reliability` (the stories counted that way in 7 and 30 days), and
+  the weekly report gives the number of such stories when it is above 0.
 
 The defaults are in `reliability` in `config.yaml` (and on the Settings page, under their own names): `stories_unaided`,
 `release_installed`, `branches_green`, `fault_found` and `health_up` are shares from 0 to 1; `release_hours` (24) and
@@ -12541,7 +12547,7 @@ features do not pile on top of an unstable base. This applies to each repository
   day, the minor `error-budget-burn` detector shows it sooner, while the target is not yet low; the finding names the days
   left at that pace. When one more bad story, release or fault would use up the budget of a target that is not yet low or
   burning, and less than 75% of it is used, the minor `error-budget-edge` detector shows it too; the finding names the bad
-  events left before the budget is used up. When a target that is not yet low has its budget used up within 24 hours only because good events older than 6 days leave the 7-day window (the bad ones stay), the minor `error-budget-shrink` detector shows it a day ahead; the finding names the target and the events that leave. When stories that already needed help (a failed, cancelled or resumed by a person, or a decided approval) are still running, and counting them as bad would use up the 7-day budget of Stories done without help, the minor `error-budget-pending` detector names them; it is shown before they end, and it stays open while the budget is used up. Records that cannot be read never end such a finding: when a record
+  events left before the budget is used up. When a target that is not yet low has its budget used up within 24 hours only because good events older than 6 days leave the 7-day window (the bad ones stay), the minor `error-budget-shrink` detector shows it a day ahead; the finding names the target and the events that leave. When stories that already needed help (a failed, cancelled or stopped earlier run, a resume or restart by a person, a decided approval or rejection, or an answer; see the table above) are still running, and counting them as bad would use up the 7-day budget of Stories done without help, the minor `error-budget-pending` detector names them; it is shown before they end, and it stays open while the budget is used up. Records that cannot be read never end such a finding: when a record
   of a target is damaged or not readable, lost history in the last 7 days (a damaged file that was replaced; the data
   folder then has an empty `<name>.lost` or a `<name>.broken` file beside it), or a finished run has no readable evidence,
   that target keeps its open finding. The other targets are judged as usual.
@@ -15767,7 +15773,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 
 | Setting | What it does | Default | Values | Takes effect | Where |
 | --- | --- | --- | --- | --- | --- |
-| `reliability.stories_unaided` | **Target: stories done without help:** The share of stories (0 to 1) that should reach done with no failed run, resume or approval by a person; what it leaves is the error budget. | `0.9` | number from 0 to 1 | at once | Settings |
+| `reliability.stories_unaided` | **Target: stories done without help:** The share of stories (0 to 1) that should reach done with no failed run and no help by a person (a resume, restart, approval, rejection or answer); a resume the Foundry made by itself is no help; what it leaves is the error budget. | `0.9` | number from 0 to 1 | at once | Settings |
 | `reliability.release_installed` | **Target: release installed in time:** The share of commits of main (0 to 1) the self-update should install within the hours below. | `0.95` | number from 0 to 1 | at once | Settings |
 | `reliability.branches_green` | **Target: develop and main not red:** The share of minutes (0 to 1) in which no watched develop or main branch should be red for more than 1 hour. | `0.99` | number from 0 to 1 | at once | Settings |
 | `reliability.fault_found` | **Target: fault found in time:** The share of faults (0 to 1) the monitor should find within the minutes below of the moment the fault could first be found. | `0.9` | number from 0 to 1 | at once | Settings |
