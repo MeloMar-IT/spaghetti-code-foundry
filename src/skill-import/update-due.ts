@@ -1,7 +1,8 @@
 import { resolve } from "node:path";
 import { StoreError } from "../auth/store.js";
 import { withApprovedRefs } from "../skills/approvals.js";
-import { SOURCES_FILE, sourcesFromBytes, type SkillLibrarySource } from "../skills/sources.js";
+import { addedLibrary, ownLibrarySource } from "../skills/library-source.js";
+import { SOURCES_FILE, sourcesFromBytes, type SkillLibrarySource, type SourcesRead } from "../skills/sources.js";
 import { UPDATE_CHECK_OUTCOMES, UPDATE_CHECKS_FILE, isDue, readUpdateChecks, recordUpdateCheck, type UpdateCheckOutcome } from "../skills/update-schedule.js";
 import { CatalogueError, defaultBranch, fetchBase, originRepo, readBlob, showPrefix, type CatalogueContext } from "./catalogue-git.js";
 import type { SkillUpdateOptions, updateSource } from "./update-cli.js";
@@ -32,6 +33,8 @@ export async function updateDue(
 
   let manifest: SkillLibrarySource[];
   let rawManifest: SkillLibrarySource[];
+  /** The derived skill library, when it was added to the list. */
+  let library: SkillLibrarySource | undefined;
   try {
     const prefix = showPrefix(ctx);
     await tick();
@@ -42,14 +45,18 @@ export async function updateDue(
     await tick();
     const blob = readBlob(ctx, baseCommit, prefix + SOURCES_FILE);
     await tick();
-    if (blob === undefined) return problem(`${SOURCES_FILE} is not on origin/${base}; ${NOTHING}`);
-    const rawRead = sourcesFromBytes(blob.content, today);
+    // An absent file counts as no sources when the owner's skill library is configured (#2147).
+    const lib = (opts.library ?? ownLibrarySource)();
+    if (blob === undefined && !lib) return problem(`${SOURCES_FILE} is not on origin/${base}; ${NOTHING}`);
+    const rawRead: SourcesRead = blob === undefined ? { state: "none" } : sourcesFromBytes(blob.content, today);
     const read = withApprovedRefs(rawRead, { home: opts.home });
     if (read.state === "invalid") {
       for (const p of read.problems) out(`PROBLEM ${p.where}: ${p.message}`);
       return 1;
     }
-    manifest = read.state === "ok" ? read.manifest.sources : [];
+    const added = addedLibrary(read, lib, out);
+    library = added.library;
+    manifest = added.read.state === "ok" ? added.read.manifest.sources : [];
     rawManifest = rawRead.state === "ok" ? rawRead.manifest.sources : [];
   } catch (e) {
     if (e instanceof CatalogueError) return problem(catalogueSentence(e.code));
@@ -83,7 +90,7 @@ export async function updateDue(
     const line = (text: string) => out(`${s.id}: ${text}`);
     let outcome: UpdateCheckOutcome;
     try {
-      outcome = await check(s.id, {}, line, opts, signal, { sources: manifest, raw: rawManifest });
+      outcome = await check(s.id, {}, line, opts, signal, { sources: manifest, raw: rawManifest, ...(library ? { library } : {}) });
     } catch {
       line(`PROBLEM the check failed unexpectedly; ${NOTHING}`);
       outcome = "PROBLEM";

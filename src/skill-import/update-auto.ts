@@ -2,18 +2,20 @@ import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DETAIL_MAX, writeAudit } from "../auth/audit.js";
 import { StoreError, dataHome } from "../auth/store.js";
-import { loadConfig } from "../config.js";
+import { loadConfig, type Config } from "../config.js";
 import { acquireLock, releaseLock } from "../home-migrate.js";
-import { readApprovals, recordApprovedRef } from "../skills/approvals.js";
+import { approvedReleases, readApprovals, recordApprovedRef } from "../skills/approvals.js";
+import { addedLibrary, LIBRARY_SOURCE_ID, ownLibrarySource } from "../skills/library-source.js";
+import { verifyRelease } from "../skills/release-verify.js";
 import { buildAutoRelease, rejectedFailures } from "../skills/auto-release.js";
 import { readAutoUpdates, recordAutoUpdate, type AutoSkillFailure, type AutoUpdateEntry } from "../skills/auto-updates.js";
 import { approveAutoRelease } from "../skills/auto-approve.js";
 import { scoreImport, type EvaluateCliOptions } from "../skills/evaluate-cli.js";
 import { EVALUATION_SUITE_DEFAULT } from "../skills/evaluation-rules.js";
 import { readEvaluationSuite } from "../skills/evaluation-suite.js";
-import { publishRelease, ReleaseStoreError } from "../skills/release-store.js";
+import { listStoredReleases, publishRelease, ReleaseStoreError } from "../skills/release-store.js";
 import { sourceQualifiedId } from "../skills/normalize.js";
-import { shownValue, type SkillLibrarySource, type SourcesManifest } from "../skills/sources.js";
+import { readSources, shownValue, SOURCES_FILE, type SkillLibrarySource, type SourcesManifest } from "../skills/sources.js";
 import type { UpdateCheckOutcome } from "../skills/update-schedule.js";
 import { stageSource } from "./cli.js";
 import { LsRemoteError } from "./ls-remote.js";
@@ -27,6 +29,8 @@ import type { SkillUpdateOptions } from "./update-cli.js";
 // find the commit, stage it, run the gates and the evaluation, publish a release, approve it, record the commit and the result.
 // Nothing here opens a pull request or touches skill-sources.yaml; the only gh calls open issues for the skills that failed (#800). The lines, audit details and records hold checked ids,
 // digests, commits and fixed sentences only; the upstream text is never copied.
+// With `deps.wait` (the owner's skill library, #2147) the chain stops right after publishing: nothing is approved, signed or recorded as
+// approved, and the release waits for the owner. The record write is then not best-effort: a release is never left without its record.
 
 /** An enabled first-party source with `update.auto`: the only kind this path handles. */
 export function autoSource(sources: readonly SkillLibrarySource[], id: string): SkillLibrarySource | undefined {
@@ -51,14 +55,58 @@ const hardProblemOf = (ids: ReadonlySet<string>) => (l: string) => {
   return !(named && ids.has(named[1]!));
 };
 
+type ReleaseRef = { catalogue: string; version: string; digest: string };
+
+/** The release is in the store with this digest and is approved neither in skills.releases.approved nor in skill-approvals.json. Worked out, never stored. */
+export function releaseWaits(rel: ReleaseRef, o: { home: string; releases: Pick<Config["skills"]["releases"], "approved"> }): boolean {
+  const stored = listStoredReleases(o.home).releases.find((r) => r.catalogue === rel.catalogue && r.version === rel.version);
+  if (!stored) return false;
+  const v = verifyRelease(stored.dir);
+  if (!v.ok || v.digest !== rel.digest) return false;
+  return !approvedReleases(o.releases, { home: o.home }).approved.some((a) => a.catalogue === rel.catalogue && a.version === rel.version && a.digest === rel.digest);
+}
+
+/** The stored release of `catalogue` that holds exactly these skills (`id version digest`); `prefer` is looked at first. */
+function sameStoredSkills(home: string, catalogue: string, skills: readonly { id: string; version: string; digest: string }[], prefer?: ReleaseRef): ReleaseRef | undefined {
+  const want = new Set(skills.map((s) => `${s.id} ${s.version} ${s.digest}`));
+  const listed = listStoredReleases(home).releases.filter((r) => r.catalogue === catalogue);
+  const ordered = [...listed.filter((r) => prefer && r.version === prefer.version), ...listed.filter((r) => !prefer || r.version !== prefer.version)];
+  for (const r of ordered) {
+    const v = verifyRelease(r.dir);
+    if (!v.ok || v.manifest.catalogue !== catalogue || v.manifest.version !== r.version) continue;
+    const have = new Set(v.manifest.skills.map((s) => `${s.id} ${s.version} ${s.digest}`));
+    if (have.size === want.size && [...want].every((k) => have.has(k))) return { catalogue, version: r.version, digest: v.digest };
+  }
+  return undefined;
+}
+
+/** `scf skills update skill-library` outside a due run: the derived library and the full source list, or undefined (the caller goes on with the pull request path). */
+export function commandLibrary(id: string, out: (line: string) => void, opts: SkillUpdateOptions): { source: SkillLibrarySource; sources: readonly SkillLibrarySource[] } | undefined {
+  if (id !== LIBRARY_SOURCE_ID) return undefined;
+  const lib = (opts.library ?? ownLibrarySource)();
+  if (!lib) return undefined;
+  const today = (opts.now ?? new Date()).toISOString().slice(0, 10);
+  const read = readSources(resolve(opts.cwd ?? process.cwd(), SOURCES_FILE), undefined, today, { home: opts.home });
+  if (read.state === "invalid") return undefined;
+  const added = addedLibrary(read, lib, out);
+  if (!added.library || added.read.state !== "ok") return undefined;
+  return { source: added.library, sources: added.read.manifest.sources };
+}
+
 export async function autoUpdate(
   source: SkillLibrarySource,
   out: (line: string) => void,
   opts: SkillUpdateOptions,
   signal: AbortSignal,
-  deps: { resolve: NonNullable<SkillUpdateOptions["resolve"]>; sources: readonly SkillLibrarySource[] },
+  deps: {
+    resolve: NonNullable<SkillUpdateOptions["resolve"]>;
+    sources: readonly SkillLibrarySource[];
+    /** true: stop after publishing; the release waits for the owner's approval (#2147). */
+    wait?: boolean;
+  },
 ): Promise<UpdateCheckOutcome> {
   const id = source.id;
+  const wait = deps.wait === true;
   const by = opts.auditBy ?? "cli";
   const problem = (text: string): "PROBLEM" => {
     out(`PROBLEM ${text}`);
@@ -132,13 +180,22 @@ export async function autoUpdate(
     const last = previous.state === "ok" ? previous.sources[id] : undefined;
     const keep = new Set(deps.sources.map((s) => s.id));
     const at = stamp(now);
-    const save = (entry: AutoUpdateEntry) => {
+    /** Writes the record. false: it could not be written (a NOTE is printed). */
+    const save = (entry: AutoUpdateEntry): boolean => {
       try {
         recordAutoUpdate(id, entry, { home, keep });
+        return true;
       } catch (e) {
         if (!(e instanceof StoreError)) throw e;
         note("skill-auto-updates.json");
+        return false;
       }
+    };
+    /** Waiting mode: the APPROVE and NOTE lines while the release still waits for the owner. */
+    const approvalLines = (rel: ReleaseRef | undefined): void => {
+      if (!rel || !releaseWaits(rel, { home, releases: (opts.skills ?? loadConfig().skills).releases })) return;
+      out(`APPROVE ${rel.catalogue} ${rel.version} ${rel.digest}`);
+      out("NOTE the release waits for the owner's approval");
     };
 
     // 3. Nothing new upstream.
@@ -146,7 +203,8 @@ export async function autoUpdate(
       const same = last && last.commit === commit;
       step("compare", true, "unchanged");
       save({ at, commit, result: "unchanged", ...(same && last.release ? { release: last.release } : {}), failed: same ? last.failed : [] });
-      out(`UNCHANGED ${id} is at ${c12} (approved in the data folder); nothing to release`);
+      out(`UNCHANGED ${id} is at ${c12} (${wait && storedRef !== commit ? "already released" : "approved in the data folder"}); nothing to release`);
+      if (wait && same) approvalLines(last.release);
       return "UNCHANGED";
     }
 
@@ -191,9 +249,12 @@ export async function autoUpdate(
         audit: (ok, d) => step("issue", ok, d),
       });
     };
-    const failedRecord = async (result: AutoUpdateEntry["result"], failed: AutoSkillFailure[], release?: AutoUpdateEntry["release"]): Promise<void> => {
-      save({ at, commit, result, ...(release ? { release } : {}), failed });
-      if (failed.length > 0) await fileIssues(failed);
+    /** Records the result and opens the issues. In waiting mode a blocked or failed result keeps the release recorded before. false: the record was not written. */
+    const failedRecord = async (result: AutoUpdateEntry["result"], failed: AutoSkillFailure[], release?: AutoUpdateEntry["release"]): Promise<boolean> => {
+      const kept = release ?? (wait && (result === "blocked" || result === "failed") ? last?.release : undefined);
+      const saved = save({ at, commit, result, ...(kept ? { release: kept } : {}), failed });
+      if (failed.length > 0 && (saved || !wait)) await fileIssues(failed);
+      return saved;
     };
     const blockedLines = (failed: readonly AutoSkillFailure[]) => failed.forEach((f) => out(`BLOCKED ${f.skill} ${f.gate}: ${f.message}`));
     if (staged.rejected) {
@@ -264,6 +325,25 @@ export async function autoUpdate(
     step("gates", true, `${release.content.manifest.skills.length} skills passed, ${built.failed.length} failed`);
     const relRecord = { catalogue: rel.catalogue, version: rel.version, digest: release.digest };
 
+    // Waiting mode: a release of these skills may already be in the store (the last one, or one whose record was lost). It is reused, never published twice.
+    if (wait) {
+      const held = sameStoredSkills(home, rel.catalogue, release.content.manifest.skills, last?.release);
+      if (held) {
+        const isLast = last?.release !== undefined && last.release.version === held.version && last.release.digest === held.digest;
+        if (!(await failedRecord(isLast ? "unchanged" : "released", built.failed, held))) {
+          return fail("record", `${held.catalogue}@${held.version} is in the release store but skill-auto-updates.json could not be written; the next run will pick it up`);
+        }
+        step("gates", true, `no skill changed since ${held.catalogue}@${held.version}`);
+        out(
+          isLast
+            ? `UNCHANGED ${id}@${c12}: no skill changed since ${held.catalogue}@${held.version}; nothing to release`
+            : `UNCHANGED ${id}@${c12}: ${held.catalogue}@${held.version} already holds these skills; nothing to release`,
+        );
+        approvalLines(held);
+        return "UNCHANGED";
+      }
+    }
+
     // 7. From here on nothing waits for the network: publish, approve and record the commit run one after the other.
     let published;
     try {
@@ -274,6 +354,17 @@ export async function autoUpdate(
     }
     if (published.state === "refused") return fail("publish", `${label} is already in the release store with other content; ${NOT_RELEASED}`);
     step("publish", true, `${label} ${release.digest}`);
+
+    if (wait) {
+      // Nothing is approved, signed or recorded as approved here. The record must be written, or the next run would not find the release.
+      if (!(await failedRecord("released", built.failed, relRecord))) {
+        return fail("record", `${label} was published but skill-auto-updates.json could not be written; the next run will pick it up`);
+      }
+      out(`PUBLISHED ${label} ${release.digest} ${release.content.manifest.skills.length} skills from ${id}@${c12}`);
+      out(`APPROVE ${rel.catalogue} ${rel.version} ${release.digest}`);
+      out("NOTE the release waits for the owner's approval");
+      return "OK";
+    }
 
     const approved = approveAutoRelease({ sourceId: id, catalogue: rel.catalogue, version: rel.version }, { releases: skills.releases, sources: deps.sources, by, log: (l) => out(`NOTE ${l}`) });
     if (approved.state === "refused") {

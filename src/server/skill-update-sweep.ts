@@ -2,7 +2,9 @@ import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { MONITOR_ACTOR } from "../auth/audit.js";
+import type { RepoRecord } from "../auth/repos.js";
 import type { Config } from "../config.js";
+import { ownLibrarySource } from "../skills/library-source.js";
 import { redactText } from "../credentials/redact.js";
 import { findingsFile, readFindings, saveFindings } from "../monitor/findings.js";
 import { CATALOGUE_KEY, applySourceChecks, clearSourceChecks } from "../monitor/skill-source-findings.js";
@@ -18,7 +20,8 @@ import type { UpdateCheckOutcome } from "../skills/update-schedule.js";
 // The git and gh calls of catalogue-git.ts are `spawnSync` (up to 120 s each). They block the event loop during a check. That
 // is accepted because the check runs in-process, as asked. The sweeper never merges a pull request. For a source with review it only
 // opens or edits pull requests. For an enabled first-party source with `update.auto` it publishes a catalogue release in the data
-// folder and approves it there (actor `monitor`, one `skill-auto-update` audit line per step). A cleared or changed folder aborts a running check at the next tick. No folder path is put into a sentence, a summary or a log line: findings may reach bug stories.
+// folder and approves it there (actor `monitor`, one `skill-auto-update` audit line per step). The owner's skill library (#2147) is
+// checked too, but its release is only published: it waits for the owner's approval. A cleared or changed folder aborts a running check at the next tick. No folder path is put into a sentence, a summary or a log line: findings may reach bug stories.
 
 export const SKILL_UPDATE_TICK_MS = 60_000;
 export const SWEEP_LOG = "skill-sources: ";
@@ -42,6 +45,8 @@ export interface SkillUpdateSweeperDeps {
   updateOptions?: Omit<SkillUpdateOptions, "cwd">;
   /** The live skill settings (approval keys) the automatic update of `update.auto` sources uses. */
   skills?: () => Config["skills"];
+  /** Tests: the registered repositories the owner's skill library is looked up in (default: the real list). */
+  repos?: () => readonly RepoRecord[];
   /** The findings file. Default: the monitor's. */
   file?: string;
   now?: () => Date;
@@ -91,10 +96,24 @@ export function skillUpdateSweeper(deps: SkillUpdateSweeperDeps): SkillUpdateSwe
   const file = deps.file ?? findingsFile();
   const now = deps.now ?? (() => new Date());
   const userHome = deps.userHome;
+  const liveSkills = deps.skills;
   const run: SweepRun =
     deps.run ??
     (({ folder, out, onChecked, signal }) =>
-      updateDue({ all: false, onChecked }, out, { ...deps.updateOptions, cwd: folder, auditBy: MONITOR_ACTOR, ...(deps.skills ? { skills: deps.skills() } : {}) }, signal, updateSource));
+      updateDue(
+        { all: false, onChecked },
+        out,
+        {
+          ...deps.updateOptions,
+          cwd: folder,
+          auditBy: MONITOR_ACTOR,
+          ...(deps.skills ? { skills: deps.skills() } : {}),
+          // The owner's skill library of the live settings (#2147).
+          library: () => ownLibrarySource({ ...(liveSkills ? { config: () => ({ skills: liveSkills() }) } : {}), ...(deps.repos ? { repos: deps.repos } : {}) }),
+        },
+        signal,
+        updateSource,
+      ));
   let stopped = false;
   let inFlight: Promise<void> | undefined;
   let controller: AbortController | undefined;
