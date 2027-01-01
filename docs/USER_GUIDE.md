@@ -8357,6 +8357,18 @@ An account with the role `user` never sees the link or the page; a user who open
 
 **Sending the audit log to a SIEM (#1713).** A plugin can send each line of `audit.jsonl` to another system as it is written. The bundled `plugins/siem-https` plugin posts the lines as HTTPS NDJSON to the `url` in its settings, with a bearer token. Save the token on the Credentials page under a name, and put that name in `token_secret`; the token is never a setting in `config.yaml` (a setting named like a token is refused). Plain `http` is allowed only to `127.0.0.1`, `[::1]` or `localhost`. The audit write never waits for the SIEM: lines wait in `audit.jsonl` and are retried, so a line can arrive twice, for example after a restart, and the order of the file is kept. A line that the clean-up removes before it was sent is not delivered; it is counted, and the plugin problem list (`scf plugins`, `GET /api/plugins`) shows the count. The lines carry no secret, and the token is not in responses or logs. Each sink keeps its place in `audit-sink-<name>.json` in the data folder. Plugin authors: see `docs/PLUGIN_API.md` ("Audit sinks").
 
+The plugin's file is `plugins/siem-https/siem-plugin.js` in the Foundry's folder (it is not in the npm package). Approve it in `config.yaml` with the path to that file and the two options:
+
+```yaml
+plugins:
+  - module: /absolute/path/to/plugins/siem-https/siem-plugin.js
+    options:
+      url: https://siem.example.com/ingest    # https; plain http only to 127.0.0.1, [::1] or localhost
+      token_secret: siem-token                # the name of the token saved on the Credentials page
+```
+
+`scf plugins` shows whether the plugin loaded.
+
 **Access report (#1712).** An auditor reviews who holds which role, where, and where that right comes from. Admins only: **Administration → Access report** (`#/access-report`), or `GET /api/access-report` (JSON). The page lists every account with each role it holds and, per row, the place (everywhere, a workspace, or one repository, with its id and name), the source, and whether it is active and reachable now. The sources are **Local** (a built-in role or a hand-set grant), **Identity provider group** (the names of the groups are shown, see below), **Identity provider** (an account of an identity provider whose access is not from groups), and **SCIM**. SCIM is in the format for the SCIM part of #1631, but no account gets it yet. A hand-set grant that waits while the groups decide is marked as waiting, and a grant the account cannot use now (a workspace it is not in, or a repository it does not own any more) is marked not reachable. Service accounts are in the report with their scope, the person they act for, and the state of their token; a service account never holds the report's routes. **Export CSV** and **Export JSON** download the same data (`GET /api/access-report/export?format=csv` is the default, `format=json` the other; the files are `access-report.csv` and `access-report.json`). The CSV has one line per role, and an account without any still has one line. No password hash, link id or token hash is in it, and a secret never is. As with the audit export, a download whose client makes no progress for 30 seconds is cut off (#1853).
 
 The group names are not stored on the account. The report reads them at the time it is asked, from the current group mapping (`identity.group_roles` in `config.yaml`): a group is listed as possible when its row gives the same role in the same workspace or repository. The person may not have been in those groups. The other columns (the grants, the workspaces) are as they were at the person's last sign-in. An unknown parameter, a repeated `format`, or another format answers 400; an unreadable file answers a plain 500, and the server log says which file and kind, never a value.
@@ -9644,7 +9656,7 @@ connectors:
         access: read
 ```
 
-- A plugin connector has no `credential` and no `hosts`: either one is a config error. Its tools are read-only; a tool listed as `write` is a health problem.
+- A plugin connector has no `credential`: one is a config error. It may leave out `hosts`, as the example above does (`hosts: []` is the same); a list with a host is a config error. Its tools are read-only; a tool listed as `write` is a health problem. An older version of the Foundry refuses a plugin connector without `hosts`, so write `hosts: []` on it before you go back to that version.
 - `GET /api/health` and the health page list a problem for each plugin connector whose plugin is not loaded, whose plugin supplies another name, or which does not offer one of its tools. They are shown with the other plugin problems.
 - **A step uses it like any other connector** (#1942), through the run's broker: the grants, refusals, run log and evidence are the same. A step whose plugin is not loaded, or which the plugin gives no read tool, is refused before any agent starts, with `[connector-plugin]`. A Codex step is refused with `[connector-plugin-codex]`; run it on Claude Code.
 
@@ -9658,7 +9670,7 @@ The built-in `docs-site` plugin lets a step search one documentation site and re
    plugins:
      - module: /absolute/path/to/plugins/docs-site/docs-site-plugin.mjs
        options:
-         site: https://docs.example.com/guide/    # https to a public host, or http://localhost for a site on this computer
+         site: https://docs.example.com/guide/    # https to a public host, or http://localhost for a site on this computer; end it with /
    ```
 
    `scf plugins` shows the label of the loaded plugin, which the next step needs.
@@ -9679,7 +9691,9 @@ The built-in `docs-site` plugin lets a step search one documentation site and re
            access: read
    ```
 
-4. **Allow it and name it in a step.** List `docs-site` under `connectors:` of the workspace (or of the watcher that starts the run), and in the `claude` step of the flow: `connectors: [docs-site]`. Start a run and look for `connector call: docs-site/read_page (read, broker) ok` in the run log.
+4. **Allow it and name it in a step.** List `docs-site` under `connectors:` of the workspace (or of the watcher that starts the run), and in the `claude` step of the flow: `connectors: [docs-site]`. When the agent calls a tool, the run log shows a line such as `connector call: docs-site/read_page (read, broker) ok`.
+
+The site must serve a search address. The `search` tool asks for `<site>search?q=<query>`: with the `site` above, `https://docs.example.com/guide/search?q=…`. A plain static site has no such address, so `search` answers an error. `read_page` does not need it. Point `site` at a site that has a search endpoint, or expect `search` to fail.
 
 What the plugin does to protect the run:
 
