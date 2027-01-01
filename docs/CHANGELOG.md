@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2135, follow-up of #2106): a retry of `tools/post-questions` no longer posts the questions twice when the comment was written but the label write failed, with "decide technical questions" off as well as on. In plain mode with a valid run ID, the tool reads the issue first, skips the comment when its own marker comment is already there, and adds the needs-info label only when it is missing. A comment by someone else with the marker never counts. A failed read, or a gh that cannot say who wrote a comment, stops the step with nothing posted. Without a run ID the tool posts and labels as before, with no read. The output ends with "— already posted" when the comment was there already. Every gh and git call in the tool now has a 120 s deadline (`FACTORY_GH_TIMEOUT_MS` overrides it in tests), after which the call is killed and the issue fails. Code: `tools/post-questions`. Tests: `tests/post-questions.test.ts` ("decide off: a retry"), `tests/watch-asked-and-queued.test.ts` (the lifecycle test now runs the real `Scheduler` and the real question tool, with no hand-made label change and no mocked `submit`, and a new retry case where an answer arrives between the comment and the label retry).
+
 ## 0.18.0 — 2026-12-31
 
 - Fixed: the `container run` check in GitHub's workflows failed at once with `The "path" argument must be of type string`, because its script gave the run no runs folder.
