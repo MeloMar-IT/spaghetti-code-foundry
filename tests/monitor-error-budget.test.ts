@@ -7,10 +7,10 @@ import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { fixtureChain } from "./fixtures/evidence-runs.js";
 import type { ErrorBudgetReading } from "../src/monitor/detectors.js";
-import { findingsFile, loadFindings, mergeFindings, saveFindings } from "../src/monitor/findings.js";
+import { findingsFile, loadFindings, mergeFindings, saveFindings, type Finding } from "../src/monitor/findings.js";
 import { incidentsFile, loadIncidents, saveIncidents } from "../src/monitor/incidents.js";
 import { Monitor } from "../src/monitor/monitor.js";
-import { checkFixes } from "../src/monitor/fix.js";
+import { checkFixes, type FixOptions } from "../src/monitor/fix.js";
 import { errorBudgetResolved, keptSeverity, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { WatcherManager } from "../src/queue/watchers.js";
@@ -738,6 +738,100 @@ describe("a target one bad event from a used-up budget (#1527)", () => {
       expect(open()[0]).toMatchObject({ gone: false });
 
       // the faults have left the 7-day window and the budget answers again
+      broken = false;
+      now.t = new Date(T0.getTime() + 9 * DAY);
+      await mon.tick(true);
+      expect(open()).toHaveLength(1);
+      expect(open()[0]).toMatchObject({ gone: true });
+    } finally {
+      mon.stop();
+      again.stop();
+      await mon.busy();
+      await again.busy();
+      await first.stop();
+      await second.stop();
+    }
+  });
+});
+
+describe("a target whose budget runs out as old events leave the window (#2154)", () => {
+  const T0 = new Date("2026-12-06T12:00:00.000Z");
+  /** `old` good stored faults found 6.5 days ago and `recent` of the last hour, the first `late` of them found too late. */
+  const seedFaults = (recent: number, late: number, old: number) => {
+    const seen = new Date(T0.getTime() - HOUR).toISOString();
+    const oldSeen = new Date(T0.getTime() - 6.5 * DAY).toISOString();
+    const make = (i: number, firstSeen: string, detectableAt: string) => ({
+      detector: "restart-loop", fingerprint: `seed-${i}`, severity: "minor" as const, summary: "seed", about: "foundry" as const, repo: "acme/app", evidence: {},
+      firstSeen, detectableAt, lastSeen: firstSeen, count: 1, gone: true,
+    });
+    saveFindings([
+      ...Array.from({ length: old }, (_, i) => make(i, oldSeen, oldSeen)),
+      ...Array.from({ length: recent }, (_, i) => make(old + i, seen, i < late ? new Date(T0.getTime() - 6 * HOUR).toISOString() : seen)),
+    ]);
+  };
+
+  it("is in the budget answer for 11 old faults, 9 recent and 1 late, and left out when all were recent", async () => {
+    seedFaults(9, 1, 11);
+    expect((await budgetService(ctxOf(), () => T0)("acme/app"))!.shrink).toMatchObject([{ id: "fault_found", used: 1, allowed: 2, usedNext: 1, leaving: 11 }]);
+    seedFaults(20, 1, 0);
+    expect((await budgetService(ctxOf(), () => T0)("acme/app"))!.shrink).toBeUndefined();
+  });
+
+  it("is kept in the reading the manager gives the monitor, and left out when there is none", async () => {
+    const shrink = [{ id: "fault_found" as const, label: "Fault found in time", counts: "faults" as const, used: 1, allowed: 2, left: 1, usedNext: 1, allowedNext: 0.9, leaving: 11 }];
+    const answers = new Map<string, RepoBudget | undefined>();
+    const { deps, stop } = await manager(async (repo) => answers.get(repo));
+    try {
+      answers.set("acme/app", answer({ readAt: "2026-12-01T10:00:00.000Z", low: [], shrink }));
+      expect(await deps.errorBudgets()).toEqual([{ repo: "acme/app", at: "2026-12-01T10:00:00.000Z", low: [], shrink }]);
+      answers.set("acme/app", answer({ readAt: "2026-12-01T11:00:00.000Z", low: [] }));
+      expect((await deps.errorBudgets())[0]).toEqual({ repo: "acme/app", at: "2026-12-01T11:00:00.000Z", low: [] });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("is no proof that a fix of its bug story worked while it is not seen", () => {
+    const now = new Date("2026-12-20T12:00:00.000Z");
+    const report = { repo: "acme/app", issue: 1, url: "u", at: "2026-12-01T00:00:00.000Z", seen: 1, closedAt: "2026-12-10T00:00:00.000Z", clockAt: "2026-12-11T00:00:00.000Z" };
+    const open: Finding = { detector: "error-budget-shrink", fingerprint: "f", severity: "minor", summary: "s", about: "foundry", repo: "acme/app", evidence: {}, firstSeen: "2026-12-09T00:00:00.000Z", lastSeen: "2026-12-09T00:00:00.000Z", count: 1, gone: false, report };
+    const o: FixOptions = { target: "acme/app", now, waitDays: 7, worked: 30 * DAY };
+    expect(checkFixes([open], o).events).toEqual([]);
+    expect(checkFixes([{ ...open, gone: true }], o).events.map((e) => e.event)).toEqual(["fixed"]);
+  });
+
+  it("runs from stored faults to one saved finding, keeps it without a reading, and ends it on a fresh healthy one", async () => {
+    const now = { t: T0 };
+    seedFaults(9, 1, 11);
+    const real = budgetService(ctxOf(), () => now.t);
+    let broken = false;
+    const service = (repo: string) => (broken ? Promise.resolve(undefined) : real(repo));
+    const monitorOf = (deps: Deps) => new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+      scheduler: new Scheduler({ runsDir, config: () => ownConfig }), watchers: () => [], budgetRepos: () => new Set(["acme/app"]),
+      thresholds: () => ownConfig.monitor, log: () => {}, file: findingsFile(), detectors: SLO_DETECTORS.filter((d) => d.name === "error-budget-shrink"),
+      now: () => now.t, errorBudgets: () => deps.errorBudgets(),
+    });
+    const open = () => loadFindings(findingsFile()).findings.filter((f) => f.detector === "error-budget-shrink");
+    const first = await manager(service, ownConfig);
+    const second = await manager(service, ownConfig); // a restart: no readings yet
+    const mon = monitorOf(first.deps);
+    const again = monitorOf(second.deps);
+    try {
+      await mon.tick(true);
+      expect(open()).toHaveLength(1);
+      expect(open()[0]).toMatchObject({ fingerprint: "error-budget-shrink|acme/app|fault_found", severity: "minor", gone: false, repo: "acme/app" });
+      now.t = new Date(now.t.getTime() + 6 * 60_000);
+      await mon.tick(true);
+      expect(open()).toHaveLength(1);
+
+      broken = true;
+      now.t = new Date(now.t.getTime() + 7 * HOUR);
+      await mon.tick(true);
+      expect(open()[0]).toMatchObject({ gone: false });
+      await again.tick(true);
+      expect(open()[0]).toMatchObject({ gone: false });
+
+      // every fault has left the 7-day window and the budget answers again
       broken = false;
       now.t = new Date(T0.getTime() + 9 * DAY);
       await mon.tick(true);

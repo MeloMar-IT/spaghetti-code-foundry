@@ -311,6 +311,8 @@ describe("partial and unknown results", () => {
     expect(await commentsOf(n)).toHaveLength(1);
     expect(act()).toMatchObject({ result: "partly" });
     expect(act()!.note).toContain("It tried to retry the story with a hint.");
+    expect(act()!.note).toMatch(/^It tried to retry the story with a hint\. \S/);
+    expect(act()!.note).not.toMatch(/\.[A-Z]/);
     expect(act()!.note).not.toContain("Nothing was changed");
     expect(repairs()).toEqual([expect.objectContaining({ result: "failed" })]);
   });

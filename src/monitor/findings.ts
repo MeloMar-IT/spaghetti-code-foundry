@@ -330,7 +330,7 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
     } else if (f.detector === REPAIR_FAILED && !resolved?.has(f.fingerprint)) {
       // Only a repair that succeeded ends it: a state that is lost or cannot be read is no recovery.
       out.push({ ...f, streak: 0 });
-    } else if ((f.detector === "error-budget-low" || f.detector === "error-budget-burn" || f.detector === "error-budget-edge" || f.detector === "error-budget-pending") && !resolved?.has(f.fingerprint)) {
+    } else if ((f.detector === "error-budget-low" || f.detector === "error-budget-burn" || f.detector === "error-budget-edge" || f.detector === "error-budget-pending" || f.detector === "error-budget-shrink") && !resolved?.has(f.fingerprint)) {
       // Only a fresh reading that no longer shows the target ends it: no reading (a failed refresh, a restart) is no recovery (#1274, #1520, #1527, #2036).
       out.push({ ...f, streak: 0 });
     } else if (unjudged?.has(f.fingerprint) && !resolved?.has(f.fingerprint)) {
