@@ -9008,6 +9008,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/service-accounts/:id` | yes | no | secret | change the name, scope or `actsFor` of a service account (same checks as when it is added; `actsFor: null` clears it) |
 | `POST /api/service-accounts/:id/rotate` | yes | no | secret | give a service account a new token; the old one stops at once; the answer has the new token, shown once |
 | `POST /api/service-accounts/:id/revoke` | yes | no | secret | revoke the token of a service account; it stops at once; rotate gives a new one |
+| `GET /api/skills/library` | yes | no | admin | the skills published or imported that no run can select, each with its next step as text, and problem lines; ids, versions, digests and fixed sentences only |
 | `GET /api/skills/lifecycle` | yes | no | admin | the skill versions that are deprecated, quarantined, retired or revoked (a release revocation wins over a local state), and a `problem` when the lifecycle record cannot be read |
 | `POST /api/skills/lifecycle` | yes | no | admin | set the lifecycle state of one approved or built-in skill version (`key`, `state`, `reason`, optional `replacement`); the answer has the `transition` and the `lockedRuns`; a revoked version never changes again (409) |
 | `POST /api/skills/lifecycle/allow-run` | yes | no | admin | let one run go on with a quarantined skill version (`runId`, `key`, `reason`); the version is checked against the skills folder of the run's own workspace; 409 for a revoked version or a run that does not lock it; resume the run afterwards |
@@ -15997,6 +15998,8 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `skills.authoring.label` | **Skill gaps: label:** The label of a new skill-gap issue; it starts the skill-write watcher of that repository. | `Factory_go` | text | at once | Settings |
 | `skills.authoring.max_open` | **Skill gaps: most open issues:** The Foundry opens no new skill-gap issue while this many are open. | `5` | whole number from 1 to 50 | at once | Settings |
 | `skills.authoring.max_per_day` | **Skill gaps: most new issues a day:** The most new skill-gap issues in 24 hours; 0 opens none. | `3` | whole number from 0 to 20 | at once | Settings |
+
+**Skills not used by runs.** The Skills card has a read-only group of that name. It lists each skill that was published or imported but that no run can select, and the next step for it, as text: for a published skill, run the check or `scf skills update skill-library`; for an imported one, `scf skills promote check <id>` and then publish; for a release waiting for approval, approve `<catalogue>@<version> <digest>` under Approved releases. Blocked, missing, unpinned and ineligible skills each name their own step. Selectable skills are not listed, and the group has no approve, promote or sign button. Only admins can read the list (`GET /api/skills/library`). If an input cannot be read, the group says so and still shows the rest.
 
 ### Settings: self_update
 

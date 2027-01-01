@@ -3,9 +3,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { clearSkillRegistryCache } from "../src/skills/registry.js";
+import { loadConfig } from "../src/config.js";
+import { updateSourceApprovals } from "../src/skills/approvals.js";
+import { clearSkillRegistryCache, discoverSkills, selectSkill } from "../src/skills/registry.js";
 import { RunSkillLockSchema, writeRunSkillLock } from "../src/skills/run-lock.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
+import { writeV2Release } from "./helpers/skill-release-v2.js";
 import { startTestServer } from "./helpers/port.js";
 import { signInAs, type TestSession } from "./helpers/session.js";
 
@@ -24,7 +27,7 @@ describe("skill lifecycle routes", () => {
     else process.env.FACTORY_HOME = savedHome;
   });
 
-  async function boot() {
+  async function boot(config = "skills:\n  releases:\n    allow_unreleased: true\n") {
     const tmp = mkdtempSync(join(tmpdir(), "api-lifecycle-"));
     const repo = join(tmp, "repo");
     mkdirSync(repo);
@@ -37,7 +40,7 @@ describe("skill lifecycle routes", () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "SKILL.md"), "---\nname: kafka\ndescription: A test skill called kafka.\n---\n\nDo it.\n");
     writeFileSync(join(dir, "skill.yaml"), "id: kafka\nversion: 1.0.0\n");
-    writeFileSync(join(home, "config.yaml"), "skills:\n  releases:\n    allow_unreleased: true\n");
+    writeFileSync(join(home, "config.yaml"), config);
     const runsDir = join(tmp, "runs");
     const runDir = join(runsDir, "run-a");
     mkdirSync(runDir, { recursive: true });
@@ -147,10 +150,61 @@ describe("skill lifecycle routes", () => {
     }
   });
 
-  it("answers a user with 403 on all three routes", async () => {
+  // One server for the library route: its tests share the data folder and each leaves it as it found it.
+  describe("the library route", () => {
+    // No allow_unreleased: an unapproved stored release must not be loaded, or its skills would look selectable.
+    const LIBRARY_CONFIG = "skills:\n  authoring:\n    repository: example/lib\n";
+    let t: Awaited<ReturnType<typeof boot>>;
+    beforeAll(async () => void (t = await boot(LIBRARY_CONFIG)));
+    afterAll(() => t.close());
+
+    it("reports a skill-gaps.json that cannot be read, and none for a missing one", async () => {
+      expect((await t.call(t.admin, "GET", "/api/skills/library")).json()).toEqual({ skills: [], problems: [] });
+      const file = join(t.home, "skill-gaps.json");
+      try {
+        writeFileSync(file, "{ not json");
+        const r = await t.call(t.admin, "GET", "/api/skills/library");
+        expect(r.status, r.text).toBe(200);
+        expect(r.json().problems).toEqual(["skill-gaps.json in the data folder cannot be read"]);
+      } finally {
+        rmSync(file, { force: true });
+      }
+    });
+
+    it("lists a stored release until it is approved and pinned, then the skill is selectable", async () => {
+      // a valid schema-2 release in the store, with one skill folder
+      const root = join(t.home, "skill-releases", "lib", "1.0.1");
+      const alpha = join(root, "alpha");
+      mkdirSync(alpha, { recursive: true });
+      writeFileSync(join(alpha, "SKILL.md"), "---\nname: alpha\ndescription: A test skill called alpha.\n---\n\nDo it.\n");
+      writeFileSync(join(alpha, "skill.yaml"), "id: alpha\nversion: 1.0.0\n");
+      const { manifest, approved } = writeV2Release(root, { catalogue: "lib", version: "1.0.1" });
+      const skillDigest = manifest.skills[0]!.digest;
+
+      const before = await t.call(t.admin, "GET", "/api/skills/library");
+      expect(before.status, before.text).toBe(200);
+      expect(before.json()).toEqual({
+        skills: [{ name: "alpha@1.0.0", source: "lib@1.0.1", state: "unapproved", next: `approve lib@1.0.1 ${approved.digest} under Approved releases` }],
+        problems: [],
+      });
+      expect(before.text).not.toContain(t.home);
+
+      // the approval the Approved releases setting stores
+      updateSourceApprovals((cur) => ({ ...cur, "skill-library": { repositoryKey: "example.invalid/lib", releases: [{ catalogue: "lib", version: "1.0.1", digest: approved.digest, at: "2026-01-02T00:00:00Z" }] } }), { home: t.home });
+      const approvedAnswer = await t.call(t.admin, "GET", "/api/skills/library");
+      expect(approvedAnswer.status, approvedAnswer.text).toBe(200);
+      // an approved, verified catalogue release is pinned by the registry itself: the skill is selectable and has no row
+      expect(approvedAnswer.json()).toEqual({ skills: [], problems: [] });
+      expect(selectSkill(discoverSkills(loadConfig().skills), "alpha", "1.0.0").key).toBe("alpha@1.0.0");
+      expect(skillDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    });
+  });
+
+  it("answers a user with 403 on all four routes", async () => {
     const t = await boot();
     try {
       const user = await signInAs(t.s.base, { name: "Plain User", email: "user@example.com", role: "user" });
+      expect((await t.call(user, "GET", "/api/skills/library")).status).toBe(403);
       expect((await t.call(user, "GET", "/api/skills/lifecycle")).status).toBe(403);
       expect((await t.call(user, "POST", "/api/skills/lifecycle", { key: K, state: "retired", reason: "x" })).status).toBe(403);
       expect((await t.call(user, "POST", "/api/skills/lifecycle/allow-run", { runId: "run-a", key: K, reason: "x" })).status).toBe(403);
