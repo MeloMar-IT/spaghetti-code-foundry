@@ -260,11 +260,13 @@ function findingActions(f, m, reload) {
     mute.push(h("button", { class: "small", onClick: () => act(() => api.unmuteMonitor(f.mute.id), () => "Mute ended", reload) }, label));
     return { story, mute };
   }
-  if (f.state === "seen") {
+  // a rollback proposal is decided on the repository page (#1793): it never gets a bug-fix change
+  const rollback = f.detector === "rollback-proposed";
+  if (f.state === "seen" && !rollback) {
     const b = storyButton(m);
     story.push(h("button", { class: "small", disabled: !b.enabled, onClick: () => act(() => api.monitorStory(f.id), (r) => (r.story?.made ? `Bug-fix change #${r.story.issue} made` : `Bug-fix change #${r.story?.issue} exists already`), reload) }, b.label));
   }
-  if (f.state === "needs-you") {
+  if (f.state === "needs-you" && !rollback) {
     story.push(h("button", { class: "small", onClick: () => act(() => api.retryMonitor(f.id), () => "The monitor may try again", reload) }, "Try again"));
   }
   mute.push(

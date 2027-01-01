@@ -122,6 +122,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("state", "ai-accounts-pending.set-aside.*.json", "such a record that was not replayed, because the log shows another removal (ids and kinds only, never a secret)", { ...PERSONAL, ...VERSIONED }),
   item("state", "plugin-install-pending.json", "a plugin install whose audit line may not be written yet (the module name only, never options)", { ...PERSONAL, ...VERSIONED }),
   item("state", "plugin-install-pending-id.json", "the audit time that identifies that plugin install, so a recovery does not write its line twice (the module name and a time only)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "deploy-watch.json", "the watch after each deploy: rounds, verdicts, smoke run ids, rollback proposals and who started, dismissed or approved them (never a token)", { ...PERSONAL, ...VERSIONED }),
   item("state", "deploys.json","the newest deploy of each environment: ref, commit, state, the GitHub run link and who started it (never a token)", { ...PERSONAL, ...VERSIONED }),
   item("state", "deploys-pending.json", "a deploy whose audit line may not be written yet (names and actor only, never a token)", { ...PERSONAL, ...VERSIONED }),
   item("state", "environments-pending.json", "an environments change whose audit line may not be written yet (names and actor only)", { ...PERSONAL, ...VERSIONED }),

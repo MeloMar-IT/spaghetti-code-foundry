@@ -1722,7 +1722,7 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the ten of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "develop-turn-held", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "develop-turn-held", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "repair-failed", "repeated-tool-denial", "rollback-proposed", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
@@ -1754,8 +1754,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(44); // with the 9 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed, red-fix-waiting and disk-low
-    expect(new Set(info.map((d) => d.name)).size).toBe(44);
+    expect(info).toHaveLength(45); // with the 9 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed, red-fix-waiting, disk-low and rollback-proposed
+    expect(new Set(info.map((d) => d.name)).size).toBe(45);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

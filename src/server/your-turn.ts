@@ -20,6 +20,8 @@ import { attemptLine } from "../monitor/attempts.js";
 import { heldGaps } from "../monitor/gap-stories.js";
 import { faultHotfixTurns } from "../product-faults/hotfix.js";
 import { faultPersonTurns } from "../product-faults/turns.js";
+import { rollbackTurns } from "../environments/watch-monitor.js";
+import { ROLLBACK_DETECTOR } from "../environments/watch-store.js";
 import { gapHash, gapTitle } from "../monitor/gaps.js";
 import { incidentsFile, readIncidents } from "../monitor/incidents.js";
 import { breakerNow, breakerWhy, loadGuard } from "../monitor/guard.js";
@@ -160,6 +162,8 @@ function monitorFindings(target: string | undefined, watcher: string, now: Date)
   const mutes = activeMutes(loadGuard(), now);
   const out: TurnSource[] = [];
   for (const f of found.findings) {
+    // a rollback proposal has its own item (rollbackTurns): it is decided on the repository page, never by a bug story (#1793)
+    if (f.detector === ROLLBACK_DETECTOR) continue;
     const needs = waitsForPerson(f, target);
     if (!needs && !(isAskDetector(f.detector) && asksPerson(f, target))) continue;
     if (muteFor(mutes, f)) continue;
@@ -342,6 +346,8 @@ export function turnFor(ctx: ApiContext, now = new Date(), viewer?: Pick<User, "
   if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now), ...heldGapStories(mon.id), ...faultHotfixTurns(cfg, ctx.opts?.repo ?? "", mon.id));
   // Faults judged "for a person" stay listed also when the monitor is off: the stored verdict still waits for a person.
   sources.push(...faultPersonTurns(cfg, mon?.id));
+  // Rollback proposals after a deploy wait for the owner or an admin (#1793): one item each, on the repository page.
+  sources.push(...rollbackTurns(mon?.id));
   // Jobs do not start although a slot is free, and no reason is known (the queue's watchdog, #913).
   const stuck = ctx.queueWatch?.notice();
   if (stuck) {

@@ -152,6 +152,8 @@ export const API_ONLY: Record<string, string> = {
   "PUT admin/repos/:id/run-docker": "allows or forbids Docker for tests in the run containers of one repository (#1240), for the repository page; `scf api PUT` makes the same call",
   "PUT admin/repos/:id/environments": "the Environments section of the repository page (#1812, #1813); `scf api PUT admin/repos/<id>/environments` makes the call",
   "POST repos/:id/environments/:env/deploy": "the Deploy control of the Environments section of the repository page (#1790); `scf api POST repos/<id>/environments/<env>/deploy` makes the call",
+  "POST repos/:id/environments/:env/rollback": "the Roll back… control of the Environments section of the repository page (#1793); `scf api POST repos/<id>/environments/<env>/rollback` makes the call",
+  "POST repos/:id/environments/:env/rollback/dismiss": "the Dismiss control of a rollback proposal in the Environments section of the repository page (#1793); `scf api POST repos/<id>/environments/<env>/rollback/dismiss` makes the call",
   "GET repos/:id/deploys": "the deploy state lines of the Environments section of the repository page (#1790); `scf api GET repos/<id>/deploys` makes the call",
   "GET repos/:id/environments":"the Environments section of the repository page (#1813); `scf api GET repos/<id>/environments` makes the call",
   "PUT admin/repos/:id/review-rules": "sets or clears the review rules of one repository (#1733), for the repository page; `scf api PUT` makes the same call",
