@@ -15126,6 +15126,14 @@ itself." Once the investigation ends with a question, nothing found, the daily l
 investigation, and no repair was made, the run comes back to **Needs your check** as before. With the switch off, nothing
 changes.
 
+**A failure a fixed rule explains is looked into too, when acting alone is on (`help.act_alone`).** With self-healing,
+actions and acting alone on, a failed story run whose error a fixed rule explains is also looked into, when the same step
+already failed with the same explained error: earlier in this run, or in the story's previous run. The rule's repair was
+tried and the story failed again. Failures a rule explains that only a person can fix are never looked into: sign-in,
+tokens, deploy keys, the GitHub App, installs, autonomy level, budgets and limits, and the container service. With acting
+alone off, rule-explained failures are never looked into. The investigation names the rule that explained the failure and
+what was already tried. The limits and "looked into before" apply as for any failure.
+
 **Acting alone on the investigation (`help.self_heal.enabled`, `help.act_alone` and `help.actions`).** With all
 three on, Ask Foundry may carry out one safe repair by itself when its investigation names one. Nothing else
 changes without you. It does one of these, and no more than one per failure:
@@ -15889,7 +15897,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `help.investigate.max_rounds` | **Most look-ups per question:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
 | `help.investigate.max_seconds` | **Most time per question (seconds):** When this time is used up, no more look-ups are made and one last model call has to answer. | `180` | whole number from 10 to 1800 | at once | Settings |
 | `help.investigate.max_cost_usd` | **Most cost per question ($):** When this is used up, one last model call has to answer; the daily budgets apply to every call, and without cost limits or for a model without a price this is not applied. | `0.5` | number, more than 0, at most 100 | at once | Settings |
-| `help.self_heal.enabled` | **Investigate failed runs by itself:** Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; when Ask Foundry may also take actions and act alone, it may carry out one safe repair by itself. | `false` | `true` or `false` | at once | Settings |
+| `help.self_heal.enabled` | **Investigate failed runs by itself:** Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; when Ask Foundry may also take actions and act alone, it may carry out one safe repair by itself, and it also looks into a rule-explained failure whose rule's repair already failed the same way (see "A failure a fixed rule explains is looked into too"). | `false` | `true` or `false` | at once | Settings |
 | `help.self_heal.model` | **Self-healing model:** The model that investigates, a Claude Code target; not set means the Ask Foundry model, then the default model. | not set | text | at once | Settings |
 | `help.self_heal.max_rounds` | **Most look-ups per failed run:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
 | `help.self_heal.max_seconds` | **Most time per failed run (seconds):** The whole investigation of one failed run is stopped after this time. | `300` | whole number from 30 to 1800 | at once | Settings |
