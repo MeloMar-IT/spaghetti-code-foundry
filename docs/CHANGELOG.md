@@ -4,6 +4,10 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2151): a plugin connector in `config.yaml` may leave out `hosts`; it parses as `hosts: []`. The connector examples in the user guide and `docs/PLUGIN_API.md` are now valid as written. A plugin connector with a host is still refused, and the message says the list may be left out or empty. `stdio` and `http` connectors still need `hosts`. Older releases refuse a plugin connector without `hosts`, so write `hosts: []` on it before you go back.
+  - Docs: `docs/USER_GUIDE.md` ("Plugin connectors" and "Read a documentation site": the site must serve `search?q=`; "Sending the audit log to a SIEM": a `config.yaml` example and the file `plugins/siem-https/siem-plugin.js`), `docs/PLUGIN_API.md` ("Connectors" and "The docs-site plugin").
+  - Code: `src/connectors/schema.ts` (`pluginHostsDefault`, the `ConnectorSchema` preprocess step, the `Connector` type).
+  - Tests: `tests/connectors.test.ts` (no `hosts` parses to `[]` and the input is unchanged; a host is refused; `stdio` and `http` still need `hosts`; the `PLUGIN_API.md` connector example loads).
 - Fixed (#2139): a resume the Foundry made itself (after a restart, an update, a limit or an outage) no longer counts as help for Stories done without help. A resume by a person, or one whose maker the evidence does not show, still counts, and so does a story whose evidence lost a resume. Code: `src/outcome-facts.ts` (`personResumes`, set only when the evidence is whole), `src/reliability/targets.ts` (`helpResumes`, used by `storyEvents` and `pendingAnalysis`; the target's definition text). Tests: `tests/outcome-facts.test.ts`, `tests/reliability.test.ts`, `tests/error-budget.test.ts`. Docs: `docs/USER_GUIDE.md` (the target table, the error budget detectors).
 
 ## 0.18.0 — 2026-12-31

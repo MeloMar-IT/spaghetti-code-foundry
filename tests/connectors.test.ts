@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import { parse } from "yaml";
 import { z } from "zod";
 import { ConfigIssuesError, ConfigSchema, parseConfigText, resetConfigText, storedConfigTree } from "../src/config.js";
@@ -84,6 +85,39 @@ describe("the plugin transport (#1941)", () => {
     expect(ConnectorListSchema.parse([plug()])[0]!.transport).toEqual({ type: "plugin", plugin: "docs.mjs" });
     expect(fails([plug({ credential: "x" })])![0]!.path).toEqual([0, "credential"]);
     expect(fails([plug({ hosts: ["a.example.invalid"] })])![0]!.path).toEqual([0, "hosts"]);
+  });
+  it("may leave out hosts (#2151): they parse as [], and the input is not changed", () => {
+    const { hosts: _h, ...input } = plug();
+    expect("hosts" in input).toBe(false);
+    expect(ConnectorListSchema.parse([input])[0]!.hosts).toEqual([]);
+    expect("hosts" in input).toBe(false);
+    expect(ConnectorListSchema.parse([plug({ hosts: [] })])[0]!.hosts).toEqual([]);
+  });
+  it("refuses hosts on a plugin connector with a clear message, and null hosts", () => {
+    const issues = fails([plug({ hosts: ["a.example.invalid"] })])!;
+    expect(issues[0]!.path).toEqual([0, "hosts"]);
+    expect(issues[0]!.message).toContain("leave the list out or empty");
+    expect(fails([plug({ hosts: null })])).toBeDefined();
+  });
+  it("still needs hosts for stdio and http", () => {
+    for (const make of [stdio, http]) {
+      const { hosts: _h, ...input } = make();
+      expect(fails([input])![0]!.path).toEqual([0, "hosts"]);
+    }
+  });
+  it("loads the documented connector example from config.yaml without hosts (#2151)", () => {
+    const md = readFileSync(new URL("../docs/PLUGIN_API.md", import.meta.url), "utf8");
+    const start = md.indexOf("\n## Connectors\n");
+    expect(start, "the ## Connectors heading").toBeGreaterThan(-1);
+    const open = md.indexOf("```yaml\n", start);
+    const close = md.indexOf("\n```", open + 8);
+    expect(open, "a yaml block under ## Connectors").toBeGreaterThan(-1);
+    const block = md.slice(open + 8, close + 1);
+    expect(block).toContain("type: plugin");
+    expect(block).not.toMatch(/^\s*hosts:/m);
+    const loaded = parseConfigText(block, "PLUGIN_API.md").connectors;
+    expect(loaded[0]!.id).toBe("docs-site");
+    expect(loaded[0]!.hosts).toEqual([]);
   });
   it("takes a plugin name, never a path", () => {
     for (const bad of ["/abs/p.mjs", "a\\b", "a/b", "", "a\u0001b"]) expect(fails([plug({}, bad)]), JSON.stringify(bad)).toBeDefined();

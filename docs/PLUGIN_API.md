@@ -1171,6 +1171,7 @@ export function register(api) {
 }
 ```
 
+- The config entry has no `credential`. It may leave out `hosts`, as above (`hosts: []` is the same); a list with a host is refused. An older Foundry refuses an entry without `hosts`, so write `hosts: []` there.
 - Every tool has `access: "read"`. A tool that writes is refused, and so is a connector with no tool.
   A tool name is 1 to 100 letters, digits, `.`, `_` or `-`; a name may be listed once.
 - The name is a connector id: 1 to 100 lower-case letters, digits, `.`, `_` or `-`, starting with a letter or a digit.
@@ -1204,6 +1205,10 @@ export function register(api) {
 Options: `site` (an `https` address of a public host, or plain `http` for `localhost`, `127.x.x.x` or `[::1]`; no
 user, query or fragment) and `token_secret` (the name of a stored token, sent as a bearer token). Its tools are
 `search` and `read_page` (both `read`). Read it as a model for a read-only connector.
+
+`search` asks for `<site>search?q=<query>`, so the site must serve that address; a static site without a search
+endpoint answers `search` with an error, and `read_page` still works. Write `site` with a trailing `/`, because a
+relative address is resolved against it.
 
 ## Audit sinks
 
