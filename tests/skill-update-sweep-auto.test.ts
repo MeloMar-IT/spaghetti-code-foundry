@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MONITOR_ACTOR } from "../src/auth/audit.js";
+import type { RepoRecord } from "../src/auth/repos.js";
 import { ConfigSchema } from "../src/config.js";
 import { skillUpdateSweeper } from "../src/server/skill-update-sweep.js";
 
@@ -50,6 +51,33 @@ describe("the default runner", () => {
     await sweeper.tick();
     expect(calls).toHaveLength(2);
     expect((calls[1]!.opts.skills as { builtin: boolean }).builtin).toBe(false);
+    sweeper.stop();
+  });
+
+  it("passes the skill library of the live settings (#2147)", async () => {
+    const record: RepoRecord = {
+      id: "11111111-1111-4111-8111-111111111111",
+      owner: "22222222-2222-4222-8222-222222222222",
+      url: "https://github.com/acme/skills",
+      method: "github-token",
+      added: "2026-01-01T00:00:00.000Z",
+      settings: { kind: "skill-library" },
+    };
+    let skills = ConfigSchema.parse({ skills: { authoring: { repository: "acme/skills" } } }).skills;
+    const sweeper = skillUpdateSweeper({
+      config: () => ({ folder: repo, everyMs: 1 }),
+      log: () => {},
+      findingsIdle: (fn) => Promise.resolve(fn()),
+      file: join(dir, "findings.json"),
+      skills: () => skills,
+      repos: () => [record],
+      userHome: join(dir, "home"),
+    });
+    await sweeper.tick();
+    const library = calls[0]!.opts.library as () => { id: string } | undefined;
+    expect(library()).toMatchObject({ id: "skill-library" });
+    skills = ConfigSchema.parse({}).skills;
+    expect(library()).toBeUndefined();
     sweeper.stop();
   });
 

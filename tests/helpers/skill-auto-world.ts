@@ -2,7 +2,9 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { join } from "node:path";
 import { beforeEach } from "vitest";
 import { dataHome } from "../../src/auth/store.js";
+import type { RepoRecord } from "../../src/auth/repos.js";
 import { ConfigSchema } from "../../src/config.js";
+import { librarySource } from "../../src/skills/library-source.js";
 import { readAutoUpdates } from "../../src/skills/auto-updates.js";
 import { LICENCE_TEMPLATES } from "../../src/skills/licence-rules.js";
 import { sourceQualifiedId } from "../../src/skills/normalize.js";
@@ -99,4 +101,24 @@ export const auditLines = (): { action: string; result: string; target?: string;
   existsSync(join(home, "audit.jsonl")) ? readFileSync(join(home, "audit.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 /** The output, the record and the audit lines as one text: upstream text must be in none of them. */
 export const everything = (extra: string) => [extra, existsSync(join(home, "skill-auto-updates.json")) ? readFileSync(join(home, "skill-auto-updates.json"), "utf8") : "", JSON.stringify(auditLines())].join("\n");
+
+// The owner's skill library (#2147): the derived source `skill-library` on a registered repository example/library.
+export const LIB_KEY = "github.com/example/library";
+const libRecord: RepoRecord = {
+  id: "11111111-1111-4111-8111-111111111111",
+  owner: "22222222-2222-4222-8222-222222222222",
+  url: "https://github.com/example/library",
+  method: "github-token",
+  added: "2026-01-01T00:00:00.000Z",
+  settings: { kind: "skill-library" },
+};
+/** The derived source for `repository` (default example/library); undefined when it is not usable. */
+export const libraryOf = (repository = "example/library") =>
+  librarySource({ authoring: { repository } }, [{ ...libRecord, url: `https://github.com/${repository}` }]);
+/** The qualified id of a skill of the library. */
+export const L = (name: string) => sourceQualifiedId({ source: "skill-library", repositoryKey: LIB_KEY }, name);
+export const libReleaseNames = () =>
+  existsSync(join(home, "skill-releases", "skill-library")) ? readdirSync(join(home, "skill-releases", "skill-library")).filter((n) => !n.startsWith(".")).sort() : [];
+/** A due run with the derived library configured. */
+export const libRun = (w: World, up: Up, o: RunOpts = {}) => run(w, up, { library: () => libraryOf(), ...o });
 export const releaseNames = () => (existsSync(join(home, "skill-releases", "ver")) ? readdirSync(join(home, "skill-releases", "ver")).filter((n) => !n.startsWith(".")).sort() : []);

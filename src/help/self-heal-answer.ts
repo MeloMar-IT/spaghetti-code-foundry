@@ -19,7 +19,7 @@ const CAUSE_MAX = 200;
 const WHERE_MAX = 120;
 
 /** The repairs self-healing may carry out by itself (the "act alone" actions of #955). */
-export const HEAL_ACTIONS = ["resume-run", "retry-hint", "correct-label", "file-story"] as const;
+export const HEAL_ACTIONS = ["resume-run", "resume-from-step", "retry-hint", "correct-label", "file-story"] as const;
 export type HealAction = (typeof HEAL_ACTIONS)[number];
 const isHealAction = (v: unknown): v is HealAction => (HEAL_ACTIONS as readonly unknown[]).includes(v);
 
@@ -30,6 +30,7 @@ export const HealAnswerSchema = z.object({
   // any value: one that does not fit is a rejected proposal, not a failed investigation
   action: z.unknown().optional(),
   hint: z.unknown().optional(),
+  step: z.unknown().optional(),
 });
 
 export interface CleanAnswer {
@@ -39,6 +40,8 @@ export interface CleanAnswer {
   action?: HealAction;
   /** Only with `retry-hint`. */
   hint?: string;
+  /** Only with `resume-from-step`: one of the steps it was given. */
+  step?: string;
   /** An action or a hint was proposed that may not be used. */
   rejected?: true;
   /** A change was proposed but cannot be kept: it is never used alone, so a repair next to it is not carried out either. */
@@ -81,16 +84,17 @@ function literalText(raw: string, max: number, guard: GuardOptions, hide: (t: st
 }
 
 /** What is kept of the proposed repair. */
-function proposal(action: unknown, hint: unknown, guard: GuardOptions, hide: (t: string) => string): Pick<CleanAnswer, "action" | "hint" | "rejected"> {
+function proposal(action: unknown, hint: unknown, step: unknown, steps: readonly string[], guard: GuardOptions, hide: (t: string) => string): Pick<CleanAnswer, "action" | "hint" | "step" | "rejected"> {
   if (action === undefined || action === null || action === "") return {};
   if (!isHealAction(action)) return { rejected: true };
+  if (action === "resume-from-step") return typeof step === "string" && steps.includes(step) ? { action, step } : { rejected: true };
   if (action !== "retry-hint") return { action };
   const text = typeof hint === "string" ? literalText(hint, HINT_MAX, guard, hide) : undefined;
   return text !== undefined && !holdsPath(text) ? { action, hint: text } : { rejected: true };
 }
 
 /** What is kept of an answer; undefined when it does not fit the schema. Throws `GuardError` when a check cannot be done. */
-export function cleanAnswer(raw: unknown, guard: GuardOptions, hide: (t: string) => string): CleanAnswer | undefined {
+export function cleanAnswer(raw: unknown, guard: GuardOptions, hide: (t: string) => string, steps: readonly string[] = []): CleanAnswer | undefined {
   const parsed = HealAnswerSchema.safeParse(raw);
   if (!parsed.success) return undefined;
   const line = (t: string, max: number) => guardedLine(hide(t), guard, max).replace(/\p{Cf}/gu, "");
@@ -106,13 +110,14 @@ export function cleanAnswer(raw: unknown, guard: GuardOptions, hide: (t: string)
     confirmed: parsed.data.confirmed,
     ...(text !== undefined ? { change: { ...(where ? { where } : {}), text } } : {}),
     ...(dropped ? { dropped: true as const } : {}),
-    ...proposal(parsed.data.action, parsed.data.hint, guard, hide),
+    ...proposal(parsed.data.action, parsed.data.hint, parsed.data.step, steps, guard, hide),
     ...(redacted ? { redacted: true as const } : {}),
   };
 }
 
 const PROPOSED: Record<HealAction, string> = {
   "resume-run": "to resume the run",
+  "resume-from-step": "to resume the run from an earlier step",
   "retry-hint": "to retry the story with a hint",
   "correct-label": "to correct the status label of the story",
   "file-story": "to file a story about the failure",
@@ -134,7 +139,7 @@ export function healQuestion(step: string, answer: CleanAnswer): HealQuestion | 
   }
   if (action) {
     return {
-      lead: `${looked} and proposes ${PROPOSED[action]}. It did not do that: do you want to? The cause is below.`,
+      lead: `${looked} and proposes ${answer.step ? `to resume the run from step "${answer.step}"` : PROPOSED[action]}. It did not do that: do you want to? The cause is below.`,
       block: answer.hint === undefined ? cause : `${cause}\n\nProposed hint:\n${answer.hint}`,
     };
   }
@@ -173,7 +178,8 @@ export function healStoryDraft(f: { run: string; story?: string; flow: string; s
 }
 
 /** The prompt of one call of an investigation. The data is one JSON value on one line, so it cannot start or end a part. */
-export function healPrompt(data: Record<string, string>, ready: Pick<Prepared, "offered" | "excerpts">, tools: PromptTools, act = false): string {
+export function healPrompt(data: Record<string, string>, ready: Pick<Prepared, "offered" | "excerpts">, tools: PromptTools, act = false, steps: readonly string[] = []): string {
+  const offer = act && steps.length > 0;
   return [
     "You are Ask Foundry, the help assistant inside Spaghetti Code Foundry (SCF), a tool that runs flows of AI coding steps on git repositories.",
     "A run of a flow failed with an error that no rule of the Foundry explains. Find the cause. Nobody asked this: the server does it by itself. You only read: you cannot start, stop, change, delete or send anything.",
@@ -185,6 +191,9 @@ export function healPrompt(data: Record<string, string>, ready: Pick<Prepared, "
     ...(act
       ? [
           '- Instead of a change you may name one repair in `action`, only when what you read supports it: "resume-run" (the cause has passed, so going on from the failed step will work), "retry-hint" (a new try of the story works with a hint), "correct-label" (the story still says it is working or queued), "file-story" (the failure needs its own story). The server may carry it out without a person.',
+          ...(offer
+            ? ['- "resume-from-step" with `step` (the cause lies in an earlier step, so going on from that step will work): `step` is one of `steps` in the data, and nothing else is accepted.']
+            : []),
           '- With "retry-hint" give `hint`: plain advice for the next try, at most 1000 characters, with no path, no address of a file, no command starting with "/" and no secret.',
           "- Leave `action` out when in doubt, and whenever the fix would merge or release to main, force push, delete something, change a secret, a setting or a limit, or turn a check off.",
         ]
@@ -193,7 +202,7 @@ export function healPrompt(data: Record<string, string>, ready: Pick<Prepared, "
     "- Use plain, short English. Do not name yourself, your maker, a model or a provider.",
     "",
     "Answer with one JSON object and nothing else:",
-    `{"cause": the cause in one line, "confirmed": true when what you read shows the cause, else false, "change": {"where": the file or place, "text": the exact text of the change}${act ? ', "action": the repair, "hint": the hint' : ""}}`,
+    `{"cause": the cause in one line, "confirmed": true when what you read shows the cause, else false, "change": {"where": the file or place, "text": the exact text of the change}${act ? ', "action": the repair, "hint": the hint' : ""}${offer ? ', "step": the step' : ""}}`,
     "",
     ...(tools.stop ? [] : toolsPart(tools.list ?? 0)),
     "LOOK-UPS MADE:",
@@ -201,6 +210,6 @@ export function healPrompt(data: Record<string, string>, ready: Pick<Prepared, "
     "EXCERPTS:",
     JSON.stringify(ready.excerpts),
     "DATA:",
-    JSON.stringify({ ...data, sources: ready.offered.map((e) => ({ id: e.id, title: e.title })) }),
+    JSON.stringify({ ...data, ...(offer ? { steps } : {}), sources: ready.offered.map((e) => ({ id: e.id, title: e.title })) }),
   ].join("\n");
 }

@@ -1,11 +1,11 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import {
   blockersClearable, buildGapLedger, gapIssueText, improveIssueText, gapIssuesOf, gapLinkSentence, gapLinksFor, gapMarker, isSkillGapStop, newGapCount, openGapCount,
-  openGapIssues, planGapIssues, readGapLedger, skillGapReady, unknownTopicIds, writeGapLedger, GAP_MARKER_RE,
+  openGapIssues, planGapIssues, readGapLedger, readGapLedgerChecked, skillGapReady, unknownTopicIds, writeGapLedger, GAP_MARKER_RE,
 } from "../src/skills/gap-issues.js";
 import type { GapSignal } from "../src/skills/gap-signals.js";
 import { improveKey, improveMarker, type ImproveSignal } from "../src/skills/improve.js";
@@ -121,6 +121,44 @@ describe("ledger", () => {
     writeFileSync(f, "{not json");
     expect(readGapLedger(f, "lib/skills").topics).toEqual({});
     expect(readGapLedger(join(tmp, "none.json"), "lib/skills").topics).toEqual({});
+  });
+  it("tells a broken file from a missing one and from another repository's, with no path in the text", () => {
+    const broken = join(tmp, "checked-broken.json");
+    writeFileSync(broken, "{not json");
+    const wrongVersion = join(tmp, "checked-version.json");
+    writeFileSync(wrongVersion, JSON.stringify({ version: 2, repository: "lib/skills", at: "", topics: {} }));
+    const other = join(tmp, "checked-other.json");
+    writeGapLedger(buildGapLedger("Lib/Skills", gapIssuesOf([]).byTopic, NOW, { one: iso(NOW) }), other);
+    for (const f of [broken, wrongVersion]) {
+      const r = readGapLedgerChecked(f, "lib/skills");
+      expect(r.problem).toBe("skill-gaps.json in the data folder cannot be read");
+      expect(r.ledger.library).toEqual({});
+    }
+    expect(readGapLedgerChecked(join(tmp, "checked-none.json"), "lib/skills").problem).toBeUndefined();
+    expect(readGapLedgerChecked(other, "other/repo").problem).toBeUndefined();
+    expect(readGapLedgerChecked(other, "lib/skills").ledger.library).toEqual({ one: iso(NOW) });
+  });
+  it("refuses a folder in place of the ledger, and reports malformed library entries while keeping the valid ones", () => {
+    const folder = join(tmp, "checked-folder.json");
+    mkdirSync(folder);
+    expect(readGapLedgerChecked(folder, "lib/skills").problem).toBe("skill-gaps.json in the data folder cannot be read");
+    const base = { version: 1, repository: "lib/skills", at: "", topics: {} };
+    const asArray = join(tmp, "checked-array.json");
+    writeFileSync(asArray, JSON.stringify({ ...base, library: [] }));
+    expect(readGapLedgerChecked(asArray, "lib/skills")).toMatchObject({ ledger: { library: {} }, problem: expect.stringContaining("library entries that cannot be read") });
+    const badTime = join(tmp, "checked-time.json");
+    writeFileSync(badTime, JSON.stringify({ ...base, library: { fine: iso(NOW), bad: "not a time" } }));
+    expect(readGapLedgerChecked(badTime, "lib/skills")).toMatchObject({ ledger: { library: { fine: iso(NOW) } }, problem: expect.stringContaining("library entries") });
+    const old = join(tmp, "checked-old.json");
+    writeFileSync(old, JSON.stringify(base));
+    expect(readGapLedgerChecked(old, "lib/skills")).toEqual({ ledger: expect.objectContaining({ library: {} }) });
+  });
+  it("keeps every library name only when asked", () => {
+    const f = join(tmp, "checked-many.json");
+    const library = Object.fromEntries(Array.from({ length: 600 }, (_, n) => [`skill-${n}`, iso(NOW)]));
+    writeGapLedger(buildGapLedger("lib/skills", gapIssuesOf([]).byTopic, NOW, library), f);
+    expect(Object.keys(readGapLedgerChecked(f, "lib/skills").ledger.library ?? {})).toHaveLength(500);
+    expect(Object.keys(readGapLedgerChecked(f, "lib/skills", { allLibrary: true }).ledger.library ?? {})).toHaveLength(600);
   });
   it("writes atomically and ignores an entry for another repository", () => {
     const f = join(tmp, "ok.json");

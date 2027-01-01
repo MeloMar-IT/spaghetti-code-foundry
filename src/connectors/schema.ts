@@ -78,7 +78,17 @@ export const ConnectorTransportSchema = z.discriminatedUnion("type", [StdioTrans
   error: "must be a transport of type stdio, http or plugin",
 });
 
-export const ConnectorSchema = z
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
+
+/** A plugin connector may leave out `hosts`: it parses as `[]`. Any other value is passed on unchanged. The input is never changed. */
+function pluginHostsDefault(v: unknown): unknown {
+  if (!isObj(v) || v.hosts !== undefined) return v;
+  const transport = v.transport;
+  if (isObj(transport) && transport.type === "plugin") return { ...v, hosts: [] };
+  return v;
+}
+
+const ConnectorObject = z
   .object({
     id: z.string().regex(CONNECTOR_ID_RE, "must be a slug: lower case letters, digits, . _ - (at most 100)"),
     title: text(100),
@@ -94,7 +104,7 @@ export const ConnectorSchema = z
   .superRefine((c, ctx) => {
     if (c.transport.type === "plugin") {
       if (c.credential !== undefined) ctx.addIssue({ code: "custom", message: "a plugin connector has no credential", path: ["credential"] });
-      if (c.hosts.length) ctx.addIssue({ code: "custom", message: "a plugin connector has no hosts: leave the list empty", path: ["hosts"] });
+      if (c.hosts.length) ctx.addIssue({ code: "custom", message: "a plugin connector has no hosts: leave the list out or empty", path: ["hosts"] });
     }
     const seen = new Set<string>();
     c.tools.forEach((t, j) => {
@@ -105,6 +115,8 @@ export const ConnectorSchema = z
       seen.add(t.name);
     });
   });
+
+export const ConnectorSchema = z.preprocess(pluginHostsDefault, ConnectorObject);
 
 export const ConnectorListSchema = z
   .array(ConnectorSchema)
@@ -117,9 +129,7 @@ export const ConnectorListSchema = z
     });
   });
 
-export type Connector = z.infer<typeof ConnectorSchema>;
-
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
+export type Connector = z.infer<typeof ConnectorObject>;
 
 /** ` (connector "<id>")` for an issue under `connectors.<n>`, else ` (connector <n+1>)`; "" for any other path. Raw text that is not a slug is never echoed. */
 export function connectorLabel(doc: unknown, path: readonly PropertyKey[]): string {

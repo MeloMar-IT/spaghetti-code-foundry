@@ -8,7 +8,7 @@ import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { saveRun, type RunSummary, type StepRecord } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runDetectors, type DetectorInput, type ErrorBudgetReading } from "../src/monitor/detectors.js";
-import type { BurningTarget, EdgeTarget, LowTarget, PendingTarget } from "../src/reliability/budget.js";
+import type { BurningTarget, EdgeTarget, LowTarget, PendingTarget, ShrinkTarget } from "../src/reliability/budget.js";
 import { budgetTargetOf } from "../src/monitor/budget-story.js";
 import { buildStory } from "../src/monitor/story.js";
 import { loadFindings, mergeFindings, type FindingInput } from "../src/monitor/findings.js";
@@ -617,10 +617,70 @@ describe("error-budget-pending", () => {
   });
 });
 
+describe("error-budget-shrink", () => {
+  const shrink = (over: Partial<ShrinkTarget> = {}): ShrinkTarget => ({ id: "fault_found", label: "Fault found in time", counts: "faults", used: 1, allowed: 2, left: 1, usedNext: 1, allowedNext: 1, leaving: 10, ...over });
+  const reading = (over: Partial<ErrorBudgetReading> = {}): ErrorBudgetReading => ({ repo: "Acme/App", at: iso(at(MIN)), low: [], shrink: [shrink()], ...over });
+  const lowOne = (spent: boolean): LowTarget => ({ id: "fault_found", label: "Fault found in time", counts: "faults", used: 1, allowed: 1, left: spent ? 0 : 0.5, spent });
+  const fp = "error-budget-shrink|acme/app|fault_found";
+
+  it("gives one minor finding with the counts and the line", () => {
+    const r = reading();
+    const found = find("error-budget-shrink", { errorBudgets: [r] });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ detector: "error-budget-shrink", fingerprint: fp, severity: "minor", about: "foundry", repo: "Acme/App" });
+    expect(found[0]!.summary).toBe("Fault found in time of Acme/App has used 50% of its error budget for the last 7 days; when 10 events older than 6 days leave the window, it is used up within 24 hours unless new ones are counted.");
+    expect(found[0]!.evidence).toMatchObject({ counts: { bad: 1, allowed: 2, used_percent: 50, bad_next: 1, allowed_next: 1, leaving: 10 }, repos: ["Acme/App"], times: [r.at] });
+    expect(found[0]!.evidence.lines).toEqual(["Fault found in time: 1 bad faults in 7 days, 2 allowed; 10 older than 6 days leave the window within 24 hours, then 1 bad, 1 allowed: the budget is used up"]);
+  });
+
+  it("gives one finding for each target", () => {
+    const found = find("error-budget-shrink", { errorBudgets: [reading({ shrink: [shrink(), shrink({ id: "stories_unaided", counts: "stories" })] })] });
+    expect(found.map((f) => f.fingerprint)).toEqual([fp, "error-budget-shrink|acme/app|stories_unaided"]);
+  });
+
+  it("reports nothing for a healthy, stale or uncertain reading, or a target that is low", () => {
+    const { shrink: _none, ...noShrink } = reading();
+    const cases = [undefined, [], [reading({ shrink: [] })], [noShrink], [reading({ at: iso(at(BUDGET_READING_MS + MIN)) })], [reading({ at: "not a time" })],
+      [reading({ low: [lowOne(false)] })], [reading({ unknown: ["fault_found"] })]];
+    for (const errorBudgets of cases) expect(find("error-budget-shrink", errorBudgets ? { errorBudgets } : {})).toEqual([]);
+  });
+
+  it("still reports when the target is also at the edge or burning", () => {
+    const more = { id: "fault_found" as const, label: "Fault found in time", counts: "faults" as const, used: 1, allowed: 1.5, left: 0.5 };
+    expect(find("error-budget-shrink", { errorBudgets: [reading({ edge: [more], burning: [{ ...more, usedDay: 1 }] })] })).toHaveLength(1);
+  });
+
+  it("ends only on a fresh reading without the target, or for a repository that is not watched", () => {
+    const stored = mergeFindings([], find("error-budget-shrink", { errorBudgets: [reading()] }), NOW).fresh;
+    const later = new Date(NOW.getTime() + 48 * HOUR);
+    const watched = new Set(["acme/app"]);
+    const fresh = (over: Partial<ErrorBudgetReading> = {}) => reading({ at: iso(later.getTime() - MIN), shrink: [], ...over });
+    const resolved = (readings: ErrorBudgetReading[] | undefined, w = watched) => errorBudgetResolved(stored, readings, w, later);
+    expect(resolved(undefined)).toEqual([]);
+    expect(resolved([reading({ shrink: [] })])).toEqual([]); // 48 hours old
+    expect(resolved([fresh({ unknown: ["fault_found"] })])).toEqual([]);
+    expect(resolved([fresh({ shrink: [shrink()] })])).toEqual([]);
+    expect(resolved([fresh({ low: [lowOne(false)] })])).toEqual([]);
+    expect(resolved([fresh({ low: [lowOne(true)] })])).toEqual([]);
+    expect(resolved([fresh()])).toEqual([fp]);
+    expect(resolved([], new Set())).toEqual([fp]);
+    expect(mergeFindings(stored, [], later, new Set(resolved(undefined))).findings[0]).toMatchObject({ gone: false, streak: 0 });
+  });
+
+  it("has a story with its own title and the Target line", () => {
+    const [f] = mergeFindings([], find("error-budget-shrink", { errorBudgets: [reading()] }), NOW).fresh;
+    expect(budgetTargetOf(f!)?.id).toBe("fault_found");
+    expect(budgetTargetOf({ detector: "error-budget-shrink", fingerprint: "error-budget-shrink|r|made_up" })).toBeUndefined();
+    const story = buildStory(f!, { lines: undefined, builtinSteps: {} });
+    expect(story.title).toContain("A reliability target's error budget runs out as old events leave the window");
+    expect(story.body).toContain("Target: Fault found in time (`fault_found`)");
+  });
+});
+
 describe("detector info", () => {
   it("names the seven detectors with owner, threshold, window and next action", () => {
     const info = detectorInfo(config);
-    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin", "error-budget-low": "admin", "error-budget-burn": "admin", "error-budget-edge": "admin", "error-budget-pending": "admin" };
+    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin", "error-budget-low": "admin", "error-budget-burn": "admin", "error-budget-edge": "admin", "error-budget-pending": "admin", "error-budget-shrink": "admin" };
     for (const [name, owner] of Object.entries(owners)) {
       const d = info.find((x) => x.name === name)!;
       expect(d.slo, name).toMatchObject({ owner });
@@ -629,7 +689,9 @@ describe("detector info", () => {
       expect(d.slo!.action.length, name).toBeGreaterThan(0);
       expect(ALL_DETECTORS.map((x) => x.name)).toContain(name);
     }
-    expect(info.filter((d) => d.slo)).toHaveLength(10);
+    expect(info.filter((d) => d.slo)).toHaveLength(11);
+    expect(info.find((d) => d.name === "error-budget-shrink")!.slo!.threshold).toContain("75%");
+    expect(info.find((d) => d.name === "error-budget-shrink")!.slo!.window).toBe("last 7 days");
     expect(info.find((d) => d.name === "error-budget-pending")!.slo!.window).toBe("last 7 days");
     expect(info.find((d) => d.name === "error-budget-edge")!.slo!.threshold).toContain("75%");
     expect(info.find((d) => d.name === "error-budget-edge")!.slo!.window).toBe("last 7 days");

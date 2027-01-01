@@ -88,6 +88,15 @@ describe("renderHealth", () => {
     expect(none.textContent).toBe("All good");
   });
 
+  it("shows the audit ids problem, and nothing when absent (#2168)", () => {
+    const e = el();
+    ui.renderHealth(e, { ...bad, auditIdsProblem: { reason: "r", since: "2026-10-01T12:00:00Z" } });
+    expect(e.textContent).toContain("Audit ids: r");
+    const none = el();
+    ui.renderHealth(none, good);
+    expect(none.textContent).not.toContain("Audit ids");
+  });
+
   it("says when the run index is still being built, and nothing otherwise", () => {
     const e = el();
     ui.renderHealth(e, { ...good, runIndexBuilding: "the run index is still being built" });
