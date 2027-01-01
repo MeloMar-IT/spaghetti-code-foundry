@@ -123,6 +123,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the Reliability card (or `GET /api/reliability`) as an admin.", "Look at the 7-day error budget and the bad events of the target named in the evidence."],
     where: ["`src/reliability/targets.ts` (how the targets and their budgets are counted)", "the code behind the bad events of the target named in the evidence"],
   },
+  "error-budget-shrink": {
+    title: "A reliability target's error budget runs out as old events leave the window",
+    happened: "Good events older than 6 days are about to leave the 7-day window of a reliability target, while its bad events stay. Without new ones, its error budget is used up within 24 hours.",
+    effect: "When the budget is used up, the repository builds reliability work first and no new feature story starts while it waits.",
+    expected: "Each reliability target keeps room in its error budget when older events leave the window.",
+    reproduce: ["Open the Reliability card (or `GET /api/reliability`) as an admin.", "Look at the 7-day error budget and the bad events of the target named in the evidence.", "Compare the bad and allowed counts of the last 6 days in the evidence line."],
+    where: ["`src/reliability/targets.ts` (how the targets and their budgets are counted)", "the code behind the bad events of the target named in the evidence"],
+  },
   "error-budget-pending": {
     title: "Stories that needed help may use up a reliability target's error budget",
     happened: "Stories of a repository that already needed help are still running. If they end as bad, they use up the 7-day error budget of Stories done without help.",
