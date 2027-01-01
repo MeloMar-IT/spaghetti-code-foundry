@@ -2741,7 +2741,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting — your workspace's limit of runs at the same time is reached | As many runs of your workspace are working at the same time as the administrator allows. Nothing to do — it starts by itself when one of them ends. |
 | waiting — the workspace's monthly budget | The workspace's budget for this month is used up. Nothing to do — it goes on next month, or sooner when the limit is raised. |
 | waiting — the workspace's limit of runs at the same time | As many runs of the workspace are working at the same time as its limit allows. Nothing to do — it starts when one of them ends, or sooner when the limit is raised. |
-| waiting for develop | Another run is merging into `develop` and testing it, and only one run does that at a time. It shows who holds the turn and since when. Nothing to do — it goes on when that run has pushed `develop` or given up its turn. |
+| waiting for develop | Another run is merging into `develop` and testing it, and only one run does that at a time. It shows who holds the turn and since when. Stories that wait for the turn go in the order they started waiting. Nothing to do — it goes on when that run has pushed `develop` or given up its turn. |
 | waiting for another run in the same code | Another run is changing the same part of the code. Nothing to do — it goes on when that run is finished. |
 | waiting — a bug story goes first | A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that. |
 | waiting — reliability work goes first | A reliability target has used its error budget, so bug stories and stories of a reliability epic are built before feature stories. Nothing to do — it starts by itself when the target is back within budget, or when an admin sets an override. |
@@ -6822,6 +6822,7 @@ flowchart LR
     in `affected-tests.json` in the run folder, which is part of the run's evidence.
   - The full suite still runs on the merge with `develop` (`test_develop`), and nothing is pushed to
     `develop` without it.
+- **The merge turn goes in order of arrival (#2171).** When several stories wait for the turn to merge into `develop`, the one that has waited longest gets it next. A story that is behind another one logs `waiting for run <id>, which is ahead in line (@develop)`. A waiting story keeps its place while it checks in; the place goes when the story gets the turn, ends, or stops checking in for a few minutes. The wait counts from the first time the story began to wait. It is kept across restarts and visits, so the 8-hour limit of `wait_develop` runs from that first start, not from the latest visit. When `merge_develop` gets the turn, its log says `merge turn: waited <N> min`. `area-lock queue @develop` lists the line, oldest first.
 - **The merge is tested ahead of its turn.** A finished story tests its merge with `develop` before
   it takes its turn at `develop` (steps `pretest_merge` and `pretest_tests`), with the quick tests,
   so several stories test side by side. `test_develop` then runs the full suite on that merge. If

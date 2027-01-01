@@ -3601,6 +3601,12 @@ steps:
         node "$FACTORY_TOOLS/develop-batch.mjs" offer "{{run.dir}}" || true
         echo "WAIT_DEVELOP"; exit 0
       fi
+      # #2171: wait_develop keeps when the run began to wait; with the turn, say how long it took, and drop the record.
+      if [ -f "{{run.dir}}/develop-wait-since" ]; then
+        since=$(cat "{{run.dir}}/develop-wait-since" 2>/dev/null)
+        case "$since" in ''|*[!0-9]*) ;; *) w=$(( ($(date +%s) - since) / 60 )); [ "$w" -ge 0 ] || w=0; echo "merge turn: waited $w min";; esac
+        rm -f "{{run.dir}}/develop-wait-since"
+      fi
       node "$FACTORY_TOOLS/develop-batch.mjs" withdraw "{{run.dir}}" || true
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(git rev-parse --abbrev-ref HEAD); [ "$f" = "$dev" ] && f=$(cat "{{run.dir}}/feature-branch")
       echo "$f" > "{{run.dir}}/feature-branch"
@@ -3698,7 +3704,18 @@ steps:
     timeout_sec: 28800
     description: Wait for the merge turn of develop (one merge at a time); a restart may stop this step, and the run waits again after it
     run: |-
-      "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 28000; code=$?
+      # #2171: the 8 hours count from the first time this run began to wait, also across visits and restarts (develop-wait-since, epoch seconds).
+      # A failed wait keeps the record; merge_develop removes it when it has the turn. If it cannot be written, the step stops.
+      rec="{{run.dir}}/develop-wait-since"; now=$(date +%s); start=$(cat "$rec" 2>/dev/null)
+      case "$start" in ''|*[!0-9]*) start="";; esac
+      [ "${#start}" -le 12 ] || start=""
+      [ -z "$start" ] || [ "$start" -le "$now" ] || start=""
+      if [ -z "$start" ]; then
+        start=$now
+        { printf '%s\n' "$start" > "$rec.tmp" && mv -f "$rec.tmp" "$rec"; } || { echo "could not record when the wait for the turn started, so the 8 hours could not be counted — stopping"; exit 1; }
+      fi
+      left=$((28000 - (now - start))); [ "$left" -ge 0 ] || left=0
+      "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec "$left"; code=$?
       [ "$code" -ne 1 ] || { echo "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run"; exit 1; }
       [ "$code" -eq 0 ] || { echo "could not take the merge turn of develop"; exit 1; }
     on_success: merge_develop

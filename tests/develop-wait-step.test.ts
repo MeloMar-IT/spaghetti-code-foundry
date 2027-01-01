@@ -56,6 +56,15 @@ function brokenLock(tmp: string, code: number): Record<string, string> {
   return { FACTORY_TOOLS: dir };
 }
 
+/** A folder of tools whose area-lock writes its arguments to `args` and exits with `code` at once. */
+function recordingLock(tmp: string, code: number, args: string): Record<string, string> {
+  const dir = join(tmp, `tools-rec-${code}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "area-lock"), `#!/bin/sh\necho "$*" > "${args}"\nexit ${code}\n`);
+  chmodSync(join(dir, "area-lock"), 0o755);
+  return { FACTORY_TOOLS: dir };
+}
+
 describe("merge_develop, merge_back and their waits: lock failures (no repository)", () => {
   let tmp: string, runDir: string, ws: string, bin: string, lockDir: string;
   const step = (stepId: string, env: Record<string, string> = {}) =>
@@ -85,6 +94,63 @@ describe("merge_develop, merge_back and their waits: lock failures (no repositor
     const hotfix = await step("wait_back", env);
     expect(hotfix.exitCode).toBe(0);
     expect(hotfix.output).toContain("DEVELOP_BEHIND: develop stayed locked too long");
+  });
+
+  describe("wait_develop counts its 8 hours from the first wait (#2171)", () => {
+    const now = () => Math.trunc(Date.now() / 1000);
+    const record = () => join(runDir, "develop-wait-since");
+    const seen = () => join(tmp, "args.txt");
+    const waitSec = () => Number.parseInt(/--wait-sec (\d+)/.exec(readFileSync(seen(), "utf8"))?.[1] ?? "-1", 10);
+
+    it("a start 9 hours ago leaves no time: the lock is tried once and the step stops; the record stays", async () => {
+      writeFileSync(record(), `${now() - 32400}\n`);
+      const r = await step("wait_develop", recordingLock(tmp, 1, seen()));
+      expect(r.exitCode).toBe(1);
+      expect(r.output).toContain("develop stayed locked for 8 hours");
+      expect(waitSec()).toBe(0);
+      expect(existsSync(record())).toBe(true);
+    });
+
+    it("a start 1 hour ago passes the time that is left", async () => {
+      const start = now() - 3600;
+      writeFileSync(record(), `${start}\n`);
+      const r = await step("wait_develop", recordingLock(tmp, 0, seen()));
+      expect(r.exitCode, r.output).toBe(0);
+      expect(waitSec()).toBeGreaterThanOrEqual(24390);
+      expect(waitSec()).toBeLessThanOrEqual(24400);
+      expect(readFileSync(record(), "utf8").trim()).toBe(String(start));
+    });
+
+    it("without a record it writes one and passes the whole time", async () => {
+      const before = now();
+      const r = await step("wait_develop", recordingLock(tmp, 0, seen()));
+      expect(r.exitCode, r.output).toBe(0);
+      expect(waitSec()).toBeGreaterThanOrEqual(27990);
+      const written = Number.parseInt(readFileSync(record(), "utf8"), 10);
+      expect(written).toBeGreaterThanOrEqual(before);
+      expect(written).toBeLessThanOrEqual(before + 5);
+    });
+
+    it.each(["junk", "99999999999999999999"])("a record that says %s is written again", async (text) => {
+      writeFileSync(record(), text);
+      await step("wait_develop", recordingLock(tmp, 0, seen()));
+      expect(waitSec()).toBeGreaterThanOrEqual(27990);
+      expect(readFileSync(record(), "utf8")).toMatch(/^\d{1,12}$/m);
+    });
+
+    it("a record in the future is written again", async () => {
+      writeFileSync(record(), `${now() + 5000}\n`);
+      await step("wait_develop", recordingLock(tmp, 0, seen()));
+      expect(waitSec()).toBeGreaterThanOrEqual(27990);
+    });
+
+    it("stops when the record cannot be written", async () => {
+      mkdirSync(`${record()}.tmp`); // a folder in the way: no file can be made there
+      const r = await step("wait_develop", recordingLock(tmp, 0, seen()));
+      expect(r.exitCode).toBe(1);
+      expect(r.output).toContain("could not record when the wait");
+      expect(existsSync(seen())).toBe(false);
+    });
   });
 
   it("a lock that fails in another way is never taken for a wait", async () => {
@@ -195,10 +261,20 @@ describe("merge_develop, merge_back and their waits: the real lock and a local r
     expect(holders()).toContain("r2  @develop");
     expect(existsSync(offerFile())).toBe(true); // merge_develop withdraws it, so a cut in between loses nothing
 
+    expect(existsSync(join(runDir, "develop-wait-since"))).toBe(true);
     const merged = await step("merge_develop"); // the run holds the turn already
     expect(merged.output).toContain("MERGED: feature/6-x into develop");
+    expect(merged.output).toMatch(/^merge turn: waited \d+ min$/m);
+    expect(existsSync(join(runDir, "develop-wait-since"))).toBe(false);
     expect(merged.output).not.toContain("WAIT_DEVELOP");
     expect(existsSync(offerFile())).toBe(false);
+  });
+
+  it("merge_develop with the turn and a record 30 minutes old says so and removes the record", async () => {
+    writeFileSync(join(runDir, "develop-wait-since"), `${Math.trunc(Date.now() / 1000) - 1800}\n`);
+    const merged = await step("merge_develop");
+    expect(merged.output).toMatch(/^merge turn: waited (30|31) min$/m);
+    expect(existsSync(join(runDir, "develop-wait-since"))).toBe(false);
   });
 
   it("merge_back goes to wait_back and then merges main into develop", async () => {
