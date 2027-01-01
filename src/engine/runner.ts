@@ -84,7 +84,7 @@ import { healingBeforeResume, healingForNewRun } from "../monitor/healing-histor
 import { releaseReservedPlace, reserveKeptPlace } from "../agents/model-places.js";
 import { lockRoot, markRunning, recoverRunBeforeRead, restartInterrupted, runAwaitsResume, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
-import { isStoryRun,markRetryStart, pauseEntry, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
+import { isStoryRun,markRetryStart, pauseEntry, pendingRetry, retryEntry, splitAnswered, stopEntry, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
 import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isPausedForUpdate, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, replaceRunFile, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, runUpdatedAt, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
 import { outsideGateStep, outsideRequestBase, resolveGateName, type OutsideOutcome } from "./outside-gate.js";
@@ -1727,7 +1727,11 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       return { outcome: "failed", reason: `step "${scope.prefix}${step.id}" failed${res.error ? `: ${res.error}` : ""}`, ...here(), failedStep: identity, ...(res.envFailed ? { envFailed: true } : {}), ...(res.problem ? { problem: res.problem } : {}) };
     }
     if (target === "stop") {
-      if (top) summary.state.next = resumePoint(step, scope, engine);
+      if (top) {
+        const entry = stopEntry(flow, summary.history, step.id, resumePoint(step, scope, engine));
+        summary.state.next = entry.next;
+        if (entry.retryStep) summary.retryStep = entry.retryStep;
+      }
       // a failed step that its own `on_failure: stop` ends is a failure in the record; a planned stop (the step succeeded) is not (#1568)
       const failure = res.ok ? undefined : res.problem ?? failureOf({ outcome: "failed", ...(res.envFailed ? { envFailed: true } : {}), failedStep: identity }, false);
       return { outcome: "stopped", reason: `stopped at step "${scope.prefix}${step.id}" — needs attention`, ...here(), ...(failure ? { problem: failure } : {}) };

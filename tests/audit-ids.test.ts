@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { auditPath, prepareAuditBatchLocked, purgeAudit, scanAudit, writeAudit, type AuditRecord } from "../src/auth/audit.js";
-import { auditIdsOn, auditIdsPath } from "../src/auth/audit-ids.js";
-import { AUDIT_IDS_USAGE, CONFIRM_OPTION, auditCommand, setAuditIds } from "../src/auth/audit-ids-cli.js";
+import { auditIdsOn, auditIdsPath, auditIdsProblem } from "../src/auth/audit-ids.js";
+import { AUDIT_IDS_USAGE, CONFIRM_OPTION, auditCommand, auditIdsIntentPath, auditIdsKeeperLocked, replayAuditIdsChange, setAuditIds, settleAuditIds } from "../src/auth/audit-ids-cli.js";
 import { replayAuditsLocked } from "../src/auth/roles.js";
 import { saveIntentsLocked, type Intent } from "../src/auth/role-audit.js";
 import { StoreError, withAuthLock } from "../src/auth/store.js";
+import { madeByTest } from "./setup-data-catalogue.js";
 import { OldAuditEntrySchema } from "./fixtures/audit-schema-before-2132.js";
 
 // Audit line ids (#2132): read always, written only while audit-ids.json is on.
@@ -44,7 +45,7 @@ describe("audit line ids", () => {
   });
 
   it("writes a UUID id on each line while it is on, and the reader returns it", async () => {
-    setAuditIds(true);
+    await setAuditIds(true);
     writeAudit(by, signIn);
     writeAudit(by, { action: "create", userId: randomUUID() });
     const [, ...written] = lines();
@@ -55,8 +56,8 @@ describe("audit line ids", () => {
     expect(Object.keys(JSON.parse(written[0]!) as object).at(-1)).toBe("id");
   });
 
-  it("gives two byte-identical events two different ids", () => {
-    setAuditIds(true);
+  it("gives two byte-identical events two different ids", async () => {
+    await setAuditIds(true);
     withAuthLock(() => {
       const p = prepareAuditBatchLocked(by, [signIn, signIn], TIME);
       try {
@@ -91,7 +92,7 @@ describe("audit line ids", () => {
     expect(lines()).toEqual([text[3], text[4]]);
   });
 
-  it("treats a damaged switch file as off, writes without an id and refuses to turn on, leaving the file", () => {
+  it("treats a damaged switch file as off, writes without an id and refuses to turn on, leaving the file", async () => {
     writeFileSync(auditIdsPath(), "{");
     expect(auditIdsOn()).toBe(false);
     writeAudit(by, signIn);
@@ -99,7 +100,7 @@ describe("audit line ids", () => {
     expect((JSON.parse(lines()[0]!) as { id?: string }).id).toBeUndefined();
     let caught: unknown;
     try {
-      setAuditIds(true);
+      await setAuditIds(true);
     } catch (e) {
       caught = e;
     }
@@ -107,12 +108,12 @@ describe("audit line ids", () => {
     expect(readFileSync(auditIdsPath(), "utf8")).toBe("{");
   });
 
-  it("audits each change of the switch once, and nothing when the state is the same", () => {
-    expect(setAuditIds(true)).toBe("changed");
-    expect(setAuditIds(true)).toBe("unchanged");
+  it("audits each change of the switch once, and nothing when the state is the same", async () => {
+    expect(await setAuditIds(true)).toBe("changed");
+    expect(await setAuditIds(true)).toBe("unchanged");
     writeAudit(by, signIn);
-    expect(setAuditIds(false)).toBe("changed");
-    expect(setAuditIds(false)).toBe("unchanged");
+    expect(await setAuditIds(false)).toBe("changed");
+    expect(await setAuditIds(false)).toBe("unchanged");
     writeAudit(by, signIn);
     const l = lines().map((x) => JSON.parse(x) as { action: string; target: string; detail?: string; id?: string });
     expect(l.map((x) => x.detail)).toEqual(["off -> on", undefined, "on -> off", undefined]);
@@ -122,9 +123,9 @@ describe("audit line ids", () => {
     expect(auditIdsOn()).toBe(false);
   });
 
-  it("keeps the switch file absent until a change is made", () => {
+  it("keeps the switch file absent until a change is made", async () => {
     expect(existsSync(auditIdsPath())).toBe(false);
-    expect(setAuditIds(false)).toBe("unchanged");
+    expect(await setAuditIds(false)).toBe("unchanged");
     expect(existsSync(auditIdsPath())).toBe(false);
   });
 
@@ -153,10 +154,10 @@ describe("audit line ids", () => {
     expect(auditIdsOn()).toBe(false);
   });
 
-  it("an older reader reads the lines written while ids are off, and skips each line written with an id", () => {
+  it("an older reader reads the lines written while ids are off, and skips each line written with an id", async () => {
     writeAudit(by, signIn);
     for (const l of lines()) expect(OldAuditEntrySchema.safeParse(JSON.parse(l)).success).toBe(true);
-    setAuditIds(true); // the settings line of the change carries an id
+    await setAuditIds(true); // the settings line of the change carries an id
     writeAudit(by, signIn);
     const withId = lines().slice(1);
     expect(withId).toHaveLength(2);
@@ -164,7 +165,7 @@ describe("audit line ids", () => {
   });
 
   it("a replayed role-change line keeps the id of its intent, so two writes of it share one id", async () => {
-    setAuditIds(true);
+    await setAuditIds(true);
     const eventId = randomUUID();
     const intent: Intent = {
       id: randomUUID(),
@@ -185,5 +186,161 @@ describe("audit line ids", () => {
     const replayed = written.filter((l) => l.target === "viewer");
     expect(replayed).toHaveLength(2);
     expect(replayed.map((l) => l.id)).toEqual([eventId, eventId]);
+  });
+});
+
+describe("a journaled change of the switch (#2168)", () => {
+  const T1 = "2026-10-01T12:00:00.000Z";
+  const T2 = "2026-10-02T12:00:00.000Z";
+  const settings = () => (existsSync(auditPath()) ? lines() : []).map((l) => JSON.parse(l) as { time: string; id?: string; detail?: string; action: string }).filter((l) => l.action === "settings-change");
+  const journal = (o: { was: boolean; on: boolean; eventId?: string }) =>
+    writeFileSync(auditIdsIntentPath(), JSON.stringify({ version: 1, by: "cli", time: T1, ...o }));
+  const sw = (on: boolean) => writeFileSync(auditIdsPath(), JSON.stringify({ version: 1, on, changed: T1 }));
+  const failingLog = () => ({ write: () => { throw new StoreError("cannot-write", "x", "y"); }, close: () => undefined });
+
+  it("drops a journal whose switch change never happened, then writes one line for the next change", async () => {
+    journal({ was: false, on: true, eventId: randomUUID() });
+    expect(await setAuditIds(true, new Date(T2))).toBe("changed");
+    expect(settings()).toHaveLength(1);
+    expect(settings()[0]!.time).toBe(T2);
+    expect(existsSync(auditIdsIntentPath())).toBe(false);
+  });
+
+  it("writes the owed line once after a crash between the switch and the line", async () => {
+    const eventId = randomUUID();
+    journal({ was: false, on: true, eventId });
+    sw(true);
+    expect(await setAuditIds(true)).toBe("unchanged");
+    expect(settings()).toEqual([expect.objectContaining({ time: T1, id: eventId, detail: "off -> on" })]);
+    expect(existsSync(auditIdsIntentPath())).toBe(false);
+    expect(await setAuditIds(true)).toBe("unchanged");
+    expect(settings()).toHaveLength(1);
+  });
+
+  it("writes nothing when the line is already in the log, and removes the journal", async () => {
+    const eventId = randomUUID();
+    journal({ was: false, on: true, eventId });
+    sw(true);
+    writeFileSync(auditPath(), JSON.stringify({ time: T1, by: "cli", action: "settings-change", result: "ok", target: "audit-ids", detail: "off -> on", id: eventId }) + "\n");
+    expect(await settleAuditIds()).toBe("found");
+    expect(settings()).toHaveLength(1);
+    expect(existsSync(auditIdsIntentPath())).toBe(false);
+  });
+
+  it("does not take an earlier line of another change with the same time for the owed one", async () => {
+    const eventId = randomUUID();
+    journal({ was: false, on: true, eventId });
+    sw(true);
+    writeFileSync(auditPath(), JSON.stringify({ time: T1, by: "cli", action: "settings-change", result: "ok", target: "audit-ids", detail: "off -> on", id: randomUUID() }) + "\n");
+    expect(await settleAuditIds()).toBe("written");
+    expect(settings().map((l) => l.id)).toContain(eventId);
+  });
+
+  it("replays a change to off without an id", async () => {
+    journal({ was: true, on: false });
+    sw(false);
+    expect(await settleAuditIds()).toBe("written");
+    expect(settings()).toEqual([expect.objectContaining({ time: T1, detail: "on -> off" })]);
+    expect(settings()[0]).not.toHaveProperty("id");
+  });
+
+  it("keeps the journal when the line cannot be written, and the retry writes it once", async () => {
+    await expect(setAuditIds(true, new Date(T1), { prepareAudit: failingLog })).rejects.toThrow("the audit line could not be written now");
+    expect(auditIdsOn()).toBe(true);
+    expect(existsSync(auditIdsIntentPath())).toBe(true);
+    expect(settings()).toHaveLength(0);
+    expect(await setAuditIds(true)).toBe("unchanged");
+    expect(settings()).toHaveLength(1);
+    expect(existsSync(auditIdsIntentPath())).toBe(false);
+  });
+
+  it("writes no line when the switch cannot be saved, and the retry writes one", async () => {
+    mkdirSync(`${auditIdsPath()}.tmp`);
+    writeFileSync(join(`${auditIdsPath()}.tmp`, "x"), "x");
+    await expect(setAuditIds(true)).rejects.toThrow("audit ids were not changed");
+    expect(auditIdsOn()).toBe(false);
+    expect(settings()).toHaveLength(0);
+    expect(existsSync(auditIdsIntentPath())).toBe(false);
+    rmSync(`${auditIdsPath()}.tmp`, { recursive: true });
+    expect(await setAuditIds(true)).toBe("changed");
+    expect(settings()).toHaveLength(1);
+  });
+
+  it("stops on a damaged journal and changes nothing", async () => {
+    writeFileSync(auditIdsIntentPath(), "{");
+    await expect(setAuditIds(true)).rejects.toThrow(StoreError);
+    expect(existsSync(auditIdsPath())).toBe(false);
+    expect(existsSync(auditPath())).toBe(false);
+  });
+
+  it("replayAuditIdsChange never throws and logs one fixed line", async () => {
+    const said: string[] = [];
+    await replayAuditIdsChange((m) => said.push(m));
+    expect(said).toEqual([]);
+    writeFileSync(auditIdsIntentPath(), "{");
+    await replayAuditIdsChange((m) => said.push(m));
+    expect(said).toEqual(["audit ids: the pending change cannot be settled"]);
+    journal({ was: false, on: true, eventId: randomUUID() });
+    sw(true);
+    await replayAuditIdsChange((m) => said.push(m));
+    expect(said).toHaveLength(1);
+    expect(settings()).toHaveLength(1);
+  });
+
+  it("stops the recovery read at its limit, keeps the journal, and settles on the retry", async () => {
+    const eventId = randomUUID();
+    journal({ was: false, on: true, eventId });
+    sw(true);
+    // lines without the owed one, more than the byte limit: the whole log is not read, so nothing is guessed
+    const newer = JSON.stringify({ time: T2, by: "cli", action: "sign-in", result: "ok", target: "x" }) + "\n";
+    writeFileSync(auditPath(), newer.repeat(20));
+    expect(await settleAuditIds({ maxBytes: 64, chunk: 256 })).toBe("unchecked");
+    expect(existsSync(auditIdsIntentPath())).toBe(true);
+    expect(settings()).toHaveLength(0);
+    expect(await settleAuditIds()).toBe("written");
+    expect(settings().map((l) => l.id)).toEqual([eventId]);
+  });
+
+  it("keeps the line of a pending change through the clean-up, and removes it once the journal is gone", () => {
+    const eventId = randomUUID();
+    journal({ was: false, on: true, eventId });
+    sw(true);
+    writeFileSync(auditPath(), JSON.stringify({ time: T1, by: "cli", action: "settings-change", result: "ok", target: "audit-ids", detail: "off -> on", id: eventId }) + "\n");
+    const now = Date.parse("2027-06-01T00:00:00Z");
+    purgeAudit(30, { now, keepLocked: () => auditIdsKeeperLocked() });
+    expect(settings()).toHaveLength(1);
+    rmSync(auditIdsIntentPath());
+    purgeAudit(30, { now, keepLocked: () => auditIdsKeeperLocked() });
+    expect(existsSync(auditPath()) ? settings() : []).toHaveLength(0);
+  });
+
+  it("status says that a change waits for its line", async () => {
+    journal({ was: false, on: true });
+    sw(true);
+    const out: string[] = [];
+    await auditCommand({ positionals: ["ids", "status"], values: {} }, { out: (m: string) => out.push(m) });
+    expect(out[1]).toContain("a change to on waits for its audit line");
+    expect(existsSync(auditIdsIntentPath())).toBe(true);
+  });
+});
+
+describe("auditIdsProblem (#2168)", () => {
+  it("names a damaged or unreadable file with a stable since, and clears after a good read", () => {
+    expect(auditIdsProblem()).toBeUndefined();
+    writeFileSync(auditIdsPath(), "{");
+    const first = auditIdsProblem();
+    expect(first?.kind).toBe("not-json");
+    expect(auditIdsOn()).toBe(false);
+    expect(auditIdsProblem()?.since).toBe(first?.since);
+    rmSync(auditIdsPath());
+    expect(auditIdsProblem()).toBeUndefined();
+    // a directory where the switch belongs: the Foundry never makes one, so the data catalogue check is told
+    madeByTest("audit-ids.json");
+    mkdirSync(auditIdsPath());
+    expect(auditIdsProblem()?.kind).toBe("unreadable");
+    rmSync(auditIdsPath(), { recursive: true });
+    writeFileSync(auditIdsPath(), JSON.stringify({ version: 1, on: true, changed: "2026-10-01T12:00:00.000Z" }));
+    expect(auditIdsProblem()).toBeUndefined();
+    expect(auditIdsOn()).toBe(true);
   });
 });

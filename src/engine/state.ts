@@ -133,6 +133,9 @@ export interface TimeLimitEvent { at: string; step: string; attempt: number; of:
 /** The history entry of a workspace fix a person approved in Ask Foundry (#951). Not a step of any flow. */
 export const OWNER_FIX_STEP = "owner_fix";
 
+/** The step where a story's chain tests found no free test slot: the run stops there and goes on later (#2133). */
+export const TEST_SLOT_WAIT_STEP = "wait_for_test_slot";
+
 /** The folder in a run folder with the read-only reference copies (#878): the server alone writes it. */
 export const REFERENCE_DIR = "reference";
 

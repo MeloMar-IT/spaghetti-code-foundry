@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
-import { isStoryRun, isTimeLimitNote, markRetryStart, pendingRetry, retriesOf, retryComment, retryEntry, retryOutcome, timeLimitAction, timeLimitReason, timeLimitsUsed } from "../src/engine/auto-retry.js";
+import { isStoryRun, isTimeLimitNote, markRetryStart, pendingRetry, retriesOf, retryComment, retryEntry, retryOutcome, stopEntry, timeLimitAction, timeLimitReason, timeLimitsUsed } from "../src/engine/auto-retry.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { isTimeLimitStop, type RunSummary, type StepRecord } from "../src/engine/state.js";
 import { isCovered } from "../src/settings/describe.js";
@@ -76,6 +76,25 @@ describe("timeLimitsUsed", () => {
   });
   it("counts only its own events when it has no issue", () => {
     expect(timeLimitsUsed({ ...own, vars: {} }, [{ runId: "b", githubRepo: "o/r", issue: "7", timeLimits: [ev("s")] }])).toBe(1);
+  });
+});
+
+describe("stopEntry (#2133)", () => {
+  const flow = (...ids: string[]) => ({ steps: ids.map((id) => ({ id, type: "shell", run: "true" })) as never });
+  const rec = (id: string, o: Partial<StepRecord> = {}): StepRecord => ({ id, type: "shell", visit: 1, ok: true, output: "", ...o });
+  const f = flow("claim_areas", "implement", "risky_check", "wait_for_test_slot");
+  it("takes the code areas back before the chain tests run again", () => {
+    expect(stopEntry(f, [rec("claim_areas"), rec("implement"), rec("risky_check"), rec("wait_for_test_slot")], "wait_for_test_slot", "risky_check")).toEqual({ next: "claim_areas", retryStep: "risky_check" });
+  });
+
+  it("goes straight to the step when no areas were claimed, the claim only waited, or the flow has no claim", () => {
+    expect(stopEntry(f, [rec("implement"), rec("wait_for_test_slot")], "wait_for_test_slot", "risky_check")).toEqual({ next: "risky_check" });
+    expect(stopEntry(f, [rec("claim_areas", { output: "waiting for run x\nWAIT_AREA" }), rec("wait_for_test_slot")], "wait_for_test_slot", "risky_check")).toEqual({ next: "risky_check" });
+    expect(stopEntry(flow("implement", "risky_check"), [rec("implement"), rec("wait_for_test_slot")], "wait_for_test_slot", "risky_check")).toEqual({ next: "risky_check" });
+  });
+
+  it("leaves every other stop at its own resume point", () => {
+    expect(stopEntry(f, [rec("claim_areas"), rec("implement")], "wait_for_merge", "wait_for_merge")).toEqual({ next: "wait_for_merge" });
   });
 });
 
