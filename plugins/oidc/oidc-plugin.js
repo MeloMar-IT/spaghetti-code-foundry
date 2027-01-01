@@ -1,7 +1,15 @@
 import { createHash, randomBytes } from "node:crypto";
-import { OidcError, addressOk, callProvider, createKeyStore, discover, pkcePair, readJson, subjectId, verifyIdToken, CACHE_MS } from "./oidc-token.js";
+import { OidcError, addressOk, callProvider, createKeyStore, discover, pkcePair, readJson, readTokenRefusal, subjectId, verifyIdToken, CACHE_MS } from "./oidc-token.js";
 
 export { OidcError };
+
+/**
+ * Marks a redirect "this call did not reach the provider" (#2150), so the core does not clear a listed fault on it. The property is
+ * not enumerable: a Foundry that does not know the mark and checks the keys of the answer strictly still accepts it.
+ */
+function unproven(answer) {
+  return Object.defineProperty(answer, "unproven", { value: true, enumerable: false });
+}
 
 /**
  * OIDC sign-in (#1706): the authorization-code flow with PKCE, for the identity-provider slot (plugin API 0.12). The client
@@ -192,7 +200,8 @@ export function createOidcProvider(opts, deps) {
     q.set("nonce", nonce);
     q.set("code_challenge", challenge);
     q.set("code_challenge_method", "S256");
-    return { location: url.toString(), cookies: [{ name: names.flow, value: state, maxAgeSeconds: FLOW_SECONDS }] };
+    // a start proves nothing about a fault: its discovery may be fresh while the token endpoint still fails, so only a callback clears (#2150)
+    return unproven({ location: url.toString(), cookies: [{ name: names.flow, value: state, maxAgeSeconds: FLOW_SECONDS }] });
   }
 
   async function exchange(p, code, verifier, signal) {
@@ -206,7 +215,7 @@ export function createOidcProvider(opts, deps) {
       headers: { authorization: `Basic ${basic}`, "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
       body: body.toString(),
     });
-    const answer = await readJson(res);
+    const answer = res?.status === 400 ? await readTokenRefusal(res) : await readJson(res);
     if (typeof answer.id_token !== "string") throw new OidcError("the provider gave no ID token");
     return answer.id_token;
   }
@@ -231,13 +240,14 @@ export function createOidcProvider(opts, deps) {
     if (url.searchParams.has("error")) {
       // the person said no at the provider (for example access_denied): back to the Foundry, signed in as nobody
       if (cookie !== undefined) flows.delete(cookie);
-      return { location: "/", cookies: [clearFlow] };
+      // no call reached the provider, so this proves nothing about a fault (#2150)
+      return unproven({ location: "/", cookies: [clearFlow] });
     }
     const code = url.searchParams.get("code");
-    if (cookie === undefined || state === null || state !== cookie || code === null || code === "" || code.length > 2048) throw new OidcError("the sign-in cannot be matched");
+    if (cookie === undefined || state === null || state !== cookie || code === null || code === "" || code.length > 2048) throw new OidcError("the sign-in cannot be matched", { refused: true });
     const flow = flows.get(state);
     flows.delete(state); // one use only
-    if (!flow || now() - flow.at > FLOW_SECONDS * 1000) throw new OidcError("the sign-in expired");
+    if (!flow || now() - flow.at > FLOW_SECONDS * 1000) throw new OidcError("the sign-in expired", { refused: true });
     const p = await provider(signal);
     const idToken = await exchange(p, code, flow.verifier, signal);
     const claims = await verifyIdToken(idToken, {
@@ -270,7 +280,8 @@ export function createOidcProvider(opts, deps) {
         if (step === "callback") return await callback(request, signal);
         const id = cookieOf(request, names.session);
         if (id !== undefined) sessions.delete(id);
-        return { location: "/", cookies: [clearSession, clearFlow] };
+        // a local sign-out never reaches the provider, so it proves nothing about a fault (#2150)
+        return unproven({ location: "/", cookies: [clearSession, clearFlow] });
       } catch (e) {
         throw e instanceof OidcError ? e : new OidcError("the sign-in failed");
       }

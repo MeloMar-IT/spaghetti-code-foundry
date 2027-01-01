@@ -395,6 +395,11 @@ export function register(api) {
 - **Failure.** A throw, a rejection, a timeout or an invalid answer signs nobody in. The problem is listed
   once, in fixed words (`scf plugins`, `GET /api/plugins`). No text from your provider reaches logs,
   problems or responses.
+- **A refused sign-in is not a fault (#2150).** A throw from `resolve`, `redirect` or `finish` that has an own
+  data property `signInRefused: true` means the person's request was refused (a made-up, resent or altered
+  answer). It signs nobody in, but it is not listed as a problem and does not change the health. Use it only
+  for a refusal; a provider that cannot be reached, is misconfigured or times out must throw without the mark.
+  The problem list is read live: a later call that works removes the reasons of that function.
 - **Wrong use stops the start.** A second `identityProvider` call (in this plugin or another), a call after
   `register(api)` has ended, or a provider without `resolve` gives a `PluginLoadError` that names the plugin.
   A call after the whole start has finished is only listed as a problem.
