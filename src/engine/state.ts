@@ -16,6 +16,7 @@ import type { StepReliability } from "../evidence/schema.js";
 import type { PromotionRecord } from "../promotion/gate.js";
 import type { AppliedChoice } from "../skills/choices.js";
 import type { CanonicalSelectionRecord } from "../skills/run-canonical.js";
+import type { LibraryUse } from "../skills/library-versions.js";
 import type { RunSkillLockSummary } from "../skills/run-lock.js";
 import type { RunSkillPlan } from "../skills/run-plan.js";
 import type { SessionToolGrant } from "../skills/tool-policy.js";
@@ -321,6 +322,8 @@ export interface RunSummary {
   skillLock?: RunSkillLockSummary;
   /** The canonical choice made when the lock was made (skills.selection.exclusive), keyed by the plan. Not in skill-lock.json. Absent on older runs and without exclusive capabilities. */
   skillSelection?: { planHash: string; canonical: CanonicalSelectionRecord[] };
+  /** Which skills of the owner's library this run uses instead of built-in ones (#2179), keyed by the plan. Not in skill-lock.json. Absent on older runs and without a choice. */
+  skillLibrary?: { planHash: string; uses: LibraryUse[] };
   /** The skill resolution of the plan and what was decided about skills that could not be used. Absent on older runs and when no skill was asked for. */
   skillPlan?: RunSkillPlan;
   /** Skill-gap issues opened for the unknown skills this run stopped for (#776). While set, a stop for those skills waits and resumes by itself. */

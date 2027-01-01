@@ -3,7 +3,13 @@ import { StoreError } from "../auth/store.js";
 import { effectiveLifecycle, LIFECYCLE_STATES, lifecycleReasonProblem, RUN_ID_RE } from "../skills/lifecycle.js";
 import { parseSkillKey } from "../skills/lock.js";
 import { applyAllowance, applyTransition, type ApplyFail } from "../skills/lifecycle-cli.js";
-import { clearSkillRegistryCache, discoverSkills } from "../skills/registry.js";
+import { clearSkillRegistryCache, discoverSkills, findSkill, type RegisteredSkill } from "../skills/registry.js";
+import { resolveOptionsFrom } from "../skills/resolve.js";
+import { SkillIdSchema } from "../skills/schema.js";
+import {
+  LIBRARY_CHOICES_FILE, LIBRARY_FALLBACK_TEXT, libraryCopy, libraryCopyId, libraryCopyState, libraryPayloadFailures, payloadLimitsOf, readLibraryChoices, setLibraryChoice,
+  type LibraryChoicesRead, type LibraryFallbackCode,
+} from "../skills/library-versions.js";
 import { workspaceSkillsDir } from "../home.js";
 import type { Config } from "../config.js";
 import type { RepoRecord } from "../auth/repos.js";
@@ -73,8 +79,86 @@ export function libraryStatusInput(skills: Config["skills"], config: () => Confi
   };
 }
 
+const LibraryChoiceBody = z.object({ id: SkillIdSchema, use: z.enum(["library", "built-in"]) }).strict();
+
+export interface LibraryVersionRow {
+  id: string;
+  choice: "library" | "built-in";
+  /** Which one runs use now. */
+  uses: "library" | "built-in";
+  builtin?: { version: string; digest: string };
+  library?: { id: string; version: string; digest: string; release: string };
+  /** Why runs use the built-in skill although the owner chose the library copy. */
+  code?: LibraryFallbackCode;
+  text?: string;
+  /** The copy is usable alone; a run that also needs other skills can still use the built-in version. */
+  mayFallBack?: true;
+}
+
+/** The payload check of one copy alone (the coding block, then the reviewer block), with the same limits as the lock. */
+function aloneFailure(reg: Parameters<typeof libraryCopyState>[0], copy: RegisteredSkill, builtinId: string, builtinHasReview: boolean, skills: Config["skills"]): LibraryFallbackCode | undefined {
+  const selected = [{ id: copy.id, version: copy.version, digest: copy.digest, reason: "requested" as const, requiredBy: [], estimatedTokens: 0 }];
+  const copies = new Map([[copy.id, { review: builtinHasReview, builtin: builtinId }]]);
+  return libraryPayloadFailures(reg, selected, copies, payloadLimitsOf(skills))[0]?.code;
+}
+
+/** The built-in ids that have an approved library copy or a choice, sorted by id. Pure; reads nothing. */
+export function libraryVersionRows(skills: Config["skills"], reg: Parameters<typeof libraryCopyState>[0], choices: LibraryChoicesRead): LibraryVersionRow[] {
+  const chosen = choices.state === "ok" ? choices.ids : {};
+  const repository = skills.authoring.repository;
+  const opts = { role: "coder" as const, ...resolveOptionsFrom(skills) };
+  const ids = [...new Set(reg.skills.filter((s) => s.source === "builtin").map((s) => s.id))].sort(compareCodeUnits);
+  const rows: LibraryVersionRow[] = [];
+  for (const id of ids) {
+    const builtin = findSkill(reg, id);
+    if (!builtin || builtin.source !== "builtin") continue;
+    const copyId = libraryCopyId(repository, id);
+    const present = copyId ? libraryCopy(reg, copyId) : undefined;
+    const isChosen = chosen[id] !== undefined;
+    if (!present && !isChosen) continue;
+    const st = libraryCopyState(reg, id, { repository, tools: skills.tools, opts, builtinHasReview: builtin.pkg.review !== undefined });
+    // The copy alone must fit the coding and the reviewer blocks, as the lock checks it; other skills of a run can still move it back.
+    const alone = st.copy ? aloneFailure(reg, st.copy, id, builtin.pkg.review !== undefined, skills) : undefined;
+    const usable = st.copy && !alone ? st.copy : undefined;
+    const uses = isChosen && usable ? "library" : "built-in";
+    const code = isChosen && !usable ? (choices.state === "unreadable" ? "choices-unreadable" : (alone ?? st.code)) : undefined;
+    const shown = st.copy ?? present;
+    rows.push({
+      id,
+      choice: isChosen ? "library" : "built-in",
+      uses,
+      builtin: { version: builtin.version, digest: builtin.digest },
+      ...(shown ? { library: { id: shown.id, version: shown.version, digest: shown.digest, release: shown.label.slice("release ".length) } } : {}),
+      ...(code ? { code, text: LIBRARY_FALLBACK_TEXT[code] } : {}),
+      ...(uses === "library" ? { mayFallBack: true as const } : {}),
+    });
+  }
+  return rows;
+}
+
 export const skillRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (seg[0] !== "skills") return false;
+  if (seg[1] === "library-versions" && !seg[2]) {
+    if (method === "GET") {
+      const choices = readLibraryChoices();
+      const rows = libraryVersionRows(ctx.config().skills, discoverSkills(ctx.config().skills), choices);
+      return send(res, 200, { rows, ...(choices.state === "unreadable" ? { problem: `${LIBRARY_CHOICES_FILE} ${choices.reason}` } : {}) }), true;
+    }
+    if (method === "POST") {
+      const b = body(LibraryChoiceBody, await readJson(req));
+      // Only an active built-in skill can get a library choice; undoing a choice for any valid id is always allowed.
+      if (b.use === "library" && findSkill(discoverSkills(ctx.config().skills), b.id)?.source !== "builtin") throw new HttpError(404, "not a built-in skill");
+      try {
+        const by = user.id.replace(/[^\w.@-]/g, "_").slice(0, 100) || "admin";
+        const r = setLibraryChoice(b.id, b.use, { by, waitMs: 0 });
+        return send(res, 200, { id: b.id, choice: b.use, changed: r !== "unchanged" }), true;
+      } catch (e) {
+        if (e instanceof StoreError && (e.kind === "unreadable" || e.kind === "too-large" || e.kind === "wrong-format")) throw new HttpError(409, e.message);
+        return storeFailure(e);
+      }
+    }
+    return false;
+  }
   if (seg[1] === "library" && !seg[2] && method === "GET") {
     const i = libraryStatusInput(ctx.config().skills, ctx.config);
     return send(res, 200, { skills: unusedSkills(i), problems: libraryProblems(i) }), true;

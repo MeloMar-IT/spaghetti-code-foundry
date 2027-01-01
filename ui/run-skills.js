@@ -84,9 +84,19 @@ const session = (r) => [
   r.review ? h("div", { class: "muted" }, "Review checks given") : null,
 ];
 
+/** The lines of "Library versions": which one runs use for each built-in skill the owner chose a library copy for. Plain strings. */
+export function libraryLines(list, admin = false) {
+  return arr(list).flatMap((u) => {
+    if (!str(u?.builtin) || !str(u.id) || !str(u.version)) return [];
+    const shown = `${tick(`${u.id}@${u.version}`)}${admin && str(u.digest) ? ` (${u.digest.slice(0, 19)})` : ""}`;
+    if (u.use === "library") return [`${tick(u.builtin)}: this run uses the library version ${shown}`];
+    return [`${tick(u.builtin)}: this run uses the built-in skill ${shown}${str(u.text) ? `: ${u.text}` : ""}`];
+  });
+}
+
 function resolvedRow(r, admin, repo) {
   return h("tr", {},
-    h("td", { class: "mono" }, `${r.id}@${r.version}`),
+    h("td", { class: "mono" }, `${r.id}@${r.version}`, str(r.replaces) ? h("span", { class: "muted" }, ` (library version of ${r.replaces})`) : null),
     h("td", {}, typeof r.category === "string" ? r.category : DASH),
     h("td", {}, why(r, repo)),
     h("td", {}, typeof r.estimatedTokens === "number" ? `about ${r.estimatedTokens} tokens` : DASH),
@@ -194,5 +204,6 @@ export function skillsCard(view, { admin = false, repo = "", heading = true } = 
           h("thead", {}, h("tr", {}, heads.map((t) => h("th", {}, t)))),
           h("tbody", {}, resolved.map((r) => resolvedRow(r, admin, repo)))))
       : h("p", { class: "muted" }, "No skills are used."),
+    libraryLines(view.library, admin).length ? [h("h3", {}, "Library versions"), h("ul", { class: "holds" }, libraryLines(view.library, admin).map((t) => h("li", {}, t)))] : null,
     selectionSection(view.selection, admin));
 }
