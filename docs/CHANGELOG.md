@@ -8,6 +8,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## 0.18.0 — 2026-12-31
 
+- Tests (#2134): the server test in `tests/linear-users.test.ts` now waits for the server to close before its data folder is removed. No product change.
 - Fixed: the `container run` check in GitHub's workflows failed at once with `The "path" argument must be of type string`, because its script gave the run no runs folder.
 - Skill stories no longer fail at `screen` or `measure` with "This agent has no key on this server" when the sign-in is the stored token (`scf auth set-token`): those two steps of the built-in `skill-write` flow now get it, or the owner's AI account, and no other step does (#2137).
 - Fixed (#2131, follow-up of the reliability review of #2107): the monitor no longer reads and parses every baseline stop record on each tick, which could stall the server's event loop with many or large records.
