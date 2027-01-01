@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2164): the risky-check test with every test slot taken now holds the slot the step really uses and can fail if a test starts. A new free-slot case proves that the check sees a test that starts.
 - Fixed (#2168, follow-up of the reliability review of #2132): the audit-ids switch and its success line can no longer disagree after a failure or a crash, and a damaged switch file is now visible.
   - **Journal for a switch change.** `scf audit ids on|off` saves `audit-ids-intent.json` before it saves the switch, then writes the `settings-change` line and removes the journal. A failed switch save writes no line. A failed line write keeps the journal, and the next `scf audit ids on|off` or the start of the server writes the line once. A crash between the writes is settled the same way: no switch change means the journal is dropped with no line; a change with its line present means only the journal is removed. The audit clean-up keeps the lines of a pending change until it is settled.
   - **Start of the server.** `replayAuditIdsChange` settles a pending change before the clean-up, and logs one fixed line when it cannot. `scf audit ids status` says when a change still waits for its line.
