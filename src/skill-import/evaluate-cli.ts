@@ -9,6 +9,7 @@ import { discoverSkills } from "../skills/registry.js";
 import { SKILL_ID_RE } from "../skills/schema.js";
 import { evaluateSource, evaluationFailed, evaluationLines } from "../skills/source-evaluation.js";
 import { readScanExceptions, SCAN_EXCEPTIONS_FILE } from "../skills/scan-exceptions.js";
+import { addLibrarySource, ownLibrarySource } from "../skills/library-source.js";
 import { readSources, SOURCES_FILE, type SkillLibrarySource } from "../skills/sources.js";
 import { gitSentence } from "./cli.js";
 import { GitTreeError, openGitTree, type GitCredential } from "./git-tree.js";
@@ -63,7 +64,7 @@ export async function skillEvaluateCommand(
   const now = opts.now ?? new Date();
   const today = now.toISOString().slice(0, 10);
   const cwd = opts.cwd ?? process.cwd();
-  const read = readSources(resolve(cwd, SOURCES_FILE));
+  const read = addLibrarySource(readSources(resolve(cwd, SOURCES_FILE)), ownLibrarySource(), out);
   if (read.state === "none") {
     out("PROBLEM the skill source file does not exist");
     return 1;

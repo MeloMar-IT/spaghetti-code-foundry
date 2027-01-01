@@ -149,6 +149,8 @@ describe("scf data export without questions", () => {
     const doc = JSON.parse(r.out) as Record<string, unknown>;
     expect(Object.keys(doc)).toEqual(["selection", "choices", "selected"]);
     expect(r.err).toBe(NOT_EXPORTED);
+    expect(NOT_EXPORTED).toContain("--out");
+    expect(NOT_EXPORTED).not.toContain("later version");
     expect(existsSync(saved())).toBe(false);
     const withSave = await run({ json: true, save: saved() });
     expect(() => JSON.parse(withSave.out)).not.toThrow();

@@ -2135,29 +2135,20 @@ steps:
       asks for, or needs decisions only the owner can make. Write it as the line: SPLIT_RISK: <0-100>
       If the owner already agreed to split this issue (in the comments above), also write: SPLIT_APPROVED: yes
       Never split on top of an earlier split: if this issue is itself a split part (a "Part N of M of #X" line) or
-      parts of the same original are still open, do not propose new parts. Re-plan it against those parts, or ask
-      (NEEDS_INFO) for the changes to them you need.
+      parts of the same original are still open, do not propose new parts. Re-plan it against those parts without
+      changing them. If they would need changes, say so in the plan: the Foundry decides.
 
-      Answer NEEDS_INFO instead only when the rule above stops you from proposing new parts (ask the owner how to change the existing parts), or when coding ran out of time and you advise against a split (say why, and ask the owner what to do). Write the questions in this form:
-      Write each question in this form:
-        **Q<n>. <question>**
-        **Kind:** technical | product | policy | owner_action
-        **Needs:** file <path>   (only an owner_action question that waits for a file in the repository)
-        <context and the options you see>
-        **Recommendation:** <option> — <why>
-      Pick one kind. technical: the code, the docs or common practice can settle it. product: what users get.
-      policy: rules, security, money or legal. owner_action: something only the owner can do (an account, a secret, a setting).
-      An owner_action question that waits for a file adds `**Needs:** file <path>` (the path from the repository root): the Foundry goes on by itself once the file is there.
-      A one-off repository change that you may not make (such as removing a file from git's index) is one owner_action question, asked alone, with `**Branch:** <develop or the feature branch>` and one `**Run:** <command>` line per command: only `git rm [-r] [--cached] <path>`, `git mv <from> <to>` or `git update-index --chmod=+x <path>`. The owner runs it with one press.
-      Every question gets a recommendation. For a technical one write the answer you would pick, or `none` if the owner must choose.
+      If the rule above stops you from proposing new parts, or coding ran out of time and you advise against a split, do not ask the owner: write the plan again against the existing parts without changing them, say in it what would need to change and why you advise against a split, and end with PLAN_STATUS: READY. The Foundry decides.
 
       Do not write a SKILL_REQUEST line.
 
-      End with exactly one line: PLAN_STATUS: TOO_BIG (or PLAN_STATUS: NEEDS_INFO in the case above)
+      End with exactly one line: PLAN_STATUS: TOO_BIG (or PLAN_STATUS: READY in the case above)
     routes:
       - if: "^PLAN_STATUS: TOO_BIG\\s*$"
         goto: split_check
       - if: "^PLAN_STATUS: NEEDS_INFO\\s*$"
+        goto: send_back
+      - if: "^PLAN_STATUS: READY\\s*$"
         goto: send_back
     on_success: fail
     on_failure: fail
@@ -2183,6 +2174,8 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       out=$(printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"| sed '/^SKILL_REQUEST:/d; /^DECIDED:/d')
       status=$(printf '%s\n' "$out" | sed -n 's/^PLAN_STATUS: *\([A-Z_]*\).*/\1/p' | tail -1)
       # NEEDS_INFO: tools/decide-questions.mjs decides the technical questions, posts the one comment and records the round.
@@ -2205,6 +2198,9 @@ steps:
             [ -n "$q" ] || { echo "planning failed: WAITS_FOR, but the wait was not checked"; exit 1; }
             head="wanted this issue to wait for another story, but could not record it:"
             out=$(printf '%s\n' "$out" | sed -E '/^[[:space:]]*WAITS_FOR(_REASON)?:/d'); park="$q"; extra="$q" ;;
+          READY) [ -n "$FACTORY_OUT_FORCE_SPLIT" ] || { echo "planning failed: no PLAN_STATUS line"; exit 1; }
+            head="could not split this issue into parts, and its plan is still over the size limit; the plan is not built:"
+            park="Change the issue text or its parts, and the Foundry plans this issue again."; extra="$park" ;;
           *) echo "planning failed: no PLAN_STATUS line"; exit 1 ;;
         esac
         first="$FACTORY_FIRST_PLANNER_QUESTIONS"; next="$FACTORY_NEXT_PLANNER_QUESTIONS"
@@ -2235,6 +2231,8 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       out=$(printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"| sed '/^SKILL_REQUEST:/d')
       # The text is read in Node only (tools/refused-lines); it never reaches a shell command.
       printf '%s\n' "$out" | node "$FACTORY_TOOLS/refused-lines" check
@@ -2292,8 +2290,8 @@ steps:
       asks for, or needs decisions only the owner can make. Write it as the line: SPLIT_RISK: <0-100>
       If the owner already agreed to split this issue (in the comments above), also write: SPLIT_APPROVED: yes
       Never split on top of an earlier split: if this issue is itself a split part (a "Part N of M of #X" line) or
-      parts of the same original are still open, do not propose new parts. Re-plan it against those parts, or ask
-      (NEEDS_INFO) for the changes to them you need.
+      parts of the same original are still open, do not propose new parts. Re-plan it against those parts without
+      changing them. If they would need changes, say so in the plan: the Foundry decides.
 
       Do not write a SKILL_REQUEST line.
 
@@ -2316,6 +2314,8 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       out=$(printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"| sed '/^SKILL_REQUEST:/d' | node "$FACTORY_TOOLS/refused-lines" mark)
       printf '%s\n' "$out" | grep -q "^### ISSUE [0-9]" || { echo "SPLIT: none (no parts in the answer)"; exit 0; }
       risk=$(printf '%s\n' "$out" | sed -n 's/^SPLIT_RISK: *\([0-9][0-9]*\).*/\1/p' | tail -1); risk=${risk:-100}
@@ -2367,6 +2367,8 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       # Only an approve_split after the last split_gate (and an approval, not a rejection) lets create-split split a family.
       if [ "${FACTORY_RAN_APPROVE_SPLIT:-0}" -gt "${FACTORY_RAN_SPLIT_GATE:-0}" ] && printf '%s\n' "$FACTORY_OUT_APPROVE_SPLIT" | grep -q "^approved"; then export FACTORY_SPLIT_CONFIRMED=1; fi
       printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}" | sed '/^SKILL_REQUEST:/d' | node "$FACTORY_TOOLS/refused-lines" mark | "$FACTORY_TOOLS/create-split"

@@ -5,6 +5,7 @@ import { explainError, isRestartStop, isSignInStop, matchesRule, NO_AI_SIGN_IN, 
 import { isIssueLimitStop, isPausedForUpdate, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, type RunSummary } from "./engine/state.js";
 import { classifyFailure, failureSummary, isEnvironmentFailure, type FailureCause, type FailureSummary } from "./failure.js";
 import { parseWaitsFor } from "./queue/waits-for.js";
+import { CAUSE_REASON, isSonarCause, type SonarCause } from "./sonar-unscanned.js";
 import { statusHelp, statusName } from "./words.js";
 
 /** Why something waits (or what it does now). One kind per waiting reason. */
@@ -13,7 +14,7 @@ export type NextKind =
   | "dependency" | "one_at_a_time" | "area_lock" | "usage_limit" | "daily_budget" | "release"
   | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "monitor_silent" | "watcher_stale" | "closed_elsewhere"
   | "running" | "queued" | "checking" | "starting" | "interrupted" | "cancelled" | "stopped" | "done"
-  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed" | "import_paused" | "decision" | "install_retired" | "other_install" | "campaign";
+  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed" | "import_paused" | "decision" | "install_retired" | "other_install" | "campaign" | "sonar_unscanned";
 
 /** Which limit holds a queued job; `sign_in`: the Foundry has no AI sign-in. */
 export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in" | "disk" | "containers" | "docker";
@@ -275,6 +276,8 @@ export interface NextData {
   /** `home_changed`: one bounded sentence that names the repository and what changed, and the last run with changes. */
   homeSummary?: string;
   lastRun?: string;
+  /** `sonar_unscanned`: the cause code of the open period. Never a text from the scan. */
+  sonarCause?: string;
 }
 
 export interface NextBase {
@@ -288,6 +291,15 @@ const RUN_PAGE = (id: string) => `#/runs/${id}`;
 const WATCHERS = { label: "Watchers page", url: "#/watchers" };
 const RUNS = { label: "Runs page", url: "#/runs" };
 const SETTINGS = { label: "Settings page", url: "#/settings" };
+
+/** What to do for each cause of an unscanned release (`sonar_unscanned`). Fixed text. */
+const SONAR_TODO: Record<SonarCause, string> = {
+  "no-answer": "Start the SonarQube server or correct its address in Settings, then press Check connection",
+  timeout: "Find out why the SonarQube server answers slowly, then press Check connection in Settings",
+  token: "Store a new token of the scanner user in Settings, with Execute Analysis and Create Projects, then press Check connection",
+  scanner: "Make the scanner work on this computer: start Docker or install sonar-scanner",
+  other: "Press Check connection in the SonarQube settings and fix what it says",
+};
 const USERS = { label: "Users page", url: "#/users" };
 
 const CHORE_WAITS: Record<ChoreWait, { reason: string; who: NextWho; action?: string; say?: string; where?: { label: string; url: string }; until?: string }> = {
@@ -914,6 +926,15 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       say = lowerFirst(action);
       // not base.runId: the item stays when that run is archived
       w = d.lastRun ? { label: "Run page", url: RUN_PAGE(d.lastRun) } : RUNS;
+      break;
+    }
+    case "sonar_unscanned": {
+      const cause = isSonarCause(d.sonarCause) ? d.sonarCause : "other";
+      who = "You";
+      why = `The daily release of ${base.repo || "a repository"} was not scanned with SonarQube: ${CAUSE_REASON[cause]}`;
+      action = SONAR_TODO[cause];
+      say = lowerFirst(action);
+      w = SETTINGS;
       break;
     }
     case "monitor_silent": {

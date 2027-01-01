@@ -117,6 +117,7 @@ The release pull request has a section "SonarQube on `develop`":
 | **Wrong token**: "the server does not accept the token", "the token does not log in" or "no token is stored" | Make a user token of `scf-scanner` and save it again (step 4). |
 | **Missing rights**: "the token's user lacks: …" | Give the user the right it names in SonarQube. If the line says to use a user token, not an analysis token, make a user token. |
 | **Not scanned** in the pull request, with a reason | See the reasons below. |
+| **SonarQube: … not scanned** on Your turn | The release could not be scanned. The item names the cause: "the SonarQube server does not answer", "the SonarQube server timed out", "the SonarQube server refused the token", "no SonarQube token is stored" or "the scanner could not run". Do what the item says. There is one item for each open period; the first scanned release removes it. |
 
 The section "SonarQube on `develop`" says **Not scanned** with one of these reasons:
 

@@ -1,4 +1,4 @@
-// Linear user mapping (#2100): the store functions and the two routes, called as functions. No server is started.
+// Linear user mapping (#2100): the store functions and the two routes, called as functions. One test starts a real server for the start-up replay.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -203,7 +203,7 @@ describe("a stop between the steps of a change", () => {
       expect(JSON.stringify(audit())).not.toContain(LINEAR);
       expect(getUser(ann)?.linearUserId).toBe(LINEAR);
     } finally {
-      close();
+      await close();
     }
   });
 

@@ -21,10 +21,12 @@
 //      FACTORY_NEXT_QUESTIONS (the closing sentence of the comment),
 //      FACTORY_FIRST_QUESTIONS (the first line of the comment), FACTORY_GH_BIN (the gh program, for tests),
 //      FACTORY_FIRST_DECIDED (the first line when everything was decided),
-//      FACTORY_DECIDE_TECHNICAL=1 (with <run-dir>: decide technical questions that have a recommendation).
+//      FACTORY_DECIDE_TECHNICAL=1 (with <run-dir>: decide technical questions that have a recommendation),
+//      FACTORY_GH_TIMEOUT_MS (optional: the deadline of one gh or git call in ms; tests use a short one).
 // Decide mode: each issue is decided on its own. Order per issue: write the pending round, reconcile (read the issue:
 // a comment with our marker written by the account gh acts as is not posted again; the label is added only when missing),
 // post, label, commit the round. A retry therefore posts nothing twice and commits each round once.
+// Plain mode (#2135) reconciles the same way when FACTORY_RUN_ID is valid; without one it posts without reading.
 // A marker from another author never counts, because markers can be predicted.
 import { execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
@@ -36,7 +38,9 @@ const first = process.env.FACTORY_FIRST_QUESTIONS;
 const decidedFirst = process.env.FACTORY_FIRST_DECIDED;
 const label = process.env.FACTORY_VAR_NEEDS_INFO_LABEL || "factory:needs-info";
 const checked = new Set((process.env.FACTORY_VAR_ISSUES ?? "").split(/[\s,]+/).filter((x) => /^\d+$/.test(x)));
-const gh = (args, input) => execFileSync(process.env.FACTORY_GH_BIN || "gh", args, { encoding: "utf8", input, maxBuffer: 64 * 1024 * 1024, stdio: [input ? "pipe" : "ignore", "pipe", "pipe"] });
+// Every gh and git call has a deadline (#2135): a call that does not answer fails the issue instead of hanging the step.
+const CALL_TIMEOUT_MS = Number.parseInt(process.env.FACTORY_GH_TIMEOUT_MS ?? "", 10) || 120_000;
+const gh = (args, input) => execFileSync(process.env.FACTORY_GH_BIN || "gh", args, { encoding: "utf8", input, timeout: CALL_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024, stdio: [input ? "pipe" : "ignore", "pipe", "pipe"] });
 
 function fail(msg) {
   console.error(`post-questions: ${msg}`);
@@ -140,6 +144,19 @@ function otherStatusLabels() {
 }
 const others = otherStatusLabels();
 
+/** Posts the comment unless our own comment with this marker is on the issue; with `withLabel`, adds the label when it is
+ *  missing and removes the other status labels the issue has. True when the comment was there already. */
+function postOnce(n, key, comment, withLabel) {
+  const { posted, labelled, names } = reconcile(n, key);
+  if (!posted) stories.comment(Number(n), comment);
+  if (withLabel) {
+    const lower = new Set(names.map((x) => x.toLowerCase()));
+    const drop = others.filter((o) => lower.has(o.toLowerCase()));
+    if (!labelled || drop.length) stories.setLabels(Number(n), labelled ? undefined : label, drop);
+  }
+  return posted;
+}
+
 const text = readFileSync(0, "utf8");
 const sections = new Map();
 let current;
@@ -160,7 +177,7 @@ const RECOMMEND = '**Recommendation:** Plan it now without waiting — the Found
 // All commits of HEAD. undefined (with a note) when git cannot list them: the landed-work check is then impossible.
 function readCommits() {
   try {
-    const out = execFileSync("git", ["log", "--no-show-signature", "--format=%H%x1f%B%x1e", "HEAD"], { encoding: "utf8", maxBuffer: 1024 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+    const out = execFileSync("git", ["log", "--no-show-signature", "--format=%H%x1f%B%x1e", "HEAD"], { encoding: "utf8", timeout: CALL_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
     return out.split("\x1e").map((r) => r.replace(/^\n+/, "")).filter(Boolean).map((r) => {
       const i = r.indexOf("\x1f");
       return { sha: r.slice(0, i), message: r.slice(i + 1) };
@@ -241,10 +258,15 @@ for (const [n, lines] of sections) {
   }
   try {
     if (!decide) {
-      const comment = compose(first, ASKED_INTRO, body, next, [`<!-- claude-factory run=${runId} questions -->`]);
-      stories.comment(Number(n), comment);
-      stories.setLabels(Number(n), label, others);
-      console.log(`#${n}: asked (${count(body)} questions)`);
+      const key = `<!-- claude-factory run=${runId} questions -->`;
+      const comment = compose(first, ASKED_INTRO, body, next, [key]);
+      let posted = false;
+      if (/^[\w-]+$/.test(runId)) posted = postOnce(n, key, comment, true); // #2135: a retry does not ask again
+      else {
+        stories.comment(Number(n), comment);
+        stories.setLabels(Number(n), label, others);
+      }
+      console.log(`#${n}: asked (${count(body)} questions)${posted ? " — already posted" : ""}`);
       asked++;
       continue;
     }
@@ -268,13 +290,7 @@ for (const [n, lines] of sections) {
     if (outcome === "went_on") comment = compose(decidedFirst, DECIDED_INTRO, `${d.body}\n\n${EPIC_NOTE}`, undefined, markers);
     else if (outcome === "asked") comment = compose(first, ASKED_INTRO, `${d.body}\n\n${EPIC_NOTE}`, next, markers);
     else comment = compose(first, ASKED_INTRO, body, next, markers);
-    const { posted, labelled, names } = reconcile(n, markers[0]);
-    if (!posted) stories.comment(Number(n), comment);
-    if (outcome !== "went_on") {
-      const lower = new Set(names.map((x) => x.toLowerCase()));
-      const drop = others.filter((o) => lower.has(o.toLowerCase()));
-      if (!labelled || drop.length) stories.setLabels(Number(n), labelled ? undefined : label, drop);
-    }
+    const posted = postOnce(n, markers[0], comment, outcome !== "went_on");
     if (id) commitPending(runDir, id);
     const again = posted ? " — already posted" : "";
     if (outcome === "went_on") console.log(`#${n}: decided (${d.decided.length} questions)${again}`);

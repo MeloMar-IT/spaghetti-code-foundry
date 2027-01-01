@@ -7,9 +7,11 @@ import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
  */
 
 export class OidcError extends Error {
-  constructor(reason) {
+  /** With `{ refused: true }` the error says "the request was refused" (an own `signInRefused`): the core does not report it (#2150). */
+  constructor(reason, o = undefined) {
     super(`oidc: ${reason}`);
     this.name = "OidcError";
+    if (o?.refused === true) this.signInRefused = true;
   }
 }
 
@@ -49,6 +51,34 @@ export async function readJson(res) {
     await drop();
     throw new OidcError("the provider refused the request");
   }
+  return parseBody(res);
+}
+
+/**
+ * The token endpoint answered 400 (#2150). Always rejects. A body with `error: "invalid_grant"` (a made-up, used or expired code) is a
+ * refused sign-in, marked so that the core does not report it. Anything else is a fault. The `error` value is only compared, never shown.
+ */
+export async function readTokenRefusal(res) {
+  let body;
+  try {
+    body = await parseBody(res);
+  } catch {
+    throw new OidcError("the provider refused the request");
+  }
+  if (body.error === "invalid_grant") throw new OidcError("the provider refused the sign-in code", { refused: true });
+  throw new OidcError("the provider refused the request");
+}
+
+/** The JSON body of a response, at most MAX_BODY bytes; the body is cancelled on every path. */
+async function parseBody(res) {
+  const body = res?.body;
+  const drop = async () => {
+    try {
+      await body?.cancel?.();
+    } catch {
+      /* the body is dropped anyway */
+    }
+  };
   const length = Number.parseInt(res.headers?.get?.("content-length") ?? "0", 10);
   if (Number.isFinite(length) && length > MAX_BODY) {
     await drop();

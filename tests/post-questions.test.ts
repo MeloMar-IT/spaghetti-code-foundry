@@ -143,18 +143,91 @@ describe("post-questions", () => {
     }
   });
 
-  it("setting off or no run folder: exactly today's comment, no reading, no files", () => {
+  describe("decide off: a retry (#2135)", () => {
+    const OFF = { FACTORY_DECIDE_TECHNICAL: "0" };
+    const issuesJson = () => readFileSync(`${log}.issues.json`, "utf8");
+    const edits = () => (logText().match(/issue edit/g) ?? []).length;
+    const seen = (c: Record<string, unknown>) => ({
+      ...OFF,
+      FAKE_GH_COMMENTS_BY_ISSUE: JSON.stringify({ "owner/repo#75": { comments: [{ body: `x\n${MARKER_Q}`, ...c }, { author: { login: "marcel" }, body: "Use Postgres" }] } }),
+    });
+
+    it("a failed label write: the retry posts nothing twice and adds the label once", () => {
+      expect(run({ 76: PRODUCT }, { ...OFF, FAKE_GH_FAIL_ON: "issue edit 76 " }).status).not.toBe(0);
+      expect(comments(76)).toHaveLength(1);
+      expect(issuesJson()).not.toContain("needs");
+      const retry = run({ 76: PRODUCT }, OFF);
+      expect(retry.status).toBe(0);
+      expect(comments(76)).toHaveLength(1);
+      expect(retry.stdout).toContain("#76: asked");
+      expect(retry.stdout).toContain("already posted");
+      expect(issuesJson()).toContain("needs");
+      const size = logText().match(/--- comment on #76/g)!.length;
+      const calls = edits();
+      expect(run({ 76: PRODUCT }, OFF).status).toBe(0);
+      expect(logText().match(/--- comment on #76/g)!.length).toBe(size);
+      expect(edits()).toBe(calls);
+    });
+
+    it("an answer after our questions: the retry does not ask again", () => {
+      const r = run({ 75: PRODUCT }, seen({ viewerDidAuthor: true, author: { login: "foundry-owner" } }));
+      expect(r.status).toBe(0);
+      expect(comments(75)).toHaveLength(0);
+      expect(logText()).toContain("--add-label needs");
+    });
+
+    it("a marker by someone else does not count", () => {
+      expect(run({ 75: PRODUCT }, seen({ viewerDidAuthor: false, author: { login: "mallory" } })).status).toBe(0);
+      expect(comments(75)).toHaveLength(1);
+      expect(run({ 75: PRODUCT }, seen({ author: { login: "mallory" } })).status).toBe(0);
+      expect(comments(75)).toHaveLength(2);
+    });
+
+    it("the read fails: nothing is posted", () => {
+      const r = run({ 75: PRODUCT }, { ...OFF, FAKE_GH_FAIL: "issue view" });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("post-questions: #75");
+      expect(comments(75)).toHaveLength(0);
+    });
+
+    it("gh cannot tell who wrote it: nothing is posted", () => {
+      const r = run({ 75: PRODUCT }, { ...seen({ author: { login: "foundry-owner" } }), FAKE_GH_NO_USER: "1" });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("update gh");
+      expect(comments(75)).toHaveLength(0);
+    });
+
+    it("a read that never answers: the tool times out and posts nothing", () => {
+      const hang = join(dir, "gh-hang");
+      writeFileSync(hang, "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
+      const r = run({ 75: PRODUCT }, { ...OFF, FACTORY_GH_BIN: hang, FACTORY_GH_TIMEOUT_MS: "500" });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("post-questions: #75");
+      expect(comments(75)).toHaveLength(0);
+      expect(logText()).not.toContain("--add-label");
+    });
+
+    it("no run id: as before, no reading", () => {
+      const r = run({ 75: PRODUCT }, { ...OFF, FACTORY_RUN_ID: "" });
+      expect(r.status).toBe(0);
+      expect(comments(75)).toHaveLength(1);
+      expect(logText()).not.toContain("issue view");
+      expect(logText()).toContain("--add-label needs");
+    });
+  });
+
+  it("setting off or no run folder: exactly today's comment, no files", () => {
     const body = `${TECH}\n\n${PRODUCT}`;
     const today = [env.FACTORY_FIRST_QUESTIONS, "", "🤖 **Spaghetti Code Foundry** has questions before it builds this issue (asked up front for all issues in this batch):", "", body, "", `_${env.FACTORY_NEXT_QUESTIONS}_`, "", MARKER_Q].join("\n");
     expect(run({ 75: body }, { FACTORY_DECIDE_TECHNICAL: "0" }).status).toBe(0);
     expect(comments(75)).toEqual([today]);
-    expect(logText()).not.toContain("issue view");
+    expect(logText()).toContain("issue view 75");
     expect(existsSync(join(runDir, "decided.json"))).toBe(false);
     expect(existsSync(join(runDir, "decided-pending.json"))).toBe(false);
     rmSync(log);
     expect(run({ 75: body }, {}, []).status).toBe(0);
     expect(comments(75)).toEqual([today]);
-    expect(logText()).not.toContain("issue view");
+    expect(logText()).toContain("issue view 75");
   });
 
   it("gh fails: the round is not committed and the exit status is not 0", () => {

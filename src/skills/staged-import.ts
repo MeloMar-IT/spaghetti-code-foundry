@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { credentialProblem } from "./credential-scan.js";
 import type { ImportRecord } from "./import-plan.js";
 import { readStagedImport } from "./import-stage.js";
+import { addLibrarySource, ownLibrarySource } from "./library-source.js";
 import { readScanExceptions, SCAN_EXCEPTIONS_FILE, type ScanException } from "./scan-exceptions.js";
 import { readSkillSelections, SELECTIONS_FILE, type SkillSelection } from "./selections.js";
 import { readSources, shownValue, SOURCES_FILE, type SkillLibrarySource, type SourcesManifest } from "./sources.js";
@@ -30,7 +31,7 @@ export function stagedImport(id: string, out: (line: string) => void, opts: { cw
   // `opts.sources`: a caller that already read and checked the file (publish) gets that same manifest, not a second read.
   let manifest = opts.sources;
   if (!manifest) {
-    const sources = readSources(resolve(opts.cwd, SOURCES_FILE), undefined, opts.today);
+    const sources = addLibrarySource(readSources(resolve(opts.cwd, SOURCES_FILE), undefined, opts.today), ownLibrarySource(), out);
     if (sources.state === "none") return problem("the skill source file does not exist");
     if (sources.state === "invalid") {
       for (const p of sources.problems) out(`PROBLEM ${p.where}: ${p.message}`);

@@ -45,6 +45,7 @@ const KILL_GRACE_MS = 5000;
 export const FINDINGS_FILE = "sonar-findings.json";
 /** The reason of every cancelled scan. */
 export const SCAN_CANCELLED = "the scan was cancelled";
+export const NOT_SCANNED_CHECKS = "the checks on develop did not pass";
 /** The engine's worst cleanup is three Docker calls of 30 s each; the tool waits that long, plus the kill grace, for the end line. */
 const ENGINE_CLEANUP_MS = 100_000;
 /** How long the `/stop` request of the tool may take before it is cut off. */
@@ -457,7 +458,7 @@ export async function runSonarScan(i: ScanInput): Promise<string[]> {
     mkdirSync(i.runDir, { recursive: true });
     writeAtomic(report, renderNotScanned(NOT_SCANNED_UNFINISHED, i.branch));
     if (i.state === "fail") return finish(fixedNote(i.note));
-    if (!/^CHECKS: yes\s*$/m.test(i.verify)) return finish("the checks on develop did not pass");
+    if (!/^CHECKS: yes\s*$/m.test(i.verify)) return finish(NOT_SCANNED_CHECKS);
     if (i.signal?.aborted) return finish(SCAN_CANCELLED);
     if (!i.projectDir || !work) return finish(NOT_SCANNED_CHECKOUT);
     // an earlier attempt must never be read
