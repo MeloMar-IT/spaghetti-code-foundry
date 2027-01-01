@@ -36,6 +36,7 @@ import { CALL_BUDGET, type Reporter, type StoryNowResult } from "./report.js";
 import { MAX_INVESTIGATIONS_PER_CHECK } from "./investigate.js";
 import { withStory } from "./state.js";
 import { errorBudgetResolved, keptSeverity } from "./slo-detectors.js";
+import { BaseStopReader } from "./red-stops.js";
 import { SloInputCache, sloLookbackHours } from "./slo-input.js";
 import { markerHash } from "./story.js";
 import { adoptUpdateStories } from "./update-story.js";
@@ -279,6 +280,7 @@ export class Monitor {
     this.status = { id: cfg.id, lastActions: [] };
   }
 
+  private readonly stopReader = new BaseStopReader();
   private readonly readReds = redReader((m) => this.d.log(`[${this.cfg.id}] ${m}`));
 
   /** The story runs read for their fix commit: which have none, and which could not be read. */
@@ -402,8 +404,10 @@ export class Monitor {
     const baseReds = this.readReds("red base branch state", this.d.incidents?.baseReds);
     const ciReds = this.readReds("GitHub CI state", this.d.incidents?.ciReds);
     const fixRuns = redStoryRuns({ baseReds, ciReds }, briefs, queue, (dir) => this.d.scheduler.get(dir), (since) => this.d.scheduler.unreadableRunSince?.(since) === true);
+    const baseStops = await this.stopReader.read(seen.runs);
+    if (this.stopReader.skipped) this.d.log(`[${this.cfg.id}] ${this.stopReader.skipped} baseline stop record(s) left out of this check (a read was stuck or the check ran out of time)`);
     const input: DetectorInput = {
-      now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
+      now: start, asleep, config, runs: seen.runs, baseStops, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
       queue: noStories(queue), liveQueue: queue, holders: { runs: allRuns, active: allActive }, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       unreadableRunSince: (since) => this.d.scheduler.unreadableRunSince?.(since) === true,

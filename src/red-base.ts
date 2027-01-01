@@ -52,7 +52,7 @@ export interface RedCheck {
 
 const MAX_PRIOR = 5;
 const MAX_ENV = 64_000;
-const MAX_STOP_FILE = 5 * 1024 * 1024;
+export const MAX_STOP_FILE = 5 * 1024 * 1024;
 
 // ---- the state file
 
@@ -92,7 +92,8 @@ function readFileOrNone(file: string): RedFile {
   }
 }
 
-export interface LiveRed { repo: string; branch: string; commit: string; since: string; problem?: string; fix?: number }
+/** `failing` is the list of the stored state (optional for callers that build one by hand: then it covers no stop). */
+export interface LiveRed { repo: string; branch: string; commit: string; since: string; problem?: string; fix?: number; failing?: string[] }
 
 /** A state that `liveReds` lists: not cleared, with a commit, a list of failing tests and a valid time. */
 const isLive = (s: RedState | null | undefined): s is RedState => !!s && !s.cleared && typeof s.commit === "string" && Array.isArray(s.failing) && !Number.isNaN(Date.parse(s.since));
@@ -101,7 +102,7 @@ const isLive = (s: RedState | null | undefined): s is RedState => !!s && !s.clea
 export function liveReds(file: string): LiveRed[] {
   const j = readStateFile(file);
   return Object.entries(j.repos).flatMap(([repo, branches]) => Object.entries(branches ?? {}).flatMap(([branch, s]) =>
-    isLive(s) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since, ...(typeof s.problem === "string" && s.problem ? { problem: s.problem } : {}), ...(s.fix && Number.isInteger(s.fix.issue) && s.fix.issue > 0 ? { fix: s.fix.issue } : {}) }] : []));
+    isLive(s) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since, failing: s.failing.filter((t) => typeof t === "string"), ...(typeof s.problem === "string" && s.problem ? { problem: s.problem } : {}), ...(s.fix && Number.isInteger(s.fix.issue) && s.fix.issue > 0 ? { fix: s.fix.issue } : {}) }] : []));
 }
 
 /** A stored state that is not cleared and that `liveReds` does not list (a damaged entry) cannot say the branch is green. A valid red state can. */
@@ -144,23 +145,38 @@ export function writeRed(file: string, repo: string, branch: string, s: RedState
 const isText = (x: unknown): x is string => typeof x === "string";
 const isTime = (x: unknown): x is string => isText(x) && !Number.isNaN(Date.parse(x));
 
-/** The stop file of a run that stopped at the baseline; undefined when there is none or it is not well formed. */
-export function readBaseStop(run: RunSummary): BaseStop | undefined {
+/** The issue a run's baseline stop belongs to (0 for a base-check run); undefined when the run cannot have a stop. */
+export function baseStopIssue(run: RunSummary): number | undefined {
   if (run.status !== "failed" || !isBaselineStop(run.history)) return undefined;
   // a base-check run has no story: its stop counts as issue 0
-  const check = run.flow === BASE_CHECK_FLOW;
-  const issue = check ? 0 : Number(run.vars?.issue);
-  if (!check && (!Number.isInteger(issue) || issue <= 0)) return undefined;
+  if (run.flow === BASE_CHECK_FLOW) return 0;
+  const issue = Number(run.vars?.issue);
+  return Number.isInteger(issue) && issue > 0 ? issue : undefined;
+}
+
+/** Checks the text of a stop file; never throws, undefined when it is not well formed. */
+export function parseBaseStop(runId: string, issue: number, text: string): BaseStop | undefined {
   try {
-    const file = join(run.runDir, "baseline-stop.json");
-    if (!existsSync(file) || statSync(file).size > MAX_STOP_FILE) return undefined;
-    const j = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    const j = JSON.parse(text) as Record<string, unknown>;
     if (j.version !== 1 || !isText(j.branch) || !validCommit(j.commit) || typeof j.clean !== "boolean" || !isTime(j.at)) return undefined;
     if (!Array.isArray(j.failing) || !j.failing.length || !j.failing.every(isText)) return undefined;
     const assertions = Array.isArray(j.assertions)
       ? (j.assertions as unknown[]).filter((a): a is { test: string; message: string } => !!a && isText((a as { test?: unknown }).test) && isText((a as { message?: unknown }).message)).slice(0, 10)
       : [];
-    return { runId: run.runId, issue, branch: j.branch, commit: j.commit, clean: j.clean, ...(j.gate === true ? { gate: true as const } : {}), at: j.at, failing: j.failing as string[], assertions };
+    return { runId, issue, branch: j.branch, commit: j.commit, clean: j.clean, ...(j.gate === true ? { gate: true as const } : {}), at: j.at, failing: j.failing as string[], assertions };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The stop file of a run that stopped at the baseline; undefined when there is none or it is not well formed. */
+export function readBaseStop(run: RunSummary): BaseStop | undefined {
+  const issue = baseStopIssue(run);
+  if (issue === undefined) return undefined;
+  try {
+    const file = join(run.runDir, "baseline-stop.json");
+    if (!existsSync(file) || statSync(file).size > MAX_STOP_FILE) return undefined;
+    return parseBaseStop(run.runId, issue, readFileSync(file, "utf8"));
   } catch {
     return undefined;
   }

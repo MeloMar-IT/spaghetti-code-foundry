@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { ConfigSchema } from "../src/config.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
+import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
 import { parseFlow } from "../src/flow/load.js";
 import { cleanup, project } from "./helpers/risky.js";
 
@@ -61,7 +62,7 @@ describe("risky check steps in a run", () => {
     const s = await run([["risky_check", `${copy()}; echo 'RISKY: ok'`], ["tests", copy()]]);
     expect(s.status).toBe("succeeded");
     expect(s.history[0]!.reliability).toMatchObject({ verdict: "ok", report: true, areas: [{ name: "core", paths: ["src/"] }] });
-    expect(ends(s.runDir)[0]).toMatchObject({ type: "step.completed", version: 15, reliability: s.history[0]!.reliability });
+    expect(ends(s.runDir)[0]).toMatchObject({ type: "step.completed", version: EVIDENCE_EVENT_VERSION, reliability: s.history[0]!.reliability });
     for (const file of ["evidence.jsonl", "run.json"]) expect(readFileSync(join(s.runDir, file), "utf8")).not.toContain("SECRET");
     // another step id: no reliability, and its file is left alone
     expect(s.history[1]!.reliability).toBeUndefined();

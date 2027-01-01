@@ -4,10 +4,10 @@ import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Serv
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startAuditDelivery } from "../src/audit-sinks/contract.js";
 import { auditPath, writeAudit } from "../src/auth/audit.js";
-import { loadPlugins, type PluginRegistry } from "../src/plugins/load.js";
+import { loadPlugins, pluginProblems, type PluginRegistry } from "../src/plugins/load.js";
 import { createSiemSink, parseSiemOptions, register } from "../plugins/siem-https/siem-plugin.js";
 
 const TOKEN = "fake-siem-token-for-tests";
@@ -194,6 +194,65 @@ describe("retries and refusals", () => {
   });
 });
 
+describe("refused or failed (fake fetch, no server)", () => {
+  /** A fetch that answers the scripted statuses in order (the last one repeats) and records each call. No network. */
+  function fakeFetch(statuses: number[]) {
+    const calls: string[] = [];
+    let i = 0;
+    const fetchImpl = async (url: string) => {
+      calls.push(url);
+      const code = statuses[Math.min(i++, statuses.length - 1)]!;
+      return new Response(null, { status: code });
+    };
+    return { fetchImpl: fetchImpl as unknown as typeof fetch, calls };
+  }
+  const signal = () => new AbortController().signal;
+  const URL = "https://siem.example.invalid/ingest";
+
+  it("answers refused for a 4xx other than 408 and 429, false for a temporary failure or a redirect, true for 200", async () => {
+    const accepts = ["refused"] as const;
+    for (const code of [401, 403, 404]) {
+      const { fetchImpl } = fakeFetch([code]);
+      expect(await createSiemSink({ url: URL, tokenSecret: "siem-token" }, { token: () => TOKEN, fetchImpl }).send(["{}"], signal(), accepts)).toBe("refused");
+    }
+    for (const code of [503, 408, 429, 302]) {
+      const { fetchImpl } = fakeFetch([code]);
+      expect(await createSiemSink({ url: URL, tokenSecret: "siem-token" }, { token: () => TOKEN, fetchImpl }).send(["{}"], signal(), accepts)).toBe(false);
+    }
+    const ok = fakeFetch([200]);
+    expect(await createSiemSink({ url: URL, tokenSecret: "siem-token" }, { token: () => TOKEN, fetchImpl: ok.fetchImpl }).send(["{}"], signal(), accepts)).toBe(true);
+  });
+  it("answers refused for a missing or empty token without a request", async () => {
+    const { fetchImpl, calls } = fakeFetch([200]);
+    const none = createSiemSink({ url: URL, tokenSecret: "siem-token" }, { token: () => undefined, fetchImpl });
+    const empty = createSiemSink({ url: URL, tokenSecret: "siem-token" }, { token: () => "", fetchImpl });
+    expect(await none.send(["{}"], signal(), ["refused"])).toBe("refused");
+    expect(await empty.send(["{}"], signal(), ["refused"])).toBe("refused");
+    expect(calls).toHaveLength(0);
+  });
+  it("answers false on an older core that passes no answers", async () => {
+    for (const code of [401, 404]) {
+      const { fetchImpl } = fakeFetch([code]);
+      expect(await createSiemSink({ url: URL, tokenSecret: "siem-token" }, { token: () => TOKEN, fetchImpl }).send(["{}"], signal())).toBe(false);
+    }
+    const { fetchImpl, calls } = fakeFetch([200]);
+    expect(await createSiemSink({ url: URL, tokenSecret: "siem-token" }, { token: () => undefined, fetchImpl }).send(["{}"], signal())).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+  it("warns only for a refusal, once per status until a send works", async () => {
+    const { fetchImpl } = fakeFetch([429, 503, 401, 403, 401, 200, 401]);
+    const warnings: string[] = [];
+    const sink = createSiemSink({ url: URL, tokenSecret: "siem-token" }, { token: () => TOKEN, fetchImpl, warn: (m: string) => warnings.push(m) });
+    const count: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      await sink.send(["{}"], signal(), ["refused"]);
+      count.push(warnings.length);
+    }
+    expect(count).toEqual([0, 0, 1, 2, 2, 2, 3]);
+    expect(warnings.join()).not.toContain(TOKEN);
+  });
+});
+
 describe("register", () => {
   it("throws a clear error when the Foundry has no api.auditSink", () => {
     expect(() => register({ options: { url: "https://siem.example.invalid/", token_secret: "siem-token" }, secret: () => undefined })).toThrow("needs a Foundry with api.auditSink");
@@ -237,6 +296,42 @@ describe("end to end: loadPlugins, writeAudit, a fake receiver", () => {
     expect(r.seen[1]!.headers.authorization).toBe(`Bearer ${TOKEN}`);
     const text = JSON.stringify([logs, reg.problems, reg.plugins]);
     expect(text).not.toContain(TOKEN);
+    reg.dispose!();
+    reg = undefined;
+  });
+
+  it("shows a refusal at once as a plugin problem, with no token or receiver text anywhere, and clears it after a 200", async () => {
+    const body = "receiver-text-xyz";
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    // the first answer is a 401 with a body; the second waits until the test has read the problem
+    const refuse: Answer = (_req, res) => {
+      res.writeHead(401);
+      res.end(body);
+    };
+    const accept: Answer = (_req, res) => {
+      void gate.then(() => {
+        res.writeHead(200);
+        res.end();
+      });
+    };
+    const r = await start([refuse, accept]);
+    const logs: string[] = [];
+    reg = await loadPlugins([{ module: resolve("plugins/siem-https/siem-plugin.js"), options: { url: r.url, token_secret: "siem" } }], {
+      blockedDirs: [],
+      secret: () => TOKEN,
+      log: (m) => void logs.push(m),
+    });
+    startAuditDelivery({ limits: { retryFirstMs: 5 } });
+    writeAudit(randomUUID(), { action: "sign-in", result: "ok", target: "a1" });
+    await r.until(2); // the 401 is answered, the retry is waiting at the gate
+    const active = JSON.stringify([logs, pluginProblems(reg, reg.entries), reg.plugins]);
+    expect(active).toContain("the receiver refuses them");
+    expect(active).not.toContain(TOKEN);
+    expect(active).not.toContain(body);
+    release();
+    await vi.waitFor(() => expect(JSON.stringify(pluginProblems(reg!, reg!.entries))).not.toContain("the receiver refuses them"), { timeout: 10_000, interval: 5 });
+    expect(JSON.stringify(logs)).not.toContain(body);
     reg.dispose!();
     reg = undefined;
   });

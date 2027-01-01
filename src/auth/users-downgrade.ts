@@ -26,7 +26,7 @@ import { NewerAccountFieldsSchema, downgradeUndone, holdsAccessFields, holdsNewe
  */
 
 /** The account fields release-2026-12-21 does not know. A new account field goes here too (a test checks it). */
-export const NEWER_ACCOUNT_FIELDS = ["grants", "groupAccess", "handGrants", "owedAudit", "jiraAccountId", "scim"] as const;
+export const NEWER_ACCOUNT_FIELDS = ["grants", "groupAccess", "handGrants", "owedAudit", "jiraAccountId", "linearUserId", "scim"] as const;
 
 export const downgradePath = usersDowngradePath;
 
@@ -94,12 +94,13 @@ const fieldsOf = (u: Newer): Newer => ({
   ...(u.handGrants !== undefined ? { handGrants: u.handGrants } : {}),
   ...(u.owedAudit !== undefined ? { owedAudit: u.owedAudit } : {}),
   ...(u.jiraAccountId !== undefined ? { jiraAccountId: u.jiraAccountId } : {}),
+  ...(u.linearUserId !== undefined ? { linearUserId: u.linearUserId } : {}),
   ...(u.scim !== undefined ? { scim: u.scim } : {}),
 });
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 function stripped(u: User): User {
-  const { grants: _grants, groupAccess: _groupAccess, handGrants: _handGrants, owedAudit: _owedAudit, jiraAccountId: _jiraAccountId, scim: _scim, ...rest } = u;
+  const { grants: _grants, groupAccess: _groupAccess, handGrants: _handGrants, owedAudit: _owedAudit, jiraAccountId: _jiraAccountId, linearUserId: _linearUserId, scim: _scim, ...rest } = u;
   return rest;
 }
 
@@ -108,6 +109,7 @@ function restoredText(e: Entry): string {
   if (e.grants?.length) parts.push(e.grants.map(grantText).join(", "));
   if (e.groupAccess) parts.push(`group access: ${e.groupAccess.workspaces.join(", ") || "none"}`);
   if (e.jiraAccountId !== undefined) parts.push("Jira account mapping"); // never the id
+  if (e.linearUserId !== undefined) parts.push("Linear user mapping"); // never the id
   return (parts.join("; ") || "none").slice(0, 2000);
 }
 
@@ -294,7 +296,7 @@ export function undoDowngrade(now = new Date()): UndoResult {
       if (!u) skip("the account no longer exists");
       else if (same(fieldsOf(u), fieldsOf(e))) done.push(e); // restored already
       else if (u.kind === "service" || (u.role !== "user" && holdsAccessFields(e))) skip("the account is an admin or service account now");
-      else if (holdsNewerFields(u)) skip("the account has grants, group access or a Jira account again; check them by hand, then discard this entry");
+      else if (holdsNewerFields(u)) skip("the account has grants, group access, a Jira account or a Linear user again; check them by hand, then discard this entry");
       else {
         const trial = usersFileProblem({ ...file, users: file.users.map((x) => (x.id === e.id ? { ...x, ...fieldsOf(e) } : x)) });
         if (trial) skip(`the saved fields are not valid for the account (${trial})`);

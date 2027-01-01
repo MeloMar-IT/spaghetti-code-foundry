@@ -76,7 +76,7 @@ const HOME_AFTER = 'node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/
 const RUN_SET = { set_by_run: true };
 const pct = { kind: "number", min: 0, max: 100 };
 const VAR_INFO = {
-  github_repo: RUN_SET, issue: RUN_SET, issues: RUN_SET, needs_info_label: RUN_SET, ask: RUN_SET, field: RUN_SET, items: RUN_SET, words: RUN_SET, pictures: RUN_SET,
+  github_repo: RUN_SET, issue: RUN_SET, issues: RUN_SET, needs_info_label: RUN_SET, status_label_names: RUN_SET, ask: RUN_SET, field: RUN_SET, items: RUN_SET, words: RUN_SET, pictures: RUN_SET,
   risk_threshold: { label: "Risk threshold", help: "A plan with a risk score above this number waits for a person to approve it. 0 to 100.", ...pct },
   auto_split_max_risk: { label: "Auto-split risk limit", help: "A plan above the threshold but not above this score is split into smaller issues instead of waiting for a person. 0 to 100.", ...pct },
   split_family_gate: { label: "Splits of earlier splits", help: "ask: a split of an issue that is itself a part of an earlier split, or that has open parts, waits for a person. split: it is created without asking, within the auto-split risk limit.", kind: "text" },
@@ -705,6 +705,8 @@ const FRESH_PLAN = [
   "# A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).",
   'fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""',
   'fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""',
+  "# A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.",
+  'fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""',
 ].join("\n");
 const WAITS_FOR_LINES = [
   "- WAITS_FOR: the work must wait for another open issue, and its \"Depends on\" does not name it yet. Don't ask",
@@ -724,6 +726,7 @@ const PICK_PLAN = [
   'out="$FACTORY_OUT_PLAN"; notes=""',
   'if printf \'%s\\n\' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_REVISE_PLAN"',
   'elif [ -n "$FACTORY_OUT_PLAN_REVIEW" ]; then notes="$FACTORY_OUT_PLAN_REVIEW"; fi',
+  'if printf \'%s\\n\' "$FACTORY_OUT_FIT_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_FIT_PLAN"; fi',
 ].join("\n");
 
 // Checks the request line of the plan in `out` with tools/skill-request (a broken line fails the step), then keeps it
@@ -787,8 +790,8 @@ const SPLIT_FORMAT = [
   "  asks for, or needs decisions only the owner can make. Write it as the line: SPLIT_RISK: <0-100>",
   "  If the owner already agreed to split this issue (in the comments above), also write: SPLIT_APPROVED: yes",
   "  Never split on top of an earlier split: if this issue is itself a split part (a \"Part N of M of #X\" line) or",
-  "  parts of the same original are still open, do not propose new parts. Re-plan it against those parts, or ask",
-  "  (NEEDS_INFO) for the changes to them you need.",
+  "  parts of the same original are still open, do not propose new parts. Re-plan it against those parts without",
+  "  changing them. If they would need changes, say so in the plan: the Foundry decides.",
 ];
 // A split part may be this many percent over each size limit before it asks a person (#1975).
 const SPLIT_PART_ROOM_PCT = 25;
@@ -803,7 +806,8 @@ const SIZE_RULES = [
   "would exceed that, the issue is TOO_BIG: split it instead.",
   `An issue that is itself a split part (a "Part N of M of #X" line) may be at most ${SPLIT_PART_ROOM_PCT}% over each limit:`,
   "answer READY for it, without a MECHANICAL line. The Foundry checks that it is a split part; if it is not, the plan is",
-  "split as usual. Further over than that, answer as before (NEEDS_INFO).",
+  "split as usual. Further over than that, make the plan fit the room: a smaller design that still meets every acceptance criterion.",
+  "Never ask how to get the room or more of it. If the plan still cannot fit, answer READY with its honest SIZE line: the Foundry decides.",
   "Exception: a change that only moves, renames or changes imports, with no behaviour change, is not split for",
   "size — splitting it does not make it smaller. Answer READY and add the line",
   "MECHANICAL: yes — <one sentence why the file limit does not apply> (do not give the issue's request as the reason).",
@@ -900,9 +904,10 @@ const TASK_LINES = [
 // How every question is written; tools/decide-questions.mjs reads it (Kind, Recommendation).
 const QUESTION_KINDS = [
   "Pick one kind. technical: the code, the docs or common practice can settle it. product: what users get.",
-  "policy: rules, security, money or legal. owner_action: something only the owner can do (an account, a secret, a setting).",
+  "policy: rules, security, money or legal. owner_action: only for what needs a person — an account, an install, a repository setting, a key or secret, money.",
   "An owner_action question that waits for a file adds `**Needs:** file <path>` (the path from the repository root): the Foundry goes on by itself once the file is there.",
   "A one-off repository change that you may not make (such as removing a file from git's index) is one owner_action question, asked alone, with `**Branch:** <develop or the feature branch>` and one `**Run:** <command>` line per command: only `git rm [-r] [--cached] <path>`, `git mv <from> <to>` or `git update-index --chmod=+x <path>`. The owner runs it with one press.",
+  "Never ask these, as owner_action or any other kind: creating issues, editing \"Depends on\", splitting an issue, or the size room of a split part. The Foundry does them itself (answer TOO_BIG or WAITS_FOR, or make the plan fit).",
   "Every question gets a recommendation. For a technical one write the answer you would pick, or `none` if the owner must choose.",
 ];
 const QUESTION_FORMAT = [
@@ -1140,7 +1145,7 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
           "the picture (never lower the score just because the reviewer scored lower)."] : []),
         ...(sized ? ["Keep the SIZE, AREAS and MECHANICAL lines, updated to the final plan (keep MECHANICAL only if it still applies). If the final plan is over the size limit",
           "({{vars.max_files}} files / about {{vars.max_code_lines}} lines of production code) and has no `MECHANICAL: yes` line, answer TOO_BIG with a split instead",
-          `— unless the issue is a split part and the plan is at most ${SPLIT_PART_ROOM_PCT}% over each limit.`] : []),
+          `— unless the issue is a split part and the plan is at most ${SPLIT_PART_ROOM_PCT}% over each limit. A split part further over than that: make the plan fit the room (a smaller design that still meets every acceptance criterion) and never ask how to get the room; if it still cannot fit, answer READY with its honest SIZE line.`] : []),
         ...CITATION_LINES,
         "Keep the ## Asked and assumed section with its ASKED: and ASSUMED: lines, updated to the final plan.",
         "Keep the ## Security section of the draft (its list items, or the line none), updated to the final plan:",
@@ -1227,6 +1232,12 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         '      [ -n "$q" ] || { echo "planning failed: WAITS_FOR, but the wait was not checked"; exit 1; }',
         '      head="wanted this issue to wait for another story, but could not record it:"',
         '      out=$(printf \'%s\\n\' "$out" | sed -E \'/^[[:space:]]*WAITS_FOR(_REASON)?:/d\'); park="$q"; extra="$q" ;;',
+        // force_split (the only route to here with READY) could not split the issue and kept its plan over the size limit: the
+        // comment says so and the run stops for the owner; a reply resumes it from pull_ticket.
+        // Only an answer of force_split of this round counts (FRESH_PLAN blanks an older one): READY from the planner itself is no reason to stop.
+        '    READY) [ -n "$FACTORY_OUT_FORCE_SPLIT" ] || { echo "planning failed: no PLAN_STATUS line"; exit 1; }',
+        '      head="could not split this issue into parts, and its plan is still over the size limit; the plan is not built:"',
+        '      park="Change the issue text or its parts, and the Foundry plans this issue again."; extra="$park" ;;',
         '    *) echo "planning failed: no PLAN_STATUS line"; exit 1 ;;',
         "  esac",
         // A watcher with auto_defaults answers these itself, except "not a coding task": that one always asks the person.
@@ -2866,7 +2877,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     id: "size_gate",
     type: "shell",
     repo_access: true,
-    description: "Plans over the size limit are split instead of built (unless the change is mechanical, or a split part at most 25% over)",
+    description: "Plans over the size limit are split instead of built (unless the change is mechanical, or a split part at most 25% over, or one the Foundry made, fitted once)",
     run: [
       PICK_PLAN,
       // The numbers and the "over the limit" decision come from tools/story-size.mjs, the code `scf size` (src/story-size.ts) uses too (#1821).
@@ -2888,19 +2899,52 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '  local:*) ok="the owner of this machine"; checked="a local repository" ;;',
       '  *)',
       '  who=$(node "$FACTORY_TOOLS/story" authors 2>/dev/null) || who=""',
-      '  for l in $who; do case "$l" in *[!A-Za-z0-9-]*) continue ;; esac',
+      // set -f: a login with brackets (an App) is not read as a glob pattern against the files of the step.
+      '  set -f; for l in $who; do case "$l" in *[!A-Za-z0-9-]*) continue ;; esac',
       '    p=$(node "$FACTORY_TOOLS/story" permission "$l" 2>/dev/null)',
       '    checked="${checked:+$checked, }$l (${p:-could not check})"',
       '    case "$p" in admin|maintain|write) ok=$l; break ;; esac',
-      '  done ;;',
+      '  done; set +f ;;',
       '  esac',
       '  [ -n "$ok" ]',
+      '}',
+      // Is this a split part the Foundry made itself (#2114)? Then nobody needs a write-access lookup: its last line is the hidden
+      // marker, the marker names the same original as the first "Part … of #X" line (read as tools/split-family reads it: fenced
+      // code skipped, any case), the account gh acts as wrote the issue, and nobody else edited it last. GitHub only: a local
+      // repository keeps trusted_text. Any failed lookup is no. The issue text only goes through printf into tr, awk, sed and grep.
+      'foundry_part() {',
+      '  case "$FACTORY_VAR_GITHUB_REPO" in local:*) return 1 ;; esac',
+      '  fbody=$(node "$FACTORY_TOOLS/story" body 2>/dev/null) || return 1',
+      '  flast=$(printf \'%s\\n\' "$fbody" | tr -d \'\\r\' | grep -v \'^[[:space:]]*$\' | tail -1)',
+      '  printf \'%s\\n\' "$flast" | grep -Eqx \'<!-- claude-factory split-part of=[0-9]+ part=[0-9]+ plan=[0-9a-f]{64} -->\' || return 1',
+      '  fx=${flast#*of=}; fx=${fx%% *}',
+      '  [ "$fx" != "${FACTORY_VAR_ISSUE:-}" ] || return 1',
+      '  fpart=$(printf \'%s\\n\' "$fbody" | awk \'BEGIN { oc = ""; bt = sprintf("%c", 96) }',
+      '    { sub(/\\r$/, ""); t = $0; sub(/^[ \\t]+/, "", t); c = substr(t, 1, 1); n = 0',
+      '      if (c == bt || c == "~") while (substr(t, n + 1, 1) == c) n++',
+      '      if (n >= 3) { if (oc == "") { oc = c; ol = n } else if (c == oc && n >= ol && substr(t, n + 1) ~ /^[ \\t]*$/) oc = ""; next }',
+      '      if (oc == "") print }\' | grep -Eiom1 \'^[[:blank:]]*Part([[:blank:]]+[0-9]+[[:blank:]]+of[[:blank:]]+[0-9]+)?[[:blank:]]+of[[:blank:]]+#[1-9][0-9]*([^0-9A-Za-z_]|$)\' | grep -Eo \'#[1-9][0-9]*\' | tail -1)',
+      '  [ -n "$fpart" ] && [ "${fpart#?}" = "$fx" ] || return 1',
+      '  fmine=$(node "$FACTORY_TOOLS/story" issue-mine 2>/dev/null) || return 1',
+      '  [ "$(printf \'%s\' "$fmine" | tr -d \'[:space:]\')" = true ] || return 1',
+      // read splits the author and editor on spaces without pathname expansion: a login such as foundry-app[bot] is no glob.
+      '  fwho=$(node "$FACTORY_TOOLS/story" authors 2>/dev/null) || return 1',
+      '  read -r fauth fedit fmore <<EOF',
+      '$fwho',
+      'EOF',
+      '  [ -n "$fauth" ] && [ -z "${fmore:-}" ] || return 1',
+      // A GitHub App login ends in [bot]: the rest of it must be letters, digits and hyphens.
+      '  fbare() { [ -z "$1" ] && return 0; fb=${1%"[bot]"}; [ -n "$fb" ] || return 1; case "$fb" in *[!A-Za-z0-9-]*) return 1 ;; esac; }',
+      '  fbare "$fauth" && fbare "$fedit" || return 1',
+      '  [ -z "$fedit" ] || [ "$fedit" = "$fauth" ]',
       '}',
       // A split part may be SPLIT_PART_ROOM_PCT % over each limit (#1975). Only a plan inside that room asks split-family;
       // a failed check, a lookup that is not exactly "LOOKUP: ok" (a parent could not be read, an older tool), or a "Part" line nobody with write access wrote (anyone can
       // type one) leaves the limit as it is.
       `room_files=$((FACTORY_VAR_MAX_FILES * (100 + ${SPLIT_PART_ROOM_PCT}) / 100)); room_lines=$((FACTORY_VAR_MAX_CODE_LINES * (100 + ${SPLIT_PART_ROOM_PCT}) / 100))`,
+      'inroom=""',
       'if { [ -z "$files" ] || [ "$files" -le "$room_files" ]; } && { [ -z "$lines" ] || [ "$lines" -le "$room_lines" ]; }; then',
+      '  inroom=yes',
       '  if fam=$(node "$FACTORY_TOOLS/split-family" 2>&1); then',
       '    lookup=$(printf \'%s\\n\' "$fam" | grep \'^LOOKUP:\' | tail -1)',
       '    if [ "$lookup" != "LOOKUP: ok" ]; then',
@@ -2910,6 +2954,11 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '      esac',
       '      echo "could not check whether this issue is a split part ($reason); the size limit holds"',
       '    elif [ "$(printf \'%s\\n\' "$fam" | grep \'^FAMILY:\' | tail -1)" = "FAMILY: part" ]; then',
+      '      if foundry_part; then',
+      `        echo "over the size limit, but within the room of a split part (at most ${SPLIT_PART_ROOM_PCT}% over: $room_files files, $room_lines lines) — a split part the Foundry made, built as one change"`,
+      '        echo "SIZE: room"',
+      '        exit 0',
+      '      fi',
       '      if trusted_text; then',
       `        echo "over the size limit, but within the room of a split part (at most ${SPLIT_PART_ROOM_PCT}% over: $room_files files, $room_lines lines) — built as one change"`,
       '        echo "SIZE: room"',
@@ -2922,7 +2971,17 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '  fi',
       'fi',
       'mech=$(printf \'%s\\n\' "$out" | grep -E \'^MECHANICAL: *[Yy][Ee][Ss]([^A-Za-z]|$)\' | tail -1)',
-      '[ -n "$mech" ] || { echo "SIZE: over"; exit 0; }',
+      // Over the room, no MECHANICAL line: a split part the Foundry made gets its plan fitted once (fit_plan) before the issue is split.
+      'if [ -z "$mech" ]; then',
+      '  if [ -z "$inroom" ] && [ -z "${FACTORY_RAN_FIT_PLAN:-}" ] && foundry_part; then',
+      `    echo "over the room of a split part the Foundry made (at most ${SPLIT_PART_ROOM_PCT}% over: $room_files files, $room_lines lines): the plan is fitted to the room once (fit_plan)"`,
+      '    echo "SIZE: fit"',
+      '    echo "=== THE PLAN ==="',
+      '    printf \'%s\\n\' "$out"',
+      '    exit 0',
+      '  fi',
+      '  echo "SIZE: over"; exit 0',
+      'fi',
       'why=$(printf \'%s\\n\' "$mech" | sed \'s/^MECHANICAL: *[Yy][Ee][Ss] *//; s/^— *//; s/^- *//; s/^: *//\')',
       'if printf \'%s\\n\' "$mech" | grep -qiE \'owner.s exception|one change\'; then',
       '  trusted_text || { echo "the owner\'s exception does not count: nobody with write access wrote or last edited the issue text (${checked:-could not check})"; echo "SIZE: over"; exit 0; }',
@@ -2930,8 +2989,37 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'echo "over the size limit, but mechanical — built as one change${why:+: $why}"',
       'echo "SIZE: mechanical"',
     ].join("\n"),
-    routes: [{ if: "^SIZE: over\\s*$", goto: "force_split" }],
+    routes: [{ if: "^SIZE: fit\\s*$", goto: "fit_plan" }, { if: "^SIZE: over\\s*$", goto: "force_split" }],
     on_success: "risk_gate",
+  };
+  // A split part the Foundry made is over its room: the planner writes the plan again once to fit (a new session; it only edits text).
+  const fitPlan = {
+    id: "fit_plan",
+    type: "claude",
+    model: "claude-opus-5-5",
+    effort: "high",
+    jump_only: true,
+    max_visits: 1,
+    max_budget_usd: 4,
+    permission_mode: "dontAsk",
+    allowed_tools: ["Read", "Glob", "Grep"],
+    description: "A split part the Foundry made is over its room: rewrite the plan once to fit the room",
+    prompt: [
+      "This issue is a split part the Foundry made. Its plan is over the room a split part has:",
+      "{{steps.size_gate.output}}",
+      "",
+      "The issue:",
+      "{{steps.pull_ticket.output}}",
+      "",
+      "Write the whole plan again so that it fits the room (the numbers above): a smaller design that still meets every acceptance criterion of the issue (reuse existing code, leave out what the issue does not ask for; tests and docs do not count). Do not split the issue and never ask how to get more room. Keep the same sections and every decision that does not change the size. Update the SIZE and AREAS lines to the new plan, honestly: the Foundry checks them again. Keep RISK_SCORE and RISK_REASON (raise the score if the smaller design is riskier). Keep the SKILL_REQUEST line (drop a skill the plan no longer needs). Do not write a MECHANICAL line.",
+      "If it cannot fit without dropping an acceptance criterion, write it as small as you can with its honest SIZE line: the Foundry then splits the issue.",
+      "",
+      ...AGENT_RULES,
+      "",
+      "End with exactly one line: PLAN_STATUS: READY",
+    ].join("\n"),
+    on_success: "size_gate",
+    on_failure: "size_gate",
   };
   // The prompt of force_split: the size limit and a story that keeps timing out in implement ({{steps.implement.too_big}}) both come here.
   const forceSplitPrompt = (own) => [
@@ -2946,12 +3034,11 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     "",
     ...SPLIT_FORMAT.map((l) => l.replace(/^  /, "")),
     "",
-    "Answer NEEDS_INFO instead only when the rule above stops you from proposing new parts (ask the owner how to change the existing parts), or when coding ran out of time and you advise against a split (say why, and ask the owner what to do). Write the questions in this form:",
-    ...QUESTION_FORMAT.map((l) => l.replace(/^  /, "")),
+    "If the rule above stops you from proposing new parts, or coding ran out of time and you advise against a split, do not ask the owner: write the plan again against the existing parts without changing them, say in it what would need to change and why you advise against a split, and end with PLAN_STATUS: READY. The Foundry decides.",
     "",
     "Do not write a SKILL_REQUEST line.",
     "",
-    "End with exactly one line: PLAN_STATUS: TOO_BIG (or PLAN_STATUS: NEEDS_INFO in the case above)",
+    "End with exactly one line: PLAN_STATUS: TOO_BIG (or PLAN_STATUS: READY in the case above)",
   ].join("\n");
   const forceSplit = {
     id: "force_split",
@@ -2971,9 +3058,11 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       "Split this issue into smaller issues instead, each within the limit and buildable and testable on its",
       "own, in order. Use the plan you made (and the review notes, if any) for the parts.",
     ]),
-    routes: [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }, { if: "^PLAN_STATUS: NEEDS_INFO\\s*$", goto: "send_back" }],
-    on_success: "risk_gate", // it disagreed and kept the plan: continue with it
-    on_failure: "risk_gate",
+    // READY means the plan could not be split and is not fitted: send_back stops the run for the owner. The plan never goes on to
+    // risk_gate and implement, which would build it over the size limit (risk_gate reads only the plan, not this output).
+    routes: [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }, { if: "^PLAN_STATUS: NEEDS_INFO\\s*$", goto: "send_back" }, { if: "^PLAN_STATUS: READY\\s*$", goto: "send_back" }],
+    on_success: "send_back",
+    on_failure: "send_back",
   };
   // The daily flow has no plan session to resume and no risk_gate: it reads the issue itself, and an answer without a split or a question ends the run.
   const dailyForceSplit = {
@@ -3614,6 +3703,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     run: [
       FRESH_PLAN,
       'plan="${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}"; printf \'%s\\n\' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^AREAS:" || plan="$FACTORY_OUT_PLAN"',
+      // A fresh, READY fitted plan (fit_plan) is the plan that is built: its areas are locked. A fit that is not READY changes nothing.
+      'if printf \'%s\\n\' "$FACTORY_OUT_FIT_PLAN" | grep -q "^PLAN_STATUS: READY" && printf \'%s\\n\' "$FACTORY_OUT_FIT_PLAN" | grep -q "^AREAS:"; then plan="$FACTORY_OUT_FIT_PLAN"; fi',
       'areas=$(printf \'%s\\n\' "$plan" | sed -n \'s/^AREAS: *//p\' | tail -1 | tr -d \'`\')',
       '[ -n "$areas" ] || areas="*"',
       'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" $(printf \'%s\' "$areas" | tr \',\' \' \') --wait-sec 0); code=$?',
@@ -4805,6 +4896,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     ...planPhase("size_gate", { risk: true, split: true, sized: true, reviseAbove: true, catalogue: true, alreadyFixed: true }),
     ...splitSteps.map((x) => (x.id === "split_gate" ? hotfixSplitGate(x) : x.id === "create_split" ? familyCreateSplit(x) : x)),
     sizeGate,
+    fitPlan,
     forceSplit,
     hotfixRiskGate(riskGate),
     planRewrite,
@@ -7157,7 +7249,7 @@ write("epic-questions", {
   workspace: "empty",
   defaults: { timeout_sec: 2400 },
   limits: { max_cost_usd: 10 },
-  vars: { github_repo: "owner/repo", issues: "", needs_info_label: "Factory_needs_info", forbidden_paths: "", develop_branch: "" },
+  vars: { github_repo: "owner/repo", issues: "", needs_info_label: "Factory_needs_info", status_label_names: "[]", forbidden_paths: "", develop_branch: "" },
   steps: [
     {
       ...clone,

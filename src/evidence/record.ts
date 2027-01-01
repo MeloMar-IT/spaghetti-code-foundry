@@ -17,7 +17,8 @@ import {
   CommitSchema, GitIdentitySchema, isSafeRelativePath, modelIdentityOf, PullRequestIdentitySchema, RepositorySchema, StepIdSchema, ToolIdentitySchema,
   type Actor, type ArtifactRef, type GitIdentity, type ModelIdentity, type PullRequestIdentity, type StepIdentity, type TestResult,
 } from "./identity.js";
-import { StepReliabilitySchema, type Denial, type StepReliability } from "./schema.js";
+import { StepReliabilitySchema, type Denial, type ProvenanceFields, type StepReliability } from "./schema.js";
+import { pathsBaseOf } from "../engine/diff.js";
 import { HOME_REPORT_FILE } from "../test-home.js";
 import { emitTelemetry,telemetryEnabled } from "../telemetry/telemetry.js";
 import { telemetryFromEvidence } from "../telemetry/envelope.js";
@@ -94,10 +95,19 @@ function pullRequestOf(vars: Record<string, string> | undefined): PullRequestIde
   return pr.success ? pr.data : undefined;
 }
 
-function headCommit(run: Pick<RunSummary, "workdir" | "baseSha" | "containerStarts" | "runDir">): string | undefined {
+/**
+ * The commit a run's work began from, as the end events name it (#2108): the base of the changes (`pathsBaseOf`: in an empty
+ * workspace the HEAD read after its first checkout), when it is a full commit id.
+ */
+export function evidenceBaseCommit(run: Pick<RunSummary, "flowDef" | "pathsBaseSha" | "baseSha">): string | undefined {
+  const base = pathsBaseOf(run);
+  return CommitSchema.safeParse(base).success ? base : undefined;
+}
+
+function headCommit(run: Pick<RunSummary, "workdir" | "flowDef" | "pathsBaseSha" | "baseSha" | "containerStarts" | "runDir">): string | undefined {
   // a run in a run container: HEAD as the server recorded it during the run; no git on the host (#1473)
   if (ranInContainer(run)) return recordedHead(run.runDir);
-  if (!run.baseSha) return undefined;
+  if (!evidenceBaseCommit(run)) return undefined;
   return runHeadCommit(run);
 }
 
@@ -175,19 +185,27 @@ export class RunRecorder {
     this.put(() => ({ type: "run.resumed", from, by, ...(healer ? { healer } : {}) }));
   }
 
+  /** The setup of this start (#2108). The fields are gathered, and checked against the schema, before this is called. */
+  provenance(fields: ProvenanceFields): void {
+    this.put(() => ({ type: "run.provenance", ...fields }));
+  }
+
   /** The end of one start of the run: its last event until it is started again. */
-  ended(run: Pick<RunSummary, "status" | "state" | "workdir" | "baseSha" | "branch" | "vars" | "containerStarts" | "runDir">, o: { failedStep?: StepIdentity; cancelledBy?: Actor } = {}): void {
+  ended(run: Pick<RunSummary, "status" | "state" | "workdir" | "flowDef" | "pathsBaseSha" | "baseSha" | "branch" | "vars" | "containerStarts" | "runDir">, o: { failedStep?: StepIdentity; cancelledBy?: Actor } = {}): void {
     this.put(() => {
+      // the end events name the base: an empty workspace has no checkout at the start, and the verifier rebuilds the manifest from the events (#2108)
+      const baseId = gitIdentity(evidenceBaseCommit(run), run);
+      const base = baseId ? { base: baseId } : {};
       switch (run.status) {
         case "succeeded": {
           const final = gitIdentity(headCommit(run), run);
           const pullRequest = pullRequestOf(run.vars);
-          return { type: "run.completed", ...(final ? { final } : {}), ...(pullRequest ? { pullRequest } : {}) };
+          return { type: "run.completed", ...(final ? { final } : {}), ...(pullRequest ? { pullRequest } : {}), ...base };
         }
         case "failed":
-          return { type: "run.failed", ...(o.failedStep ? { step: o.failedStep } : {}) };
+          return { type: "run.failed", ...(o.failedStep ? { step: o.failedStep } : {}), ...base };
         case "cancelled":
-          return { type: "run.cancelled", by: o.cancelledBy ?? SYSTEM_ACTOR };
+          return { type: "run.cancelled", by: o.cancelledBy ?? SYSTEM_ACTOR, ...base };
         case "stopped":
         case "waiting": {
           const at = run.state?.next;

@@ -23,6 +23,7 @@ import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startRunDocker } from "./run-docker.mjs";
+import { startConnectorRelay, validateRelaySpec } from "./connector-relay.mjs";
 
 export const PROTOCOL = 3;
 /** The run's credentials (#1452): `credentials` mode writes them here from stdin; a step names them by id. */
@@ -115,7 +116,14 @@ export function validateRequest(raw, id) {
     if (!ok) return { ok: false, error: "the Codex folder is not valid" };
     codexHome = { push: h.push };
   }
-  return { ok: true, request: { cmd: r.cmd, args: r.args, cwd: r.cwd, env: r.env, stdin: r.stdin, credentials, ...(codexHome ? { codexHome } : {}) } };
+  // the connector relay of the step (#2126): checked as a whole, never partly accepted
+  let connectorRelay;
+  if (r.connectorRelay !== undefined) {
+    const c = validateRelaySpec(r.connectorRelay);
+    if (!c.ok) return { ok: false, error: c.error };
+    connectorRelay = c.spec;
+  }
+  return { ok: true, request: { cmd: r.cmd, args: r.args, cwd: r.cwd, env: r.env, stdin: r.stdin, credentials, ...(codexHome ? { codexHome } : {}), ...(connectorRelay ? { connectorRelay } : {}) } };
 }
 
 // ── the Codex folder of a run container (#1511) ──
@@ -517,6 +525,22 @@ export async function runStep(o) {
     stepEnv = { ...stepEnv, CODEX_HOME: codexDir };
     afterEnd = () => clearCodexLogin(codexDir);
   }
+  // the connector relay (#2126): up before the agent starts, down when it ends. A port that cannot be taken fails the step.
+  let relay;
+  if (req.connectorRelay) {
+    try {
+      relay = await startConnectorRelay({ requestsDir, resultsDir, spec: req.connectorRelay, pollMs: o.connectorRelayPollMs, waitMs: o.connectorRelayWaitMs });
+    } catch {
+      release();
+      afterEnd?.();
+      return failure("the connector relay could not start in the run container");
+    }
+  }
+  const closeRelay = async () => {
+    const r = relay;
+    relay = undefined;
+    await r?.close();
+  };
   const hidden = Object.values(all ?? {});
   const outMask = makeMasker(hidden);
   const errMask = makeMasker(hidden);
@@ -562,6 +586,7 @@ export async function runStep(o) {
       clearInterval(watcher);
       o.signal?.removeEventListener("abort", onAbort);
       signalGroup("SIGKILL"); // what the step left running does not outlive it
+      await closeRelay();
       flushOutput(); // the characters kept back for the masker
       await endStream(out);
       await endStream(err);
@@ -647,6 +672,7 @@ export async function runStep(o) {
   try {
     return await finished;
   } finally {
+    await closeRelay();
     release();
   }
 }

@@ -307,6 +307,7 @@ async function runMode(dir, o) {
     const summaryOrError = await Promise.resolve().then(() => runFlow(parseFlow(CHECK_FLOW, "container-check"), {
       task: "container check",
       repo: home,
+      runsDir: join(home, "runs"),
       vars: { github_repo: CHECK_REPO },
       owner: user.id,
       source: "cli",

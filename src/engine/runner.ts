@@ -61,7 +61,7 @@ import { reviewRulesEnv } from "../auth/review-rules.js";
 import { recordRepoImageBase, repoRunImageFor } from "../containers/repo-run-image.js";
 import { KeptStepUnknownError } from "../containers/kept-steps.js";
 import { releaseVersion } from "../containers/run-image.js";
-import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, replaceRunContainer, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
+import { containerImageRefusal, containerRunRefusal, keepsThroughRestart, runContainersOn, socketClient, replaceRunContainer, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
 import { collectDeps, depsBeforeStep, noteContainerDeps, prepareRecorded } from "./run-deps.js";
 import { DOCKER_HOLD_MS, DOCKER_SHARING_STOPPED, forgetRunHeartbeat, holdShellRetry, type HoldResult } from "../containers/heartbeats.js";
 
@@ -106,6 +106,7 @@ import type { Actor } from "../evidence/identity.js";
 import { logAutonomyProblems, recordRunAutonomy, runAutonomyAtStart, runAutonomyOnResume } from "../governance/run-autonomy.js";
 import { AutonomyLevelSchema, autonomyOfRun, autonomyRefuses } from "../governance/autonomy.js";
 import { dropRunEvidence, finalizeRunEvidence } from "../evidence/finalize.js";
+import { gatherProvenance, startProvenanceProbes } from "../evidence/provenance.js";
 import { homeWatchEnv, recordHomeChanges } from "../test-home.js";
 import { governanceCheckFailed, isProductionRun, type GovernanceDecision } from "../promotion/governance.js";
 import { flowFileId } from "../promotion/flow-id.js";
@@ -287,6 +288,7 @@ export function effectiveVars(flow: Flow, repo: string, given: Record<string, st
 
 /** Start a new run of a flow. */
 export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary> {
+  startProvenanceProbes(); // the versions a run records are asked for in the background, once per process (#2108)
   const config = opts.config ?? loadConfig();
   configureTelemetry(config);
   const unknownConnectors = unknownFlowConnectors(flow.steps, config.connectors);
@@ -412,8 +414,9 @@ async function startClaimed(flow: Flow, opts: RunOptions, config: Config, summar
     const ws = prepareWorkspace(flow.workspace, opts.repo, runDir, runId);
     summary.workdir = ws.workdir;
     summary.branch = ws.branch;
-    // a run in a container with an empty workspace has no repository yet, and the host never runs git in its folder (#1469)
-    if (!(runContainersOn(config) && flow.workspace === "empty")) {
+    // An empty workspace has no repository yet: a run in a container never has git run in its folder on the host (#1469), and on the
+    // host `git rev-parse` there could find the repository that holds the run folder. Its base is read after its first checkout (#2108).
+    if (flow.workspace !== "empty") {
       try {
         summary.baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ws.workdir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
       } catch {
@@ -482,6 +485,7 @@ async function promotionRefused(summary: RunSummary, opts: RunOptions, config: C
 
 /** Continue a stopped, failed, cancelled, interrupted or waiting run. */
 export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
+  startProvenanceProbes();
   const config = opts.config ?? loadConfig();
   configureTelemetry(config);
   recoverRunBeforeRead(opts.runsDir, opts.runId);
@@ -583,6 +587,10 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const evidence = runRecorder(summary);
   evidence.queued(opts.queuedAt);
   evidence.resumed(from, opts.actor ?? SYSTEM_ACTOR, resumeHealer(opts));
+  // the setup of this start (#2108), right after the resume: the policy is built here once, and `drive` goes on with it
+  const packs = loadRunPacks(summary, config);
+  const policy = runPolicy(summary, config, liveLog(summary, opts), evidence, undefined, packs);
+  evidence.provenance(gatherProvenance(summary, { inContainer: runContainersOn(config), policy }));
   // a risky check that the end of its process cut off: its record and its end event are finished before any step runs (#1128)
   const pending = recoverRiskyStep(summary);
   if (pending) {
@@ -610,7 +618,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
     summary.retryStep = undefined;
     return finish(summary, opts, config, { outcome: "failed", reason: `step "${retryOver.step}" failed: timed out`, next: summary.state.next, lastOutput: "", problem: { cause: "time-limit", step: retryOver.step } });
   }
-  return drive(summary, opts, config, { startAt: cloneFrom ?? sourceFrom ?? from, decision });
+  return drive(summary, opts, config, { startAt: cloneFrom ?? sourceFrom ?? from, decision }, { policy, packs });
 }
 
 /** The healing record of a resume (#1568): an interruption nobody saved yet, then who started the run again. Saved with the resumed run. */
@@ -640,8 +648,11 @@ async function drive(
   opts: CommonOptions,
   config: Config,
   resume: { startAt: string; decision?: Engine["decision"] } | null,
-  /** A new run has asked `run.start` already (before its workspace was made): its policy goes on here. */
-  early?: { policy: RunPolicy },
+  /**
+   * A new run has asked `run.start` already (before its workspace was made): its policy goes on here. A resume builds its policy
+   * and reads its packs before (for `run.provenance`): it gives both, and `run.start` is asked here.
+   */
+  early?: { policy: RunPolicy; packs?: LoadedPack[] },
 ): Promise<RunSummary> {
   const log = liveLog(summary, opts);
   const lost = () => opts.driver?.lost() ?? false;
@@ -649,7 +660,7 @@ async function drive(
   evidence.muted = lost;
   // before anything else of this start, also before the early failure paths below
   // a resume reads the packs once: the policy and the governance check use the same list
-  const packs = early ? undefined : loadRunPacks(summary, config);
+  const packs = early ? early.packs : loadRunPacks(summary, config);
   const policy = early ? early.policy : runPolicy(summary, config, log, evidence, undefined, packs);
   if (packs) {
     const start = policy?.at("run.start");
@@ -875,7 +886,10 @@ async function drive(
   const marker = markRunning(summary.runId, summary.workspace);
   if (!marker) log("! the running marker could not be written; area locks of this run follow its run.json");
   let result: LoopResult;
-  if (!resume) engine.evidence?.started(summary);
+  if (!resume) {
+    engine.evidence?.started(summary);
+    engine.evidence?.provenance(gatherProvenance(summary, { inContainer, policy }));
+  }
   const client = opts.containerClient ?? socketClient(target);
   let box: StepContainer | undefined;
   try {
@@ -1494,7 +1508,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
           res = { ok: false, output: "", error: DOCKER_SHARING_STOPPED, dockerSharing: true };
           ranAndFailed = false; // nothing ran: the failure is not retried
         } else {
-          if (top && (step.type === "claude" || step.type === "shell")) engine.keptStepId = step.id;
+          if (keepsThroughRestart(step, top)) engine.keptStepId = step.id;
           try {
             res = await executeStep(step, scope, engine, logFile, meter);
           } catch (e) {

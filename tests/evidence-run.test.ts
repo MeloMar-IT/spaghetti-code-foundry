@@ -9,6 +9,8 @@ import { cancelWaitingRun, resumeRun, runFlow, type RunSummary } from "../src/en
 import { readEvidenceChain } from "../src/evidence/chain.js";
 import { sha256Hex } from "../src/evidence/identity.js";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
+import { provenanceProbesSettled, resetProvenanceProbes, startProvenanceProbes } from "../src/evidence/provenance.js";
+import { verifyRunEvidence } from "../src/evidence/verify.js";
 import type { EvidenceEvent } from "../src/evidence/schema.js";
 import { parseFlow } from "../src/flow/load.js";
 import { Scheduler } from "../src/queue/scheduler.js";
@@ -35,8 +37,8 @@ afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 const start = (yaml: string, o: Partial<Parameters<typeof runFlow>[1]> = {}) => runFlow(parseFlow(yaml), { task: "the task with sk-secret-in-task", repo, runsDir, claudeBin, config: cfg(), ...o });
 const text = (s: Pick<RunSummary, "runDir">) => readFileSync(join(s.runDir, "evidence.jsonl"), "utf8");
 const events = (s: Pick<RunSummary, "runDir">): EvidenceEvent[] => text(s).split("\n").filter(Boolean).map((l) => parseEvidenceEventLine(l));
-/** The events without the decisions of the policy, which every run has: for lookups by place. */
-const steps = (s: Pick<RunSummary, "runDir">) => events(s).filter((e) => e.type !== "policy.decided" && e.type !== "run.autonomy");
+/** The events without the decisions of the policy and the setup of the start, which every run has: for lookups by place. */
+const steps = (s: Pick<RunSummary, "runDir">) => events(s).filter((e) => e.type !== "policy.decided" && e.type !== "run.autonomy" && e.type !== "run.provenance");
 const types = (s: Pick<RunSummary, "runDir">) => steps(s).map((e) => e.type + ("step" in e && e.step ? `:${e.step.id}` : ""));
 /** Every stream: places 0, 1, 2, … and no id twice. */
 const inOrder = (s: Pick<RunSummary, "runDir">) => {
@@ -122,6 +124,59 @@ steps:
     expect(s.status).toBe("succeeded");
     expect(types(s)).toEqual(["run.created", "run.started", "step.started:build", "step.started:x", "step.completed:x", "step.completed:build", "run.completed"]);
     expect(steps(s)[4]).toMatchObject({ step: { id: "x", visit: 1, type: "shell", parent: "build" }, artifacts: [{ path: "logs/001-build__x.log" }] });
+  });
+
+  describe("run.provenance (#2108)", () => {
+    const FLOW = "name: ap\nworkspace: inplace\nsteps:\n  - {id: a, type: shell, run: echo one}\n  - {id: ok, type: approval, message: \"go on?\"}\n  - {id: b, type: shell, run: echo two}\n";
+    /** Probes of a test: nothing is started, and the Foundry has the version it is given. */
+    const probes = (version: string) => {
+      resetProvenanceProbes();
+      startProvenanceProbes({ readPackageVersion: () => version, run: async () => "codex-cli 0.46.0", claudeBin: async () => "claude", claudePath: async () => "2.1.0", codexBin: () => "codex" });
+    };
+    afterEach(() => resetProvenanceProbes());
+    const provenance = (s: Pick<RunSummary, "runDir">) => events(s).filter((e): e is Extract<EvidenceEvent, { type: "run.provenance" }> => e.type === "run.provenance");
+    const after = (s: Pick<RunSummary, "runDir">, type: string) => {
+      const all = events(s);
+      return all.flatMap((e, i) => (e.type === type ? [all[i + 1]?.type] : []));
+    };
+
+    it("is written right after run.started, with the setup of the run", async () => {
+      probes("1.0.0");
+      await provenanceProbesSettled();
+      const s = await start(TWO);
+      expect(after(s, "run.started")).toEqual(["run.provenance"]);
+      const [p] = provenance(s);
+      expect(p).toMatchObject({ foundry: { version: "1.0.0" }, node: process.versions.node, agents: { claude: "2.1.0", codex: "0.46.0" }, flow: { name: "two" }, blocks: [], policyPacks: [{ id: "foundry.baseline" }] });
+      // the flow hash is the one of the manifest, and the pack hash the one the decisions of that pack carry
+      expect(p!.flow.sha256).toBe(JSON.parse(readFileSync(join(s.runDir, "evidence.json"), "utf8")).flow.sha256);
+      const decision = events(s).flatMap((e) => (e.type === "policy.decided" && e.decision.policy.id === "foundry.baseline" ? [e.decision] : []))[0];
+      expect(p!.policyPacks).toEqual([{ id: "foundry.baseline", sha256: decision!.packSha256 }]);
+      expect(text(s)).not.toContain(tmp);
+    });
+
+    it("is written after every resume, and a resume after an update shows both versions", async () => {
+      probes("1.0.0");
+      const s = await start(FLOW);
+      expect(s.status).toBe("waiting");
+      probes("2.0.0"); // the Foundry was updated and restarted
+      const r = await resumeRun({ runId: s.runId, runsDir, claudeBin, config: cfg(), decision: { approved: true, by: "someone" }, actor: { kind: "cli" } });
+      expect(r.status).toBe("succeeded");
+      expect(after(r, "run.started")).toEqual(["run.provenance"]);
+      expect(after(r, "run.resumed")).toEqual(["run.provenance"]);
+      expect(provenance(r).map((p) => p.foundry.version)).toEqual(["1.0.0", "2.0.0"]);
+      expect(verifyRunEvidence(r.runDir, r.runId)).toMatchObject({ status: "verified" });
+      inOrder(r);
+    });
+
+    it("never stops the stream when every probe fails: the values are unknown", async () => {
+      resetProvenanceProbes();
+      startProvenanceProbes({ readPackageVersion: () => "not a version", run: () => Promise.reject(new Error("no")), claudeBin: () => Promise.reject(new Error("no")), claudePath: () => Promise.reject(new Error("no")), codexBin: () => "codex" });
+      await provenanceProbesSettled();
+      const s = await start(TWO);
+      expect(s.status).toBe("succeeded");
+      expect(provenance(s)[0]).toMatchObject({ foundry: { version: "unknown", commit: "unknown" }, agents: { claude: "unknown", codex: "unknown" } });
+      expect(verifyRunEvidence(s.runDir, s.runId)).toMatchObject({ status: "verified" });
+    });
   });
 
   it("stops at an approval step, and records who approved or rejected", async () => {

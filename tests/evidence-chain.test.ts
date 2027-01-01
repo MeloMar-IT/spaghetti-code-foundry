@@ -9,6 +9,7 @@ import { sha256Hex } from "../src/evidence/identity.js";
 import { RunEvidenceSchema, type EvidenceEvent } from "../src/evidence/schema.js";
 import { EvidenceStream } from "../src/evidence/stream.js";
 import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
+import { fixtureChain } from "./fixtures/evidence-runs.js";
 
 /**
  * Golden vectors. The canonical texts are written out here by hand, and their hashes were made outside this code
@@ -298,6 +299,49 @@ describe("the manifest of a chain", () => {
     const old = chained([{ type: "run.resumed", from: "a", by: { kind: "cli" } }, { type: "run.completed" }]);
     expect(() => build(old)).toThrow(/do not begin with the start of the run/);
     expect(() => buildRunEvidence([], { terminalHash: HASH[0], flowSha256: FLOW, finalizedAt: AT })).toThrow(NotFinalizable);
+  });
+
+  describe("the base on the end events and a stream of two versions (#2108)", () => {
+    const CREATED = { type: "run.created", time: "2026-01-31T12:00:00.000Z", flow: { name: "demo" }, by: { kind: "cli" } };
+    const sha = (c: string) => c.repeat(40);
+    const PROVENANCE = { foundry: { version: "0.17.0", commit: "unknown" }, node: "22.11.0", agents: { claude: "unknown", codex: "unknown" }, flow: { name: "demo", sha256: "unknown" }, blocks: [], skillLocks: [], policyPacks: [] };
+    const read = (bodies: Record<string, unknown>[], version: number | ((seq: number) => number) = EVIDENCE_EVENT_VERSION) => {
+      const { lines, terminalHash } = fixtureChain(bodies, "20260131-120000-ab12", version);
+      const chain = readEvidenceChain(lines, "20260131-120000-ab12");
+      if (!chain.ok) throw new Error(chain.message);
+      return buildRunEvidence(chain.events, { terminalHash, flowSha256: "f".repeat(64), finalizedAt: "2026-01-31T13:00:00.000Z" });
+    };
+
+    it("takes base and final from the end event, with nothing in run.started (an empty workspace)", () => {
+      const m = read([CREATED, { type: "run.started", time: "2026-01-31T12:00:00.100Z" }, { type: "run.provenance", time: "2026-01-31T12:00:00.200Z", ...PROVENANCE }, { type: "run.completed", time: "2026-01-31T12:00:01.000Z", base: { commit: sha("a") }, final: { commit: sha("b") } }]);
+      expect(m.git).toEqual({ base: sha("a"), final: sha("b") });
+    });
+
+    it("has a base and no final for a run that failed, and none for a run that names none", () => {
+      const started = { type: "run.started", time: "2026-01-31T12:00:00.100Z" };
+      expect(read([CREATED, started, { type: "run.failed", time: "2026-01-31T12:00:01.000Z", base: { commit: sha("a") } }]).git).toEqual({ base: sha("a") });
+      expect(read([CREATED, started, { type: "run.cancelled", time: "2026-01-31T12:00:01.000Z", by: { kind: "cli" } }]).git).toEqual({});
+    });
+
+    it("verifies a stream that has no run.provenance after run.started (the process stopped between the two writes)", () => {
+      const m = read([CREATED, { type: "run.started", time: "2026-01-31T12:00:00.100Z" }, { type: "run.completed", time: "2026-01-31T12:00:01.000Z" }]);
+      expect(m.status).toBe("succeeded");
+    });
+
+    it("reads a stream that began in version 15 and went on in version 16", () => {
+      // the version 15 lines are made by the independent fixture writer: no run.provenance and no base on an end event, as that Foundry wrote them
+      const bodies = [
+        CREATED,
+        { type: "run.started", time: "2026-01-31T12:00:00.100Z", base: { commit: sha("a") } },
+        { type: "run.failed", time: "2026-01-31T12:00:01.000Z" },
+        { type: "run.resumed", time: "2026-01-31T12:01:00.000Z", from: "a", by: { kind: "cli" } },
+        { type: "run.provenance", time: "2026-01-31T12:01:00.100Z", ...PROVENANCE },
+        { type: "run.completed", time: "2026-01-31T12:02:00.000Z", base: { commit: sha("a") }, final: { commit: sha("b") } },
+      ];
+      const m = read(bodies, (seq) => (seq < 3 ? 15 : 16));
+      expect(m.git).toEqual({ base: sha("a"), final: sha("b") });
+      expect(m.events.count).toBe(6);
+    });
   });
 
   it("hashes a flow definition by its canonical form, as it is stored", () => {

@@ -12,7 +12,7 @@ import { canonicalJson, eventHash } from "../src/evidence/canonical.js";
 import { readEvidenceChain } from "../src/evidence/chain.js";
 import { ARTIFACT_KINDS, STEP_TYPES, TestResultSchema } from "../src/evidence/identity.js";
 import { EVENT_MIGRATIONS } from "../src/evidence/parse.js";
-import { DenialSchema, EVIDENCE_EVENT_TYPES, EvidenceEventSchema } from "../src/evidence/schema.js";
+import { BLOCK_ID_RE, DenialSchema, EVIDENCE_EVENT_TYPES, EvidenceEventSchema, PROVENANCE_SKILL_LOCK_FILES } from "../src/evidence/schema.js";
 import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
 import { CONTEXT_OMISSION_REASONS } from "../src/context/schema.js";
 import { CONTEXT_OUTCOMES, RELIABILITY_RESULTS, RELIABILITY_VERDICTS } from "../src/evidence/schema.js";
@@ -162,9 +162,10 @@ const BASE: Record<string, Rec> = {
   "run.started": { type: "run.started", base: { commit: C1, branch: "feature/7-shop", repository: "acme/shop" } },
   "run.stopped": { type: "run.stopped", at: "test" },
   "run.resumed": { type: "run.resumed", from: "test", by: { kind: "cli" } },
-  "run.cancelled": { type: "run.cancelled", by: user },
-  "run.failed": { type: "run.failed", step: shell },
-  "run.completed": { type: "run.completed", final: { commit: C1 }, pullRequest: pr },
+  "run.provenance": { type: "run.provenance", foundry: { version: "0.17.0", commit: C1 }, node: "22.11.0", agents: { claude: "2.1.0", codex: "0.46.0-alpha.1" }, flow: { name: "issue-gitflow", sha256: "1".repeat(64) }, blocks: [{ id: "pull-ticket", sha256: "2".repeat(64) }], skillLocks: [{ file: "skill-lock.json", sha256: "3".repeat(64) }], policyPacks: [{ id: "foundry.baseline", sha256: "4".repeat(64) }] },
+  "run.cancelled": { type: "run.cancelled", by: user, base: { commit: C1 } },
+  "run.failed": { type: "run.failed", step: shell, base: { commit: C1, branch: "feature/7-shop" } },
+  "run.completed": { type: "run.completed", final: { commit: C1 }, pullRequest: pr, base: { commit: C1 } },
   "step.started": { type: "step.started", step: agent },
   "step.routed": { type: "step.routed", step: agent, model, fallbackFrom: { agent: "claude", provider: "anthropic", model: "opus", effort: "high" } },
   "step.profiled": { ...PROFILED, gaps: [{ kind: "files", restriction: "data-class" }, { kind: "shell", restriction: "sandbox-network", heldBy: "codex-sandbox" }], excess: [{ kind: "shell", operation: "run", field: "targets" }] },
@@ -246,6 +247,10 @@ const GEN: Rec[] = [
   { ...BASE["connector.called"], outcome: "refused", source: "broker" },
   // no answer reached the agent: no hash, and a tool that failed the name check
   { ...BASE["connector.called"], outcome: "failed", answerBytes: 0, answerSha256: undefined, tool: "?" },
+  // run.provenance: every value unknown, every lock file, and the lists unknown as a whole
+  { ...BASE["run.provenance"], foundry: { version: "unknown", commit: "unknown" }, node: "unknown", agents: { claude: "unknown", codex: "unknown" }, flow: { name: "x", sha256: "unknown" }, blocks: "unknown", skillLocks: "unknown", policyPacks: "unknown" },
+  ...PROVENANCE_SKILL_LOCK_FILES.map((file) => ({ ...BASE["run.provenance"], skillLocks: [{ file, sha256: "unknown" }] })),
+  { ...BASE["run.provenance"], blocks: [], skillLocks: [], policyPacks: [{ id: "a:b/c", sha256: "unknown" }] },
   ...AUTONOMY_LEVELS.map((level) => ({ type: "run.autonomy", level, flow: "plan-only" })),
   ...AUTONOMY_LEVELS.map((level) => ({ type: "run.autonomy", level, repository: level, flow: level })),
   { type: "run.autonomy", level: "plan-only", repository: "guarded-write", flow: "plan-only", resumed: true },
@@ -326,12 +331,14 @@ describe("drift guard: the copied lists and the event schema", () => {
       TOOL_KINDS, OPERATIONS, PROFILE_SOURCES, FIT_OUTCOMES, FIT_RESTRICTIONS, HELD_BY, UNREADABLE, EXCESS_FIELDS, REPO_EVIDENCE_OPERATIONS, REPO_OUTCOMES, REPO_REFUSALS,
       CONTEXT_OUTCOMES, CONTEXT_OMISSION_REASONS, RUN_CONTEXT_CODES, RELIABILITY_VERDICTS, RELIABILITY_RESULTS,
       COMPONENT_KINDS, GOVERNANCE_STATUSES, GOVERNANCE_OUTCOMES, GOVERNANCE_FAILURES, MAX_GOVERNED_COMPONENTS,
-      CONNECTOR_CALL_SOURCES, CONNECTOR_CALL_OUTCOMES, CONNECTOR_CALL_ACCESS,
+      CONNECTOR_CALL_SOURCES, CONNECTOR_CALL_OUTCOMES, CONNECTOR_CALL_ACCESS, PROVENANCE_SKILL_LOCK_FILES, BLOCK_ID_RE,
       RETRY_CAUSES: inline().retry, TEST_OUTCOMES: inline().test,
     };
     for (const [name, list] of Object.entries(lists)) expect(fromScript(name), name).toEqual(list);
     expect(inline().denial).toEqual(["approval", "tool", "policy"]);
     expect(source).toContain(`const EVIDENCE_EVENT_VERSION = ${EVIDENCE_EVENT_VERSION};`);
+    // the schema changed in evidence version 16 (#2108), so the validator moved to 1.7.0
+    expect(source).toContain('const VALIDATOR_VERSION = "1.7.0";');
   });
   it("has a body for every event type, and the migrations only set the version", () => {
     expect(Object.keys(BASE).sort()).toEqual([...EVIDENCE_EVENT_TYPES].sort());
@@ -489,6 +496,14 @@ describe("parity: events that are hashed and anchored but break the schema", () 
       one("a null where a step is optional", (e) => (e.step = null), "run.failed"),
       one("an unsafe artifact path", (e) => (e.artifacts[0].path = "../x"), "step.failed"),
       one("a bad commit", (e) => (e.final.commit = "abc"), "run.completed"),
+      one("a base that is a short commit", (e) => (e.base.commit = "abc"), "run.completed"),
+      one("a base on a failed run that is not an object", (e) => (e.base = "abc"), "run.failed"),
+      one("a provenance version with a v", (e) => (e.node = "v22.11.0"), "run.provenance"),
+      one("a provenance key nobody knows", (e) => (e.extra = 1), "run.provenance"),
+      one("201 blocks", (e) => (e.blocks = Array.from({ length: 201 }, (_, i) => ({ id: `b${i}`, sha256: "1".repeat(64) }))), "run.provenance"),
+      one("a skill lock file that is not listed", (e) => (e.skillLocks[0].file = "other.json"), "run.provenance"),
+      one("an upper-case hash", (e) => (e.policyPacks[0].sha256 = "A".repeat(64)), "run.provenance"),
+      one("a policy id with a space", (e) => (e.policyPacks[0].id = "a b"), "run.provenance"),
     ];
     expect(await all(cases)).toEqual(declared(cases));
   });

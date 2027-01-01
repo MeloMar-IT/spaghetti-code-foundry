@@ -237,6 +237,38 @@ describe("same step failing", () => {
     it("still counts a stop of red mode", () => {
       expect(find("same-step-failing", { runs: ids.map((i) => stopOf(i, "BASELINE: stopped — the issue names no failing tests to fix\n")) })).toHaveLength(1);
     });
+
+    const RED = "BASELINE: stopped — the issue names no failing tests to fix\n";
+    const C = "a".repeat(40);
+    const stopFor = (r: RunSummary, over: Partial<{ clean: boolean; failing: string[]; commit: string }> = {}) => ({
+      repo: "acme/app",
+      stop: { runId: r.runId, issue: Number(r.vars?.issue), branch: "develop", commit: over.commit ?? C, clean: over.clean ?? true, at: ago(MIN), failing: over.failing ?? ["a.B.c"], assertions: [] },
+    });
+
+    const liveRed = { repo: "acme/app", branch: "develop", commit: C, since: ago(HOUR), failing: ["a.B.c"] };
+
+    it("does not count red-mode stops that the recorded red state covers (#2107)", () => {
+      const runs = ids.map((i) => stopOf(i, RED));
+      expect(find("same-step-failing", { runs, baseStops: runs.map((r) => stopFor(r)), baseReds: [liveRed] })).toEqual([]);
+    });
+
+    it("still counts those stops when no red state was recorded, or it cannot be read", () => {
+      const runs = ids.map((i) => stopOf(i, RED));
+      const stops = runs.map((r) => stopFor(r));
+      expect(find("same-step-failing", { runs, baseStops: stops, baseReds: [] })).toHaveLength(1);
+      expect(find("same-step-failing", { runs, baseStops: stops })).toHaveLength(1);
+    });
+
+    it("still counts named stops that the red state does not cover (other failing tests, unclean lists)", () => {
+      const runs = ids.map((i) => stopOf(i, RED));
+      const f = find("same-step-failing", { runs, baseStops: runs.map((r, i) => stopFor(r, { clean: false, failing: [`t.T${i}`] })), baseReds: [liveRed] });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("same-step-failing|acme/app|issue-gitflow|baseline_tests");
+      // the covered issue 1 is left out; the three uncovered issues 2, 3 and 4 are counted
+      const all = [...runs, stopOf("4", RED)];
+      const uncovered = [stopFor(all[1]!, { failing: ["a.B.c", "x.Y.z"] }), stopFor(all[2]!, { failing: ["x.Y.z"] }), stopFor(all[3]!, { failing: ["x.Y.z"] })];
+      expect(find("same-step-failing", { runs: all, baseStops: [stopFor(all[0]!), ...uncovered], baseReds: [liveRed] })).toHaveLength(1);
+    });
   });
 
   // The real findings_confirm through the engine and the monitor is in tests/findings-stop-monitor-chain.test.ts (#2010).

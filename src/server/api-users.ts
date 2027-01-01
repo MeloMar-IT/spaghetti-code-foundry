@@ -6,7 +6,7 @@ import { checkLimitsPatch, getLimits, setDefaultLimits, setUserLimits, type Limi
 import { LookupError, findPersonId } from "../auth/lookup.js";
 import { StoreError } from "../auth/store.js";
 import {
-  AI_ASSIGNMENT_NOT_AUDITED, UserError, checkEmail, checkName, createUserWithLink, deleteUser, listUsers, getUser, listJiraAccounts, newPasswordLink, resetPassword, setJiraAccount, setStatus, updateUser, type DeletedUser, type PublicUser, type UserErrorCode,
+  AI_ASSIGNMENT_NOT_AUDITED, UserError, checkEmail, checkName, createUserWithLink, deleteUser, listUsers, getUser, listJiraAccounts, listLinearUsers, newPasswordLink, resetPassword, setJiraAccount, setLinearUser, setStatus, updateUser, type DeletedUser, type PublicUser, type UserErrorCode,
 } from "../auth/users.js";
 import { KeyError } from "../credentials/keychain.js";
 import { removeRunPictureCopies } from "../engine/workspace.js";
@@ -22,7 +22,7 @@ const INTERNAL = "the account list is not working; see the server log";
 const STATUS: Record<UserErrorCode, number> = {
   "bad-name": 400, "bad-email": 400, "bad-password": 400, "bad-role": 400, "email-taken": 409, "admin-exists": 409, "not-found": 404, "last-admin": 409, "has-password": 409,
   "wrong-password": 403, "no-password": 409, "bad-limits": 400, "provider-account": 409, "service-account": 409, "name-taken": 409, "bad-answer": 400,
-  blocked: 409, "break-glass": 409, changed: 409, "bad-jira-account": 400, "jira-account-taken": 409,
+  blocked: 409, "break-glass": 409, changed: 409, "bad-jira-account": 400, "jira-account-taken": 409, "bad-linear-user": 400, "linear-user-taken": 409,
 };
 
 /** Turns an error into a 4xx for input problems; anything else is logged (file and kind, never a path or value) and answered with a plain 500. */
@@ -35,7 +35,7 @@ export function lookupHttpError(e: LookupError): HttpError {
   return e.code === "ambiguous" ? new HttpError(409, e.message, undefined, { ids: e.ids }) : new HttpError(404, e.message);
 }
 
-const PERSON_ROUTES = new Set(["limits", "block", "unblock", "unlock", "app-repos", "link", "reset", "second-factor", "jira-account"]);
+const PERSON_ROUTES = new Set(["limits", "block", "unblock", "unlock", "app-repos", "link", "reset", "second-factor", "jira-account", "linear-user"]);
 
 /**
  * The server splits the decoded path, so `Team%2F` and `Team/` would both read as `Team` and could reach another account.
@@ -181,6 +181,9 @@ export const userRoutes: Route = async (ctx, req, res, seg, method, caller) => {
   // the Jira accounts mapped to people (#1947): before the person routes too
   if (seg.length === 2 && seg[1] === "jira-accounts" && method === "GET") return send(res, 200, { accounts: guardedUsers(ctx, () => listJiraAccounts()) }), true;
 
+  // the Linear users mapped to people (#2100)
+  if (seg.length === 2 && seg[1] === "linear-users" && method === "GET") return send(res, 200, { users: guardedUsers(ctx, () => listLinearUsers()) }), true;
+
   const raw = seg[1];
   if (raw === undefined || seg.length > 3) return false;
   if (seg.length === 3 && !PERSON_ROUTES.has(seg[2]!)) return false;
@@ -203,6 +206,17 @@ export const userRoutes: Route = async (ctx, req, res, seg, method, caller) => {
       throw new HttpError(400, 'the body must be {"accountId": "<Jira account id>"} or {"accountId": null}');
     }
     const r = guardedUsers(ctx, () => setJiraAccount(id, accountId, { by }));
+    return send(res, 200, { changed: r.changed }), true;
+  }
+
+  if (seg.length === 3 && seg[2] === "linear-user" && method === "PUT") {
+    const body = await readJson(req);
+    const keys = Object.keys(body);
+    const linearUserId = body.linearUserId;
+    if (keys.length !== 1 || keys[0] !== "linearUserId" || (linearUserId !== null && typeof linearUserId !== "string")) {
+      throw new HttpError(400, 'the body must be {"linearUserId": "<Linear user id>"} or {"linearUserId": null}');
+    }
+    const r = guardedUsers(ctx, () => setLinearUser(id, linearUserId, { by }));
     return send(res, 200, { changed: r.changed }), true;
   }
 

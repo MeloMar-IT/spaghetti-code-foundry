@@ -158,8 +158,9 @@ describe("connectorTargetRefusal", () => {
     expect(connectorTargetRefusal({ ...p, agent: "codex" })).toContain("[connector-plugin-codex]");
     expect(connectorTargetRefusal({ ...p, agent: "copilot" })).toContain("[connector-copilot]");
     expect(connectorTargetRefusal({ ...p, via: true })).toContain("[connector-api]");
-    expect(connectorTargetRefusal({ ...p, container: true })).toContain("[connector-container]");
-    expect(connectorTargetRefusal({ ...p, container: true, hosts: { listed: [], gaps: [] } })).toContain("[connector-host]");
+    // plugin code runs in the server, so the container's host list does not limit it (#2126)
+    expect(connectorTargetRefusal({ ...p, container: true })).toContain("[connector-container-plugin]");
+    expect(connectorTargetRefusal({ ...p, container: true, hosts: { listed: ["docs"], gaps: [] } })).toContain("[connector-container-plugin]");
     expect(connectorTargetRefusal({ ...o, requested: [] })).toBeUndefined();
   });
 
@@ -197,14 +198,21 @@ describe("connectorTargetRefusal", () => {
 
   it("refuses the API runner, a run container, Claude's open modes and a name collision", () => {
     expect(connectorTargetRefusal({ ...o, via: true })).toContain("[connector-api]");
-    expect(connectorTargetRefusal({ ...o, container: true })).toContain("[connector-container]");
+    // #2126: a container with no host listing is refused (fail closed)
+    expect(connectorTargetRefusal({ ...o, container: true })).toContain("[connector-host]");
     // #1743: a granted connector that is not on the container's list gets the more precise reason first
     const off = { listed: [] as string[], gaps: [{ id: "jira", why: "a wildcard" }] };
     const r = connectorTargetRefusal({ ...o, container: true, hosts: off });
     expect(r).toContain("[connector-host]");
     expect(r).toContain("jira (a wildcard)");
     expect(connectorTargetRefusal({ ...o, container: true, hosts: { listed: [], gaps: [] } })).toContain("its hosts are not on the run container's list");
-    expect(connectorTargetRefusal({ ...o, container: true, hosts: { listed: ["jira"], gaps: [] } })).toContain("[connector-container]");
+    // #2126: Claude Code in a run container uses a granted connector whose hosts are listed; the old text is gone
+    expect(connectorTargetRefusal({ ...o, container: true, hosts: { listed: ["jira"], gaps: [] } })).toBeUndefined();
+    expect(connectorTargetRefusal({ ...o, agent: "codex", container: true, hosts: { listed: ["jira"], gaps: [] } })).toContain("[connector-container-codex]");
+    expect(connectorTargetRefusal({ ...o, agent: "copilot", container: true, hosts: { listed: ["jira"], gaps: [] } })).toContain("[connector-copilot]");
+    expect(connectorTargetRefusal({ ...o, permissionMode: "bypassPermissions", container: true, hosts: { listed: ["jira"], gaps: [] } })).toContain("[connector-permission-mode]");
+    const stdio = { connectors: ["local"], mcp: ["local/run"], withheld: [] };
+    expect(connectorTargetRefusal({ ...o, requested: ["local"], grant: stdio, container: true, hosts: { listed: ["local"], gaps: [] } })).toContain("[connector-stdio]");
     expect(connectorTargetRefusal({ ...o, container: false, hosts: off })).toBeUndefined();
     expect(connectorTargetRefusal({ ...o, container: true, requested: [], hosts: off })).toBeUndefined();
     for (const permissionMode of ["bypassPermissions", "auto"]) expect(connectorTargetRefusal({ ...o, permissionMode })).toContain("[connector-permission-mode]");
