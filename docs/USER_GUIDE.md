@@ -5942,6 +5942,17 @@ only when the Foundry sees the issue as a split part and the `Part` line was wri
 to the repository (the issue's author or the last person who edited the issue text); anyone can type the line in a
 comment. The room limits are whole numbers, rounded down: 15 files × 125% is 18 (18.75), and 800 lines × 125% is 1000.
 
+A split part the **Foundry made** itself needs no write-access check. The Foundry marks it with a hidden last line
+in the issue body, `<!-- claude-factory split-part of=<X> part=<n> plan=<hash> -->`, where `<X>` is the issue named by
+the issue's first **Part … of #X** line. Such a part gets the room when the account the Foundry acts as wrote the
+issue, and the last edit (if any) was made by that same account. The step log then says "a split part the Foundry made".
+A marker that someone else wrote, or a Foundry-made part whose text another account without write access edited,
+keeps the size limit. The family read described below still applies to both.
+
+A Foundry-made part whose plan is over the room is not split at once. The planner rewrites the plan once to fit the room
+(a smaller design that still meets every acceptance criterion, and never a question about the room). If the new plan
+still does not fit, the issue is split as usual.
+
 The room is used only when the Foundry reads the whole family of the issue. `tools/split-family` prints a `LOOKUP:` status:
 `LOOKUP: ok` when every issue of the Part chain could be read. If it names an issue (for example `#99 could not be read`),
 or the check gives no status at all (an older tool), or the check fails, the size limit holds. The run log says which
@@ -5964,6 +5975,11 @@ both hold: it is a **technical** question (how the code should be done, not what
 the planner gives a **recommendation** for it. Everything else still waits for you: **product** questions,
 **policy** questions, **owner action** questions (things only you can do), and technical questions without a
 recommendation.
+
+An **owner action** question is asked only for what needs a person: an account, an install, a repository setting,
+a key or secret, or money. A file you must add (a question with `**Needs:** file <path>`) and a one-off git command
+(a question with `**Run:**` lines) are asked as before. The planner never asks you to create issues, to edit
+"Depends on", to split an issue, or for the size room of a split part: the Foundry does those itself.
 
 - **What you see:** a comment on the issue with the heading **Decided by the Foundry**. Under it is each
   decided question with its text and **Decision:**. If every question was decided, the comment says the
@@ -7015,7 +7031,7 @@ flowchart LR
 - **Size limit:** a plan over 15 files or about 800 lines of production code (tests and docs
   don't count) is split into smaller issues instead — automatically when the split risk is low
   (`max_files`, `max_code_lines`). A split part may be up to 25% over each limit and is built as one change
-  (see "Issues that are too big"). `scf size` gives the same verdict for a plan, without a story run (see "How big a story is").
+  (see "Issues that are too big"); a part the Foundry made that is still over is first rewritten once to fit. `scf size` gives the same verdict for a plan, without a story run (see "How big a story is").
 
 #### The human-in-the-loop pipeline
 

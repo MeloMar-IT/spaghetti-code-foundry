@@ -743,7 +743,8 @@ steps:
       would exceed that, the issue is TOO_BIG: split it instead.
       An issue that is itself a split part (a "Part N of M of #X" line) may be at most 25% over each limit:
       answer READY for it, without a MECHANICAL line. The Foundry checks that it is a split part; if it is not, the plan is
-      split as usual. Further over than that, answer as before (NEEDS_INFO).
+      split as usual. Further over than that, make the plan fit the room: a smaller design that still meets every acceptance criterion.
+      Never ask how to get the room or more of it. If the plan still cannot fit, answer READY with its honest SIZE line: the Foundry decides.
       Exception: a change that only moves, renames or changes imports, with no behaviour change, is not split for
       size — splitting it does not make it smaller. Answer READY and add the line
       MECHANICAL: yes — <one sentence why the file limit does not apply> (do not give the issue's request as the reason).
@@ -768,8 +769,8 @@ steps:
         asks for, or needs decisions only the owner can make. Write it as the line: SPLIT_RISK: <0-100>
         If the owner already agreed to split this issue (in the comments above), also write: SPLIT_APPROVED: yes
         Never split on top of an earlier split: if this issue is itself a split part (a "Part N of M of #X" line) or
-        parts of the same original are still open, do not propose new parts. Re-plan it against those parts, or ask
-        (NEEDS_INFO) for the changes to them you need.
+        parts of the same original are still open, do not propose new parts. Re-plan it against those parts without
+        changing them. If they would need changes, say so in the plan: the Foundry decides.
       - NEEDS_INFO: a decision only the owner can make, or missing requirements. Ask specific questions
         with the options you see and your recommendation. Do not guess on things that matter.
         Write each question in this form:
@@ -779,9 +780,10 @@ steps:
           <context and the options you see>
           **Recommendation:** <option> — <why>
         Pick one kind. technical: the code, the docs or common practice can settle it. product: what users get.
-        policy: rules, security, money or legal. owner_action: something only the owner can do (an account, a secret, a setting).
+        policy: rules, security, money or legal. owner_action: only for what needs a person — an account, an install, a repository setting, a key or secret, money.
         An owner_action question that waits for a file adds `**Needs:** file <path>` (the path from the repository root): the Foundry goes on by itself once the file is there.
         A one-off repository change that you may not make (such as removing a file from git's index) is one owner_action question, asked alone, with `**Branch:** <develop or the feature branch>` and one `**Run:** <command>` line per command: only `git rm [-r] [--cached] <path>`, `git mv <from> <to>` or `git update-index --chmod=+x <path>`. The owner runs it with one press.
+        Never ask these, as owner_action or any other kind: creating issues, editing "Depends on", splitting an issue, or the size room of a split part. The Foundry does them itself (answer TOO_BIG or WAITS_FOR, or make the plan fit).
         Every question gets a recommendation. For a technical one write the answer you would pick, or `none` if the owner must choose.
       - WAITS_FOR: the work must wait for another open issue, and its "Depends on" does not name it yet. Don't ask
         about the order and don't plan it: write `WAITS_FOR: #<n>` for an issue of this repository whose work has not
@@ -950,7 +952,7 @@ steps:
       the picture (never lower the score just because the reviewer scored lower).
       Keep the SIZE, AREAS and MECHANICAL lines, updated to the final plan (keep MECHANICAL only if it still applies). If the final plan is over the size limit
       ({{vars.max_files}} files / about {{vars.max_code_lines}} lines of production code) and has no `MECHANICAL: yes` line, answer TOO_BIG with a split instead
-      — unless the issue is a split part and the plan is at most 25% over each limit.
+      — unless the issue is a split part and the plan is at most 25% over each limit. A split part further over than that: make the plan fit the room (a smaller design that still meets every acceptance criterion) and never ask how to get the room; if it still cannot fit, answer READY with its honest SIZE line.
       A READY plan has these three sections, each with its own heading: ## Requirements, ## Constraints and ## Acceptance criteria.
       When a CONTEXT list is given above (between === CONTEXT and === END CONTEXT ===), end each item under
         ## Requirements, ## Constraints and ## Acceptance criteria with the ids of the entries it rests on, as
@@ -996,9 +998,10 @@ steps:
           <context and the options you see>
           **Recommendation:** <option> — <why>
         Pick one kind. technical: the code, the docs or common practice can settle it. product: what users get.
-        policy: rules, security, money or legal. owner_action: something only the owner can do (an account, a secret, a setting).
+        policy: rules, security, money or legal. owner_action: only for what needs a person — an account, an install, a repository setting, a key or secret, money.
         An owner_action question that waits for a file adds `**Needs:** file <path>` (the path from the repository root): the Foundry goes on by itself once the file is there.
         A one-off repository change that you may not make (such as removing a file from git's index) is one owner_action question, asked alone, with `**Branch:** <develop or the feature branch>` and one `**Run:** <command>` line per command: only `git rm [-r] [--cached] <path>`, `git mv <from> <to>` or `git update-index --chmod=+x <path>`. The owner runs it with one press.
+        Never ask these, as owner_action or any other kind: creating issues, editing "Depends on", splitting an issue, or the size room of a split part. The Foundry does them itself (answer TOO_BIG or WAITS_FOR, or make the plan fit).
         Every question gets a recommendation. For a technical one write the answer you would pick, or `none` if the owner must choose.
       If you answer WAITS_FOR, write the WAITS_FOR: and WAITS_FOR_REASON: lines as described here:
       - WAITS_FOR: the work must wait for another open issue, and its "Depends on" does not name it yet. Don't ask
@@ -1022,8 +1025,8 @@ steps:
         asks for, or needs decisions only the owner can make. Write it as the line: SPLIT_RISK: <0-100>
         If the owner already agreed to split this issue (in the comments above), also write: SPLIT_APPROVED: yes
         Never split on top of an earlier split: if this issue is itself a split part (a "Part N of M of #X" line) or
-        parts of the same original are still open, do not propose new parts. Re-plan it against those parts, or ask
-        (NEEDS_INFO) for the changes to them you need.
+        parts of the same original are still open, do not propose new parts. Re-plan it against those parts without
+        changing them. If they would need changes, say so in the plan: the Foundry decides.
 
       {{context.index}}
 
@@ -1066,6 +1069,8 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       printf '%s\n' "${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}" | node "$FACTORY_TOOLS/waits-for"
     routes:
       - if: ^QUESTION\s*$
@@ -1093,6 +1098,8 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       out=$(printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"| sed '/^SKILL_REQUEST:/d; /^DECIDED:/d')
       status=$(printf '%s\n' "$out" | sed -n 's/^PLAN_STATUS: *\([A-Z_]*\).*/\1/p' | tail -1)
       # NEEDS_INFO: tools/decide-questions.mjs decides the technical questions, posts the one comment and records the round.
@@ -1115,6 +1122,9 @@ steps:
             [ -n "$q" ] || { echo "planning failed: WAITS_FOR, but the wait was not checked"; exit 1; }
             head="wanted this issue to wait for another story, but could not record it:"
             out=$(printf '%s\n' "$out" | sed -E '/^[[:space:]]*WAITS_FOR(_REASON)?:/d'); park="$q"; extra="$q" ;;
+          READY) [ -n "$FACTORY_OUT_FORCE_SPLIT" ] || { echo "planning failed: no PLAN_STATUS line"; exit 1; }
+            head="could not split this issue into parts, and its plan is still over the size limit; the plan is not built:"
+            park="Change the issue text or its parts, and the Foundry plans this issue again."; extra="$park" ;;
           *) echo "planning failed: no PLAN_STATUS line"; exit 1 ;;
         esac
         first="$FACTORY_FIRST_PLANNER_QUESTIONS"; next="$FACTORY_NEXT_PLANNER_QUESTIONS"
@@ -1211,6 +1221,8 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       out=$(printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"| sed '/^SKILL_REQUEST:/d')
       # The text is read in Node only (tools/refused-lines); it never reaches a shell command.
       printf '%s\n' "$out" | node "$FACTORY_TOOLS/refused-lines" check
@@ -1268,8 +1280,8 @@ steps:
       asks for, or needs decisions only the owner can make. Write it as the line: SPLIT_RISK: <0-100>
       If the owner already agreed to split this issue (in the comments above), also write: SPLIT_APPROVED: yes
       Never split on top of an earlier split: if this issue is itself a split part (a "Part N of M of #X" line) or
-      parts of the same original are still open, do not propose new parts. Re-plan it against those parts, or ask
-      (NEEDS_INFO) for the changes to them you need.
+      parts of the same original are still open, do not propose new parts. Re-plan it against those parts without
+      changing them. If they would need changes, say so in the plan: the Foundry decides.
 
       Do not write a SKILL_REQUEST line.
 
@@ -1292,6 +1304,8 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       out=$(printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"| sed '/^SKILL_REQUEST:/d' | node "$FACTORY_TOOLS/refused-lines" mark)
       printf '%s\n' "$out" | grep -q "^### ISSUE [0-9]" || { echo "SPLIT: none (no parts in the answer)"; exit 0; }
       risk=$(printf '%s\n' "$out" | sed -n 's/^SPLIT_RISK: *\([0-9][0-9]*\).*/\1/p' | tail -1); risk=${risk:-100}
@@ -1346,6 +1360,8 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       # Only an approve_split after the last split_gate (and an approval, not a rejection) lets create-split split a family.
       if [ "${FACTORY_RAN_APPROVE_SPLIT:-0}" -gt "${FACTORY_RAN_SPLIT_GATE:-0}" ] && printf '%s\n' "$FACTORY_OUT_APPROVE_SPLIT" | grep -q "^approved"; then export FACTORY_SPLIT_CONFIRMED=1; fi
       # split_family_gate=split: the owner has agreed to splits of earlier splits in advance.
@@ -1355,7 +1371,7 @@ steps:
   - id: size_gate
     type: shell
     repo_access: true
-    description: Plans over the size limit are split instead of built (unless the change is mechanical, or a split part at most 25% over)
+    description: Plans over the size limit are split instead of built (unless the change is mechanical, or a split part at most 25% over, or one the Foundry made, fitted once)
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
@@ -1367,9 +1383,12 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       out="$FACTORY_OUT_PLAN"; notes=""
       if printf '%s\n' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_REVISE_PLAN"
       elif [ -n "$FACTORY_OUT_PLAN_REVIEW" ]; then notes="$FACTORY_OUT_PLAN_REVIEW"; fi
+      if printf '%s\n' "$FACTORY_OUT_FIT_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_FIT_PLAN"; fi
       sz=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/story-size.mjs" gate "$FACTORY_VAR_MAX_FILES" "$FACTORY_VAR_MAX_CODE_LINES" 2>&1) || { printf 'could not read the planned size: %s\n' "$sz"; exit 1; }
       read -r files lines over <<EOF
       $sz
@@ -1385,16 +1404,42 @@ steps:
         local:*) ok="the owner of this machine"; checked="a local repository" ;;
         *)
         who=$(node "$FACTORY_TOOLS/story" authors 2>/dev/null) || who=""
-        for l in $who; do case "$l" in *[!A-Za-z0-9-]*) continue ;; esac
+        set -f; for l in $who; do case "$l" in *[!A-Za-z0-9-]*) continue ;; esac
           p=$(node "$FACTORY_TOOLS/story" permission "$l" 2>/dev/null)
           checked="${checked:+$checked, }$l (${p:-could not check})"
           case "$p" in admin|maintain|write) ok=$l; break ;; esac
-        done ;;
+        done; set +f ;;
         esac
         [ -n "$ok" ]
       }
+      foundry_part() {
+        case "$FACTORY_VAR_GITHUB_REPO" in local:*) return 1 ;; esac
+        fbody=$(node "$FACTORY_TOOLS/story" body 2>/dev/null) || return 1
+        flast=$(printf '%s\n' "$fbody" | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -1)
+        printf '%s\n' "$flast" | grep -Eqx '<!-- claude-factory split-part of=[0-9]+ part=[0-9]+ plan=[0-9a-f]{64} -->' || return 1
+        fx=${flast#*of=}; fx=${fx%% *}
+        [ "$fx" != "${FACTORY_VAR_ISSUE:-}" ] || return 1
+        fpart=$(printf '%s\n' "$fbody" | awk 'BEGIN { oc = ""; bt = sprintf("%c", 96) }
+          { sub(/\r$/, ""); t = $0; sub(/^[ \t]+/, "", t); c = substr(t, 1, 1); n = 0
+            if (c == bt || c == "~") while (substr(t, n + 1, 1) == c) n++
+            if (n >= 3) { if (oc == "") { oc = c; ol = n } else if (c == oc && n >= ol && substr(t, n + 1) ~ /^[ \t]*$/) oc = ""; next }
+            if (oc == "") print }' | grep -Eiom1 '^[[:blank:]]*Part([[:blank:]]+[0-9]+[[:blank:]]+of[[:blank:]]+[0-9]+)?[[:blank:]]+of[[:blank:]]+#[1-9][0-9]*([^0-9A-Za-z_]|$)' | grep -Eo '#[1-9][0-9]*' | tail -1)
+        [ -n "$fpart" ] && [ "${fpart#?}" = "$fx" ] || return 1
+        fmine=$(node "$FACTORY_TOOLS/story" issue-mine 2>/dev/null) || return 1
+        [ "$(printf '%s' "$fmine" | tr -d '[:space:]')" = true ] || return 1
+        fwho=$(node "$FACTORY_TOOLS/story" authors 2>/dev/null) || return 1
+        read -r fauth fedit fmore <<EOF
+      $fwho
+      EOF
+        [ -n "$fauth" ] && [ -z "${fmore:-}" ] || return 1
+        fbare() { [ -z "$1" ] && return 0; fb=${1%"[bot]"}; [ -n "$fb" ] || return 1; case "$fb" in *[!A-Za-z0-9-]*) return 1 ;; esac; }
+        fbare "$fauth" && fbare "$fedit" || return 1
+        [ -z "$fedit" ] || [ "$fedit" = "$fauth" ]
+      }
       room_files=$((FACTORY_VAR_MAX_FILES * (100 + 25) / 100)); room_lines=$((FACTORY_VAR_MAX_CODE_LINES * (100 + 25) / 100))
+      inroom=""
       if { [ -z "$files" ] || [ "$files" -le "$room_files" ]; } && { [ -z "$lines" ] || [ "$lines" -le "$room_lines" ]; }; then
+        inroom=yes
         if fam=$(node "$FACTORY_TOOLS/split-family" 2>&1); then
           lookup=$(printf '%s\n' "$fam" | grep '^LOOKUP:' | tail -1)
           if [ "$lookup" != "LOOKUP: ok" ]; then
@@ -1404,6 +1449,11 @@ steps:
             esac
             echo "could not check whether this issue is a split part ($reason); the size limit holds"
           elif [ "$(printf '%s\n' "$fam" | grep '^FAMILY:' | tail -1)" = "FAMILY: part" ]; then
+            if foundry_part; then
+              echo "over the size limit, but within the room of a split part (at most 25% over: $room_files files, $room_lines lines) — a split part the Foundry made, built as one change"
+              echo "SIZE: room"
+              exit 0
+            fi
             if trusted_text; then
               echo "over the size limit, but within the room of a split part (at most 25% over: $room_files files, $room_lines lines) — built as one change"
               echo "SIZE: room"
@@ -1416,7 +1466,16 @@ steps:
         fi
       fi
       mech=$(printf '%s\n' "$out" | grep -E '^MECHANICAL: *[Yy][Ee][Ss]([^A-Za-z]|$)' | tail -1)
-      [ -n "$mech" ] || { echo "SIZE: over"; exit 0; }
+      if [ -z "$mech" ]; then
+        if [ -z "$inroom" ] && [ -z "${FACTORY_RAN_FIT_PLAN:-}" ] && foundry_part; then
+          echo "over the room of a split part the Foundry made (at most 25% over: $room_files files, $room_lines lines): the plan is fitted to the room once (fit_plan)"
+          echo "SIZE: fit"
+          echo "=== THE PLAN ==="
+          printf '%s\n' "$out"
+          exit 0
+        fi
+        echo "SIZE: over"; exit 0
+      fi
       why=$(printf '%s\n' "$mech" | sed 's/^MECHANICAL: *[Yy][Ee][Ss] *//; s/^— *//; s/^- *//; s/^: *//')
       if printf '%s\n' "$mech" | grep -qiE 'owner.s exception|one change'; then
         trusted_text || { echo "the owner's exception does not count: nobody with write access wrote or last edited the issue text (${checked:-could not check})"; echo "SIZE: over"; exit 0; }
@@ -1424,9 +1483,52 @@ steps:
       echo "over the size limit, but mechanical — built as one change${why:+: $why}"
       echo "SIZE: mechanical"
     routes:
+      - if: "^SIZE: fit\\s*$"
+        goto: fit_plan
       - if: "^SIZE: over\\s*$"
         goto: force_split
     on_success: risk_gate
+  - id: fit_plan
+    type: claude
+    model: claude-opus-5-5
+    effort: high
+    jump_only: true
+    max_visits: 1
+    max_budget_usd: 4
+    permission_mode: dontAsk
+    allowed_tools:
+      - Read
+      - Glob
+      - Grep
+    description: "A split part the Foundry made is over its room: rewrite the plan once to fit the room"
+    prompt: |-
+      This issue is a split part the Foundry made. Its plan is over the room a split part has:
+      {{steps.size_gate.output}}
+
+      The issue:
+      {{steps.pull_ticket.output}}
+
+      Write the whole plan again so that it fits the room (the numbers above): a smaller design that still meets every acceptance criterion of the issue (reuse existing code, leave out what the issue does not ask for; tests and docs do not count). Do not split the issue and never ask how to get more room. Keep the same sections and every decision that does not change the size. Update the SIZE and AREAS lines to the new plan, honestly: the Foundry checks them again. Keep RISK_SCORE and RISK_REASON (raise the score if the smaller design is riskier). Keep the SKILL_REQUEST line (drop a skill the plan no longer needs). Do not write a MECHANICAL line.
+      If it cannot fit without dropping an acceptance criterion, write it as small as you can with its honest SIZE line: the Foundry then splits the issue.
+
+      === What the coding agents may run ===
+      The steps that write the code may use only this (from their permission rules):
+      - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`, `git reset -q --`, `git reset HEAD --`
+      - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn); `read_only` (read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in))
+      They may never do this:
+      - never make CPU or memory load (busy loops, stress tools, many processes at once)
+      - never start long-running background processes (servers, watchers, daemons) that outlive a command
+      - never touch the system Keychain (securityd) or saved passwords
+      - never reach the network, unless the step allows it
+      - never run `git push` (always refused)
+      Write acceptance criteria, "Done when" and "Tests" lines only for checks these steps can run within this list. Leave out a check that needs anything else (for example a test under CPU load, or one that needs the network); say instead that a person checks it.
+      === End of what the coding agents may run ===
+
+      End with exactly one line: PLAN_STATUS: READY
+    on_success: size_gate
+    on_failure: size_gate
   - id: force_split
     type: claude
     model: claude-opus-5-5
@@ -1487,32 +1589,23 @@ steps:
       asks for, or needs decisions only the owner can make. Write it as the line: SPLIT_RISK: <0-100>
       If the owner already agreed to split this issue (in the comments above), also write: SPLIT_APPROVED: yes
       Never split on top of an earlier split: if this issue is itself a split part (a "Part N of M of #X" line) or
-      parts of the same original are still open, do not propose new parts. Re-plan it against those parts, or ask
-      (NEEDS_INFO) for the changes to them you need.
+      parts of the same original are still open, do not propose new parts. Re-plan it against those parts without
+      changing them. If they would need changes, say so in the plan: the Foundry decides.
 
-      Answer NEEDS_INFO instead only when the rule above stops you from proposing new parts (ask the owner how to change the existing parts), or when coding ran out of time and you advise against a split (say why, and ask the owner what to do). Write the questions in this form:
-      Write each question in this form:
-        **Q<n>. <question>**
-        **Kind:** technical | product | policy | owner_action
-        **Needs:** file <path>   (only an owner_action question that waits for a file in the repository)
-        <context and the options you see>
-        **Recommendation:** <option> — <why>
-      Pick one kind. technical: the code, the docs or common practice can settle it. product: what users get.
-      policy: rules, security, money or legal. owner_action: something only the owner can do (an account, a secret, a setting).
-      An owner_action question that waits for a file adds `**Needs:** file <path>` (the path from the repository root): the Foundry goes on by itself once the file is there.
-      A one-off repository change that you may not make (such as removing a file from git's index) is one owner_action question, asked alone, with `**Branch:** <develop or the feature branch>` and one `**Run:** <command>` line per command: only `git rm [-r] [--cached] <path>`, `git mv <from> <to>` or `git update-index --chmod=+x <path>`. The owner runs it with one press.
-      Every question gets a recommendation. For a technical one write the answer you would pick, or `none` if the owner must choose.
+      If the rule above stops you from proposing new parts, or coding ran out of time and you advise against a split, do not ask the owner: write the plan again against the existing parts without changing them, say in it what would need to change and why you advise against a split, and end with PLAN_STATUS: READY. The Foundry decides.
 
       Do not write a SKILL_REQUEST line.
 
-      End with exactly one line: PLAN_STATUS: TOO_BIG (or PLAN_STATUS: NEEDS_INFO in the case above)
+      End with exactly one line: PLAN_STATUS: TOO_BIG (or PLAN_STATUS: READY in the case above)
     routes:
       - if: "^PLAN_STATUS: TOO_BIG\\s*$"
         goto: split_check
       - if: "^PLAN_STATUS: NEEDS_INFO\\s*$"
         goto: send_back
-    on_success: risk_gate
-    on_failure: risk_gate
+      - if: "^PLAN_STATUS: READY\\s*$"
+        goto: send_back
+    on_success: send_back
+    on_failure: send_back
     max_visits: 5
   - id: risk_gate
     on_failure: fail
@@ -1530,9 +1623,12 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       out="$FACTORY_OUT_PLAN"; notes=""
       if printf '%s\n' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_REVISE_PLAN"
       elif [ -n "$FACTORY_OUT_PLAN_REVIEW" ]; then notes="$FACTORY_OUT_PLAN_REVIEW"; fi
+      if printf '%s\n' "$FACTORY_OUT_FIT_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_FIT_PLAN"; fi
       # Criteria and tests that ask for an action the agents are refused, or a skill line that cannot be read: back to the planner once (plan_rewrite).
       # After that, a refused line is marked for a person and a broken skill line (the draft's too) fails the step.
       rw=0; [ "${FACTORY_RAN_PLAN_REWRITE:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && rw=1
@@ -1684,7 +1780,10 @@ steps:
       # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
       fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
       plan="${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}"; printf '%s\n' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^AREAS:" || plan="$FACTORY_OUT_PLAN"
+      if printf '%s\n' "$FACTORY_OUT_FIT_PLAN" | grep -q "^PLAN_STATUS: READY" && printf '%s\n' "$FACTORY_OUT_FIT_PLAN" | grep -q "^AREAS:"; then plan="$FACTORY_OUT_FIT_PLAN"; fi
       areas=$(printf '%s\n' "$plan" | sed -n 's/^AREAS: *//p' | tail -1 | tr -d '`')
       [ -n "$areas" ] || areas="*"
       out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" $(printf '%s' "$areas" | tr ',' ' ') --wait-sec 0); code=$?
