@@ -40,10 +40,29 @@ export const REASONS = Object.freeze({
   keyMaterial: "saml plugin: idp_certificate must be a public certificate or public key; a private key is not accepted",
 });
 
+/** Marks a redirect "this call did not reach the provider" (#2150); not enumerable, as in the OIDC plugin. */
+const unproven = (answer) => Object.defineProperty(answer, "unproven", { value: true, enumerable: false });
+
+// A made-up, resent or altered answer looks like these, so they are "the request was refused" (#2150): the core does not report them.
+// `busy`, `failed` and a provider's Responder status (mapped to `failed`) are real faults and stay reported.
+const REFUSALS = new Set([
+  REASONS.unknownFlow,
+  REASONS.unmatched,
+  REASONS.expired,
+  REASONS.signature,
+  REASONS.time,
+  REASONS.audience,
+  REASONS.replayed,
+  REASONS.request,
+  REASONS.refused,
+  REASONS.invalid,
+]);
+
 export class SamlError extends Error {
   constructor(reason) {
     super(reason);
     this.name = "SamlError";
+    if (REFUSALS.has(reason)) this.signInRefused = true;
   }
 }
 
@@ -215,6 +234,9 @@ const forget = (map, max) => {
   }
 };
 
+/** node-saml's own error for a provider's error status (it carries the XML status). */
+const isStatusError = (e) => e instanceof Error && typeof e.xmlStatus === "string";
+
 /** Maps node-saml's error to one fixed reason, by words of its message. Unknown cases fail closed as `invalid`. */
 function reasonOf(e) {
   if (e instanceof SamlError) return e.message;
@@ -224,7 +246,6 @@ function reasonOf(e) {
   if (m.includes("audience") || m.includes("AudienceRestriction")) return REASONS.audience;
   if (m.includes("not yet valid") || m.includes("expired") || m.includes("No valid subject confirmation")) return REASONS.time;
   if (m.toLowerCase().includes("signature")) return REASONS.signature;
-  if (e instanceof Error && e.name === "SamlStatusError") return REASONS.refused;
   return REASONS.invalid;
 }
 
@@ -268,14 +289,13 @@ export function createSamlProvider(opts, deps = undefined) {
     maxRememberMs: MAX_REMEMBER_MS,
     onFull: () => new SamlError(REASONS.busy),
   });
-  const saml = new SAML({
+  const samlConfig = {
     entryPoint: opts.signInUrl,
     callbackUrl: opts.finishUrl,
     issuer: opts.entityId,
     audience: opts.entityId,
     idpCert: opts.certs,
     wantAssertionsSigned: true,
-    wantAuthnResponseSigned: false,
     validateInResponseTo: "always",
     rejectReplayedAssertions: true,
     acceptedClockSkewMs: opts.skewSeconds * 1000,
@@ -284,7 +304,11 @@ export function createSamlProvider(opts, deps = undefined) {
     cacheProvider: cache,
     identifierFormat: null,
     disableRequestedAuthnContext: true,
-  });
+  };
+  // the lenient instance reads every response; the strict one (the response itself must be signed) tells a provider's own status from a
+  // made-up one (#2150). It never gives a sign-in, so it skips the InResponseTo and replay checks, which the lenient call has already used up.
+  const saml = new SAML({ ...samlConfig, wantAuthnResponseSigned: false });
+  const strict = new SAML({ ...samlConfig, wantAuthnResponseSigned: true, validateInResponseTo: "never", rejectReplayedAssertions: false });
   const flows = new Map(); // relayState -> { requestId, at }
   const codes = new Map(); // code -> { answer, relayState, at }
   const sessions = new Map(); // id -> { answer, until }
@@ -322,6 +346,22 @@ export function createSamlProvider(opts, deps = undefined) {
     return answer;
   }
 
+  /**
+   * The reason of a provider's own error status, or undefined for any other error (#2150). A Requester status is the person's
+   * refusal. Any other status is a provider fault only when the response is signed by the identity provider (the strict instance
+   * checks it); an unsigned or wrongly signed response is a refusal, whatever its status says.
+   */
+  async function statusReason(e, response) {
+    if (!isStatusError(e)) return undefined;
+    if (/returned Requester error/.test(e.message)) return REASONS.refused;
+    try {
+      await strict.validatePostResponseAsync({ SAMLResponse: response });
+    } catch (again) {
+      return isStatusError(again) ? REASONS.failed : REASONS.refused;
+    }
+    return REASONS.refused;
+  }
+
   async function finish(form) {
     const relayState = form.RelayState;
     if (typeof relayState !== "string" || !RELAY_RE.test(relayState)) throw new SamlError(REASONS.unknownFlow);
@@ -334,7 +374,7 @@ export function createSamlProvider(opts, deps = undefined) {
     try {
       result = await saml.validatePostResponseAsync({ SAMLResponse: response });
     } catch (e) {
-      throw new SamlError(reasonOf(e));
+      throw new SamlError((await statusReason(e, response)) ?? reasonOf(e));
     }
     const profile = result?.profile;
     if (!profile || result.loggedOut) throw new SamlError(REASONS.refused);
@@ -385,7 +425,8 @@ export function createSamlProvider(opts, deps = undefined) {
         if (step === "callback") return callback(request);
         const id = cookieOf(request, COOKIES.session);
         if (id !== undefined) sessions.delete(id);
-        return { location: "/", cookies: [clearSession, clearFlow] };
+        // a local sign-out never reaches the provider, so it proves nothing about a fault (#2150)
+        return unproven({ location: "/", cookies: [clearSession, clearFlow] });
       } catch (e) {
         throw wrap(e);
       }

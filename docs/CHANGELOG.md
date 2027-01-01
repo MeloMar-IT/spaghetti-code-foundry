@@ -4,6 +4,16 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2150): one made-up, resent or altered sign-in answer no longer turns the health red until a restart. `GET /api/health` showed `identityProvider … failed` after such an answer, also after later sign-ins worked, so anyone who could reach the sign-in page could make the Foundry's health red.
+  - **A refused sign-in is not a fault.** The OIDC plugin marks a callback it cannot match to a start, an expired one, and a token endpoint answer `invalid_grant` as refused. The SAML plugin marks its ten refusal reasons as refused. A provider's own error status is a fault only when the provider's signature on that response checks out; an unsigned or wrongly signed one is a refusal. A refused call signs nobody in and is not listed as a problem. `busy` and `failed` stay faults.
+  - **Faults still show and clear.** A provider that cannot be reached, has a broken configuration or times out still shows its problem. The next call that works removes that function's listed reasons, so the health is green again without a restart.
+  - **An unproven start does not clear.** A start or a denied callback answered from the cached discovery is marked unproven and clears nothing, so a made-up request cannot hide a real fault.
+  - **The mark is read safely.** The core reads `signInRefused` as an own data property of the thrown value. A Proxy or a getter is never run and counts as a fault.
+  - **Sign-out.** A SAML sign-out is unproven and clears nothing. An OIDC sign-out still clears a listed redirect fault, as before (a known gap, not changed here).
+  - Code: `src/auth/identity.ts` (`isSignInRefusal`, `identityProblems()`, `cleared()`), `src/plugins/load.ts` (the problem list reads `identityProblems()` live; the `report` callback only logs), `plugins/oidc/oidc-token.js` (`OidcError` with `{ refused }`, `readTokenRefusal`), `plugins/oidc/oidc-plugin.js`, `plugins/saml/saml-plugin.js`.
+  - Tests: `tests/identity-refusal.test.ts` (new: OIDC and SAML refusals, `readTokenRefusal`), `tests/identity-redirect.test.ts` and `tests/health.test.ts` (a refused answer leaves the health unchanged; a fault shows, then clears after a working call).
+  - Not checked here: a real Keycloak. A person must send one made-up answer to the OIDC callback or the SAML finish route and read `GET /api/health`; the health must stay "All good".
+
 ## 0.18.0 — 2026-12-31
 
 - Fixed: the `container run` check in GitHub's workflows failed at once with `The "path" argument must be of type string`, because its script gave the run no runs folder.
