@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tested (#2155, postmortem #2153 "An error budget was used up"): `tests/error-budget-resume-chain.test.ts` follows a story run that fails, is resumed and is delivered through the real scheduler, engine, evidence, Reliability numbers, budget service, watcher and monitor. A resume the Foundry made itself leaves Stories done without help alone (#2139); a resume by a person uses the budget up, holds feature stories and records the budget incident. Test code only; no product code changed. Not covered: a resume after a real server restart, the real `tools/secret-scan` (stubbed in the monitor check), and the postmortem and gap stories (covered by `tests/error-budget-stories-chain.test.ts`).
+
 - Fixed (#2139): a resume the Foundry made itself (after a restart, an update, a limit or an outage) no longer counts as help for Stories done without help. A resume by a person, or one whose maker the evidence does not show, still counts, and so does a story whose evidence lost a resume. Code: `src/outcome-facts.ts` (`personResumes`, set only when the evidence is whole), `src/reliability/targets.ts` (`helpResumes`, used by `storyEvents` and `pendingAnalysis`; the target's definition text). Tests: `tests/outcome-facts.test.ts`, `tests/reliability.test.ts`, `tests/error-budget.test.ts`. Docs: `docs/USER_GUIDE.md` (the target table, the error budget detectors).
 
 ## 0.18.0 — 2026-12-31
