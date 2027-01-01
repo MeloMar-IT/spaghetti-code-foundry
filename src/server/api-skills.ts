@@ -6,6 +6,7 @@ import { applyAllowance, applyTransition, type ApplyFail } from "../skills/lifec
 import { clearSkillRegistryCache, discoverSkills } from "../skills/registry.js";
 import { workspaceSkillsDir } from "../home.js";
 import type { Config } from "../config.js";
+import type { RepoRecord } from "../auth/repos.js";
 import { approvedReleases } from "../skills/approvals.js";
 import { readAutoUpdates } from "../skills/auto-updates.js";
 import { gapLedgerFile, readGapLedgerChecked } from "../skills/gap-issues.js";
@@ -52,9 +53,9 @@ function storeFailure(e: unknown): never {
   throw e;
 }
 
-/** Everything `unusedSkills` needs, read from the data folder. Reads only; every reader here never throws. */
-function libraryStatusInput(skills: Config["skills"], config: () => Config): LibraryStatusInput {
-  const lib = ownLibrarySource({ config });
+/** Everything `unusedSkills` needs, read from the data folder. Reads only; every reader here never throws. `repos` is for tests. */
+export function libraryStatusInput(skills: Config["skills"], config: () => Config, repos?: () => readonly RepoRecord[]): LibraryStatusInput {
+  const lib = ownLibrarySource({ config, ...(repos ? { repos } : {}) });
   const releases = listStoredReleases();
   const manifests = new Map<string, ReleaseRead>();
   for (const r of releases.releases) manifests.set(`${r.catalogue}@${r.version}`, readRelease(r.dir, MAX_RELEASE_V2_BYTES));
