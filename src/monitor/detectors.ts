@@ -47,6 +47,12 @@ export interface FixRun {
 /** A lock the lock tool honours. `orphanSince` is set while its owner is not running. No run id. */
 export interface AreaLock { repo: string; areas: string[]; at: string; orphanSince?: string }
 
+/** A lock file of the lock tool that holds `@develop` (the merge turn), with the workspace of its lock folder. The run id is only to find the run: never in a finding. */
+export interface DevelopLock { repo: string; runId: string; at: string; workspace: string }
+
+/** What the lock read could not see: `all` counts whole lists that could not be read (or cut), `folders` are lock folders (`workspace/folder`) with a file that could not be read. */
+export interface LockGaps { all: number; folders: string[] }
+
 /** Everything a detector may look at. Plain data: no detector calls an AI or GitHub. */
 export interface DetectorInput {
   now: Date;
@@ -72,6 +78,12 @@ export interface DetectorInput {
   wokeAt?: string;
   /** Runs that run now. */
   active?: ActiveRun[];
+  /** The `@develop` locks, story runs included; undefined: not known (the lock list is cut, a whole list or an active run could not be read), nothing is judged and nothing is closed. */
+  developLocks?: DevelopLock[];
+  /** Lock folders (`workspace/folder`) where some holder or waiter could not be read: nothing is closed for them. */
+  developUnsure?: string[];
+  /** Live holders that this server does not run (another process drives them), loaded from the run folder. */
+  developExternal?: ActiveRun[];
   /** Area locks that the lock tool honours. */
   areaLocks?: AreaLock[];
   /** When a job last started (or the scheduler was created). */

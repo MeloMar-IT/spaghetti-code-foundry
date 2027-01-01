@@ -18,7 +18,8 @@ import { detectAll, repairBlind } from "./blind.js";
 import { mergeKeepingUnknown, redReader, redStoryRuns, type RedUnsure } from "./branch-red.js";
 import { checkIncidents, type IncidentSources } from "./incident-check.js";
 import { checkPostmortems } from "./postmortem-check.js";
-import { clearedFingerprints, ownerRepo, unjudgedFingerprints, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
+import { clearedFingerprints, ownerRepo, unjudgedFingerprints, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LockGaps, type LogLine, type WaitingUnlisted } from "./detectors.js";
+import { DEFAULT_WORKSPACE } from "../workspaces/list.js";
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
 import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
 import { loadSelfTests, type SelfTests } from "../self-tests.js";
@@ -41,6 +42,7 @@ import { SloInputCache, sloLookbackHours } from "./slo-input.js";
 import { markerHash } from "./story.js";
 import { adoptUpdateStories } from "./update-story.js";
 import { ALL_DETECTORS, isAskDetector } from "./work-detectors.js";
+import { developTurnOf } from "./develop-turn.js";
 import { chainLists } from "./chains.js";
 import { newestSlotWait } from "../steps/slot-waits.js";
 import { collectTestTimes, readTestTimesFile, type TestTimeSample } from "./test-times.js";
@@ -167,41 +169,63 @@ export const areaLockDir = (): string => process.env.SCF_LOCK_DIR || process.env
 export interface LockFile { key: string; repo: string; runId: string; runDir: string; areas: string[]; at: string }
 
 /** The lock files of the lock tool. Skips unreadable files and entries without a string runId, an absolute runDir, areas or at. At most 500. Never throws. */
-export function readAreaLocks(dir: string = areaLockDir()): LockFile[] {
+export function readAreaLocks(dir: string = areaLockDir(), gaps?: LockGaps): LockFile[] {
   const out: LockFile[] = [];
+  // A gap is a file or folder that could not be read, other than "not there": its lock may exist, so its folder is not complete.
+  const gap = (folder: string, e: unknown) => {
+    const code = (e as { code?: unknown } | null)?.code;
+    if (gaps && code !== "ENOENT" && code !== "ENOTDIR") gaps.folders.push(folder);
+  };
   try {
     for (const repo of readdirSync(dir)) {
       let files: string[];
       try {
         files = readdirSync(join(dir, repo)).filter((f) => f.endsWith(".json"));
-      } catch {
-        continue; // a file, not a repository folder
+      } catch (e) {
+        gap(repo, e); // a file, not a repository folder (ENOTDIR: no gap)
+        continue;
       }
       for (const f of files) {
         if (out.length >= MAX_LOCKS) return out;
         try {
           const l = JSON.parse(readFileSync(join(dir, repo, f), "utf8")) as Record<string, unknown>;
-          if (typeof l.runId !== "string" || typeof l.runDir !== "string" || !isAbsolute(l.runDir) || typeof l.at !== "string") continue;
-          if (!Array.isArray(l.areas) || !l.areas.every((a) => typeof a === "string")) continue;
+          if (typeof l.runId !== "string" || typeof l.runDir !== "string" || !isAbsolute(l.runDir) || typeof l.at !== "string" || !Array.isArray(l.areas) || !l.areas.every((a) => typeof a === "string")) {
+            if (gaps) gaps.folders.push(repo); // a lock of unknown shape: its holder is unknown
+            continue;
+          }
           out.push({ key: `${repo}/${f}`, repo, runId: l.runId, runDir: l.runDir, areas: l.areas as string[], at: l.at });
-        } catch {
-          // half-written or broken: left out
+        } catch (e) {
+          // half-written or broken: left out (a file that vanished meanwhile was released: ENOENT, no gap)
+          gap(repo, e);
         }
       }
     }
-  } catch {
-    // no lock folder: no locks
+  } catch (e) {
+    // no lock folder: no locks; a folder that is there but cannot be listed leaves every folder unknown
+    const code = (e as { code?: unknown } | null)?.code;
+    if (gaps && code !== "ENOENT" && code !== "ENOTDIR") gaps.all++;
+  }
+  return out;
+}
+
+/** One lock folder; its gaps are named with the workspace, so a gap of one workspace does not touch another. */
+function rootLocks(dir: string, workspace: string, gaps?: LockGaps): LockFile[] {
+  const local: LockGaps | undefined = gaps ? { all: 0, folders: [] } : undefined;
+  const out = readAreaLocks(dir, local);
+  if (gaps && local) {
+    gaps.all += local.all;
+    gaps.folders.push(...local.folders.map((f) => `${workspace}/${f}`));
   }
   return out;
 }
 
 /** The locks of the default lock folder and of every workspace lock folder (key prefix `workspaces/<id>/`, #824). At most 500 in all. Never throws. */
-export function readAllAreaLocks(): LockFile[] {
-  const out = readAreaLocks(areaLockDir());
+export function readAllAreaLocks(gaps?: LockGaps): LockFile[] {
+  const out = rootLocks(areaLockDir(), DEFAULT_WORKSPACE, gaps);
   for (const r of allLockRoots()) {
     if (r.workspace === undefined) continue;
     if (out.length >= MAX_LOCKS) break;
-    for (const l of readAreaLocks(r.dir)) {
+    for (const l of rootLocks(r.dir, r.workspace, gaps)) {
       if (out.length >= MAX_LOCKS) break;
       out.push({ ...l, key: `workspaces/${r.workspace}/${l.key}` });
     }
@@ -255,6 +279,8 @@ export class Monitor {
   private orphans = new Map<string, string>();
   /** Repositories whose locks the server freed since the last saved check, with the number of the latest notice for each. */
   private freed = new Map<string, number>();
+  /** The merge turn of develop could not be judged at the last check (logged once per stretch). */
+  private developUnsure = false;
   private freedNotices = 0;
 
   /** The server freed locks of these repositories: their `orphan-lock` findings are closed at the next check that reads the locks afterwards. */
@@ -387,8 +413,16 @@ export class Monitor {
     const activeIds = queue.active.map((a) => a.runId);
     // Taken just before the locks are read: a lock freed before this point is not in the list the detectors see.
     const freedNow = new Map(this.freed);
+    const lockGaps: LockGaps = { all: 0, folders: [] };
+    const allLocks = readAllAreaLocks(lockGaps);
+    const turn = developTurnOf({
+      locks: allLocks, max: MAX_LOCKS, gaps: lockGaps, loaded: allActive, activeIds,
+      loadRun: (id) => this.d.scheduler.get(id), lastWriteOf: (run) => lastLogWrite(run.runDir),
+    });
+    if (turn === undefined && !this.developUnsure) this.d.log(`[${this.cfg.id}] the merge turn of develop could not be judged (the lock list is cut, or a list or a run that holds it could not be read)`);
+    this.developUnsure = turn === undefined;
     const seen = withoutStoryRuns(
-      { runs: allRuns, active: allActive, watchers: this.d.watchers(), locks: readAllAreaLocks() },
+      { runs: allRuns, active: allActive, watchers: this.d.watchers(), locks: allLocks },
       stories,
       storyRuns.flatMap((b) => [b.runId, b.dirName]),
     );
@@ -411,7 +445,7 @@ export class Monitor {
       queue: noStories(queue), liveQueue: queue, holders: { runs: allRuns, active: allActive }, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       unreadableRunSince: (since) => this.d.scheduler.unreadableRunSince?.(since) === true,
-      active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), storyStart: this.d.scheduler.lastStoryStart?.(), restart: this.d.restart?.(), history,
+      active: seen.active, ...(turn ? { developLocks: turn.locks, developUnsure: turn.unsure, developExternal: turn.external } : {}), areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), storyStart: this.d.scheduler.lastStoryStart?.(), restart: this.d.restart?.(), history,
       update, memory, disk, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
       ciWatch: this.d.ciWatch?.(),
