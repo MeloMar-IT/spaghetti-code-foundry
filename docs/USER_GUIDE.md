@@ -15151,8 +15151,10 @@ changes without you. It does one of these, and no more than one per failure:
   asks by itself after a watched run failed never acts.
 
 A resume or restart starts the run again, so it costs what the run costs, within the same budgets. No budget
-or limit is raised. Everything else always needs your press: cancel, resume from a step, give a story the go,
-retry with a hint, answer a question, file a story, fix a workspace and change a repository.
+or limit is raised. When you ask, everything else always needs your press: cancel, resume from a step, give a
+story the go, retry with a hint, answer a question, file a story, fix a workspace and change a repository.
+Self-healing has its own, narrower list of repairs it may do alone (see "Acting alone on the investigation"
+under "Investigate failed runs by itself").
 
 Each action without a press is written to the audit log twice (`help-action`, marked `alone`): when it starts
 and with its result. If the first line cannot be written, nothing is done. Resumes and restarts are also listed
@@ -15165,10 +15167,14 @@ what the steps did again is not taken back). It is offered only for a run that s
 not queued or running. On the card, press **Review the change**: a **Pick a step** dialog lists the steps the
 run has done, in order, and only those that its flow still has. Press **Show the change** to get the preview
 for that step; the preview names the step, and the confirmation works only for that step. A step that is not in
-the run's history is refused: "pick one of the steps this run has done". Ask Foundry never picks the step for
-you. The run then goes on from the step you picked, and that step and the ones after it run again. The result
-is read back in one of these words: the run went on from that step, the resume waits in the queue, or the run
-did not start again from that step and is still as it was. Nothing is changed by picking a step; cancel the
+the run's history is refused: "pick one of the steps this run has done". When you ask, Ask Foundry never picks
+the step for you. Only self-healing, with acting alone on (`help.self_heal.enabled`, `help.act_alone` and
+`help.actions`), may resume a failed run from a step it picked. It picks only a step the run can go on from,
+before the failed step, with the same checks as a resume, and it names the step in the status comment and the
+repair log (see "Acting alone on the investigation" under "Investigate failed runs by itself"). The run then goes
+on from the step you picked, and that step and the ones after it run again. The result is read back in one of
+these words: the run went on from that step, the resume waits in the queue, or the run did not start again from
+that step and is still as it was. Nothing is changed by picking a step; cancel the
 dialog to change nothing.
 
 **Watch it.** Ask Foundry can follow one of your own runs and tell you how it ended, with the action

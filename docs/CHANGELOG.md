@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Docs (#2165, follow-up of the reliability review of #2143): the user guide ("Resume from a step", and the actions Ask Foundry takes without a press) now says that only self-healing acting alone may pick the step to resume from, before the failed step. The space between the sentences of a self-healing failure note was already in place; `tests/help-self-heal-act.test.ts` now checks it. No product change.
 - Fixed (#2151): a plugin connector in `config.yaml` may leave out `hosts`; it parses as `hosts: []`. The connector examples in the user guide and `docs/PLUGIN_API.md` are now valid as written. A plugin connector with a host is still refused, and the message says the list may be left out or empty. `stdio` and `http` connectors still need `hosts`. Older releases refuse a plugin connector without `hosts`, so write `hosts: []` on it before you go back.
   - Docs: `docs/USER_GUIDE.md` ("Plugin connectors" and "Read a documentation site": the site must serve `search?q=`; "Sending the audit log to a SIEM": a `config.yaml` example and the file `plugins/siem-https/siem-plugin.js`), `docs/PLUGIN_API.md` ("Connectors" and "The docs-site plugin").
   - Code: `src/connectors/schema.ts` (`pluginHostsDefault`, the `ConnectorSchema` preprocess step, the `Connector` type).
