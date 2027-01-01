@@ -6,8 +6,7 @@
 //       in <run-dir>/risky-check/. The last line is `RISKY: none`, `ok`, `missing` or `cannot-check`.
 //       Before `RISKY: cannot-check`, a line `RISKY_WAIT: …` says that only a test slot was missing (#2133): the flow steps aside
 //       and runs the check again later.
-//   Env: FACTORY_RISKY_CHECK_SEC (one deadline for all slot waits and test runs; 1 to 7200, default 3000),
-//   Env: FACTORY_RISKY_CHECK_SEC (the working time of all chain tests together; 1 to 7200, default 3000; waits for a slot and
+//   Env:FACTORY_RISKY_CHECK_SEC (the working time of all chain tests together; 1 to 7200, default 3000; waits for a slot and
 //        pauses by the load governor do not count),
 //        FACTORY_RISKY_CHECK_WAIT_SEC (the total wait for slots of all chain tests; 0 to 21600, default 5400),
 //        FACTORY_VAR_DEVELOP_BRANCH (default develop), FACTORY_TOOLS.
@@ -476,11 +475,11 @@ async function check(runDir, slotsDir, cmd) {
 
   const deadline = deadlineOf(process.env.FACTORY_RISKY_CHECK_SEC);
   if (deadline.note) say(deadline.note);
-  const wait = waitBudgetOf(process.env.FACTORY_RISKY_CHECK_WAIT_SEC);
-  if (wait.note) say(wait.note);
+  const waitBudget = waitBudgetOf(process.env.FACTORY_RISKY_CHECK_WAIT_SEC);
+  if (waitBudget.note) say(waitBudget.note);
   // Two budgets: the wait for slots and the working time. Each test uses what it used of each.
   let workLeftMs = deadline.seconds * 1000;
-  let waitLeftMs = wait.seconds * 1000;
+  let waitLeftMs = waitBudget.seconds * 1000;
   let packageJson = null;
   try {
     packageJson = JSON.parse(readFileSync("package.json", "utf8"));
