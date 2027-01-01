@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tests (#2157, follow-up of the reliability review of #2131): the yielding test in `tests/monitor-red-stops.test.ts` now checks that another event-loop callback runs between every record and after every 25 candidate runs. It checks the tick count at each open, with a control that the count does not rise between the first 25 candidates, and its probe stops after 100000 ticks, so a reader that never yields fails the test and a timed-out test leaves no polling behind. No product change.
 - Fixed (#2139): a resume the Foundry made itself (after a restart, an update, a limit or an outage) no longer counts as help for Stories done without help. A resume by a person, or one whose maker the evidence does not show, still counts, and so does a story whose evidence lost a resume. Code: `src/outcome-facts.ts` (`personResumes`, set only when the evidence is whole), `src/reliability/targets.ts` (`helpResumes`, used by `storyEvents` and `pendingAnalysis`; the target's definition text). Tests: `tests/outcome-facts.test.ts`, `tests/reliability.test.ts`, `tests/error-budget.test.ts`. Docs: `docs/USER_GUIDE.md` (the target table, the error budget detectors).
 
 ## 0.18.0 — 2026-12-31
