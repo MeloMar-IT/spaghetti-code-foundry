@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, type Dirent } from "node:fs";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { basename, join, sep } from "node:path";
 import { factoryHome } from "../flow/load.js";
 import { healingOf, noteFailure } from "../monitor/healing.js";
 import { heldRunCopyFile, isHeldRunDir, pendingRunCopies, restoreHeldRunCopy, type HeldRecovery } from "./held-run.js";
@@ -37,6 +38,50 @@ export function allLockRoots(): { workspace?: string; dir: string }[] {
   }
   return out;
 }
+
+/**
+ * Like `allLockRoots`, but with fs/promises, and an error is not swallowed: the caller (the monitor's bounded lock scan)
+ * must know that the workspaces could not be listed. A missing `workspaces` folder or lock folder is no error; a workspace
+ * folder whose real path leaves the data folder is left out, as in `workspaceFoldersIn`.
+ */
+export async function allLockRootsAsync(): Promise<{ workspace?: string; dir: string; unreadable?: true }[]> {
+  const data = process.env.FACTORY_HOME ?? factoryHome();
+  const out: { workspace?: string; dir: string; unreadable?: true }[] = [{ dir: lockRoot() }];
+  const container = join(data, "workspaces");
+  let entries: Dirent[];
+  let realData: string;
+  try {
+    const [rd, realContainer] = [await realpath(data), await realpath(container)];
+    realData = rd;
+    if (realContainer !== realData && !realContainer.startsWith(realData + sep)) return out;
+    entries = await readdir(container, { withFileTypes: true });
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return out;
+    throw e; // the workspaces themselves cannot be listed: no workspace is known
+  }
+  const ids = entries
+    .filter((d) => d.isDirectory() && validWorkspaceId(d.name) && d.name !== DEFAULT_WORKSPACE)
+    .map((d) => d.name)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const id of ids) {
+    const dir = join(container, id, "locks");
+    try {
+      if (!(await lstat(dir)).isDirectory()) continue;
+      const real = await realpath(dir);
+      if (real !== realData && !real.startsWith(realData + sep)) continue; // a link that leaves the data folder is not followed
+      out.push({ workspace: id, dir });
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      // no lock folder: nothing to read; any other failure is kept as an unreadable root, so only this workspace is unsure
+      if (code !== "ENOENT" && code !== "ENOTDIR") out.push({ workspace: id, dir, unreadable: true });
+    }
+  }
+  return out;
+}
+
+/** The lock file that marks a running run inside a lock folder (the same name as `markedRunning` reads). */
+export const markerPathIn = (lockDir: string, runId: string): string => join(lockDir, ".running", markerName(runId));
 
 const markerName = (runId: string): string => runId.replace(/[^\w.-]/g, "_");
 const STALE_TMP_MS = 60_000;

@@ -165,6 +165,8 @@ import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.
 import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.js";
 import { watchServiceConfig } from "../services/watch.js";
 import { auditClosedEarly, auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
+import type { LockGaps } from "../monitor/detectors.js";
+import { lockReadComplete } from "../monitor/lock-scan.js";
 import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
 import { diskIsLow, diskWatch, readFreeSpace, type FreeSpace } from "../disk.js";
 import { runContainersOn, socketClient } from "../containers/run-steps.js";
@@ -621,7 +623,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
         candidates: (match) => scheduler.newestWhere(match, Number.MAX_SAFE_INTEGER),
         isBusy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
         isScheduled: (id) => scheduler.isActive(id) || scheduler.isQueued(id),
-        holders: () => new Set(readAllAreaLocks().flatMap((l) => [l.runId, resolve(l.runDir)])),
+        holders: () => {
+          const gaps: LockGaps = { all: 0, folders: [] };
+          const locks = readAllAreaLocks(gaps);
+          return { ids: new Set(locks.flatMap((l) => [l.runId, resolve(l.runDir)])), complete: lockReadComplete(locks, gaps) };
+        },
         ready: () => runIndex.whenReady(),
         now: opts.cleanupNow,
         log: (m) => log(`[clean-up] ${m}`),

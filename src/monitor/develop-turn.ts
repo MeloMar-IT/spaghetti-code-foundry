@@ -2,7 +2,8 @@ import type { RunSummary } from "../engine/state.js";
 import { cleanLine } from "../errors.js";
 import { DEVELOP_LOCK_STEPS } from "../next-step.js";
 import { DEFAULT_WORKSPACE } from "../workspaces/list.js";
-import { HOUR, latest, ownerRepo, reportable, rootFailure, uniq, when, type ActiveRun, type Detector, type DevelopLock, type LockGaps } from "./detectors.js";
+import { lockWorkspaceOf } from "./lock-scan.js";
+import { HOUR, latest, ownerRepo, reportable, rootFailure, uniq, when, type ActiveRun, type Detector, type DetectorInput, type DevelopLock, type LockGaps } from "./detectors.js";
 import type { FindingInput } from "./findings.js";
 
 // A story that failed only because another run held the merge turn of develop past the wait of `wait_develop`.
@@ -101,83 +102,105 @@ export function lockFolder(run: RunSummary): string {
 
 const workspaceOf = (run: RunSummary): string => run.workspace || DEFAULT_WORKSPACE;
 
-/** The workspace a lock key belongs to (`workspaces/<id>/<repo>/<file>`); the default one otherwise. */
-function lockWorkspace(key: string): string {
-  const parts = key.split("/");
-  return parts[0] === "workspaces" && parts.length >= 4 && parts[1] ? parts[1] : DEFAULT_WORKSPACE;
-}
+const lockWorkspace = lockWorkspaceOf;
 
 /** The most holders of other processes that one check loads from their run folders (each is a read). */
 export const MAX_EXTERNAL_LOADS = 20;
 
+/** In `DevelopTurn.unsure`: nothing can be closed anywhere (the list is cut, a whole list or an active run could not be read). `<workspace>/*` is one whole workspace. */
+export const ALL_FOLDERS = "*";
+
 export interface DevelopTurn {
   /** The `@develop` locks, each with the workspace of its lock folder. */
   locks: DevelopLock[];
-  /** Lock folders (`workspace/folder`) whose holder or waiters are not all known: nothing is closed for them. Sorted. */
+  /** Unsure places, sorted: `workspace/folder`, `workspace/*` (a whole workspace) or `*` (everything). Nothing is closed for them. */
   unsure: string[];
   /** Live holders that another process drives (this server does not run them), as the run folder has them. */
   external: ActiveRun[];
+  /** Locks of holders that are live but could not be read: reported without a name. */
+  anonymous: DevelopLock[];
 }
 
+type External = { run: RunSummary } | "unreadable" | "missing";
+
 /**
- * The `@develop` locks, and what they cannot show, for the detector. Undefined when nothing can be judged: the lock list is cut at
- * `max`, a whole lock list could not be read, or an active run that holds no lock could not be loaded (it may wait in any folder).
- * Per folder instead: a lock file that could not be read, an active holder that could not be loaded, or an external holder that
- * could not be loaded (or was not read, past MAX_EXTERNAL_LOADS) leaves only that folder unsure. Never throws.
+ * The `@develop` locks, and what they cannot show, for the detector. It always gives a result; what cannot be seen only adds to
+ * `unsure`: `*` when the lock list is cut at `max`, a whole lock list could not be read, or an active run that holds no lock could
+ * not be loaded (it may wait in any folder). Per folder: a lock file that could not be read, an active holder that could not be
+ * loaded, or an external holder that is not found (or past MAX_EXTERNAL_LOADS) leaves only that folder unsure. The locks that were
+ * read are always returned.
+ * A holder that this server does not run follows `tools/area-lock`: a marker lock counts while its marker is there (named when
+ * the stored run is the same and running, else anonymous); another lock counts while its stored run is `running` (an unreadable
+ * run counts as running: anonymous). The run is read from trusted storage by id, never from the lock's `runDir`. Never throws.
  */
 export function developTurnOf(o: {
-  locks: readonly { key: string; repo: string; runId: string; areas: readonly string[]; at: string }[];
+  locks: readonly { key: string; repo: string; runId: string; areas: readonly string[]; at: string; marker?: boolean }[];
   max: number;
   gaps: LockGaps;
   loaded: readonly ActiveRun[];
   activeIds: readonly string[];
-  loadRun: (runId: string) => RunSummary | undefined;
+  loadRun: (runId: string, workspace: string) => RunSummary | undefined;
   lastWriteOf: (run: RunSummary) => string | undefined;
-}): DevelopTurn | undefined {
-  if (o.locks.length >= o.max || o.gaps.all > 0) return undefined;
+  isMarked?: (runId: string, workspace: string) => boolean;
+}): DevelopTurn {
   const have = new Set(o.loaded.map((a) => a.run.runId));
   const active = new Set(o.activeIds);
   const unsure = new Set(o.gaps.folders);
+  if (o.locks.length >= o.max || o.gaps.all > 0) unsure.add(ALL_FOLDERS);
   const turn = o.locks
     .filter((l) => l.areas.includes(DEVELOP_AREA))
-    .map((l) => ({ repo: l.repo, runId: l.runId, at: l.at, workspace: lockWorkspace(l.key), folder: `${lockWorkspace(l.key)}/${l.repo}` }));
+    .map((l) => ({ repo: l.repo, runId: l.runId, at: l.at, workspace: lockWorkspace(l.key), folder: `${lockWorkspace(l.key)}/${l.repo}`, marker: l.marker === true }));
   for (const id of active) {
     if (have.has(id)) continue;
     const mine = turn.filter((l) => l.runId === id);
-    if (!mine.length) return undefined; // an active run that cannot be loaded and holds no lock may wait in any folder
+    if (!mine.length) unsure.add(ALL_FOLDERS); // an active run that cannot be loaded and holds no lock may wait in any folder
     for (const l of mine) unsure.add(l.folder);
   }
   // Holders another process drives: a lock of a run that is neither loaded nor active here. Each run is loaded once.
   const external: ActiveRun[] = [];
-  const loadedExternal = new Map<string, ActiveRun | null | undefined>(); // undefined: could not be loaded; null: not running
+  const anonymous: DevelopLock[] = [];
+  const stored = new Map<string, External>();
+  const isMarked = o.isMarked ?? (() => true);
+  const load = (l: { runId: string; workspace: string }): External | undefined => {
+    const known = stored.get(l.runId);
+    if (known) return known;
+    if (stored.size >= MAX_EXTERNAL_LOADS) return undefined;
+    let got: External;
+    try {
+      const run = o.loadRun(l.runId, l.workspace);
+      got = !run ? "missing" : run.runId !== l.runId ? "missing" : { run };
+    } catch {
+      got = "unreadable"; // a run that cannot be read: the tool counts it as running
+    }
+    stored.set(l.runId, got);
+    return got;
+  };
+  const named = new Set<string>();
   for (const l of turn) {
     if (have.has(l.runId) || active.has(l.runId)) continue;
-    if (!loadedExternal.has(l.runId)) {
-      if (loadedExternal.size >= MAX_EXTERNAL_LOADS) {
-        unsure.add(l.folder);
-        continue;
-      }
-      let run: RunSummary | undefined;
-      try {
-        run = o.loadRun(l.runId);
-      } catch {
-        run = undefined; // a run that cannot be read is unknown
-      }
-      if (!run || run.runId !== l.runId) loadedExternal.set(l.runId, undefined);
-      else if (run.status !== "running") loadedExternal.set(l.runId, null);
-      else {
-        const a: ActiveRun = { run, lastWrite: o.lastWriteOf(run) };
-        loadedExternal.set(l.runId, a);
-        external.push(a);
-      }
+    if (l.marker && !isMarked(l.runId, l.workspace)) continue; // the marker is gone: the tool no longer honours the lock
+    const got = load(l);
+    if (got === undefined) {
+      unsure.add(l.folder); // past MAX_EXTERNAL_LOADS
+      continue;
     }
-    if (loadedExternal.get(l.runId) === undefined) unsure.add(l.folder);
+    const lock: DevelopLock = { repo: l.repo, runId: l.runId, at: l.at, workspace: l.workspace };
+    if (typeof got === "object") {
+      if (got.run.status === "running") {
+        if (!named.has(l.runId)) {
+          named.add(l.runId);
+          external.push({ run: got.run, lastWrite: o.lastWriteOf(got.run) });
+        }
+      } else if (l.marker) anonymous.push(lock); // the marker alone counts as live
+    } else if (l.marker || got === "unreadable") anonymous.push(lock);
+    else unsure.add(l.folder); // not found, and no marker to say it lives
   }
   const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
   return {
     locks: turn.map(({ repo, runId, at, workspace }) => ({ repo, runId, at, workspace })),
     unsure: [...unsure].sort(compare),
     external,
+    anonymous,
   };
 }
 
@@ -219,62 +242,118 @@ function holdLines(run: RunSummary): string[] {
   return [first, STEP_WHY[run.state?.next ?? ""] ?? DEFAULT_WHY].map((l) => l.slice(0, 200));
 }
 
-interface Hold { run: RunSummary; since: number; lastWrite?: string; waiting: RunSummary[] }
+/** A holder whose run the monitor cannot read (another process drives it): no name, no step. */
+const ANONYMOUS_LINES = [
+  "The holder could not be read: a run the monitor cannot read holds the merge turn (another process may drive it).",
+  DEFAULT_WHY,
+];
+
+/** `run` is undefined for a holder that could not be read. */
+interface Hold { run?: RunSummary; since: number; lastWrite?: string; waiting: RunSummary[] }
+interface Held { hold: Hold; repo: string; localRepo: boolean }
+
+/**
+ * The holds that exist now, one per fingerprint (the longest), whatever their length: a live holder with a waiter in the same
+ * folder and workspace. The hold is counted from the latest of the lock, the run's start and the wake-up (a sleep is not a hold).
+ * The duration rule is the caller's.
+ */
+function currentHolds({ now, developLocks, developExternal, developAnonymous, holders, active, wokeAt }: DetectorInput): Map<string, Held> {
+  const nowMs = now.getTime();
+  const live = new Map<string, ActiveRun>();
+  // The server's own runs last, so they win over an external copy of the same run.
+  for (const a of [...(developExternal ?? []), ...(holders?.active ?? active ?? [])]) if (a.run.status === "running") live.set(a.run.runId, a);
+  const woke = wokeAt ? Date.parse(wokeAt) : Number.NaN;
+  const waitingIn = (folder: string, workspace: string, exceptId?: string): RunSummary[] =>
+    [...live.values()]
+      .filter((w) => w.run.runId !== exceptId && DEVELOP_LOCK_STEPS.includes(w.run.state?.next ?? "") && lockFolder(w.run) === folder && workspaceOf(w.run) === workspace)
+      .map((w) => w.run);
+  const out = new Map<string, Held>();
+  const keep = (fingerprint: string, held: Held) => {
+    const known = out.get(fingerprint);
+    if (!known || held.hold.since < known.hold.since) out.set(fingerprint, held);
+  };
+  // The oldest lock of each holder; a lock of another folder or workspace than its run's, or with a bad time, does not count.
+  const oldest = new Map<string, number>();
+  for (const lock of developLocks ?? []) {
+    const a = live.get(lock.runId);
+    if (!a || lockFolder(a.run) !== lock.repo || workspaceOf(a.run) !== lock.workspace) continue;
+    const at = Date.parse(lock.at);
+    if (!Number.isFinite(at) || at > nowMs) continue;
+    oldest.set(lock.runId, Math.min(at, oldest.get(lock.runId) ?? at));
+  }
+  // ASSUMED: one finding per repository shows the longest hold when several workspaces have a qualifying holder.
+  for (const [runId, at] of oldest) {
+    const a = live.get(runId);
+    if (!a) continue;
+    const startedAt = Date.parse(a.run.startedAt);
+    const since = Math.max(at, Number.isFinite(startedAt) ? startedAt : at, Number.isFinite(woke) ? woke : at);
+    const folder = lockFolder(a.run);
+    const waiting = waitingIn(folder, workspaceOf(a.run), runId);
+    if (!waiting.length) continue;
+    const repo = ownerRepo(a.run);
+    keep(`${FINGERPRINT}${repo ?? folder}`, { hold: { run: a.run, since, ...(a.lastWrite ? { lastWrite: a.lastWrite } : {}), waiting }, repo: repo ?? "", localRepo: !repo });
+  }
+  // A holder that could not be read: named by its lock folder, and by the repository of the run that waits.
+  for (const lock of developAnonymous ?? []) {
+    const at = Date.parse(lock.at);
+    if (!Number.isFinite(at) || at > nowMs) continue;
+    const waiting = waitingIn(lock.repo, lock.workspace);
+    if (!waiting.length) continue;
+    const repo = waiting.map((w) => ownerRepo(w)).find((r): r is string => r !== undefined);
+    keep(`${FINGERPRINT}${repo ?? lock.repo}`, { hold: { since: Math.max(at, Number.isFinite(woke) ? woke : at), waiting }, repo: repo ?? "", localRepo: !repo });
+  }
+  return out;
+}
+
+const unsureEverywhere = (unsure: readonly string[]): boolean => unsure.some((k) => k === ALL_FOLDERS || k.endsWith("/*"));
 
 export const developTurnLong: Detector = {
   name: "develop-turn-long",
   repair: "ask",
   ask: "Look at the run that holds the merge turn of develop: let it finish, or stop it so the runs waiting behind it can merge.",
-  description: "A run has held the merge turn of develop for more than 2 hours while other runs wait for it. It names the holder and what its step is doing, hours before the waiting stories fail.",
-  // Closed only when the locks and the runs are known, the folder is fully read, and the check is not in the grace after a wake-up:
-  // right after a sleep the hold clock restarts at the wake-up, so a finding missing from that check is not a release.
-  clears: ({ now, asleep, developLocks, developUnsure, wokeAt }, fingerprint) => {
+  description: "A run has held the merge turn of develop for more than 2 hours while other runs wait for it. It names the holder and its step, or says it cannot read the holder, hours before the waiting stories fail.",
+  // Closed only when the locks and the runs are known and the folder is fully read. In the grace after a wake-up the hold clock
+  // restarts at the wake-up, so a finding missing from that check is not a release by itself: it is kept while the holder and a
+  // waiter are still there, and closed when a complete read shows the turn released or nobody waiting.
+  clears: (input, fingerprint) => {
+    const { now, asleep, developLocks, developUnsure, wokeAt } = input;
     if (asleep || developLocks === undefined) return false;
-    if (wokeAt && now.getTime() - Date.parse(wokeAt) <= DEVELOP_HOLD_MINUTES * MIN) return false;
+    const unsure = developUnsure ?? [];
+    if (unsureEverywhere(unsure)) return false;
     const folder = fingerprint.slice(FINGERPRINT.length).replace("/", "_");
-    return !(developUnsure ?? []).some((key) => key.endsWith(`/${folder}`));
+    if (unsure.some((key) => key.endsWith(`/${folder}`))) return false;
+    if (wokeAt && now.getTime() - Date.parse(wokeAt) <= DEVELOP_HOLD_MINUTES * MIN) return !currentHolds(input).has(fingerprint);
+    return true;
   },
-  run({ now, asleep, developLocks, developExternal, holders, active, wokeAt }) {
+  run(input) {
+    const { now, asleep, developLocks } = input;
     if (asleep || !developLocks) return [];
     const nowMs = now.getTime();
-    const live = new Map<string, ActiveRun>();
-    // The server's own runs last, so they win over an external copy of the same run.
-    for (const a of [...(developExternal ?? []), ...(holders?.active ?? active ?? [])]) if (a.run.status === "running") live.set(a.run.runId, a);
-    // The oldest lock of each holder; a lock of another folder or workspace than its run's, or with a bad time, does not count.
-    const oldest = new Map<string, number>();
-    for (const lock of developLocks) {
-      const a = live.get(lock.runId);
-      if (!a || lockFolder(a.run) !== lock.repo || workspaceOf(a.run) !== lock.workspace) continue;
-      const at = Date.parse(lock.at);
-      if (!Number.isFinite(at) || at > nowMs) continue;
-      oldest.set(lock.runId, Math.min(at, oldest.get(lock.runId) ?? at));
-    }
-    // ASSUMED: a hold is counted from the latest of the lock, the run's start and the wake-up (a sleep is not a hold), and one
-    // finding per repository shows the longest hold when several workspaces have a qualifying holder.
-    const byFingerprint = new Map<string, { hold: Hold; repo: string; localRepo: boolean }>();
-    for (const [runId, at] of oldest) {
-      const a = live.get(runId);
-      if (!a) continue;
-      const startedAt = Date.parse(a.run.startedAt);
-      const woke = wokeAt ? Date.parse(wokeAt) : Number.NaN;
-      const since = Math.max(at, Number.isFinite(startedAt) ? startedAt : at, Number.isFinite(woke) ? woke : at);
-      if (nowMs - since <= DEVELOP_HOLD_MINUTES * MIN) continue;
-      const folder = lockFolder(a.run);
-      const waiting = [...live.values()]
-        .filter((w) => w.run.runId !== runId && DEVELOP_LOCK_STEPS.includes(w.run.state?.next ?? "") && lockFolder(w.run) === folder && workspaceOf(w.run) === workspaceOf(a.run))
-        .map((w) => w.run);
-      if (!waiting.length) continue;
-      const repo = ownerRepo(a.run);
-      const fingerprint = `${FINGERPRINT}${repo ?? folder}`;
-      const hold: Hold = { run: a.run, since, ...(a.lastWrite ? { lastWrite: a.lastWrite } : {}), waiting };
-      const known = byFingerprint.get(fingerprint);
-      if (!known || since < known.hold.since) byFingerprint.set(fingerprint, { hold, repo: repo ?? "", localRepo: !repo });
-    }
     const out: FindingInput[] = [];
-    for (const [fingerprint, { hold, repo, localRepo }] of byFingerprint) {
+    for (const [fingerprint, { hold, repo, localRepo }] of currentHolds(input)) {
+      if (nowMs - hold.since <= DEVELOP_HOLD_MINUTES * MIN) continue;
       const minutes = Math.trunc((nowMs - hold.since) / MIN);
       const issues = uniq(hold.waiting.map(issueOf).filter((i): i is string => i !== undefined)).slice(0, 5);
       const n = hold.waiting.length;
+      const waiters = `waiting: ${issues.length ? issues.map((i) => `#${i}`).join(", ") : "another run"}.`;
+      const head = `A run of ${repo || "a repository"} has held the merge turn of develop for ${hm(minutes)} while ${n === 1 ? "another run waits" : `${n} other runs wait`} for it.`;
+      const until = hold.since + DEVELOP_HOLD_MINUTES * MIN;
+      const finding = (over: Pick<FindingInput, "summary" | "evidence">): FindingInput => ({
+        detector: "develop-turn-long",
+        fingerprint,
+        severity: "major",
+        ...over,
+        ...reportable([until]),
+        about: "foundry",
+        ...(localRepo ? {} : { repo }),
+      });
+      if (!hold.run) {
+        out.push(finding({
+          summary: `${head} The holder is a run the monitor cannot read (another process may drive it); ${waiters}`.slice(0, 400),
+          evidence: { counts: { minutes, waiting: n }, times: latest([hold.since]), lines: ANONYMOUS_LINES, ...(localRepo ? {} : { repos: [repo] }) },
+        }));
+        continue;
+      }
       const started = Date.parse(hold.run.stepStartedAt ?? "");
       const stepMin = Number.isFinite(started) && started <= nowMs ? Math.trunc((nowMs - started) / MIN) : undefined;
       const wrote = Date.parse(hold.lastWrite ?? "");
@@ -282,15 +361,12 @@ export const developTurnLong: Detector = {
       const hang = quiet !== undefined && quiet >= QUIET_MINUTES;
       const who = issueOf(hold.run) ? `#${issueOf(hold.run)}` : "a run";
       const summary = [
-        `A run of ${repo || "a repository"} has held the merge turn of develop for ${hm(minutes)} while ${n === 1 ? "another run waits" : `${n} other runs wait`} for it.`,
-        `The holder is ${who}${stepMin !== undefined ? `, ${stepMin} min at its step` : ""}; waiting: ${issues.length ? issues.map((i) => `#${i}`).join(", ") : "another run"}.`,
+        head,
+        `The holder is ${who}${stepMin !== undefined ? `, ${stepMin} min at its step` : ""}; ${waiters}`,
         hang ? `Its logs have had no new line for ${quiet} minutes, so it may hang.` : "",
       ].filter(Boolean).join(" ").slice(0, 400);
       const step = cleanLine(String(hold.run.state?.next ?? "")).slice(0, 60);
-      out.push({
-        detector: "develop-turn-long",
-        fingerprint,
-        severity: "major",
+      out.push(finding({
         summary,
         evidence: {
           counts: { minutes, waiting: n, ...(stepMin !== undefined ? { step_minutes: stepMin } : {}), ...(quiet !== undefined ? { quiet_minutes: quiet } : {}) },
@@ -300,10 +376,7 @@ export const developTurnLong: Detector = {
           lines: holdLines(hold.run),
           ...(localRepo ? {} : { repos: [repo] }),
         },
-        ...reportable([hold.since + DEVELOP_HOLD_MINUTES * MIN]),
-        about: "foundry",
-        ...(localRepo ? {} : { repo }),
-      });
+      }));
     }
     return out;
   },
