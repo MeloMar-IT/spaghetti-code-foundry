@@ -618,7 +618,8 @@ export function postInvestigation(runDir, text, env = process.env, gh = defaultG
       shown = outcome === "gave_up" || !d.decided.length ? body : d.body;
     }
     const id = decideRound(runDir, { issue: n, source: "planner", outcome, questions, input, via: VIA });
-    stories.comment(n, planComment(env, outcome, shown, markerFor(id), note));
+    const comment = planComment(env, outcome, shown, markerFor(id), note);
+    stories.comment(n, comment);
     commitPending(runDir, id);
     if (!readRecord(runDir).rounds.some((r) => r.id === id)) throw new Error("the round was not recorded");
     return result(outcome);
