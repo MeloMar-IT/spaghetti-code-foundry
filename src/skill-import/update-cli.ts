@@ -35,7 +35,7 @@ import {
   type CatalogueContext,
 } from "./catalogue-git.js";
 import { stageSource, type SkillImportOptions } from "./cli.js";
-import { autoSource, autoUpdate } from "./update-auto.js";
+import { autoSource, autoUpdate, commandLibrary } from "./update-auto.js";
 import { LsRemoteError, resolveHead, resolveTrack, type TrackResult } from "./ls-remote.js";
 import type { GitCredential } from "./git-tree.js";
 import { ACCESS_CHANGED, sameDestination, sourceCredential, type SourceAccess } from "./source-access.js";
@@ -69,6 +69,8 @@ export interface DueInput {
   sources: readonly SkillLibrarySource[];
   /** The entries as written in the file, without the refs of the data folder. The "changed on origin" check compares with these. */
   raw?: readonly SkillLibrarySource[];
+  /** The derived skill library, when updateDue added it to `sources`. */
+  library?: SkillLibrarySource;
 }
 
 const defaultResolve: NonNullable<SkillUpdateOptions["resolve"]> = async (repository, track, o) =>
@@ -121,6 +123,9 @@ export async function updateSource(
     // A due run of an `update.auto` first-party source publishes and approves a release itself; every other run opens a pull request.
     const auto = due ? autoSource(due.sources, id) : undefined;
     if (auto && due) return await autoUpdate(auto, out, opts, signal, { resolve: opts.resolve ?? defaultResolve, sources: due.sources });
+    // The owner's skill library (#2147): the same chain, but it stops after publishing; the release waits for the owner.
+    const lib = due ? (due.library?.id === id ? { source: due.library, sources: due.sources } : undefined) : commandLibrary(id, out, opts);
+    if (lib) return await autoUpdate(lib.source, out, opts, signal, { resolve: opts.resolve ?? defaultResolve, sources: lib.sources, wait: true });
     return await run(id, given, out, opts, signal, due);
   } catch (e) {
     if (e instanceof Interrupted) {

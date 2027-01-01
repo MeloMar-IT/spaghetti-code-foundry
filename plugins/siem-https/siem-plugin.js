@@ -47,6 +47,10 @@ export function parseSiemOptions(raw) {
  * address): it answers "refused" when the core lists it in `answers`, else false, and its status is given to `warn` once per
  * status until a send works. Any other failure (5xx, 408, 429, a redirect, an error, an abort) answers false; no text of an error or of the receiver reaches a log.
  * A line can be sent twice (an answer that got lost): `idempotency-key` is the SHA-256 of the body, the same for each retry.
+ * Each line is sent as it is written. When an admin has turned audit ids on (`scf audit ids on`), a line carries an `id`
+ * (a UUID stored in the line, the same in every retry and after a restart): the receiver must drop repeats by that `id`,
+ * not by the body or the time (two different events can look alike). A line without an `id` has no reliable key: keep it.
+ * The receiver checks the lines it gets itself; the core does not check what the receiver reads.
  */
 export function createSiemSink(opts, { token, fetchImpl = fetch, warn = () => undefined }) {
   const warned = new Set();

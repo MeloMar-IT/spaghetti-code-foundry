@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { parseFlow } from "../src/flow/load.js";
+import { healerOfQueued } from "../src/monitor/healing.js";
 import { Scheduler, type QueuedJob } from "../src/queue/scheduler.js";
 
 /** A fake engine: the test moves each run from step to step, in the order of the real loop. No process runs. */
@@ -231,6 +232,10 @@ describe("Scheduler: steps and interrupted runs", () => {
     const id = submit("ui");
     expect(s.reserveResumes(() => true)).toEqual([id]);
     expect(saved().map((q) => `${q.job.kind} ${q.runId}`)).toEqual([`resume ${id}`]);
+    // a resume the scheduler saves itself is a rule's, also for a run a person started from the UI (#2169)
+    expect(saved()[0]!.job).toMatchObject({ kind: "resume", healer: "rule" });
+    expect(healerOfQueued("rule", false)).toBe("rule");
+    expect(healerOfQueued("rule", true)).toBe("rule");
     s.drain();
     s.close();
     engine.runs.get(id).end(); // the run finishes on its own during the grace time

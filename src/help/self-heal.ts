@@ -119,19 +119,30 @@ const merged = (main: z.infer<typeof FileSchema>, spend: SpendFile): HealFile =>
 /** The stored record. A missing file is empty; one that cannot be read or has the wrong form is a `StoreError`. */
 export const readStore = (): HealFile => merged(readMain(), readSpend());
 
-/** The entries for showing only: none when the file cannot be read; without the days when only those cannot. */
-export function readHeal(): HealEntry[] {
+/** What the record shows to a reader: the time self-healing was switched on, the entries and the keys of dropped ones. */
+export interface HealView {
+  since?: string;
+  entries: HealEntry[];
+  done: readonly string[];
+}
+
+/** The record for showing only: empty when the file cannot be read; the entries without the days when only those cannot. Never throws. */
+export function readHealView(): HealView {
   try {
     const main = readMain();
+    const base = { ...(main.since !== undefined ? { since: main.since } : {}), done: main.done };
     try {
-      return merged(main, readSpend()).entries;
+      return { ...base, entries: merged(main, readSpend()).entries };
     } catch {
-      return main.entries;
+      return { ...base, entries: main.entries };
     }
   } catch {
-    return [];
+    return { entries: [], done: [] };
   }
 }
+
+/** The entries for showing only: none when the file cannot be read; without the days when only those cannot. */
+export const readHeal = (): HealEntry[] => readHealView().entries;
 
 /** Reads, changes and writes under one lock. `fn` returns the new file (or nothing) and the answer. Throws when it cannot. */
 function mutate<T>(fn: (file: HealFile) => [HealFile | undefined, T]): T {
@@ -195,7 +206,41 @@ export interface HealLimits {
 }
 export type Claim = "go" | "done" | "looked-into-before" | "daily-limit" | "full";
 
-export const isKnown = (file: HealFile, key: string): boolean => file.done.includes(key) || file.entries.some((e) => e.key === key);
+type Readable = { readonly entries: readonly HealEntry[]; readonly done: readonly string[] };
+
+export const isKnown = (file: Readable, key: string): boolean => file.done.includes(key) || file.entries.some((e) => e.key === key);
+
+/** What a claim of a failure would find and leave: the verdict, and the record with the old audited entries reduced to keys. */
+interface ClaimPlan {
+  claim: Claim;
+  key: string;
+  fingerprint: string;
+  entries: HealEntry[];
+  done: string[];
+}
+
+/**
+ * The decision of `claimHeal`, without writing: the same code says what a claim would do and what the record shows. The
+ * old audited entries are compacted before the capacity is checked, as the claim does.
+ */
+function planClaim(file: Readable, c: HealCandidate, limits: HealLimits, now: Date): ClaimPlan {
+  const key = healKey(c.run, c.step);
+  const fingerprint = createHash("sha256").update(c.fingerprint).digest("hex");
+  if (isKnown(file, key)) return { claim: "done", key, fingerprint, entries: [], done: [] };
+  const from = new Date(now.getTime() - HEAL_KEEP_DAYS * 86_400_000).toISOString();
+  const old = (e: HealEntry) => e.at < from && e.audited === true;
+  const done = [...file.done, ...file.entries.filter(old).map((e) => e.key)];
+  const entries = file.entries.filter((e) => !old(e));
+  // checked before anything is appended
+  if (entries.length >= ENTRIES_MAX || done.length + entries.length >= KEYS_MAX) return { claim: "full", key, fingerprint, entries, done };
+  const spent = healSpentToday(entries, now);
+  const before = entries.some((e) => e.fingerprint === fingerprint && e.at >= from && INVESTIGATED.includes(e.result));
+  const fits = spent + limits.perRunUsd <= limits.perDayUsd && (limits.helpLeftUsd === undefined || spent + limits.perRunUsd <= limits.helpLeftUsd);
+  let claim: Claim = "daily-limit";
+  if (before) claim = "looked-into-before";
+  else if (fits) claim = "go";
+  return { claim, key, fingerprint, entries, done };
+}
 
 /**
  * The one try of a failure. "go" has reserved the cost and written a running entry; "looked-into-before" and
@@ -203,32 +248,19 @@ export const isKnown = (file: HealFile, key: string): boolean => file.done.inclu
  */
 export function claimHeal(c: HealCandidate, limits: HealLimits, now: Date): Claim {
   return mutate<Claim>((file) => {
-    const key = healKey(c.run, c.step);
-    if (isKnown(file, key)) return [undefined, "done"];
-    const from = new Date(now.getTime() - HEAL_KEEP_DAYS * 86_400_000).toISOString();
-    const old = (e: HealEntry) => e.at < from && e.audited === true;
-    const done = [...file.done, ...file.entries.filter(old).map((e) => e.key)];
-    const entries = file.entries.filter((e) => !old(e));
-    // checked before anything is appended
-    if (entries.length >= ENTRIES_MAX || done.length + entries.length >= KEYS_MAX) return [undefined, "full"];
-    const fingerprint = createHash("sha256").update(c.fingerprint).digest("hex");
-    const spent = healSpentToday(entries, now);
-    const before = entries.some((e) => e.fingerprint === fingerprint && e.at >= from && INVESTIGATED.includes(e.result));
-    const fits = spent + limits.perRunUsd <= limits.perDayUsd && (limits.helpLeftUsd === undefined || spent + limits.perRunUsd <= limits.helpLeftUsd);
-    let claim: "go" | "looked-into-before" | "daily-limit" = "daily-limit";
-    if (before) claim = "looked-into-before";
-    else if (fits) claim = "go";
+    const plan = planClaim(file, c, limits, now);
+    if (plan.claim === "done" || plan.claim === "full") return [undefined, plan.claim];
     const entry: HealEntry = {
-      key,
+      key: plan.key,
       run: c.run,
       step: c.step,
-      fingerprint,
+      fingerprint: plan.fingerprint,
       at: now.toISOString(),
-      result: claim === "go" ? "running" : claim,
+      result: plan.claim === "go" ? "running" : plan.claim,
       costUsd: 0,
-      ...(claim === "go" ? { reservedUsd: limits.perRunUsd } : {}),
+      ...(plan.claim === "go" ? { reservedUsd: limits.perRunUsd } : {}),
     };
-    return [{ ...file, entries: [...entries, entry], done }, claim];
+    return [{ ...file, entries: [...plan.entries, entry], done: plan.done }, plan.claim];
   });
 }
 
@@ -308,6 +340,47 @@ export function setSince(since: string | undefined): void {
     const { since: _old, ...rest } = file;
     return [since === undefined ? rest : { ...rest, since }, undefined];
   });
+}
+
+export interface HealPendingFacts {
+  /** Self-healing is on and has a model to investigate with. */
+  on: boolean;
+  /** The time it was switched on: failures that ended before are not looked into. */
+  since?: string;
+  /** The keys of entries dropped from the record. */
+  done: readonly string[];
+  limits: HealLimits;
+  now: Date;
+  /** The failure self-healing would look into (`healCandidate`); called only when every cheaper check says it may. */
+  lookInto: () => HealCandidateStep | undefined;
+}
+export type HealCandidateStep = Pick<HealCandidate, "step" | "fingerprint">;
+
+/** The results of an action of self-healing that mean the Foundry changed something, or is changing it now. */
+const ACTED = ["started", "done", "queued"];
+
+/**
+ * Whether self-healing still looks into a failed run, or has repaired it: the run is the Foundry's turn, not the person's.
+ * True when an action for the run since it ended is started, done or queued; when an investigation of it is running; or,
+ * with no entry yet, when the next look would claim it (the claim's own decision, so capacity, the same-error rule and both
+ * daily limits agree). Any finished result stored since the run ended gives it back to the person. Pure.
+ */
+export function healPending(
+  entries: readonly HealEntry[],
+  acts: readonly { run: string; at: string; result: string }[],
+  run: Pick<RunSummary, "runId" | "status" | "finishedAt">,
+  f: HealPendingFacts,
+): boolean {
+  if (!f.on || run.status !== "failed" || !run.finishedAt) return false;
+  const end = run.finishedAt;
+  if (acts.some((a) => a.run === run.runId && a.at >= end && ACTED.includes(a.result))) return true;
+  const mine = entries.filter((e) => e.run === run.runId && e.at >= end);
+  if (mine.some((e) => e.result === "running")) return true;
+  if (mine.length > 0) return false;
+  if (f.since === undefined || end < f.since) return false;
+  const found = f.lookInto();
+  if (!found) return false;
+  return planClaim({ entries, done: f.done }, { run: run.runId, ...found }, f.limits, f.now).claim === "go";
 }
 
 /** The question of a failed run: the newest one asked since the run ended. */

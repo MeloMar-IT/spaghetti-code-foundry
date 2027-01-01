@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunSummary } from "../src/engine/state.js";
 import { auditPath } from "../src/auth/audit.js";
-import { backText, budgetOf, burnPercent, burningTargets, burnText, daysLeft, edgeTargets, edgeText, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, pendingTargets, pendingText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
+import { backText, budgetOf, burnPercent, burningTargets, burnText, daysLeft, edgeTargets, edgeText, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, pendingTargets, pendingText, SHRINK_DAYS, shrinkTargets, shrinkText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
 import { backLines, readBudgetFile, setOverride, settleBudget } from "../src/reliability/budget-record.js";
 import { markUp, type UpRecord } from "../src/reliability/record.js";
 import { DEFAULT_SETTINGS, computeReliability, pendingAnalysis, pendingBadStories, type ReliabilityInput } from "../src/reliability/targets.js";
@@ -77,6 +77,56 @@ describe("when one more bad event would use up a budget (#1527)", () => {
   });
 });
 
+describe("when old events leave the window (#2154)", () => {
+  const WINDOWS = [7, 30, 1, SHRINK_DAYS];
+  /** `recent` fault records of the last hour (the first `late` found too late) and `old` good ones found 6.5 days ago. */
+  const faults = (recent: number, late: number, old: number): ReliabilityInput => ({
+    ...empty(),
+    findings: [
+      ...Array.from({ length: old }, () => ({ firstSeen: ago(6.5 * DAY), detectableAt: ago(6.5 * DAY) })),
+      ...Array.from({ length: recent }, (_, i) => ({ firstSeen: ago(HOUR), detectableAt: ago(i < late ? 5 * HOUR : HOUR) })),
+    ],
+  });
+  const shrinks = (input: ReliabilityInput) => shrinkTargets(computeReliability(input, DEFAULT_SETTINGS, WINDOWS));
+
+  it("reports a budget that is used up once 10 good faults leave, and the forecast comes true", () => {
+    const input = faults(10, 1, 10);
+    const found = shrinks(input);
+    expect(found).toMatchObject([{ id: "fault_found", used: 1, allowed: 2, left: 1, usedNext: 1, allowedNext: 1, leaving: 10 }]);
+    expect(shrinkText(found[0]!)).toBe("Fault found in time: 1 bad faults in 7 days, 2 allowed; 10 older than 6 days leave the window within 24 hours, then 1 bad, 1 allowed: the budget is used up");
+    const results = computeReliability(input, DEFAULT_SETTINGS, WINDOWS);
+    expect(edgeTargets(results)).toEqual([]);
+    expect(burningTargets(results)).toEqual([]);
+    expect(lowTargets(results)).toEqual([]);
+    expect(spentTargets(computeReliability({ ...input, now: new Date(NOW.getTime() + DAY) }, DEFAULT_SETTINGS)).map((t) => t.id)).toContain("fault_found");
+  });
+
+  it.each([["healthy", 20, 1, 0], ["room left", 11, 1, 10], ["nothing bad", 10, 0, 10], ["low already", 12, 1, 0], ["empty", 0, 0, 0]])("reports nothing for %s", (_name, recent, late, old) => {
+    expect(shrinks(faults(recent, late, old))).toEqual([]);
+  });
+
+  it("reports nothing when the budget is used up mid-day but has room again at the 24-hour mark (a known limit)", () => {
+    const input: ReliabilityInput = {
+      ...empty(),
+      findings: [
+        ...Array.from({ length: 10 }, () => ({ firstSeen: ago(6.8 * DAY), detectableAt: ago(6.8 * DAY) })),
+        { firstSeen: ago(6.1 * DAY), detectableAt: ago(6.1 * DAY - 5 * HOUR) },
+        ...Array.from({ length: 9 }, () => ({ firstSeen: ago(HOUR), detectableAt: ago(HOUR) })),
+      ],
+    };
+    expect(shrinks(input)).toEqual([]);
+  });
+
+  it("needs the 6-day window, and judges only stories and faults", () => {
+    const input = faults(10, 1, 10);
+    expect(shrinkTargets(computeReliability(input, DEFAULT_SETTINGS))).toEqual([]);
+    const results = computeReliability(input, DEFAULT_SETTINGS, WINDOWS).filter((t) => t.id === "fault_found");
+    expect(shrinkTargets(results)).toHaveLength(1);
+    expect(shrinkTargets(results.map((t) => ({ ...t, counts: "minutes" as const })))).toEqual([]);
+    expect(shrinkTargets(results.map((t) => ({ ...t, counts: "releases" as const })))).toEqual([]);
+  });
+});
+
 describe("stories still running that already needed help (#2036)", () => {
   let k = 0;
   const story = (issue: string | number, over: Partial<RunSummary> = {}): RunSummary => ({
@@ -102,6 +152,23 @@ describe("stories still running that already needed help (#2036)", () => {
   it("finds a waiting run that was resumed, with no facts", () => {
     const r = openRun(12, "waiting", { resumes: 1 });
     expect(pendingBadStories([r], new Map())).toEqual({ count: 1, issues: [12] });
+  });
+
+  it("does not count resumes the Foundry made itself on a running run (#2163)", () => {
+    const own = openRun(50, "running", { resumes: 2, resumesBy: { rule: 2, owner: 0 } });
+    expect(pendingBadStories([own], new Map())).toEqual({ count: 0, issues: [] });
+    expect(pendingBadStories([openRun(51, "waiting", { resumes: 2, resumesBy: { rule: 1, owner: 1 } })], new Map())).toEqual({ count: 1, issues: [51] });
+  });
+
+  it("keeps the cautious count when the record is not whole or malformed (#2163)", () => {
+    for (const [n, over] of [[52, { resumes: 2, resumesBy: { rule: 1, owner: 0 } }], [53, { resumes: 2, resumesBy: { rule: "2", owner: 0 } }], [54, { resumes: 1 }], [55, { resumes: 1, resumesBy: "x" }]] as const) {
+      expect(pendingBadStories([openRun(n, "running", over as Partial<RunSummary>)], new Map()).count).toBe(1);
+    }
+  });
+
+  it("counts more observed resumes than the record holds as help (#2163)", () => {
+    const r = openRun(56, "running", { resumes: 1, resumesBy: { rule: 1, owner: 0 } });
+    expect(pendingBadStories([r], new Map([[r.runId, { runId: r.runId, resumes: 2, evidence: { read: false } } as unknown as OutcomeFacts]])).count).toBe(1);
   });
 
   it("counts only the resumes a person made on an ended run (#2139)", () => {

@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startAuditDelivery } from "../src/audit-sinks/contract.js";
-import { auditPath, writeAudit } from "../src/auth/audit.js";
+import { auditPath, prepareAuditBatchLocked, writeAudit } from "../src/auth/audit.js";
+import { setAuditIds } from "../src/auth/audit-ids-cli.js";
+import { withAuthLock } from "../src/auth/store.js";
 import { loadPlugins, pluginProblems, type PluginRegistry } from "../src/plugins/load.js";
 import { createSiemSink, parseSiemOptions, register } from "../plugins/siem-https/siem-plugin.js";
 
@@ -296,6 +298,41 @@ describe("end to end: loadPlugins, writeAudit, a fake receiver", () => {
     expect(r.seen[1]!.headers.authorization).toBe(`Bearer ${TOKEN}`);
     const text = JSON.stringify([logs, reg.problems, reg.plugins]);
     expect(text).not.toContain(TOKEN);
+    reg.dispose!();
+    reg = undefined;
+  });
+
+  it("with audit ids on, each sent line carries its id, the same in the retry and in the file", async () => {
+    const r = await start([status(503), status(200)]);
+    reg = await loadPlugins([{ module: resolve("plugins/siem-https/siem-plugin.js"), options: { url: r.url, token_secret: "siem" } }], {
+      blockedDirs: [],
+      secret: () => TOKEN,
+      log: () => undefined,
+    });
+    await setAuditIds(true);
+    startAuditDelivery({ limits: { retryFirstMs: 5 } });
+    const by = randomUUID();
+    const twin = { action: "sign-in", result: "ok", target: "a1" } as const;
+    withAuthLock(() => {
+      const p = prepareAuditBatchLocked(by, [twin, twin]);
+      try {
+        p.write();
+      } finally {
+        p.close();
+      }
+    });
+    await r.until(2);
+    const idsOf = (text: string) =>
+      text
+        .split("\n")
+        .filter((l) => l !== "")
+        .filter((l) => (JSON.parse(l) as { action: string }).action === "sign-in")
+        .map((l) => (JSON.parse(l) as { id: string }).id);
+    const inFile = idsOf(readFileSync(auditPath(), "utf8"));
+    expect(inFile).toHaveLength(2);
+    expect(inFile[0]).not.toBe(inFile[1]);
+    expect(idsOf(r.seen[0]!.body)).toEqual(inFile); // the refused attempt
+    expect(idsOf(r.seen[1]!.body)).toEqual(inFile); // the retry
     reg.dispose!();
     reg = undefined;
   });

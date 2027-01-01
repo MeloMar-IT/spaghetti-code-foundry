@@ -525,6 +525,7 @@ describe("what the security review found", () => {
     for (const area of ["flows", "blocks", "monitor"]) expect((await w.scf([area, "--help"])).out).toContain(`scf ${area} — commands:`);
     // `scf watchers` stays the server's area; the two file commands are left to their own code, and the help names them
     const io = { isTTY: false, ask: async () => "", askHidden: async () => "", readStdinLine: async () => undefined, out: () => {}, err: () => {} };
+    expect(await remoteCommand(["audit", "ids", "on"], { io })).toBeUndefined();
     expect(await remoteCommand(["watchers", "downgrade"], { io })).toBeUndefined();
     expect(await remoteCommand(["watchers", "downgrade-undo", "--discard", "x"], { io })).toBeUndefined();
     const help = (await w.scf(["watchers", "--help"])).out;
