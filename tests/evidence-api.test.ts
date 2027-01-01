@@ -2,14 +2,16 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { redactedJson, resetRedactCache } from "../src/credentials/redact.js";
 import { addCredential } from "../src/credentials/store.js";
 import { runFlow, type RunSummary } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
-import { runEvidenceView } from "../src/server/evidence-view.js";
+import type { EvidenceEvent } from "../src/evidence/schema.js";
+import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
+import { NOT_RECORDED, runEvidenceView, stepModelsOf } from "../src/server/evidence-view.js";
 import { findRule } from "../src/server/permissions.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 
@@ -66,7 +68,9 @@ describe("GET /api/runs/:id/evidence", () => {
       expect(a.path.startsWith("/")).toBe(false);
       expect(a.sha256).toMatch(/^[0-9a-f]{64}$/);
     }
-    expect(Object.keys(v).sort()).toEqual(["artifacts", "manifest", "policyDecisions", "runId", "state", "verification"]);
+    expect(Object.keys(v).sort()).toEqual(["artifacts", "manifest", "policyDecisions", "runId", "state", "stepModels", "verification"]);
+    // a shell-only run has no agent step to list
+    expect(v.stepModels).toEqual({ lines: [], omitted: 0 });
   });
 
   it("names the release tag of the commits of the run, read from the local checkout (#1122)", async () => {
@@ -108,6 +112,46 @@ describe("GET /api/runs/:id/evidence", () => {
     expect(user.manifest?.approvals).toEqual([{ step: { id: "ok", visit: 1, type: "approval" }, time: m.finishedAt, decision: "approved", by: { kind: "user" } }]);
     const text = sent(s, false);
     for (const hidden of [account, "some-model", home, s.runDir, repo]) expect(text).not.toContain(hidden);
+  });
+
+  describe("stepModels (#2109)", () => {
+    const at = { id: "code", visit: 1, type: "claude" as const };
+    const opus = { agent: "claude" as const, provider: "anthropic", model: "opus" };
+    const end = (over: Partial<Extract<EvidenceEvent, { type: "step.completed" }>> = {}): EvidenceEvent => ({
+      version: EVIDENCE_EVENT_VERSION, id: "ev-1", seq: 1, runId: "r", time: "2026-01-31T12:00:00.000Z", type: "step.completed", step: at, model: opus, durationMs: 1, artifacts: [], ...over,
+    });
+
+    it("lists each agent step end: the ids, the pick, the short image, and not recorded for an older event", () => {
+      const image = "ab".repeat(32);
+      const { lines, omitted } = stepModelsOf([
+        end({ reportedModel: "claude-opus-4-5-20251101", pick: "routing-rule", containerImage: image }),
+        end({ reportedModel: "unknown", pick: "flow" }),
+        end(),
+        { ...end({ model: undefined }), type: "step.failed" },
+      ]);
+      expect(omitted).toBe(0);
+      expect(lines.map((l) => [l.reported, l.pick, l.image])).toEqual([
+        ["claude-opus-4-5-20251101", "routing-rule", image.slice(0, 12)],
+        ["unknown", "flow", "none"],
+        [NOT_RECORDED, NOT_RECORDED, NOT_RECORDED],
+      ]);
+      expect(lines[0]).toMatchObject({ step: at, outcome: "completed", requested: opus });
+    });
+
+    it("lists at most 200 and counts the rest", () => {
+      const { lines, omitted } = stepModelsOf(Array.from({ length: 201 }, () => end({ reportedModel: "unknown" })));
+      expect([lines.length, omitted]).toEqual([200, 1]);
+      expect(stepModelsOf([end()], 0)).toMatchObject({ lines: [], omitted: 1 });
+    });
+
+    it("goes to administrators only, for a run that ended", async () => {
+      const s = await runFlow(parseFlow("name: m\nworkspace: inplace\nsteps:\n  - {id: a, type: claude, prompt: \"REPORT_MODEL claude-opus-4-5-20251101\\nSAY ok\"}\n"), { task: "", repo, runsDir, config, claudeBin: resolve("tests/fixtures/fake-claude.mjs") });
+      const admin = runEvidenceView(s, true);
+      expect(admin.stepModels?.lines).toMatchObject([{ reported: "claude-opus-4-5-20251101", pick: "flow", image: "none", outcome: "completed" }]);
+      const user = runEvidenceView(s, false);
+      expect(user).not.toHaveProperty("stepModels");
+      expect(JSON.stringify(user)).not.toContain("claude-opus-4-5-20251101");
+    });
   });
 
   it("lists the policy decisions as groups: admins get the rule and the pack hash, users do not", async () => {

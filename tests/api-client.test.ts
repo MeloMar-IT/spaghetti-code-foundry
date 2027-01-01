@@ -173,6 +173,20 @@ describe.each(["anthropic", "openai"] as const)("runApi with %s", (kind) => {
     expect(lines).toEqual(["turn 1: 2 tool calls", "List: .", "Read: a.txt"]);
   });
 
+  it("keeps the model id the service answered with, which differs from the requested alias (#2109)", async () => {
+    const api = await fakeApi((res) => send(res, { ...p.answer("done"), model: "provider-model-2025-09-29" }));
+    const result = await runApi(options(api.url));
+    expect(result).toMatchObject({ ok: true, output: "done", reportedModel: "provider-model-2025-09-29" });
+    expect(result.reportedModel).not.toBe("test-model");
+  });
+
+  it("leaves out a reported model that is not a model label (#2109)", async () => {
+    const api = await fakeApi((res) => send(res, { ...p.answer("done"), model: "two words" }));
+    const result = await runApi(options(api.url));
+    expect(result.ok).toBe(true);
+    expect(result).not.toHaveProperty("reportedModel");
+  });
+
   it("refuses path escapes and sends no outside content", async () => {
     const calls = p.calls([
       ["read_file", { path: "../outside.txt" }],

@@ -14,8 +14,8 @@ import { ACCEPT_RECORD_DIR, ACCEPTANCE_RECORD_RE, ACCEPTED_PATH, GATE_DIR, GATE_
 import { ANSWER_DIR, ANSWER_RECORD_RE } from "../merge-approval.js";
 import type { RunAutonomy } from "../governance/autonomy.js";
 import {
-  CommitSchema, GitIdentitySchema, isSafeRelativePath, modelIdentityOf, PullRequestIdentitySchema, RepositorySchema, StepIdSchema, ToolIdentitySchema,
-  type Actor, type ArtifactRef, type GitIdentity, type ModelIdentity, type PullRequestIdentity, type StepIdentity, type TestResult,
+  CommitSchema, GitIdentitySchema, isSafeRelativePath, MODEL_PICKS, modelIdentityOf, PullRequestIdentitySchema, reportedModelOf, RepositorySchema, Sha256Schema, StepIdSchema, ToolIdentitySchema,
+  type Actor, type ArtifactRef, type GitIdentity, type ModelIdentity, type ModelPick, type PullRequestIdentity, type StepIdentity, type TestResult,
 } from "./identity.js";
 import { StepReliabilitySchema, type Denial, type ProvenanceFields, type StepReliability } from "./schema.js";
 import { pathsBaseOf } from "../engine/diff.js";
@@ -223,13 +223,13 @@ export class RunRecorder {
   }
 
   /** The step is given to a model. `target` and `from` are agent targets such as "codex:openai:gpt-5". */
-  stepRouted(step: StepIdentity, target: string, effort: string | undefined, from?: string): void {
+  stepRouted(step: StepIdentity, target: string, effort: string | undefined, from?: string, pick?: ModelPick): void {
     this.put(() => {
       // a target that is not one (an agent the evidence format does not know) gives no event; the step's end is still recorded
       const model = targetModel(target, effort);
       if (!model) return undefined;
       const fallbackFrom = targetModel(from);
-      return { type: "step.routed", step, model, ...(fallbackFrom ? { fallbackFrom } : {}) };
+      return { type: "step.routed", step, model, ...(fallbackFrom ? { fallbackFrom } : {}), ...(pick && MODEL_PICKS.includes(pick) ? { pick } : {}) };
     });
   }
 
@@ -316,7 +316,7 @@ export class RunRecorder {
   }
 
   /** The end of one visit: a `step.denied` for every tool the agent was refused, then `step.completed` or `step.failed`. */
-  stepEnded(rec: StepRecord): void {
+  stepEnded(rec: StepRecord, o?: { containerImage?: string; target?: string }): void {
     let step: StepIdentity;
     try {
       step = identityOfRecord(rec);
@@ -331,11 +331,20 @@ export class RunRecorder {
       return;
     }
     this.put(() => {
-      const model = targetModel(rec.agent, rec.effort);
+      const model = targetModel(o?.target ?? rec.agent, rec.effort);
       const test: TestResult | undefined = isTestStep(rec) ? { suite: rec.id, outcome: rec.ok ? "passed" : "failed" } : undefined;
+      const image = Sha256Schema.safeParse((o?.containerImage ?? "").replace(/^sha256:/, ""));
       const end = {
         step,
-        ...(model ? { model } : {}),
+        ...(model
+          ? {
+              model,
+              // #2109: what the agent said it was, why it was picked, where it ran
+              reportedModel: reportedModelOf(rec.reportedModel) ?? "unknown",
+              ...(rec.modelPick && MODEL_PICKS.includes(rec.modelPick) ? { pick: rec.modelPick } : {}),
+              ...(image.success ? { containerImage: image.data } : {}),
+            }
+          : {}),
         ...(typeof rec.exitCode === "number" && Number.isInteger(rec.exitCode) ? { exitCode: rec.exitCode } : {}),
         durationMs: Math.max(0, Math.round(rec.durationMs)),
         artifacts: [...this.logOf(rec), ...this.reportOf(rec, HOME_REPORT_FILE, ["shell"]), ...this.reportOf(rec, AFFECTED_TESTS_FILE, ["shell", "claude"]), ...this.acceptancesOf(rec)],

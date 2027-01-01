@@ -6,6 +6,7 @@ import { AGENT_STDERR_KEEP, scanSplitter } from "./output-tail.js";
 import type { StepContainer } from "../containers/run-steps.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { DOCKER_SHARING_STOPPED } from "../containers/heartbeats.js";
+import { reportedModelOf } from "../evidence/identity.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
 /** Where the Claude desktop app keeps its bundled Claude Code, one folder per version. */
@@ -208,6 +209,8 @@ export interface ClaudeRunResult {
   agentTime?: AgentTime;
   /** `--resume` was asked and Claude no longer has that session ("No conversation found"). Set only on a failed try. */
   sessionLost?: boolean;
+  /** The model id the session reported about itself (#2109); absent when it reported none. */
+  reportedModel?: string;
 }
 
 /** Calls of a session and the time between each call and its result. A call without a result counts in `calls` only. */
@@ -258,7 +261,21 @@ interface StreamEvent {
   permission_denials?: Array<{ tool_name?: string; tool_input?: Record<string, unknown> }>;
   /** Set on the lines of a sub-agent. */
   parent_tool_use_id?: string | null;
-  message?: { id?: string; usage?: Usage; content?: Array<{ type?: string; id?: string; tool_use_id?: string; name?: string; input?: Record<string, unknown> }> };
+  /** On the `system` `init` line: the model of the session. */
+  model?: unknown;
+  message?: { id?: string; model?: unknown; usage?: Usage; content?: Array<{ type?: string; id?: string; tool_use_id?: string; name?: string; input?: Record<string, unknown> }> };
+}
+
+/**
+ * The model id one stream line reports (#2109): `model` of the `system` `init` line, or `message.model` of a line of the main
+ * session (no `parent_tool_use_id`). Only a short model label counts (see REPORTED_MODEL_RE); anything else is undefined.
+ */
+export function claudeReportedModel(ev: unknown): string | undefined {
+  if (typeof ev !== "object" || ev === null) return undefined;
+  const e = ev as StreamEvent;
+  if (e.type === "system" && e.subtype === "init") return reportedModelOf(e.model);
+  if (e.type === "assistant" && !e.parent_tool_use_id) return reportedModelOf(e.message?.model);
+  return undefined;
 }
 
 const count = (n: unknown): number => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0);
@@ -431,6 +448,8 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
   let final: StreamEvent | undefined;
   // The last session id any event carried: a session that ran out of time has no result event, but can be continued.
   let sessionId: string | undefined;
+  // The model id the session reported about itself (#2109); the first one counts.
+  let reportedModel: string | undefined;
   const meter = streamMeter({ onTool: o.onTool });
   // Only the end of stderr is kept, so "no conversation found" is looked for while it arrives.
   let lostInStderr = false;
@@ -474,6 +493,7 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
         // a broken observer does not stop the session
       }
       if (ev && typeof ev.session_id === "string" && ev.session_id) sessionId = ev.session_id;
+      reportedModel ??= claudeReportedModel(ev);
       if (ev.type === "result") final = ev;
       else if (ev.type === "assistant" && o.onProgress) {
         for (const c of ev.message?.content ?? []) {
@@ -491,7 +511,7 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
   const res = spawned.res;
   stderrCheck.end();
   const { timing, ...metered } = meter.end();
-  const measured = { ...metered, ...(res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {}) };
+  const measured = { ...metered, ...(res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {}), ...(reportedModel ? { reportedModel } : {}) };
 
   if (res.aborted) return { ok: false, output: final?.result ?? "", error: "cancelled", ...measured };
   if (res.timedOut) return { ok: false, output: final?.result ?? "", error: timedOutError(res.slotWait), ...(sessionId ? { sessionId } : {}), ...measured };

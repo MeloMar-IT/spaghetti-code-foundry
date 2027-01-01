@@ -2850,6 +2850,10 @@ can be found.
   (#2108). Versions 1 to 15 are read as before; the migration 15 → 16 only sets the version. A delivery
   validator that only knows version 15 refuses version 16 lines, so the validator is 1.7.0 from this change
   on: update the pin first.
+  Version 17 adds `reportedModel`, `pick` and `containerImage` to the end of an agent step, and `pick` to
+  `step.routed` (#2109). Versions 1 to 16 are read as before, and the migration 16 → 17 only sets the version.
+  A delivery validator that only knows version 16 refuses version 17 lines, so the validator is 1.8.0 from
+  this change on: update the pin first.
 - **Provenance of a run (#2108).** `run.provenance` is written right after `run.started` and right after every
   `run.resumed`. It records which Foundry ran the step: the version from `package.json` and its commit, the Node
   version, the Claude Code and Codex CLI versions, the flow name and hash, and the SHA-256 of each block, skill
@@ -2857,6 +2861,12 @@ can be found.
   a run. So a run that was resumed after an update has two `run.provenance` events with different versions.
   A run whose skill lock changed (a new skill was locked) gets one more `run.provenance` after that write.
   Only versions, commit ids, hashes and names go in. Telemetry does not send this event.
+- **The model of each agent step (#2109).** The end event of an agent step (`step.completed` or `step.failed`)
+  records three facts next to the requested model: `reportedModel`, the exact model id the agent reported (not an
+  alias such as `opus`), or `"unknown"` when it reported none; `pick`, why that model was picked (`flow`,
+  `routing-rule`, `trial` or `fallback`, the last when the step moved on after a limit); and `containerImage`, the
+  Docker image id of the run container, for a step that ran in one. An administrator sees them in the evidence record
+  as **Step models**, one line per step. A run from an older Foundry shows "not recorded" for these fields.
 - **The base commit of every run.** The end events carry `base` when the run has a workspace with a commit at
   its start, so the manifest's `git.base` is set for a finished run on the host and in a container, and
   `git.final` is set when the run succeeded. A run in an empty workspace takes no base from a parent repository.

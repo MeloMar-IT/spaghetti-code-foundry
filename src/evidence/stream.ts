@@ -8,6 +8,7 @@ import { appendLiveLog } from "../engine/state.js";
 import { canonicalJson, eventHash } from "./canonical.js";
 import { readEvidenceChain, splitEvidenceLines } from "./chain.js";
 import { EvidenceEventSchema, type EvidenceEvent } from "./schema.js";
+import { parseEvidenceEvent } from "./parse.js";
 import { EVIDENCE_EVENT_VERSION, EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE } from "./version.js";
 
 /**
@@ -129,6 +130,12 @@ export function hashPlainFile(path: string): { sha256: string; bytes: number } |
   }
 }
 
+/** The event without the fields that version 17 added (#2109): what a version 16 line does not have. */
+function withoutNewerFields(event: Record<string, unknown>): Record<string, unknown> {
+  const { reportedModel: _reported, pick: _pick, containerImage: _image, ...rest } = event;
+  return rest;
+}
+
 /** Why a write did not happen, without any value of the event or path of the machine. */
 function reasonOf(e: unknown): string {
   if (e instanceof StreamProblem) return e.message;
@@ -145,6 +152,11 @@ export class EvidenceStream {
   private size = -1;
   /** The `hash` of the last event; null before the first. */
   private last: string | null = null;
+  /**
+   * The version the lines of this stream are written in (#2109). A stream that an older Foundry began is continued in that
+   * version, so that version's reader still accepts every line; a new stream is written in the current version.
+   */
+  private version: number = EVIDENCE_EVENT_VERSION;
   private stopped = false;
 
   constructor(
@@ -180,14 +192,20 @@ export class EvidenceStream {
         const redactor = redactorOrProblem();
         if (!redactor.empty) body = redactValue(redactor, body) as EvidenceEventBody;
         const unhashed = EvidenceEventSchema.parse({ ...body, version: EVIDENCE_EVENT_VERSION, id: evidenceEventId(this.next), seq: this.next, runId: this.runId, time });
+        // #2109: in a stream an older version began, the line has that version and none of the fields it does not have
+        const older = this.version < EVIDENCE_EVENT_VERSION;
+        const shaped: Record<string, unknown> = older ? { ...withoutNewerFields(unhashed), version: this.version } : unhashed;
         // the hash is taken over the event as it is written: the last line's hash is in it as prevHash
-        const event = EvidenceEventSchema.parse({ ...unhashed, prevHash: this.last, hash: eventHash({ ...unhashed, prevHash: this.last }) });
+        const hashed = { ...shaped, prevHash: this.last };
+        const event = { ...hashed, hash: eventHash(hashed) };
+        // checked the way the stream is read back: an older line through the migration of its version
+        const read = older ? parseEvidenceEvent(event) : EvidenceEventSchema.parse(event);
         const line = canonicalJson(event);
         if (!redactor.empty && redactor.find(line).length) throw new StreamProblem("an event would hold a stored secret");
         this.write(fd, `${line}\n`);
         this.next++;
-        this.last = event.hash!;
-        return event;
+        this.last = event.hash;
+        return read;
       } finally {
         closeSync(fd);
       }
@@ -248,6 +266,9 @@ export class EvidenceStream {
     }
     this.last = chain.terminalHash;
     this.next = lines.length;
+    // the version of the first line decides the version of the lines this object writes (the chain read above parsed it)
+    const first = lines.length ? (JSON.parse(lines[0]!) as { version?: unknown }).version : undefined;
+    this.version = typeof first === "number" && first < EVIDENCE_EVENT_VERSION ? first : EVIDENCE_EVENT_VERSION;
   }
 }
 

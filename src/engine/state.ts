@@ -13,6 +13,7 @@ import type { Flow, Step } from "../flow/schema.js";
 import type { Leftovers, TestRuns } from "../steps/slot-waits.js";
 import type { RunAutonomy } from "../governance/autonomy.js";
 import type { StepReliability } from "../evidence/schema.js";
+import type { ModelPick } from "../evidence/identity.js";
 import type { PromotionRecord } from "../promotion/gate.js";
 import type { AppliedChoice } from "../skills/choices.js";
 import type { CanonicalSelectionRecord } from "../skills/run-canonical.js";
@@ -44,6 +45,10 @@ export interface StepRecord {
   agent?: string;
   /** The effort the agent step ran with, when one was set (by the flow or by the analyst). Absent on older runs. */
   effort?: string;
+  /** The model id the agent reported (#2109). Absent: none reported, a shell step, or an older run. */
+  reportedModel?: string;
+  /** Why the model of the last try was picked (#2109). Absent on older runs and steps that are not agent steps. */
+  modelPick?: ModelPick;
   /** `outputMissing`: the agent reported input usage but no output count, so `output` is a stand-in 0 and not a measurement. */
   tokens?: { input: number; output: number; cached?: number; outputMissing?: true };
   /** The cost (USD) of earlier tries of this step (paid retries and fallbacks); it is already in the run's total. Absent when there were none. */
