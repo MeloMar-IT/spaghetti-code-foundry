@@ -3,10 +3,13 @@ import { addLicenceEvidence, collectImportEvidence } from "../skills/import-evid
 import { prepareLicenceEvidence } from "../skills/import-licence.js";
 import { prepareImport, SkillImportError, type ImportRecord, type PreparedImport, type RejectedSkill } from "../skills/import-plan.js";
 import { publishImport } from "../skills/import-stage.js";
+import { addLibrarySource, ownLibrarySource } from "../skills/library-source.js";
 import { SKILL_ID_RE } from "../skills/schema.js";
 import { readSources, shownValue, SOURCES_FILE, type SkillLibrarySource } from "../skills/sources.js";
 import { GitTreeError, openGitTree, type GitCredential, type GitTreeErrorCode } from "./git-tree.js";
+import { LsRemoteError, resolveTrack } from "./ls-remote.js";
 import { sourceCredential, type SourceAccess } from "./source-access.js";
+import { NOTHING, resolverSentence } from "./update-common.js";
 
 // `scf skills import <source-id> [<file>]`: fetches the approved commit of an enabled source and stages its skills
 // into the quarantine. Prints checked fields only; git's own text never reaches the output.
@@ -26,6 +29,8 @@ export interface SkillImportOptions {
   access?: (source: SkillLibrarySource) => Promise<SourceAccess>;
   /** A credential that was already made for the approved source (`update` makes one for all its fetches). */
   credential?: GitCredential;
+  /** Tests: the derived skill library source (default: the one of this computer's config and repository list). */
+  library?: () => SkillLibrarySource | undefined;
 }
 
 const syntax = (why: string) => new Error(`${why}\n${IMPORT_USAGE}`);
@@ -131,6 +136,36 @@ export async function stageSource(
   }
 }
 
+/** The commit `ref.track` of a source points at now, or undefined after a PROBLEM (or INTERRUPTED) line. Prints a NOTE when it finds one. */
+async function trackCommit(
+  source: SkillLibrarySource,
+  out: (line: string) => void,
+  o: { remote?: string; env?: NodeJS.ProcessEnv; signal: AbortSignal; credential?: GitCredential },
+): Promise<string | undefined> {
+  const track = source.ref.track ?? "main";
+  const stop = "nothing was staged";
+  let found;
+  try {
+    found = await resolveTrack(source.repository, track, { remote: o.remote, env: o.env, signal: o.signal, ...(o.credential ? { credential: o.credential } : {}) });
+  } catch (e) {
+    if (!(e instanceof LsRemoteError)) throw e;
+    if (e.code === "interrupted") out(INTERRUPTED);
+    else out(`PROBLEM ${resolverSentence(e.code, source.repositoryKey).replace(NOTHING, stop)}`);
+    return undefined;
+  }
+  if ("missing" in found) {
+    const name = shownValue(track);
+    out(
+      found.missing === "ambiguous"
+        ? `PROBLEM the upstream repository has both a branch and a tag named ${name}; a track must name only one of them; ${stop}`
+        : `PROBLEM the upstream repository has no branch or tag named ${name}; ${stop}`,
+    );
+    return undefined;
+  }
+  out(`NOTE the source ${source.id} has no approved commit; importing ${found.commit.slice(0, 12)}, the commit ${shownValue(track)} points at now`);
+  return found.commit;
+}
+
 /** `scf skills import`. `positionals` are the operands after "import"; the syntax is checked before any read. */
 export async function skillImportCommand(
   args: { positionals: string[]; values: Record<string, unknown> },
@@ -142,7 +177,7 @@ export async function skillImportCommand(
   if (args.positionals.length < 1 || args.positionals.length > 2) throw syntax("scf skills import: expects a source id and at most one file");
   if (id === undefined || !SKILL_ID_RE.test(id)) throw syntax("scf skills import: the source id must be a lower-case slug");
 
-  const read = readSources(resolve(opts.cwd ?? process.cwd(), file ?? SOURCES_FILE));
+  const read = addLibrarySource(readSources(resolve(opts.cwd ?? process.cwd(), file ?? SOURCES_FILE)), (opts.library ?? ownLibrarySource)(), out);
   if (read.state === "none") {
     out("PROBLEM the skill source file does not exist");
     return 1;
@@ -160,8 +195,10 @@ export async function skillImportCommand(
     out(`PROBLEM the source ${id} is ${source.status}; only an enabled source can be imported`);
     return 1;
   }
-  const commit = source.ref.approved;
-  if (commit === undefined) {
+  const approved = source.ref.approved;
+  // Only the derived library source (first-party, a track and no approved commit) is imported at the commit its track points at now.
+  const byTrack = approved === undefined && source.trust === "first-party" && source.ref.track !== undefined;
+  if (approved === undefined && !byTrack) {
     out(`PROBLEM the source ${id} has no approved commit (ref.approved)`);
     return 1;
   }
@@ -171,7 +208,24 @@ export async function skillImportCommand(
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
   try {
-    const r = await stageSource(source, commit, out, { home: opts.home, remote: opts.remote, env: opts.env, open: opts.open, now: opts.now, access: opts.access, credential: opts.credential, signal: aborter.signal });
+    let commit = approved;
+    let credential = opts.credential;
+    if (commit === undefined) {
+      if (source.access && !credential) {
+        const got = await (opts.access ?? sourceCredential)(source);
+        if (!got.ok) {
+          out(`PROBLEM ${got.problem}`);
+          return 1;
+        }
+        credential = got.credential;
+      }
+      const found = await trackCommit(source, out, { remote: opts.remote, env: opts.env, signal: aborter.signal, credential });
+      if (found === undefined) return 1;
+      commit = found;
+    }
+    // The staging reads the commit from `ref.approved`; the copy lives in memory only, nothing is recorded as approved.
+    const staged = approved === undefined ? { ...source, ref: { ...source.ref, approved: commit } } : source;
+    const r = await stageSource(staged, commit, out, { home: opts.home, remote: opts.remote, env: opts.env, open: opts.open, now: opts.now, access: opts.access, credential, signal: aborter.signal });
     return r.code === 0 && r.done && r.done.record.rejected.length > 0 ? 1 : r.code;
   } finally {
     process.off("SIGINT", onSignal);

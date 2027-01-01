@@ -4,6 +4,15 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Added (#2146, part 1 of 4 of #2124): the owner's skill library (`skills.authoring.repository`, marked as a skill library) is a first-party source `skill-library` for `scf skills import`, `scan`, `review`, `promote check`, `evaluate` and the skill-gap sweep, without a line in `skill-sources.yaml`.
+  - **Derived source.** `librarySource`, `withLibrarySource`, `libraryNote`, `addLibrarySource` and `ownLibrarySource` (new `src/skills/library-source.ts`). `access: { repo }` only with the GitHub App method. A file entry for the same repository wins; the id `skill-library` on another repository wins with a `NOTE`. `parseSources`, `sources check` and the review pull request of `update` still read the raw file only.
+  - **Import.** A first-party source with a track and no `ref.approved` is imported at the commit the track points at now (`src/skill-import/cli.ts`, `trackCommit`); the in-memory copy carries that commit, and nothing is recorded as approved. The App credential is made first when `access` is set.
+  - **Licence.** Nothing in the import refuses a library without a licence file; its skills are reported `missing` by the licence check, so the library needs one (USER_GUIDE, "Your own skill library").
+  - Code: `src/skills/library-source.ts` (new), `src/skills/staged-import.ts`, `src/skill-import/cli.ts`, `src/skill-import/evaluate-cli.ts`, `src/server/skill-gap-sweep.ts` (`libraryInputFromFiles` takes the derived source and `say`).
+  - Tests: `tests/skill-library-source.test.ts` (new: the builder, merge and collision rules, `ownLibrarySource`, the sweep input), `tests/skill-library-readers.test.ts` (new: scan, review, promote check, evaluate, `sources check` without it), `tests/skill-library-import.test.ts` (new: import from a local bare repository, the App credential handoff, a missing track).
+  - Docs: `docs/USER_GUIDE.md` ("Your own skill library (`skill-library`)" under "Skill library sources").
+  - Not covered: an aborted-signal import case (the command makes its own abort controller), and `scf skills update skill-library` (not changed; no test).
+
 ## 0.18.0 — 2026-12-31
 
 - Fixed: the `container run` check in GitHub's workflows failed at once with `The "path" argument must be of type string`, because its script gave the run no runs folder.
