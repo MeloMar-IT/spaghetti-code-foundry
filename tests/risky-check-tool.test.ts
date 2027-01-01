@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 // @ts-expect-error a plain .mjs tool without types
-import { classify, deadlineOf, goTestsIn, javaReportDir, proofOf, reportCommand } from "../tools/risky-check.mjs";
+import { backstopLate, budgetsAfter, cannotCheckReason, classify, deadlineOf, goTestsIn, javaReportDir, pausedNow, proofOf, reportCommand, startedAtOf, waitBudgetOf, watchTick } from "../tools/risky-check.mjs";
+import { outputErrorLines } from "../src/errors.js";
 import { readTestRuns } from "../src/steps/slot-waits.js";
 import { cleanup, project, temp } from "./helpers/risky.js";
 
@@ -63,6 +64,112 @@ describe("risky-check: pure parts", () => {
     expect(deadlineOf(undefined)).toEqual({ seconds: 3000 });
     expect(deadlineOf("20")).toEqual({ seconds: 20 });
     for (const bad of ["0", "7201", "x"]) expect(deadlineOf(bad)).toMatchObject({ seconds: 3000, note: expect.any(String) });
+  });
+
+  it("reads the wait budget", () => {
+    expect(waitBudgetOf(undefined)).toEqual({ seconds: 5400 });
+    expect(waitBudgetOf("")).toEqual({ seconds: 5400 });
+    expect(waitBudgetOf("0")).toEqual({ seconds: 0 });
+    expect(waitBudgetOf("21600")).toEqual({ seconds: 21600 });
+    for (const bad of ["21601", "-1", "1.5", "x"]) expect(waitBudgetOf(bad)).toMatchObject({ seconds: 5400, note: expect.any(String) });
+  });
+
+  describe("backstop", () => {
+    const base = { nowMs: 1_000_000, spawnAt: 900_000, startedMs: 950_000, pauseFresh: false, waitLeftMs: 60_000, workLeftMs: 30_000, marginMs: 10_000 };
+    it("stops a run only when its working time is over the budget by the margin", () => {
+      expect(backstopLate({ ...base, nowMs: 950_000 + 40_000 })).toBe(false);
+      expect(backstopLate({ ...base, nowMs: 950_000 + 40_001 })).toBe(true);
+    });
+    it("does not count a fresh pause", () => {
+      expect(backstopLate({ ...base, pauseFresh: true })).toBe(false);
+    });
+    it("waits for the started file as long as the wait budget and the margin", () => {
+      expect(backstopLate({ ...base, startedMs: 0, nowMs: 900_000 + 70_000 })).toBe(false);
+      expect(backstopLate({ ...base, startedMs: 0, nowMs: 900_000 + 70_001 })).toBe(true);
+    });
+    it("sees a pause only from a fresh record of the child's own pid", () => {
+      const dir = temp();
+      const now = 5_000_000;
+      const record = join(dir, "1-4242-pause.wait");
+      writeFileSync(record, "");
+      utimesSync(record, (now - 5000) / 1000, (now - 5000) / 1000);
+      expect(pausedNow(dir, 4242, now)).toBe(true);
+      expect(pausedNow(dir, 4243, now)).toBe(false);
+      utimesSync(record, (now - 16_000) / 1000, (now - 16_000) / 1000);
+      // a stale record: the stop applies
+      expect(pausedNow(dir, 4242, now)).toBe(false);
+      expect(pausedNow(join(dir, "missing"), 4242, now)).toBe(false);
+    });
+  });
+
+  it("reads the start in milliseconds when test-slot wrote them, else in seconds", () => {
+    const dir = temp();
+    const file = join(dir, "started");
+    expect(startedAtOf(file)).toBe(0);
+    writeFileSync(file, "1000\n");
+    expect(startedAtOf(file)).toBe(1_000_000);
+    writeFileSync(`${file}.ms`, "1000800\n");
+    expect(startedAtOf(file)).toBe(1_000_800);
+  });
+
+  it("charges a test with its exact working time, so short tests do not use up the budget early", () => {
+    // a 2 s working budget; the first test starts at .800 s and takes 600 ms
+    let left = { waitLeftMs: 5000, workLeftMs: 2000 };
+    left = budgetsAfter(left, { waitedMs: 0, workedMs: 600 });
+    expect(left).toEqual({ waitLeftMs: 5000, workLeftMs: 1400 });
+    // the next test still has its 1.4 s: it is not rejected at once (the check needs 1 s)
+    expect(Math.floor(left.workLeftMs / 1000)).toBe(1);
+    // and a test can never take the budget below zero
+    expect(budgetsAfter(left, { waitedMs: 9000, workedMs: 9000 })).toEqual({ waitLeftMs: 0, workLeftMs: 0 });
+  });
+
+  describe("the backstop's look at pause and start", () => {
+    it("does not kill a test whose long pause ends between the two reads", () => {
+      // the pause record is read while it is still there; test-slot then publishes the new start and closes the record
+      const state = { record: true, startedMs: 950_000 };
+      const tick = watchTick({
+        nowMs: 1_000_000,
+        spawnAt: 900_000,
+        readPauseFresh: () => {
+          const fresh = state.record;
+          state.startedMs = 990_000;
+          state.record = false;
+          return fresh;
+        },
+        readStartedMs: () => state.startedMs,
+        waitLeftMs: 60_000,
+        workLeftMs: 30_000,
+        marginMs: 10_000,
+      });
+      expect(tick).toEqual({ startedMs: 990_000, late: false });
+    });
+
+    it("reads the new start when the pause record is already gone", () => {
+      // the record is gone: the start was published before it was removed, so the read sees the new start
+      const state = { record: false, startedMs: 990_000 };
+      const tick = watchTick({ nowMs: 1_000_000, spawnAt: 900_000, readPauseFresh: () => state.record, readStartedMs: () => state.startedMs, waitLeftMs: 60_000, workLeftMs: 30_000, marginMs: 10_000 });
+      expect(tick).toEqual({ startedMs: 990_000, late: false });
+    });
+
+    it("still stops a test that overruns with no pause", () => {
+      const tick = watchTick({ nowMs: 1_000_000, spawnAt: 900_000, readPauseFresh: () => false, readStartedMs: () => 950_000, waitLeftMs: 60_000, workLeftMs: 30_000, marginMs: 10_000 });
+      expect(tick).toEqual({ startedMs: 950_000, late: true });
+    });
+  });
+
+  it("always gives a reason for a cannot-check", () => {
+    expect(cannotCheckReason({ noSlot: 2 })).toBe("2 chain test(s) got no test slot within the wait");
+    expect(cannotCheckReason({ timeout: 1 })).toContain("ran out of working time");
+    expect(cannotCheckReason({ noProof: 1, pending: 3 })).toContain("no proof");
+    expect(cannotCheckReason({ blocked: true })).toContain("configuration");
+    expect(cannotCheckReason({ reportFailed: true })).toContain("report");
+    expect(cannotCheckReason({ error: true })).toContain("error");
+    expect(cannotCheckReason({})).toBe("the check could not finish");
+  });
+
+  it("puts the reason into the error lines the monitor shows", () => {
+    const output = ["NO SLOT  a.test.js — no test slot came free", `risky: cannot check — ${cannotCheckReason({ noSlot: 1 })}`, "RISKY: cannot-check"].join("\n");
+    expect(outputErrorLines(output)).toContain("risky: cannot check — 1 chain test(s) got no test slot within the wait");
   });
 
   const proof = (runner: string, name: string, text: string, old = false) => {

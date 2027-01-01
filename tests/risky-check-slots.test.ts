@@ -30,12 +30,14 @@ describe.concurrent("risky-check: slots and the deadline", () => {
     hold(p.slots);
     const waits = join(p.root, "waits");
     mkdirSync(waits);
-    const r = await p.run("npx vitest run", { env: { ...env("3"), FACTORY_TEST_SLOT_WAIT_DIR: waits } });
+    const r = await p.run("npx vitest run", { env: { ...env("30"), FACTORY_RISKY_CHECK_WAIT_SEC: "2", FACTORY_TEST_SLOT_WAIT_DIR: waits } });
     // neither test started, so nothing is recorded (known zero runs, not missing evidence)
     expect(readTestRuns(waits)).toEqual({});
     expect(readFileSync(join(p.runDir, "risky-check", "0", "output.log"), "utf8")).toContain("waiting for a free slot");
     expect(r.out).toContain("NO SLOT  a.test.js");
-    expect(r.out).toContain("TIMEOUT  b.test.js");
+    // the second test gets the reduced wait budget: none left, so no slot at once
+    expect(r.out).toContain("NO SLOT  b.test.js");
+    expect(r.lines.at(-2)).toMatch(/^risky: cannot check — 2 chain test\(s\) got no test slot/);
     expect(r.lines.at(-1)).toBe("RISKY: cannot-check");
     expect(r.status).toBe(3);
     expect(p.report().tests[0].result).toBe("no-slot");
@@ -47,6 +49,7 @@ describe.concurrent("risky-check: slots and the deadline", () => {
     const r = await p.run("npx vitest run", { env: env("3") });
     expect(r.out).toContain("TIMEOUT  a.test.js");
     expect(r.out).toContain("TIMEOUT  b.test.js");
+    expect(r.lines.at(-2)).toContain("ran out of working time");
     expect(r.lines.at(-1)).toBe("RISKY: cannot-check");
     expect(r.status).toBe(3);
     const pids = readFileSync(p.called, "utf8").trim().split("\n").map(Number);
@@ -54,10 +57,10 @@ describe.concurrent("risky-check: slots and the deadline", () => {
     expect(gone(pids[0]!)).toBe(true);
   });
 
-  it("ends at the deadline when the slot came free late", async () => {
+  it("a wait for a slot does not use up the working time", async () => {
     const p = project({ runner: ["vitest", 'touch "$CALLED"; exec sleep 30'] });
     hold(p.slots);
-    const running = p.run("npx vitest run", { env: env("5") });
+    const running = p.run("npx vitest run", { env: { ...env("3"), FACTORY_RISKY_CHECK_WAIT_SEC: "60" } });
     const log = join(p.runDir, "risky-check", "0", "output.log");
     let free: NodeJS.Timeout | undefined;
     const watch = setInterval(() => {
@@ -66,11 +69,16 @@ describe.concurrent("risky-check: slots and the deadline", () => {
       // The holder is gone after part of the time is used up.
       free = setTimeout(() => writeFileSync(join(p.slots, "slot-1", "pid"), "999999"), 2000);
     }, 20);
-    const r = await running;
-    clearInterval(watch);
-    clearTimeout(free);
-    expect(existsSync(p.called)).toBe(true);
-    expect(r.out).toContain("TIMEOUT  a.test.js");
-    expect(r.status).toBe(3);
+    try {
+      const r = await running;
+      expect(existsSync(p.called)).toBe(true);
+      expect(r.out).toContain("TIMEOUT  a.test.js");
+      // test-slot stopped it after its full working time, not after what was left of a combined deadline
+      expect(readFileSync(log, "utf8")).toContain("test-slot: stopped after 3 s");
+      expect(r.status).toBe(3);
+    } finally {
+      clearInterval(watch);
+      clearTimeout(free);
+    }
   });
 });
