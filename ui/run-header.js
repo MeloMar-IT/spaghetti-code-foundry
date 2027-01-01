@@ -88,6 +88,8 @@ export function nowText(s, job = null) {
     const { current } = runPhase(s);
     return current === null ? RUNNING_TEXT : PHASES[current].line;
   }
+  // A run that stepped aside and waits in the queue (no free test slot, #2133) is not asking for anything.
+  if (s.status === "stopped" && s.next?.kind === "queued") return NOW_TEXT.queued;
   // The questions of an answered run stay in its summary: only a run that is stopped now is asking.
   if (s.status === "stopped" && withQuestions(s).questions) return NOW_TEXT.questions;
   return NOW_TEXT[s.status] ?? "";
