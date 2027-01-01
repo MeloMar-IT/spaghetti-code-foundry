@@ -57,11 +57,11 @@ describe("needs-info next to the queued label", () => {
     rmSync(repairFile(), { recursive: true, force: true });
   });
 
-  const watcher = (over: Record<string, unknown> = {}) => {
+  const watcher = (over: Record<string, unknown> = {}, sched: Scheduler = scheduler) => {
     const sc = new StatusComments("acme/app", () => {});
     vi.spyOn(sc, "report").mockResolvedValue(undefined as never);
     return new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", vars: {}, flow: oldFlowFor({}), ...over }), {
-      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => {}, statusComments: sc,
+      scheduler: sched, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => {}, statusComments: sc,
     });
   };
   /** The issue store (the fake gh's file) and what the watcher lists from it. */
@@ -107,42 +107,91 @@ describe("needs-info next to the queued label", () => {
     });
   }
 
-  // The real chain: the up-front check queued on the issue, the real question tool asks, the answer starts the story.
-  it("waiting, then questions (the real tool), then an answer: the story starts", async () => {
-    seed([T]);
-    const w = watcher({ precheck_flow: oldFlowFor({}) });
-    await w.tick();
-    const pre = submit.mock.calls.map((c) => (c[0] as { vars?: Record<string, string> }).vars).find((v) => v?.status_label_names !== undefined);
-    expect(pre).toBeDefined();
-    expect(JSON.parse(pre!.status_label_names!)).toEqual(expect.arrayContaining([QUEUED, WORKING, FAILED]));
-    // The watcher puts the waiting label on an issue whose check is queued; the mocked scheduler queues nothing, so the label is set here.
-    seed([T, QUEUED]);
-
-    // What the precheck run does: post-questions with the variables the watcher passed.
-    const r = spawnSync(process.execPath, [TOOL], {
+  /** A real scheduler that is drained: what the watcher queues stays in its queue and nothing starts. */
+  const realScheduler = () => {
+    mkdirSync(join(gh.tmp, "runs"), { recursive: true });
+    const s = new Scheduler({ runsDir: join(gh.tmp, "runs"), config: () => config, claudeBin });
+    s.drain();
+    vi.spyOn(s, "wait").mockResolvedValue(undefined);
+    return s;
+  };
+  /** What the precheck run does: the real question tool with the variables the watcher passed and the run ID it queued. */
+  const postQuestions = (vars: Record<string, string>, runId: string, extra: Record<string, string> = {}) =>
+    spawnSync(process.execPath, [TOOL], {
       input: "### #4\n**Q1. Which database?**\n**Kind:** product\nWhich one?\n**Recommendation:** Postgres\n",
-      encoding: "utf8",
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
       env: {
         PATH: process.env.PATH, ...nextStepEnv(),
-        FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_VAR_ISSUES: "4", FACTORY_VAR_NEEDS_INFO_LABEL: pre!.needs_info_label,
-        FACTORY_VAR_STATUS_LABEL_NAMES: pre!.status_label_names, FACTORY_RUN_ID: "pre1", FACTORY_DECIDE_TECHNICAL: "0",
-        FACTORY_GH_BIN: join(gh.tmp, "bin", "gh"), FAKE_GH_LOG: logFile,
+        FACTORY_VAR_GITHUB_REPO: vars.github_repo ?? "", FACTORY_VAR_ISSUES: vars.issues ?? "", FACTORY_VAR_NEEDS_INFO_LABEL: vars.needs_info_label ?? "",
+        FACTORY_VAR_STATUS_LABEL_NAMES: vars.status_label_names ?? "", FACTORY_RUN_ID: runId, FACTORY_DECIDE_TECHNICAL: "0",
+        FACTORY_GH_BIN: join(gh.tmp, "bin", "gh"), FAKE_GH_LOG: logFile, FAKE_GH_COMMENTS_FROM_LOG: "1", ...extra,
       },
     });
-    expect(r.status).toBe(0);
-    expect(storedLabels()).toEqual([T, ASKS]); // the tool removed the waiting label and added needs-info
-    expect(readFileSync(logFile, "utf8")).toContain("<!-- claude-factory run=pre1 questions -->");
-
-    const runsBefore = submittedRuns().length; // the precheck itself was one of them
-    syncWatcherView(); // the watcher reads the issue as the tool left it
+  const questionComments = () => [...readFileSync(logFile, "utf8").matchAll(/^--- comment on #4:\n([\s\S]*?)\n--- end comment$/gm)].filter((m) => m[1]!.includes("questions -->"));
+  /** The watcher queues the up-front check; the check run is over (its job is taken off the queue). */
+  const checkQueued = async (real: Scheduler) => {
+    seed([T]);
+    const w = watcher({ precheck_flow: oldFlowFor({}) }, real);
     await w.tick();
-    expect(hold4(w)).toMatchObject({ next: { kind: "questions" } });
-    expect(submittedRuns()).toHaveLength(runsBefore);
+    const [pre] = real.queue().pending;
+    expect(pre).toMatchObject({ source: "watcher w precheck #4" });
+    expect(hold4(w)).toMatchObject({ next: { kind: "checking" } });
+    const vars = real.queuedJob(pre!.runId)!.job.vars as Record<string, string>;
+    expect(JSON.parse(vars.status_label_names!)).toEqual(expect.arrayContaining([QUEUED, WORKING, FAILED]));
+    expect(storedLabels()).toEqual([T]); // the watcher labels nothing when it queues a check (only a story job gets the queued label)
+    expect(real.cancel(pre!.runId)).toBe(true);
+    return { w, vars, id: pre!.runId };
+  };
+  const storyJobs = (real: Scheduler) => real.queue().pending.filter((p) => p.issue === "4");
 
-    syncWatcherView(answer);
-    await w.tick();
-    expect(submittedRuns()).toHaveLength(runsBefore + 1);
-    expect(submittedRuns().at(-1)![0]).toEqual(expect.objectContaining({ kind: "run" }));
+  // The real chain: the up-front check queued on the issue, the real question tool asks, the answer starts the story.
+  it("waiting for the check, then questions (the real tool), then an answer: the real scheduler queues the story", async () => {
+    const real = realScheduler();
+    try {
+      const { w, vars, id } = await checkQueued(real);
+      const r = postQuestions(vars, id);
+      expect(r.status).toBe(0);
+      expect(storedLabels()).toEqual([T, ASKS]); // the tool added needs-info
+      expect(readFileSync(logFile, "utf8")).toContain(`<!-- claude-factory run=${id} questions -->`);
+
+      syncWatcherView(); // the watcher reads the issue as the tool left it
+      await w.tick();
+      expect(hold4(w)).toMatchObject({ next: { kind: "questions" } });
+      expect(real.queue().pending).toHaveLength(0);
+
+      syncWatcherView(answer);
+      await w.tick();
+      expect(real.queue().pending).toHaveLength(1);
+      expect(real.queue().pending[0]).toMatchObject({ kind: "run", issue: "4", githubRepo: "acme/app", source: "watcher w issue #4" });
+      expect(storedLabels()).not.toContain(ASKS);
+    } finally {
+      real.close();
+    }
+  });
+
+  it("the label write fails, an answer comes, then the retry: one question comment and the story starts", async () => {
+    const real = realScheduler();
+    try {
+      const { w, vars, id } = await checkQueued(real);
+      const failed = postQuestions(vars, id, { FAKE_GH_FAIL_ON: "issue edit 4 " });
+      expect(failed.status).not.toBe(0);
+      expect(questionComments()).toHaveLength(1);
+      expect(storedLabels()).toEqual([T]); // the failed write changed nothing
+
+      // The answer is in the shared state: the tool and the watcher both read it.
+      const retry = postQuestions(vars, id, { FAKE_GH_COMMENTS: JSON.stringify({ comments: [answer] }), FAKE_GH_COMMENTS_PLUS_LOG: "1" });
+      expect(retry.status).toBe(0);
+      expect(retry.stdout).toContain("already posted");
+      expect(questionComments()).toHaveLength(1);
+      expect(storedLabels()).toEqual([T, ASKS]);
+
+      syncWatcherView(answer);
+      await w.tick();
+      expect(storyJobs(real)).toHaveLength(1);
+      expect(storyJobs(real)[0]).toMatchObject({ kind: "run", issue: "4", source: "watcher w issue #4" });
+    } finally {
+      real.close();
+    }
   });
 
   it("a stopped run that asks, with both labels: the queued label goes, the run's hold stays", async () => {
