@@ -193,6 +193,11 @@ describe("pure functions", () => {
     expect(watchersMod.describeWatcher({ source: "jira", flow: "default", label: "factory", jira_assignee: "acct-1" })).toBe("Jira tickets assigned to acct-1 → jira-story");
   });
 
+  it("describeWatcher has a line for a linear watcher with a label and with an assignee", () => {
+    expect(watchersMod.describeWatcher({ source: "linear", flow: "default", label: "Foundry go" })).toBe("Linear issues labelled “Foundry go” → jira-story");
+    expect(watchersMod.describeWatcher({ source: "linear", flow: "default", label: "factory", linear_assignee: "user-1" })).toBe("Linear issues assigned to user-1 → jira-story");
+  });
+
   it("parseVars reads lines, keeps '=' in a value, and names a bad line", () => {
     expect(form.parseVars("a=1\n\n b = x=y ")).toEqual({ vars: { a: "1", b: "x=y" } });
     expect(form.parseVars("")).toEqual({ vars: {} });

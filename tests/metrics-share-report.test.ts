@@ -92,9 +92,10 @@ describe("the fixed lists", () => {
 
   it("KNOWN_MODELS has every model of the price table; SHARE_SOURCES every watcher source", () => {
     for (const m of Object.keys(DEFAULT_PRICES)) expect(KNOWN_MODELS as readonly string[]).toContain(m);
-    // "work-source" is shared as "unknown": a new value would make the report invalid for older receivers
-    for (const s of WATCHER_SOURCES.filter((x) => x !== "work-source")) expect(SHARE_SOURCES as readonly string[]).toContain(s);
+    // "work-source" and "linear" are shared as "unknown": a new value would make the report invalid for older receivers
+    for (const s of WATCHER_SOURCES.filter((x) => x !== "work-source" && x !== "linear")) expect(SHARE_SOURCES as readonly string[]).toContain(s);
     expect(watcherSources([{ id: "t", source: "work-source" }], []).get("t")).toBe("unknown");
+    expect(watcherSources([{ id: "l", source: "linear" }], []).get("l")).toBe("unknown");
   });
 });
 

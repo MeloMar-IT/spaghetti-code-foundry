@@ -228,6 +228,7 @@ const SERVER: CatalogueItem[] = [
   tree("cache", "issue-states", "issue states read from GitHub"),
   tree("state", "work-posts", "which question comments, consumed answers and final status labels of each work-source watcher run were delivered (run ids and keys, no item text)"),
   tree("state", "jira-posts", "which comments and status changes of each Jira watcher run were delivered to Jira (run ids and post keys, no ticket text)"),
+  tree("state", "linear-posts", "which comments and state changes of each Linear watcher run were delivered to Linear (run ids and post keys, no issue text)"),
   tree("state", "pr-fix", "the /fix commands of each pr-review watcher that wait for a later check, and where its sweep over the open pull requests is (comment and pull request numbers, times; no comment text)"),
   tree("state", "pr-review-resumes", "how often each pr-review watcher started a resume of a failed run at its posting step (run ids, counts, times; no pull request text)"),
   tree("state", "retry-asks", "the retries of failed stories asked for by removing the failed label that wait for their start (issue numbers, run ids, times; no issue text)"),

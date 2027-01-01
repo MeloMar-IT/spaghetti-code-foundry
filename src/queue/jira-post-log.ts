@@ -209,7 +209,7 @@ export class JiraPostLog {
 
   /** Records the key. Answers false when it was not written (strict mode: blocked file or failed write; an asynchronous write pending); then nothing changed in memory either. */
   add(runId: string, key: string): boolean {
-    if (this.blocked || this.unavailable()) return false;
+    if (this.blocked || this.unavailable() || this.pendingStrict()) return false;
     const before = this.runs.get(runId);
     const set = this.strict ? new Set(before ?? []) : new Set(compactKeys([...(before ?? []), key], JIRA_POST_LOG_KEYS));
     set.add(key);
@@ -226,7 +226,7 @@ export class JiraPostLog {
 
   /** Puts exactly these keys on a run, in one write. False when it was not written (or an asynchronous write is pending); then the old keys stay. */
   replace(runId: string, keys: readonly string[]): boolean {
-    if (this.blocked || this.unavailable()) return false;
+    if (this.blocked || this.unavailable() || this.pendingStrict()) return false;
     const before = this.runs.get(runId);
     const set = new Set(this.strict ? keys : compactKeys(keys, JIRA_POST_LOG_KEYS));
     if (!this.fits(runId, set)) return false;
@@ -244,8 +244,9 @@ export class JiraPostLog {
    * holds these keys. Synchronous changes of the file are refused while this write is pending.
    */
   async replaceAsync(runId: string, keys: readonly string[]): Promise<"saved" | "refused" | "failed"> {
-    if (this.strict) return this.replace(runId, keys) ? "saved" : "failed";
-    if (this.blocked) return "refused";
+    // a strict log that is blocked changes nothing: "failed" keeps the caller waiting, as its sync write did
+    if (this.strict && this.blocked) return "failed";
+    if (!this.strict && this.blocked) return "refused";
     if (this.retired) {
       this.problem = `the ${this.what} was replaced by a newer log of the same file; the change is not recorded here`;
       return "failed";
@@ -264,7 +265,8 @@ export class JiraPostLog {
   /** One queued write: memory changes, the file is written, and memory goes back when the write failed. */
   private async replaceNow(runId: string, keys: readonly string[]): Promise<"saved" | "refused" | "failed"> {
     const before = this.runs.get(runId);
-    const set = new Set(compactKeys(keys, JIRA_POST_LOG_KEYS));
+    // strict logs keep every exact key (a compacting log would fold them into marks)
+    const set = new Set(this.strict ? keys : compactKeys(keys, JIRA_POST_LOG_KEYS));
     if (!this.fits(runId, set)) return "refused";
     this.runs.set(runId, set);
     if (await this.writeOnce()) return "saved";
@@ -288,7 +290,9 @@ export class JiraPostLog {
       } catch {
         /* a temporary name that cannot be removed leaves the old file as it is */
       }
-      this.problem = "the Jira post log cannot be written; the marker on the ticket stops a repeated post";
+      this.problem = this.strict
+        ? `the ${this.what} cannot be written; the marker on the item stops a repeated post`
+        : "the Jira post log cannot be written; the marker on the ticket stops a repeated post";
       return false;
     }
   }
@@ -309,6 +313,14 @@ export class JiraPostLog {
     if (keys.size <= limit && [...keys].every((k) => k.length <= JIRA_POST_KEY_MAX)) return true;
     this.problem = `the ${this.what} cannot hold more than ${limit} keys of one run, or a key longer than ${JIRA_POST_KEY_MAX} characters; run ${runId} is not recorded`;
     return false;
+  }
+
+  /**
+   * Strict mode: a synchronous change is refused while an asynchronous write of the file is pending, so the two never race. Refusing
+   * is safe: the post is then found by its marker at a later check, and the record is written again.
+   */
+  private pendingStrict(): boolean {
+    return this.strict && this.state.pending > 0;
   }
 
   /** Drops the oldest runs beyond the newest JIRA_POST_LOG_RUNS, never one of `keep` (runs with posts still to deliver). */
