@@ -118,7 +118,7 @@ function waitLeftFor(ctx: ApiContext): (rec: NextStep) => NextStep {
   };
 }
 
-/** What a run works on, as in `supersededRuns` (stats.ts): issue, else pull request, else CI run. */
+/** What a run or a queued new-run job works on, as in `supersededRuns` (stats.ts): issue, else pull request, else CI run. */
 function workKey(repo?: string, issue?: string, pr?: string, ciRun?: string): string | undefined {
   if (!repo) return undefined;
   if (issue) return `${repo}#issue:${issue}`;
@@ -200,6 +200,20 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
     }
     return map;
   };
+  // A queued new run has no run file yet (#2181): it is the newest work of its issue, pull request or CI run.
+  let queuedWork: Map<string, { runId: string; enqueuedAt: string }> | undefined;
+  const queuedOf = () => {
+    if (queuedWork) return queuedWork;
+    const map = (queuedWork = new Map<string, { runId: string; enqueuedAt: string }>());
+    const str = (x: unknown) => (typeof x === "string" && x ? x : undefined);
+    for (const p of pending) {
+      if (p.kind !== "run" || typeof p.enqueuedAt !== "string") continue;
+      const k = workKey(str(p.githubRepo), str(p.issue), str(p.pr), str(p.ciRun));
+      const cur = k ? map.get(k) : undefined;
+      if (k && (!cur || p.enqueuedAt > cur.enqueuedAt)) map.set(k, { runId: p.runId, enqueuedAt: p.enqueuedAt });
+    }
+    return map;
+  };
   let repeats: Set<string> | undefined;
   const waitLeft = waitLeftFor(ctx);
   const isRetired = retiredCheck();
@@ -213,8 +227,10 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
     const hasWork = !!v.github_repo && !!(v.issue || v.pr || v.ci_run);
     let superseded = false;
     if (run.status !== "running" && !queued && hasWork) {
-      const n = newestOf().get(workKey(v.github_repo, v.issue, v.pr, v.ci_run)!);
-      superseded = !!n && n.runId !== run.runId && n.startedAt >= run.startedAt;
+      const key = workKey(v.github_repo, v.issue, v.pr, v.ci_run)!;
+      const n = newestOf().get(key);
+      const q = queuedOf().get(key);
+      superseded = (!!q && q.runId !== run.runId && q.enqueuedAt >= run.startedAt) || (!!n && n.runId !== run.runId && n.startedAt >= run.startedAt);
     } else if (run.status === "failed" && !queued) {
       superseded = (repeats ??= replacedRepeats(repeatRuns(ctx, runs))).has(run.runId);
     }
@@ -259,7 +275,7 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
       ? undefined
       : tracked.flatMap((t) => t.status.holds ?? []).find((h) => h.next.runId === run.runId && (h.next.kind === rec.kind || (h.next.kind === "owner_action" && rec.kind === "planner_questions") ||
         // "A bug story goes first" holds a stopped run that the watcher would resume: only while the run still is stopped.
-        ((h.next.kind === "bug_first" || h.next.kind === "held_unknown") && !queued && (run.status === "stopped" || run.status === "cancelled" || rec.kind === "interrupted"))));
+        ((h.next.kind === "bug_first" || h.next.kind === "held_unknown") && !queued && rec.kind !== "superseded" && (run.status === "stopped" || run.status === "cancelled" || rec.kind === "interrupted"))));
     // A hold for a bug story is checked against the queue now (see honestHold).
     const hold = found && honestHold(found, liveQueue);
     // A retired run keeps its own record (it says "start a new run"), not a hold that says "resume"; any other hold only gets the flag.
@@ -503,6 +519,11 @@ export function collectNext(ctx: ApiContext, list: RunSummary[], forUser = false
   }
 
   const byRun = new Map(list.map((r) => [r.runId, r]));
+  // A watcher's hold about a run is out of date when the run has succeeded, or when a queued new run replaces it (#2181): the run's own record wins then.
+  const outOfDate = (h: { next: NextStep }): boolean => {
+    const r = h.next.runId ? byRun.get(h.next.runId) : undefined;
+    return !!r && (r.status === "succeeded" || next(r).kind === "superseded");
+  };
   const live = new Set([...q.active.map((a) => a.runId), ...q.pending.map((p) => p.runId)]);
   const issues: IssueEntry[] = [];
   for (const t of tracked) {
@@ -512,7 +533,7 @@ export function collectNext(ctx: ApiContext, list: RunSummary[], forUser = false
       const isLive = !!i.runId && live.has(i.runId);
       const watcherHold = (t.status.holds ?? []).find((h) => h.issue === i.issue);
       // A watcher's hold about a run that has since succeeded is out of date (its reconcile may not have run yet): the run wins.
-      const rawHold = watcherHold && watcherHold.next.runId && byRun.get(watcherHold.next.runId)?.status === "succeeded" ? undefined : watcherHold;
+      const rawHold = watcherHold && outOfDate(watcherHold) ? undefined : watcherHold;
       const hold = rawHold && honestHold(rawHold, q);
       const data = { watched: true, issueUrl: `https://github.com/${t.watcher.github_repo}/issues/${i.issue}` };
       let e: Entry;

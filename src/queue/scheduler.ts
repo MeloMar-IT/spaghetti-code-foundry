@@ -1055,6 +1055,8 @@ export class Scheduler {
           ...(this.stuck.has(runId) && !this.paused && !blocker && !limit ? { stuck: true as const } : {}),
           ...(typeof vars?.chore_day === "string" ? { choreDay: vars.chore_day } : {}),
           githubRepo: vars?.github_repo, issue: vars?.issue,
+          ...(typeof vars?.pr === "string" && vars.pr ? { pr: vars.pr } : {}),
+          ...(typeof vars?.ci_run === "string" && vars.ci_run ? { ciRun: vars.ci_run } : {}),
           // a resume job carries no vars: the repository of the run it continues (kept apart from githubRepo, which marks a new run)
           ...(job.kind === "resume" ? { runRepo: this.repoOfRun(runId) } : {}),
           flow: job.kind === "run" ? job.flow.name : undefined,
