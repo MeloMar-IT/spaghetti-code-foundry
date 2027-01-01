@@ -9613,7 +9613,13 @@ GitHub Enterprise) is never used, and neither is the server's own access or the 
   (`containers.runs`), `sign` on a step, and a Docker-image step that needs the CA file.
 - A run whose owner has no such record stops at the step that needs a sign-in. Without a record, git does not
   run at all.
-- The resume check of a run on such a host does not ask GitHub. The release sign-in is not used there.
+- A user who owns only the platform host's repository can start a published flow. The workspace limits still apply,
+  and a GitHub repository of the same name is not used for the check.
+- Repository limits (autonomy) and the workspace of a run are read from the platform host's record only.
+- Resume and approve of a run that has an issue on such a host are refused with a fixed message. The run's GitHub
+  issue is not read, and the plugin checks that would decide it do not exist yet. A run with no issue is not refused
+  by this check.
+- The release sign-in is not used there.
 
 ### Approved connectors
 
