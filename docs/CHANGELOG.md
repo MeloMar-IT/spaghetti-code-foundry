@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+## 0.19.0 — 2027-01-01
+
 - Added (#2149, part 4 of #2124): one documented path from a skill that `skill-write` published in your skill library to a run that picks it: the how-to "How to add skills from an open-source library safely" (section "Your own skill library from skill-write to a run") and the guide (Automatic skills, Skill library sources). An end-to-end test of that path with fakes only (`tests/skill-library-to-run.test.ts`), and a guard that the shipped `skill-sources.yaml` has no first-party source and no tracked file names the test repository.
 - Added (#2175): the monitor's `develop-turn-long` detector (major, asks you first) reports a run that has held the merge turn of develop for more than 2 hours while other runs wait for it. It names the holder's issue, flow and step, how long it has held the turn, how long it has been at that step, why the step still holds the turn, and whether its log has gone quiet for 30 minutes or more (then it may hang). This shows hours before the waiting stories fail at `wait_develop`.
   - **Reason is an inferred explanation.** The "why" sentence is a fixed text per step (for example, tests on the merged develop still run, or an agent still resolves merge conflicts). It says what the step is usually doing, not what was verified about it. The 2-hour limit and the 30-minute quiet limit are design choices.
