@@ -187,7 +187,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "mail.from": G("Sender address", "The address the e-mails come from, for example foundry@example.org."),
   "backup.keep": G("Backups to keep", "How many of the newest backups stay; older ones that this Foundry made are deleted, and other files in the folder are never touched."),
   "backup.passphrase_file": G("Backup passphrase file", "The full path of a file only you can read with a passphrase on its first line, to encrypt the backups and take the secrets along; empty leaves the secrets out."),
-  "reliability.stories_unaided": G("Target: stories done without help", "The share of stories (0 to 1) that should reach done with no failed run, resume or approval by a person; what it leaves is the error budget."),
+  "reliability.stories_unaided": G("Target: stories done without help", "The share of stories (0 to 1) that should reach done with no failed run and no help by a person (a resume, restart, approval, rejection or answer); a resume the Foundry made by itself is no help. What it leaves is the error budget."),
   "reliability.release_installed": G("Target: release installed in time", "The share of commits of main (0 to 1) the self-update should install within the hours below."),
   "reliability.branches_green": G("Target: develop and main not red", "The share of minutes (0 to 1) in which no watched develop or main branch should be red for more than 1 hour."),
   "reliability.fault_found": G("Target: fault found in time", "The share of faults (0 to 1) the monitor should find within the minutes below of the moment the fault could first be found."),
