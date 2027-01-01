@@ -1319,6 +1319,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 - **Needs you:** at most one card for each item that needs you. The card shows the change's own title (the issue title), one sentence on what happened and what it means, and one main button. **See what happened** opens the technical cause. Items that are closed on GitHub, put aside with **Not now**, or finished as a split are not shown as needing you.
 - **Four counters:** **Waiting**, **Building**, **Needs your check** and **Finished today**. Each one opens **Changes** filtered to that list.
   A failed run of a background check, or of a task you ran again, leaves **Needs your check** when a newer run of the same check or task exists, however old the failed run is.
+  A failed story run that **Investigate failed runs by itself** still looks into (see below) is not counted in **Needs your check** and is not listed there, in Your turn, in the Runs list filter **Needs your check** or in the Simple view. It is the Foundry's turn: the card and the status say "The Foundry looks into it by itself." When the look ends with a question, nothing found, the daily limit, "looked into before" or a failed investigation, the run is back in **Needs your check**. A story whose newest run is running, queued or succeeded is never shown as failed.
 - **Building now:** the five-phase strip (**Understand**, **Plan**, **Build**, **Check**, **Deliver**) and one sentence on what is happening now.
 - **Finished recently:** plain titles, with **Show all** for the rest.
 - **Your turn (Admin view):** below Today, the admin page lists the same items as [Your turn](#your-turn), with their buttons. A change is shown once: when Your turn has it, the Today cards leave it out.
@@ -15097,6 +15098,15 @@ and its own story with the same read-only look-ups as your question, and changes
 on, see below). When it finds a cause and a change, the story's status comment gets one **Note** with the cause
 and the proposed change, shown literally in a code block, and the run shows the same question as a **You** next
 step. Only you decide whether to make the change.
+
+**A failed run that the Foundry still looks into is its turn, not yours (`help.self_heal.enabled`).** While self-healing
+is on (Ask Foundry on, not paused, and a model to investigate with), a failed story run stays out of **Needs your check**
+and out of your list of things that need you, as long as the Foundry still looks into it. That is the case when a look
+is still due (the run is one it would investigate, and its daily limits are not reached), when an investigation of it
+is running, or when a repair of it is started, done or queued. The run's step then says "The Foundry looks into it by
+itself." Once the investigation ends with a question, nothing found, the daily limit, "looked into before" or a failed
+investigation, and no repair was made, the run comes back to **Needs your check** as before. With the switch off, nothing
+changes.
 
 **Acting alone on the investigation (`help.self_heal.enabled`, `help.act_alone` and `help.actions`).** With all
 three on, Ask Foundry may carry out one safe repair by itself when its investigation names one. Nothing else

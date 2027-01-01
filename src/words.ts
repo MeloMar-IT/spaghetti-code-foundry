@@ -26,6 +26,8 @@ export interface WordFacts {
   redProblem?: boolean;
   /** The Foundry itself failed, not the code. */
   factory?: boolean;
+  /** `failed`: self-healing looks into the failure, or repaired it. */
+  healing?: boolean;
   /** The words are for a user: no money, no setup. */
   user?: boolean;
   /** `failed`: a limit of the administrator stopped the run. */
@@ -211,8 +213,9 @@ const GLOSSARY: Record<NextKind, Words> = {
   parked: { status: "parked — not tracked by a watcher", help: "The issue no longer has the trigger label, so no watcher follows it and nothing continues the run. Nothing to do — add the trigger label again and the story starts over with a new run." },
   epic: { status: "epic — its stories are built one by one", help: "The issue has the epic label or a list of stories, so the Foundry builds its stories and starts no run for the epic itself. Nothing to do — if it is not an epic, remove the epic label or the list of stories." },
   failed: {
-    status: (f) => (f.user && f.limit ? "stopped — the administrator's limit was reached" : "failed"),
+    status: (f) => (f.healing ? "failed — the Foundry looks into it" : f.user && f.limit ? "stopped — the administrator's limit was reached" : "failed"),
     help: (f) => {
+      if (f.healing) return "A step failed. The Foundry looks into the failure by itself and asks you only if it needs you.";
       if (f.user && f.limit) return "The administrator's limit for one run was reached, so the run stopped. Ask the administrator, then start a new run.";
       if (f.user && f.factory) return "The Foundry itself failed, not the code. Ask the administrator, then start over or resume the run.";
       return f.factory

@@ -76,6 +76,8 @@ export interface NextStep {
   monitor?: MonitorAct;
   /** `failed`: the question self-healing asks the owner. `block` holds model text: shown literally, never in `text`. */
   asked?: { lead: string; block: string };
+  /** `failed`: self-healing looks into the failure, or repaired it (`who` is "Foundry"): not in "Needs your check" until it gives the run back. */
+  healing?: true;
   /** The last check of the issue on GitHub failed and nothing is stored. */
   issueUnchecked?: true;
   /** The flow of the run is gone: it cannot be resumed. */
@@ -273,6 +275,8 @@ export interface NextData {
   fault?: { id: string; person?: true };
   /** `failed`: see NextStep.asked. */
   asked?: { lead: string; block: string };
+  /** `failed`: self-healing still looks into the run, is looking into it now, or has repaired it: the Foundry's turn. */
+  healing?: boolean;
   /** `monitor_needs_you` with act `person`: what the investigation says the person should do (cleaned). */
   todo?: string;
   /** `home_changed`: one bounded sentence that names the repository and what changed, and the last run with changes. */
@@ -777,6 +781,14 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
     }
     case "failed": {
+      // Self-healing has the failure: the Foundry's turn. The failure facts stay on the record (the run page shows them).
+      if (d.healing) {
+        why = "The Foundry looks into the failure by itself";
+        say = "nothing to do, it asks you if it needs you";
+        action = "Nothing — the Foundry looks into it by itself";
+        w = runWhere ?? w;
+        break;
+      }
       who = "Something is wrong";
       const e = explainError(d.reason, "run", d.forUser);
       const factory = d.cause === "factory";
@@ -1103,7 +1115,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { hotfix: kind === "monitor_needs_you" && !!d.fault && !d.fault.person, faultPerson: kind === "monitor_needs_you" && !!d.fault?.person, ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", testSlot: kind === "queued" && !!d.testSlot, restart: restartStopped(kind, d) };
+  const facts = { hotfix: kind === "monitor_needs_you" && !!d.fault && !d.fault.person, faultPerson: kind === "monitor_needs_you" && !!d.fault?.person, ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", healing: kind === "failed" && !!d.healing, user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", testSlot: kind === "queued" && !!d.testSlot, restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
@@ -1120,6 +1132,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     ...(kind === "approval" && d.final ? { final: true as const } : {}),
     ...(kind === "failed" && d.failure ? { failure: d.failure } : {}),
     ...(kind === "failed" && d.asked ? { asked: d.asked } : {}),
+    ...(kind === "failed" && d.healing ? { healing: true as const } : {}),
     ...((kind === "monitor_needs_you" || kind === "home_changed") && d.evidence?.length ? { evidence: d.evidence } : {}),
     ...(kind === "monitor_needs_you" && d.stories?.length ? { stories: d.stories } : {}),
     ...(kind === "monitor_needs_you" && d.change ? { change: d.change } : {}),
