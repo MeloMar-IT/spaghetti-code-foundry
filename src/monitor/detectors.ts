@@ -1,7 +1,7 @@
 import type { BotPrsAsk } from "../bot-prs.js";
 import type { CiMainRed, CiRed } from "../ci-watch.js";
 import type { LiveRed } from "../red-base.js";
-import type { BurningTarget, EdgeTarget, LowTarget, PendingTarget } from "../reliability/budget.js";
+import type { BurningTarget, EdgeTarget, LowTarget, PendingTarget, ShrinkTarget } from "../reliability/budget.js";
 import type { TargetId } from "../reliability/targets.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
@@ -128,6 +128,8 @@ export interface ErrorBudgetReading {
   burning?: BurningTarget[];
   /** Targets one bad event from a used-up budget (#1527). */
   edge?: EdgeTarget[];
+  /** Targets used up at the 24-hour mark as old events leave the window (#2154). */
+  shrink?: ShrinkTarget[];
   /** Targets that running stories which already needed help would use up (#2036). */
   pending?: PendingTarget[];
   /** The pending stories cannot be judged now: an open pending finding stays (#2036). */

@@ -37,7 +37,8 @@ export function librarySource(skills: Pick<Config["skills"], "authoring">, recor
     adapter: "agent-skills",
     trust: "first-party",
     licence,
-    update: { cadence: "manual" },
+    // The due sweep checks the library daily (#2147); the readers of #2146 ignore the cadence.
+    update: { cadence: "daily" },
     ...(app ? { access: { repo } } : {}),
     owner,
   };
@@ -65,6 +66,13 @@ export function addLibrarySource(read: SourcesRead, src: SkillLibrarySource | un
   const note = libraryNote(read, src);
   if (note !== undefined) out?.(`NOTE ${note}`);
   return withLibrarySource(read, src);
+}
+
+/** `addLibrarySource`, and the derived source itself when it was added (a file entry did not take its place). */
+export function addedLibrary(read: SourcesRead, src: SkillLibrarySource | undefined, out?: (line: string) => void): { read: SourcesRead; library?: SkillLibrarySource } {
+  const merged = addLibrarySource(read, src, out);
+  if (src && merged.state === "ok" && merged.manifest.sources.includes(src)) return { read: merged, library: src };
+  return { read: merged };
 }
 
 /** The derived source of this computer's config and repository list. Never throws. */

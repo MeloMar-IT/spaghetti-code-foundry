@@ -137,6 +137,47 @@ export function edgeTargets(results: readonly TargetResult[]): EdgeTarget[] {
   return out;
 }
 
+/** The window of the shrink check (#2154): the 7-day window as it is in 24 hours, when nothing new is counted. */
+export const SHRINK_DAYS = BUDGET_DAYS - 1;
+
+/** A target whose budget is used up at the 24-hour mark as old events leave the 7-day window, while it is not yet low (#2154). */
+export interface ShrinkTarget {
+  id: TargetId;
+  label: string;
+  counts: TargetResult["counts"];
+  used: number;
+  allowed: number;
+  left: number;
+  /** Bad events of the last 6 days: what stays in the window in 24 hours. */
+  usedNext: number;
+  /** What the objective allows of the last 6 days. */
+  allowedNext: number;
+  /** Counted events older than 6 days: they leave the window within 24 hours. */
+  leaving: number;
+}
+
+/**
+ * The targets counted in stories or faults whose 7-day budget still has room and is less than `LOW_SHARE` used, but is used up
+ * in 24 hours: the good events older than 6 days leave the window, the bad ones stay. Needs the 6-day window in `results`
+ * (the 7-day window as it will be, if nothing new is counted). Only the 24-hour mark is judged, not the time between.
+ */
+export function shrinkTargets(results: readonly TargetResult[]): ShrinkTarget[] {
+  const out: ShrinkTarget[] = [];
+  for (const t of results) {
+    if (t.counts !== "stories" && t.counts !== "faults") continue;
+    const week = t.windows.find((x) => x.days === BUDGET_DAYS);
+    const next = t.windows.find((x) => x.days === SHRINK_DAYS);
+    if (!week || !next) continue;
+    if (!week.counted || week.bad < 1 || week.budget.left <= 0 || week.budget.used >= LOW_SHARE * week.budget.allowed) continue;
+    if (!next.counted || next.bad < 1 || next.budget.left > 0) continue;
+    out.push({
+      id: t.id, label: t.label, counts: t.counts, used: week.budget.used, allowed: week.budget.allowed, left: week.budget.left,
+      usedNext: next.bad, allowedNext: next.budget.allowed, leaving: week.counted - next.counted,
+    });
+  }
+  return out;
+}
+
 /** A target that stories still running, which already needed help, would use up if they end as bad (#2036). */
 export interface PendingTarget {
   id: TargetId;
@@ -237,6 +278,11 @@ export function edgeText(t: EdgeTarget): string {
   return `${t.label}: ${num(t.used)} bad ${countWord(t)} in 7 days, ${num(t.allowed)} allowed, ${num(t.left)} left; one more bad one uses up the budget`;
 }
 
+/** One shrinking target in words. */
+export function shrinkText(t: ShrinkTarget): string {
+  return `${t.label}: ${num(t.used)} bad ${countWord(t)} in 7 days, ${num(t.allowed)} allowed; ${t.leaving} older than 6 days leave the window within 24 hours, then ${num(t.usedNext)} bad, ${num(t.allowedNext)} allowed: the budget is used up`;
+}
+
 /** One pending target in words. */
 export function pendingText(t: PendingTarget): string {
   const list = t.issues.length ? ` (${t.issues.map((i) => `#${i}`).join(", ")})` : "";
@@ -297,6 +343,8 @@ export interface RepoBudget {
   burning?: BurningTarget[];
   /** Targets one bad event from a used-up budget, not yet low (#1527). */
   edge?: EdgeTarget[];
+  /** Targets whose budget is used up at the 24-hour mark as old events leave the window, not yet low (#2154). */
+  shrink?: ShrinkTarget[];
   /** Targets that running stories which already needed help would use up if they end as bad (#2036). */
   pending?: PendingTarget[];
   /** Pending stories cannot be judged now (an unreadable or unloaded run, missing evidence of an open story): no pending finding opens or closes (#2036). */
