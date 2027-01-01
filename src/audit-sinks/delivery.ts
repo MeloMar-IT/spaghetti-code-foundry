@@ -32,9 +32,14 @@ export const FAILURES_SHOWN = 3;
 /** Dropped lines are shown as a problem for 7 days after the last one; the total is kept. */
 const DROPS_SHOWN_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** What a sink may answer besides true and false (#2033): the receiver refuses the lines (a wrong token or address). */
+export type AuditSinkAnswer = boolean | "refused";
+/** The answers the core accepts besides true and false; every send gets this list, so an older core never sees a new value. */
+export const AUDIT_SINK_ANSWERS: readonly "refused"[] = Object.freeze(["refused" as const]);
+
 export interface AuditDeliveryInit {
   name: string;
-  send: (lines: readonly string[], signal: AbortSignal) => boolean | PromiseLike<boolean>;
+  send: (lines: readonly string[], signal: AbortSignal, answers?: readonly "refused"[]) => AuditSinkAnswer | PromiseLike<AuditSinkAnswer>;
   log: (message: string) => void;
 }
 
@@ -45,6 +50,12 @@ interface Batch {
 }
 
 const NOT_ACCEPTED = "the sink did not accept the lines";
+const REFUSED = "the receiver refuses them; check the address and the token of the sink";
+
+interface Failure {
+  reason: string;
+  refused: boolean;
+}
 
 function isRecord(text: string): boolean {
   try {
@@ -63,6 +74,8 @@ export class AuditDelivery {
   private sent = 0;
   private failures = 0;
   private reason = "";
+  private refused = false; // stays true until a send works, so a refusal is not hidden by a later plain failure
+  private logged = new Set<"failing" | "refused">();
   private unsaved = false;
   private inLongLine = false;
   private started = false;
@@ -115,7 +128,8 @@ export class AuditDelivery {
 
   problems(): string[] {
     const out: string[] = [];
-    if (this.failures >= FAILURES_SHOWN) out.push(`audit lines are not delivered (${this.failures} failed tries in a row): ${this.reason}; the lines wait in audit.jsonl`);
+    if (this.refused) out.push(`audit lines are not delivered: ${REFUSED}; the lines wait in audit.jsonl`);
+    else if (this.failures >= FAILURES_SHOWN) out.push(`audit lines are not delivered (${this.failures} failed tries in a row): ${this.reason}; the lines wait in audit.jsonl`);
     const { dropped = 0, droppedAt = 0 } = this.place ?? {};
     if (dropped > 0 && Date.now() - droppedAt < DROPS_SHOWN_MS) out.push(`${dropped} audit line(s) were dropped before they could be delivered`);
     if (this.unsaved) out.push("the place in the audit log cannot be saved; lines may be sent again after a restart");
@@ -194,7 +208,7 @@ export class AuditDelivery {
         const problem = await this.deliver(this.batch.lines);
         if (this.disposed) return;
         if (epoch !== this.epoch) continue; // the place moved: what is left is read again
-        if (problem !== undefined) return this.failed(problem);
+        if (problem !== undefined) return this.failed(problem.reason, problem.refused);
         this.sent += this.batch.lines.length;
         const end = this.batch.end;
         this.batch = undefined;
@@ -254,8 +268,9 @@ export class AuditDelivery {
   }
 
   /** Sends once; answers undefined when delivered, or the fixed reason why not. Never an error text of the plugin. */
-  private async deliver(lines: readonly string[]): Promise<string | undefined> {
-    if (this.sendRunning) return "send() is still running after its deadline";
+  private async deliver(lines: readonly string[]): Promise<Failure | undefined> {
+    const plain = (reason: string): Failure => ({ reason, refused: false });
+    if (this.sendRunning) return plain("send() is still running after its deadline");
     const { timeoutMs } = this.limits;
     const controller = new AbortController();
     this.controller = controller;
@@ -269,30 +284,42 @@ export class AuditDelivery {
       }, timeoutMs);
       timer.unref();
     });
-    const answer = new Promise<unknown>((resolve) => resolve(this.init.send(lines.slice(), controller.signal)));
+    const answer = new Promise<unknown>((resolve) => resolve(this.init.send(lines.slice(), controller.signal, AUDIT_SINK_ANSWERS)));
     const settled = (): void => {
       this.sendRunning = false;
     };
     answer.then(settled, settled); // also marks a late rejection as handled
     try {
       const r = await Promise.race([answer.then((value) => ({ value })), ended]);
-      if (r === "timeout") return `send() did not answer within ${timeoutMs / 1000} s`;
-      if (r === "aborted") return "send() was stopped";
+      if (r === "timeout") return plain(`send() did not answer within ${timeoutMs / 1000} s`);
+      if (r === "aborted") return plain("send() was stopped");
       if (r.value === true) return undefined;
-      return r.value === false ? NOT_ACCEPTED : "send() gave an answer that is not valid";
+      if (r.value === "refused") return { reason: REFUSED, refused: true };
+      return plain(r.value === false ? NOT_ACCEPTED : "send() gave an answer that is not valid");
     } catch {
-      return "send() failed";
+      return plain("send() failed");
     } finally {
       clearTimeout(timer);
       this.controller = undefined;
     }
   }
 
-  private failed(reason: string): void {
+  private failed(reason: string, refused = false): void {
     if (this.disposed) return;
     this.failures++;
-    this.reason = reason;
-    if (this.failures === FAILURES_SHOWN) this.log(`audit lines are not delivered: ${reason}; they wait in audit.jsonl and are tried again`);
+    if (refused) {
+      this.refused = true;
+      if (!this.logged.has("refused")) {
+        this.logged.add("refused");
+        this.log(`audit lines are not delivered: ${REFUSED}; they wait in audit.jsonl and are tried again`);
+      }
+    } else {
+      this.reason = reason;
+      if (this.failures >= FAILURES_SHOWN && !this.logged.has("failing")) {
+        this.logged.add("failing");
+        this.log(`audit lines are not delivered: ${reason}; they wait in audit.jsonl and are tried again`);
+      }
+    }
     this.delay = Math.min(this.delay === 0 ? this.limits.retryFirstMs : this.delay * 2, this.limits.retryMaxMs);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
@@ -302,7 +329,9 @@ export class AuditDelivery {
   }
 
   private recovered(): void {
-    if (this.failures >= FAILURES_SHOWN) this.log("audit lines are delivered again");
+    if (this.logged.size > 0) this.log("audit lines are delivered again");
+    this.logged.clear();
+    this.refused = false;
     this.failures = 0;
     this.delay = 0;
   }

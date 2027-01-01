@@ -2,7 +2,9 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createHiddenValues } from "./hidden-values.js";
 import http from "node:http";
 import https from "node:https";
-import type { AddressInfo } from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP, type AddressInfo, type LookupFunction } from "node:net";
+import { blockedAddress } from "../engine/egress.js";
 import { createHash } from "node:crypto";
 import { pipeline, Transform } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
@@ -35,6 +37,11 @@ export interface BrokerRoute {
   tools: readonly string[];
   /** Called once for each `tools/call` message in a POST, when its answer is over (#1742). Never given the answer, only its size and hash. */
   onCall?: (c: BrokerCall) => void;
+  /**
+   * The upstream may be reached only at a public address (#2126): a host name that resolves to a loopback, private or host
+   * address, and an IP literal of that kind, are refused. Set for the routes of a run container's session.
+   */
+  publicOnly?: boolean;
 }
 
 export interface ConnectorBroker {
@@ -174,7 +181,31 @@ interface CallRef {
 /** The outcome and answer of one call, as the broker records them. */
 type CallOutcome = Pick<BrokerCall, "outcome" | "answerBytes" | "answerSha256">;
 
-export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes?: number; idleMs?: number; onIncoming?: () => void }): Promise<ConnectorBroker> {
+/** The addresses of a host name, as the system resolver gives them. */
+const resolveAll = async (host: string): Promise<string[]> => (await dnsLookup(host, { all: true, verbatim: true })).map((a) => a.address);
+
+/**
+ * A `lookup` for `http.request` that answers only public addresses (#2126): an empty answer, or any blocked address among
+ * them, is an error with the code `EADDRBLOCKED`. The connection then uses only the addresses that were checked.
+ */
+export function publicLookup(resolve: (host: string) => Promise<string[]> = resolveAll): LookupFunction {
+  return (host, options, callback) => {
+    resolve(host).then(
+      (addresses) => {
+        if (addresses.length === 0 || addresses.some(blockedAddress)) {
+          callback(Object.assign(new Error("the address is not public"), { code: "EADDRBLOCKED" }), "", 4);
+          return;
+        }
+        const list = addresses.map((address) => ({ address, family: isIP(address) === 6 ? 6 : 4 }));
+        if (options.all) (callback as unknown as (e: null, a: typeof list) => void)(null, list);
+        else callback(null, list[0]!.address, list[0]!.family);
+      },
+      (e: unknown) => callback(e instanceof Error ? Object.assign(e, { code: code(e) }) : new Error("lookup failed"), "", 4),
+    );
+  };
+}
+
+export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes?: number; idleMs?: number; onIncoming?: () => void; /** Only tests give another resolver. */ lookup?: (host: string) => Promise<string[]> }): Promise<ConnectorBroker> {
   const maxBody = o.maxBodyBytes ?? MAX_BODY_BYTES;
   const idleMs = o.idleMs ?? IDLE_MS;
   const token = randomBytes(32).toString("base64url");
@@ -219,7 +250,21 @@ export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes
     let entry: Inflight | undefined;
     let answerTap: ReturnType<typeof digestTap> | undefined;
     const forget = (): void => void (entry && state.inflight.delete(entry));
-    const up = lib.request(target, { method: req.method, headers, timeout: idleMs }, (ur) => {
+    const failedUpstream = (e: unknown): void => {
+      o.log(`connectors: the upstream of ${route.connectorId} failed (${code(e)})`);
+      // the generated answer reached the agent only when its connection is still there; a cut-off stream is reported by its pipeline
+      if (!res.headersSent) report(() => ({ outcome: "failed", ...(res.destroyed ? { answerBytes: 0 } : answerDigest("connector unreachable")) }));
+      reply(res, 502, "connector unreachable");
+      forget();
+    };
+    // a run container's route never reaches a loopback, private or host address (#2126); a host name is checked after its lookup
+    const literal = target.hostname.startsWith("[") ? target.hostname.slice(1, -1) : target.hostname;
+    if (route.publicOnly && isIP(literal) !== 0 && blockedAddress(literal)) {
+      failedUpstream(Object.assign(new Error("the address is not public"), { code: "EADDRBLOCKED" }));
+      return;
+    }
+    const up = lib.request(target, { method: req.method, headers, timeout: idleMs, // no pooled connection: a socket opened earlier to the same host name skips the lookup, so a public-only call uses its own, checked connection
+    ...(route.publicOnly ? { lookup: publicLookup(o.lookup), agent: false } : {}) }, (ur) => {
       const out: Record<string, string> = {};
       for (const name of RESPONSE_HEADERS) {
         const v = ur.headers[name];
@@ -248,13 +293,7 @@ export function startConnectorBroker(o: { log: (m: string) => void; maxBodyBytes
     entry = { up, res };
     state.inflight.add(entry);
     up.on("timeout", () => up.destroy(Object.assign(new Error("idle"), { code: "ETIMEDOUT" })));
-    up.on("error", (e) => {
-      o.log(`connectors: the upstream of ${route.connectorId} failed (${code(e)})`);
-      // the generated answer reached the agent only when its connection is still there; a cut-off stream is reported by its pipeline
-      if (!res.headersSent) report(() => ({ outcome: "failed", ...(res.destroyed ? { answerBytes: 0 } : answerDigest("connector unreachable")) }));
-      reply(res, 502, "connector unreachable");
-      forget();
-    });
+    up.on("error", failedUpstream);
     // the agent went away: stop the upstream work
     res.on("close", () => {
       // the session ended or the agent left before the answer was whole: what was sent is the answer
@@ -461,6 +500,8 @@ export async function openSessionRoutes(o: {
   pluginUpstreams?: ReadonlyMap<string, string>;
   /** Each call the broker carried, with its access and `source: "broker"`. */
   onCall?: ConnectorCallSink;
+  /** The session is a run container's: an `http` upstream must resolve to a public address (#2126). Plugin routes are not limited by it. */
+  publicOnly?: boolean;
 }): Promise<SessionRoutes | { refused: string; busy?: true }> {
   const wanted = o.servers.flatMap((s) => {
     const c = o.approved.find((a) => a.id === s.id);
@@ -493,6 +534,7 @@ export async function openSessionRoutes(o: {
       upstream: w.upstream,
       secret: secrets[i]!,
       tools: w.s.tools,
+      ...(o.publicOnly && o.approved.find((a) => a.id === w.s.id)?.transport.type === "http" ? { publicOnly: true } : {}),
       ...(sink ? { onCall: (c: BrokerCall) => sink({ ...c, access: accessOf(o.approved, w.s.id, c.tool), source: "broker" }) } : {}),
     }),
   }));

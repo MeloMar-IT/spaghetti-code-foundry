@@ -395,6 +395,11 @@ export function register(api) {
 - **Failure.** A throw, a rejection, a timeout or an invalid answer signs nobody in. The problem is listed
   once, in fixed words (`scf plugins`, `GET /api/plugins`). No text from your provider reaches logs,
   problems or responses.
+- **A refused sign-in is not a fault (#2150).** A throw from `resolve`, `redirect` or `finish` that has an own
+  data property `signInRefused: true` means the person's request was refused (a made-up, resent or altered
+  answer). It signs nobody in, but it is not listed as a problem and does not change the health. Use it only
+  for a refusal; a provider that cannot be reached, is misconfigured or times out must throw without the mark.
+  The problem list is read live: a later call that works removes the reasons of that function.
 - **Wrong use stops the start.** A second `identityProvider` call (in this plugin or another), a call after
   `register(api)` has ended, or a provider without `resolve` gives a `PluginLoadError` that names the plugin.
   A call after the whole start has finished is only listed as a problem.
@@ -1171,6 +1176,7 @@ export function register(api) {
 }
 ```
 
+- The config entry has no `credential`. It may leave out `hosts`, as above (`hosts: []` is the same); a list with a host is refused. An older Foundry refuses an entry without `hosts`, so write `hosts: []` there.
 - Every tool has `access: "read"`. A tool that writes is refused, and so is a connector with no tool.
   A tool name is 1 to 100 letters, digits, `.`, `_` or `-`; a name may be listed once.
 - The name is a connector id: 1 to 100 lower-case letters, digits, `.`, `_` or `-`, starting with a letter or a digit.
@@ -1205,6 +1211,10 @@ Options: `site` (an `https` address of a public host, or plain `http` for `local
 user, query or fragment) and `token_secret` (the name of a stored token, sent as a bearer token). Its tools are
 `search` and `read_page` (both `read`). Read it as a model for a read-only connector.
 
+`search` asks for `<site>search?q=<query>`, so the site must serve that address; a static site without a search
+endpoint answers `search` with an error, and `read_page` still works. Write `site` with a trailing `/`, because a
+relative address is resolved against it.
+
 ## Audit sinks
 
 `api.auditSink(sink)` supplies a sink that gets each line of the audit log (`audit.jsonl`) after it is
@@ -1234,6 +1244,11 @@ export function register(api) {
 - **The answer.** `send` answers `true` (delivered) or `false`, directly or as a promise. Anything else,
   a throw, or a timeout counts as not delivered. The batch is then tried again after 1 second, and the
   wait doubles up to 60 seconds. The place moves on only after `true`.
+- **Refused.** `send(lines, signal, answers)` gets a third argument, `answers`, which lists `"refused"`. Answer
+  `"refused"` only when the receiver refuses the lines for good (a wrong or expired token, a permanent 4xx
+  error); it is shown as a problem after the first try, and the batch is still tried again. Your sink must not
+  answer `"refused"` unless `answers` lists it: an older Foundry passes no list. A refusal stays shown until a
+  send works, so answer `false` for temporary failures (5xx, timeouts, network errors).
 - **Deadline.** Each send has 10 seconds. The `signal` is aborted at the deadline and when the plugin is
   disposed, so pass it to your HTTP call.
 - **Never blocking.** The audit write does not wait for a sink, and a sink cannot fail a write. Only the

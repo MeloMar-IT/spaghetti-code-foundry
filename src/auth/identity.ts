@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { z } from "zod";
 import { WORKSPACE_ID_RE } from "../workspaces/list.js";
 import { GroupNameSchema, MAX_GROUPS } from "./group-roles.js";
@@ -258,10 +259,41 @@ export async function resolveIdentity(request: IdentityRequest, o: { timeoutMs?:
   // an answer that arrives after the supplier was disposed or replaced stores nothing
   if (slot === s && a.kind === "user") rememberLogin(a.id, a.platformLogin);
   if (a.kind === "error") problem(s, REASON_BAD);
+  else cleared(s, RESOLVE_REASONS);
   return a;
 }
 
-type Deadline = { kind: "ok"; value: unknown } | { kind: "busy" } | { kind: "timeout" } | { kind: "threw" };
+const RESOLVE_REASONS: readonly string[] = [REASON_THREW, REASON_TIMEOUT, REASON_BAD, REASON_BUSY];
+
+/** A function that works again removes its own reasons, so they are reported again if the fault comes back. */
+function cleared(s: Slot, reasons: readonly string[]): void {
+  for (const r of reasons) s.reported.delete(r);
+}
+
+/**
+ * True when a provider marked a thrown value "the request was refused" (an own data property `signInRefused: true`). A Proxy is
+ * never looked into (no trap runs) and counts as a fault; no getter is called. Never throws.
+ */
+function markOf(e: unknown, name: string): boolean {
+  try {
+    if (typeof e !== "object" || e === null || types.isProxy(e)) return false;
+    return Object.getOwnPropertyDescriptor(e, name)?.value === true;
+  } catch {
+    return false;
+  }
+}
+
+export const isSignInRefusal = (e: unknown): boolean => markOf(e, "signInRefused");
+const isUnproven = (v: unknown): boolean => markOf(v, "unproven");
+
+/** The problems of the identity provider as they are now: fixed reasons with the plugin label. Empty with no provider. */
+export function identityProblems(): { plugin: string; reason: string }[] {
+  if (!slot) return [];
+  const plugin = slot.plugin;
+  return [...slot.reported].map((reason) => ({ plugin, reason }));
+}
+
+type Deadline = { kind: "ok"; value: unknown } | { kind: "busy" } | { kind: "timeout" } | { kind: "threw" } | { kind: "refused" };
 
 /**
  * Runs one provider call with the shared rules: at most `max` calls waiting (counted in `counter` until each settles, also after the
@@ -301,8 +333,8 @@ async function callWithDeadline(
     const r = await Promise.race([call.then((v) => ({ v })), limit]);
     if (r === "timeout" || performance.now() - started > timeoutMs) return { kind: "timeout" };
     return { kind: "ok", value: r.v };
-  } catch {
-    return { kind: "threw" };
+  } catch (e) {
+    return isSignInRefusal(e) ? { kind: "refused" } : { kind: "threw" };
   } finally {
     clearTimeout(timer);
   }
@@ -334,6 +366,8 @@ function locationOk(v: unknown): v is string {
 const RedirectSchema = z
   .object({
     location: z.string().refine(locationOk, { message: "is not a valid location" }),
+    // the mark "this call did not reach the provider" (#2150): read by isUnproven(), never part of the answer
+    unproven: z.boolean().optional(),
     cookies: z
       .array(
         z
@@ -408,6 +442,8 @@ async function askRedirect(s: Slot, fn: (signal: AbortSignal) => unknown, how: A
     problem(s, how.reasons.bad);
     return { kind: "error" };
   }
+  // a redirect that did not reach the provider (marked `unproven`) proves nothing, so it clears nothing
+  if (!isUnproven(done.value)) cleared(s, Object.values(how.reasons));
   return { kind: "ok", redirect: r };
 }
 

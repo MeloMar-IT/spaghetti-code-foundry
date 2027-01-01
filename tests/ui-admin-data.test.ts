@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { splitDocument } from "../website/lib/docs.mjs";
 import { sizeText } from "../src/data/inventory.js";
 import { dataChoices, DEFAULT_SELECTION, KEEPS, selectedSize, type Selection } from "../src/data/selection.js";
 import { daysAgo, dataSelectionAnswer, DRAINED, entry, inventory, NOW } from "./helpers/data-selection.js";
@@ -39,6 +41,14 @@ describe("the helpers", () => {
 
   it("names an option with its count and size", () => {
     expect(ui.optionText(ui.keepLabel("30d"), { count: 12, bytes: 40 * 1024 ** 2, estimated: true })).toBe("Last 30 days — 12, 40.0 MB (about)");
+  });
+});
+
+describe("the user guide link", () => {
+  it("points at the section the website builds from the user guide", () => {
+    const md = readFileSync(new URL("../docs/USER_GUIDE.md", import.meta.url), "utf8");
+    const anchor = splitDocument(md, { base: "/guide/" }).anchors.get("choose-what-a-move-or-backup-takes-along");
+    expect(`https://spaghetti-code-foundry.com${anchor}`).toBe(ui.EXPORT_GUIDE_HREF);
   });
 });
 
@@ -91,6 +101,34 @@ describe("the Settings card", () => {
     }
     expect(alerts(el)).toEqual([]);
     expect(calls.map((c) => c.key)).toEqual(["GET /api/admin/data/selection"]);
+  });
+
+  it("names the export command and links to the user guide", async () => {
+    const el = await card();
+    expect(el.textContent).toContain("scf data export --out");
+    expect(el.textContent).toContain("scf data import");
+    expect(el.textContent).not.toContain("later version");
+    expect(el.textContent).not.toContain("Nothing is exported yet");
+    const links = el.all("a");
+    expect(links).toHaveLength(1);
+    expect(links[0]!.attrs.href).toBe(ui.EXPORT_GUIDE_HREF);
+    expect(links[0]!.attrs.target).toBe("_blank");
+    expect(String(links[0]!.attrs.rel)).toContain("noopener");
+  });
+
+  it("keeps the link while loading, on an error and when read-only", async () => {
+    answers.push({ body: dataSelectionAnswer(inv()) });
+    const loading = ui.dataSelectionPanel() as FakeElement;
+    expect(loading.all("a").map((a) => a.attrs.href)).toEqual([ui.EXPORT_GUIDE_HREF]);
+    await flush();
+    await flush();
+    answers.push({ status: 500, body: { error: "broken" } });
+    const failed = ui.dataSelectionPanel() as FakeElement;
+    await flush();
+    await flush();
+    expect(failed.all("a").map((a) => a.attrs.href)).toContain(ui.EXPORT_GUIDE_HREF);
+    const readOnly = await card(undefined, { readOnly: true });
+    expect(readOnly.all("a").map((a) => a.attrs.href)).toEqual([ui.EXPORT_GUIDE_HREF]);
   });
 
   it("updates the total at once, and warns when workspaces are taken", async () => {

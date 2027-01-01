@@ -118,6 +118,33 @@ describe("outcomeFactsOf", () => {
     expect(outcomeFactsOf(run(), [ev("run.queued", 0)], EV).queuedAt).toBe(at(0));
   });
 
+  describe("personResumes (#2139)", () => {
+    const resumeEvents = () => [
+      ev("run.started", 0), ev("run.stopped", 1, { at: "a" }), ev("run.resumed", 2, { from: "a", by: { kind: "system" }, healer: "rule" }),
+      ev("run.stopped", 3, { at: "a" }), ev("run.resumed", 4, { from: "a", by: {}, healer: "owner" }), ev("run.resumed", 5, { from: "a", by: {} }), ev("run.completed", 6),
+    ];
+
+    it("counts only the resumes a rule did not make, when the stream holds every resume", () => {
+      const f = outcomeFactsOf(run({ resumes: 3 }), resumeEvents(), EV);
+      expect(f.personResumes).toBe(2);
+      expect(f.resumes).toBe(3);
+    });
+
+    it("leaves personResumes out when the stream may have lost a resume", () => {
+      expect(outcomeFactsOf(run({ resumes: 3 }), resumeEvents(), EV, 1).personResumes).toBeUndefined();
+      expect(outcomeFactsOf(run({ resumes: 3 }), resumeEvents(), { ...EV, incomplete: true }).personResumes).toBeUndefined();
+      expect(outcomeFactsOf(run({ resumes: 4 }), resumeEvents(), EV).personResumes).toBeUndefined();
+      expect(outcomeFactsOf(run({ resumes: 3 }), resumeEvents().slice(0, -1), EV).personResumes).toBeUndefined();
+      expect(outcomeFactsOf(run({ resumes: 3 }), [], EV).personResumes).toBeUndefined();
+    });
+
+    it("a nonempty stream that lost its only resume leaves personResumes out", () => {
+      const f = outcomeFactsOf(run({ resumes: 1 }), [ev("run.started", 0), ev("run.stopped", 1, { at: "a" }), ev("run.completed", 2)], EV);
+      expect(f.personResumes).toBeUndefined();
+      expect(f.resumes).toBe(0);
+    });
+  });
+
   it("does not throw on odd input", () => {
     expect(() => outcomeFactsOf(null as never, null as never, EV)).not.toThrow();
     expect(() => outcomeFactsOf(run(), [null, 3, { type: "policy.decided" }] as never, EV)).not.toThrow();

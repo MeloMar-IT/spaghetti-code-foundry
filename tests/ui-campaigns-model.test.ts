@@ -27,6 +27,13 @@ interface Model {
   parseCreateForm(input: object): FormResult;
   campaignHref(id: string): string;
   listRows(list: object): ListOut[];
+  controlsShown(state: string | undefined): string[];
+  takeBackItems(preview: object): {
+    stories: { name: string; story: Link | null; pullRequests: Link[]; cancel: number; running: number }[];
+    unknown: string[]; notFiled: string[]; notReverted: string;
+  };
+  noAnswerText(e: unknown): string;
+  controlDoneText(action: string, answer?: object): string;
 }
 
 let m: Model;
@@ -39,7 +46,7 @@ const errorsOf = (r: FormResult): Record<string, string> => r.errors ?? {};
 
 describe("states", () => {
   it("words every known campaign state and shows an unknown one as it is", () => {
-    expect(m.CAMPAIGN_STATES.map((s) => m.campaignStateView(s).word)).toEqual(["Draft", "Dry run", "Waits for approval", "Running", "Cap reached", "Finished"]);
+    expect(m.CAMPAIGN_STATES.map((s) => m.campaignStateView(s).word)).toEqual(["Draft", "Dry run", "Waits for approval", "Running", "Cap reached", "Paused", "Stopped", "Finished", "Taken back"]);
     expect(m.campaignStateView("odd_state")).toEqual({ word: "odd_state", semantic: "neutral" });
   });
   it("words the state of a row", () => {
@@ -150,5 +157,63 @@ describe("list", () => {
     ] });
     expect(rows.map((r) => r.title)).toEqual(["Second", "First"]);
     expect(rows[0]).toMatchObject({ href: "#/campaigns/2", repos: 1, hidden: 1, created: "2026-03-02" });
+  });
+});
+
+describe("control", () => {
+  it("shows the buttons the server accepts for each state", () => {
+    const table: [string | undefined, string[]][] = [
+      ["draft", []], ["dry_run", ["stop", "take-back"]], ["awaiting_approval", ["stop", "take-back"]],
+      ["running", ["pause", "stop", "take-back"]], ["cap_reached", ["pause", "stop", "take-back"]],
+      ["paused", ["resume", "stop", "take-back"]], ["stopped", ["take-back"]], ["finished", ["take-back"]],
+      ["taken_back", []], ["odd", []], [undefined, []],
+    ];
+    for (const [state, shown] of table) expect(m.controlsShown(state)).toEqual(shown);
+  });
+  it("turns a take-back preview into checked items", () => {
+    const items = m.takeBackItems({
+      stories: [{ name: "a/b", issue: 4, url: "https://github.com/a/b/issues/4", cancel: ["r1", "r2"], running: ["r3"],
+        pullRequests: [{ url: "https://github.com/a/b/pull/9" }, { url: "https://example.invalid/pull/1" }] },
+      { name: "a/c", issue: 5, url: "https://example.invalid/x" }],
+      unknown: ["a/d"], notFiled: ["a/e"], notReverted: "Left as they are.",
+    });
+    expect(items.stories[0]).toMatchObject({ name: "a/b", story: { text: "#4", href: "https://github.com/a/b/issues/4" }, cancel: 2, running: 1 });
+    expect(items.stories[0]?.pullRequests).toEqual([{ text: "#9", href: "https://github.com/a/b/pull/9" }]);
+    expect(items.stories[1]?.story).toEqual({ text: "#5", href: "" });
+    expect(items).toMatchObject({ unknown: ["a/d"], notFiled: ["a/e"], notReverted: "Left as they are." });
+    expect(m.takeBackItems({})).toEqual({ stories: [], unknown: [], notFiled: [], notReverted: "Merged pull requests are listed, not reverted." });
+  });
+  it("words an error with no answer", () => {
+    expect(m.noAnswerText(Object.assign(new Error("x"), { name: "TimeoutError" }))).toContain("did not answer in time");
+    expect(m.noAnswerText(Object.assign(new Error("x"), { name: "AbortError" }))).toContain("did not answer in time");
+    expect(m.noAnswerText(new TypeError("fetch failed"))).toContain("could not be reached");
+    expect(m.noAnswerText(Object.assign(new Error("x"), { status: 409 }))).toBe("");
+  });
+  it("reports partial failures next to the successes", () => {
+    expect(m.controlDoneText("pause")).toContain("paused");
+    expect(m.controlDoneText("resume")).toContain("runs again");
+    const stop = m.controlDoneText("stop", { stories: [{ label: "removed" }, { label: "removed" }, { label: "failed" }], unknown: ["a/x"] });
+    expect(stop).toContain("2 trigger labels removed");
+    expect(stop).toContain("1 label could not be changed");
+    expect(stop).toContain("1 repository is still checked");
+    const back = m.controlDoneText("take-back", {
+      stories: [
+        { story: "closed", pullRequests: [{ state: "closed" }, { state: "failed" }], cancelled: ["r1", "r2"] },
+        { story: "unknown", pullRequests: [], cancelled: [] },
+        { story: "failed", pullRequests: [], cancelled: [] },
+      ],
+      merged: ["https://github.com/a/b/pull/1"],
+    });
+    expect(back).toContain("1 change closed, 1 pull request closed, 2 runs cancelled");
+    expect(back).toContain("1 merged pull request is left");
+    expect(back).toContain("2 items could not be closed");
+    expect(back).toContain("1 repository is still checked");
+    const skippedBack = m.controlDoneText("take-back", { stories: [{ name: "a/s", story: "skipped", reason: "the owner changed", pullRequests: [], cancelled: [] }] });
+    expect(skippedBack).toContain("1 change was skipped and left alone: a/s (the owner changed).");
+    expect(skippedBack).toContain("Taken back: 0 changes closed");
+    const skippedStop = m.controlDoneText("stop", { stories: [{ name: "a/t", label: "skipped", reason: "not labelled" }] });
+    expect(skippedStop).toContain("1 change was skipped and left as they are: a/t (not labelled).");
+    expect(m.controlDoneText("take-back", {})).toContain("Taken back");
+    expect(m.controlDoneText("stop")).toContain("stopped");
   });
 });

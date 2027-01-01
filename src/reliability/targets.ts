@@ -47,7 +47,7 @@ export interface TargetDefinition {
 export const TARGET_DEFINITIONS: readonly TargetDefinition[] = [
   {
     id: "stories_unaided", label: "Stories done without help", counts: "stories", setting: "reliability.stories_unaided", owner: "admin",
-    definition: "The share of stories (GitHub issues the Foundry worked on) that reached done with no help: delivered by a run, with no earlier run that failed, no resume and no approval by a person. A story that ended failed counts as not done. Counted by when it was delivered or failed.",
+    definition: "The share of stories (GitHub issues the Foundry worked on) that reached done with no help: delivered by a run, with no earlier run that failed, no resume by a person and no approval by a person. Resumes the Foundry made itself (after a restart, an update, a limit or an outage) are no help; a resume whose maker the evidence does not show counts as help. A story that ended failed counts as not done. Counted by when it was delivered or failed.",
     exclusions: "Stories still in progress, cancelled or stopped. Refinement runs. Runs without readable evidence cannot show a delivery.",
   },
   {
@@ -123,6 +123,15 @@ export interface ReliabilityInput {
 
 const stamp = (t: string | undefined): number => (typeof t === "string" ? Date.parse(t) : Number.NaN);
 
+/** The resumes of a run that count as help (#2139): made by a person, or by a maker that cannot be told. A resume the
+ *  Foundry made itself (healer "rule": a restart, an update, a limit, an outage) is no help. Without a whole record of
+ *  the run's resumes, the larger of the observed and the recorded count counts, so lost records never make a story look better. */
+function helpResumes(r: RunSummary, f: OutcomeFacts | undefined): number {
+  if (f && typeof f.personResumes === "number" && f.evidence?.read && !f.evidence.incomplete) return f.personResumes;
+  const recorded = typeof r.resumes === "number" ? r.resumes : 0;
+  return Math.max(f?.resumes ?? 0, recorded);
+}
+
 /** The stories of the runs, each with the time it was delivered or failed and whether it needed help. Pure. */
 export function storyEvents(runsIn: readonly RunSummary[], facts: ReadonlyMap<string, OutcomeFacts>): Counted {
   const runs = runsIn.filter((r) => !!r && typeof r === "object" && !isRefinementRun(r.source));
@@ -137,7 +146,7 @@ export function storyEvents(runsIn: readonly RunSummary[], facts: ReadonlyMap<st
       const end = endOfRun(delivered);
       const before = list.filter((r) => Number.isFinite(endOfRun(r)) && endOfRun(r) <= end);
       const helped = before.some((r) => r !== delivered && r.status !== "succeeded")
-        || before.some((r) => (fx(r)?.resumes ?? (typeof r.resumes === "number" ? r.resumes : 0)) > 0 || (fx(r)?.approvals.decided ?? 0) > 0);
+        || before.some((r) => helpResumes(r, fx(r)) > 0 || (fx(r)?.approvals.decided ?? 0) > 0);
       events.push({ at: end, good: !helped });
       continue;
     }
@@ -174,7 +183,7 @@ export function pendingAnalysis(runsIn: readonly RunSummary[], facts: ReadonlyMa
       if (list.every(ended)) continue;
       openKeys.push(key);
       const helped = list.some((r) => ended(r) && r.status !== "succeeded")
-        || list.some((r) => (fx(r)?.resumes ?? (typeof r.resumes === "number" ? r.resumes : 0)) > 0)
+        || list.some((r) => helpResumes(r, fx(r)) > 0)
         || list.some((r) => ended(r) && (fx(r)?.approvals.decided ?? 0) > 0);
       if (!helped) continue;
       count++;

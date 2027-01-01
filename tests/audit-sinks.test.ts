@@ -65,15 +65,17 @@ afterEach(() => {
 function fakeSink(behave: (n: number, signal: AbortSignal) => unknown = () => true) {
   const calls: string[][] = [];
   const signals: AbortSignal[] = [];
+  const answers: (readonly "refused"[] | undefined)[] = [];
   const sink: AuditSink = {
     name: "fake",
-    send(lines, signal) {
+    send(lines, signal, accepted) {
       calls.push([...lines]);
       signals.push(signal);
+      answers.push(accepted);
       return behave(calls.length, signal) as boolean; // a deliberately wrong answer goes through as it is
     },
   };
-  return { sink, calls, signals };
+  return { sink, calls, signals, answers };
 }
 const never = () => new Promise<boolean>(() => undefined);
 function start(sink: AuditSink, limits = FAST, off?: () => boolean): void {
@@ -196,6 +198,46 @@ describe("a sink that fails", () => {
     expect(f.calls.every((c) => targets(c).join() === "a1,a2")).toBe(true);
     await until(() => expect(auditSinkProblems()).toEqual([]));
     expect(logs.at(-1)).toContain("delivered again");
+  });
+  it("shows a refusal at once, keeps it after a plain failure, keeps the batch and clears it after a send works", async () => {
+    let open: (answer: boolean) => void = () => undefined;
+    let up = false;
+    // call 1 is refused; call 2 waits for the test, so the problem is read before anything else happens
+    const f = fakeSink((n) => (n === 1 ? "refused" : n === 2 ? new Promise<boolean>((resolve) => (open = resolve)) : up));
+    start(f.sink, { ...FAST, timeoutMs: LONG });
+    writeOld("a1", "a2");
+    await until(() => expect(f.calls).toHaveLength(2));
+    expect(auditSinkProblems()[0]?.reason).toContain("the receiver refuses them");
+    expect(auditSinkProblems()[0]!.reason).toContain("check the address and the token");
+    expect(logs.filter((l) => l.includes("refuses them"))).toHaveLength(1);
+    expect(auditSinkStats()[0]!.sent).toBe(0);
+    // plain failures after the refusal leave the problem in place
+    open(false);
+    await until(() => expect(f.calls.length).toBeGreaterThanOrEqual(4));
+    expect(auditSinkProblems()[0]?.reason).toContain("the receiver refuses them");
+    up = true;
+    await sent(2);
+    await until(() => expect(auditSinkProblems()).toEqual([]));
+    expect(f.calls.every((c) => targets(c).join() === "a1,a2")).toBe(true);
+    expect(logs.at(-1)).toContain("delivered again");
+  });
+  it("hands every send the answers it accepts, frozen", async () => {
+    const f = fakeSink();
+    start(f.sink);
+    write("a1");
+    await sent(1);
+    expect(f.answers[0]).toEqual(["refused"]);
+    expect(Object.isFrozen(f.answers[0])).toBe(true);
+  });
+  it("logs each kind once per outage when the answers switch between refused and failed", async () => {
+    const f = fakeSink((n) => (n > 8 ? true : n % 2 === 0 ? "refused" : false));
+    start(f.sink);
+    write("a1");
+    await sent(1);
+    expect(logs.filter((l) => l.includes("refuses them"))).toHaveLength(1);
+    expect(logs.filter((l) => l.includes("did not accept the lines"))).toHaveLength(1);
+    expect(logs.at(-1)).toContain("delivered again");
+    expect(auditSinkProblems()).toEqual([]);
   });
   it("is stopped at the deadline and asked again", async () => {
     const f = fakeSink((n, signal) => (n === 1 ? new Promise((_r, reject) => signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true })) : true));

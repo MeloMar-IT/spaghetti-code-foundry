@@ -14,7 +14,11 @@ import { recordOutContent } from "../src/sonar-hold.js";
 import { sonarProjectsPath } from "../src/sonar-project.js";
 import { loadFlow, parseFlow } from "../src/flow/load.js";
 import type { Flow } from "../src/flow/schema.js";
-import type { SonarProjectView } from "../src/sonar-project.js";
+import type { SonarEnsureResult, SonarProjectView } from "../src/sonar-project.js";
+import { readUnscanned, sonarUnscannedPath } from "../src/sonar-unscanned.js";
+import { appBase } from "../src/public-url.js";
+import { setSonarToken } from "../src/sonar.js";
+import { fakeKeychain } from "./helpers/keychain.js";
 
 // The grant of the SonarQube token (#1224). The unit cases inject the lookups; the last case runs a flow through the engine's own
 // shell-step path (execute.ts) with a mocked shipped-flow check, a mocked project and a mocked token reader.
@@ -24,6 +28,8 @@ const mocks = vi.hoisted(() => ({
   rec: undefined as unknown,
   tokenReads: 0,
   ensures: 0,
+  /** Set: the engine's own project check runs (with the fake server), not the stand-in. */
+  realEnsure: false,
 }));
 vi.mock("../src/engine/guards.js", async (original) => {
   const real = await original<typeof import("../src/engine/guards.js")>();
@@ -36,13 +42,18 @@ vi.mock("../src/sonar.js", async (original) => ({
     return "placeholder-token-value";
   },
 }));
-vi.mock("../src/sonar-project.js", async (original) => ({
-  ...(await original<typeof import("../src/sonar-project.js")>()),
-  ensureSonarProject: async (): Promise<SonarProjectView> => {
-    mocks.ensures++;
-    return { state: "created", key: "scf-repo-r1", at: "2026-01-01T00:00:00.000Z" };
-  },
-}));
+vi.mock("../src/sonar-project.js", async (original) => {
+  const real = await original<typeof import("../src/sonar-project.js")>();
+  return {
+    ...real,
+    // the chain case of the real tool uses the real project check; the other cases use this stand-in
+    ensureSonarProject: (...args: Parameters<typeof real.ensureSonarProject>): Promise<SonarEnsureResult> => {
+      if (mocks.realEnsure) return real.ensureSonarProject(...args);
+      mocks.ensures++;
+      return Promise.resolve({ state: "created", key: "scf-repo-r1", at: "2026-01-01T00:00:00.000Z" });
+    },
+  };
+});
 vi.mock("../src/auth/repos.js", async (original) => ({
   ...(await original<typeof import("../src/auth/repos.js")>()),
   repoIdsOf: () => (mocks.rec ? ["r1"] : []),
@@ -80,6 +91,8 @@ beforeEach(() => {
   mocks.rec = undefined;
   mocks.tokenReads = 0;
   mocks.ensures = 0;
+  mocks.realEnsure = false;
+  rmSync(sonarUnscannedPath(), { force: true });
 });
 
 describe("sonarStepEnv: who gets the grant", () => {
@@ -153,6 +166,16 @@ describe("sonarStepEnv: off, fail and on", () => {
     expect(unverified?.FOUNDRY_SONAR).toBe("fail");
     expect(unverified?.FOUNDRY_SONAR_NOTE).toBe("the SonarQube project could not be checked");
     expect(unverified?.FOUNDRY_SONAR_TOKEN).toBe("");
+    const notes = {
+      "no-answer": "the SonarQube server does not answer",
+      timeout: "the SonarQube server timed out",
+      "token-refused": "the SonarQube server refused the token",
+      "no-token": "no SonarQube token is stored",
+    } as const;
+    for (const [uncheckedWhy, note] of Object.entries(notes) as [keyof typeof notes, string][]) {
+      const e = await run({ d: { ensure: async () => ({ state: "created", key: "k", at: "x", unverified: true, uncheckedWhy }) } });
+      expect(e).toMatchObject({ FOUNDRY_SONAR: "fail", FOUNDRY_SONAR_NOTE: note, FOUNDRY_SONAR_TOKEN: "" });
+    }
     const noToken = await run({ d: { token: () => undefined } });
     expect(noToken?.FOUNDRY_SONAR).toBe("fail");
     expect(noToken?.FOUNDRY_SONAR_TOKEN).toBe("");
@@ -242,6 +265,7 @@ steps:
     expect(mocks.tokenReads).toBe(0);
     expect(mocks.ensures).toBe(0);
   });
+
 });
 
 describe("the engine, the real tool and a fake scanner", () => {
@@ -305,6 +329,68 @@ describe("the engine, the real tool and a fake scanner", () => {
     expect(md).toContain("bad");
     expect(JSON.stringify(s.history)).not.toContain(TOKEN);
     expect(md).not.toContain(TOKEN);
+  });
+
+  // The three reasons a recorded project could not be checked, through the real tool: the note is in sonar.md and the run log,
+  // one period is open, a repeated failure keeps its start, and a scan that works again removes it (#2123).
+  const scanFlow = () =>
+    parseFlow(
+      [
+        "name: release-daily",
+        "workspace: empty",
+        "steps:",
+        "  - id: verify",
+        "    type: shell",
+        "    run: 'printf \"1234567890abcdef1234567890abcdef12345678\" > .head; echo \"CHECKS: yes\"; echo \"TESTED: 1234567890abcdef1234567890abcdef12345678\"'",
+        "  - id: sonar_scan",
+        "    type: shell",
+        "    run: 'node \"$FACTORY_TOOLS/sonar-scan\" \"{{run.dir}}\"'",
+        "",
+      ].join("\n"),
+    );
+  const scan = (url: string) =>
+    runFlow(scanFlow(), {
+      task: "t",
+      repo: join(tmp, "repo"),
+      runsDir: join(tmp, "runs"),
+      vars: { github_repo: "acme/app" },
+      config: ConfigSchema.parse({ protected_branches: [], sonar: { url, scanner: "local" } }),
+    });
+
+  // One complete chain (#2123): the real project check against the fake server (a refused token), the scan step's note in the
+  // report and the run log, the item opened once, and a working server that scans the release and removes the item. The
+  // other reasons are covered at unit level (sonar-create, sonar-project, sonar-unscanned).
+  it("runs a refused token through the real project check, the fake server and the scan tool", async () => {
+    mocks.realEnsure = true;
+    const kc = fakeKeychain();
+    try {
+      setSonarToken(TOKEN);
+      vi.stubEnv("PATH", `${bin}:${process.env.PATH ?? ""}`);
+      withAuthLock(() =>
+        writeJsonFile(sonarProjectsPath(), { version: 1, projects: { r1: { key: "scf-repo-r1", server: appBase(fake.base) ?? fake.base, state: "created", at: "2026-01-01T00:00:00.000Z" } } }),
+      );
+      fake.projects.add("scf-repo-r1");
+      fake.set("/api/components/show", { status: 401 });
+      const refused = await scan(fake.base);
+      const out = refused.history.find((h) => h.id === "sonar_scan")?.output ?? "";
+      expect(out).toContain("sonar: NOT SCANNED — the SonarQube server refused the token; the release goes on");
+      expect(readFileSync(join(refused.runDir, "sonar.md"), "utf8")).toContain("**Not scanned** — the SonarQube server refused the token.");
+      const first = readUnscanned().r1;
+      expect(first).toMatchObject({ repo: "acme/app", cause: "token" });
+      await scan(fake.base);
+      expect(readUnscanned().r1?.since).toBe(first?.since);
+      // the server accepts the token again: the release is scanned and the item goes
+      fake.reset();
+      fake.projects.add("scf-repo-r1");
+      fake.findings.ALL = { total: 0, issues: [] };
+      const fixed = await scan(fake.base);
+      expect(fixed.history.find((h) => h.id === "sonar_scan")?.output).toContain("sonar: scanned —");
+      expect(readUnscanned()).toEqual({});
+      expect(JSON.stringify([refused.history, fixed.history, first])).not.toContain(TOKEN);
+      expect(JSON.stringify(first)).not.toContain(fake.base);
+    } finally {
+      kc.remove();
+    }
   });
 });
 

@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { disposeIdentity, hasIdentityRedirect, readIdentityAnswer, redirectIdentity, readIdentityRedirect, type IdentityRequest } from "../src/auth/identity.js";
-import { loadPlugins, type PluginRegistry } from "../src/plugins/load.js";
+import { loadPlugins, pluginProblems, type PluginRegistry } from "../src/plugins/load.js";
 import { OidcError, cookieNames, createOidcProvider, groupsOf, parseOidcOptions } from "../plugins/oidc/oidc-plugin.js";
 import { MAX_BODY, pkcePair, readJson, subjectId } from "../plugins/oidc/oidc-token.js";
 import { BAD_CLAIM_MODES, startFakeOidc, type FakeMode, type FakeOidc } from "./fixtures/fake-oidc.js";
@@ -243,6 +243,7 @@ describe("the sign-in flow", () => {
     const b = await begin(f, p);
     const r = await p.redirect("callback", req(`/api/identity/callback?error=access_denied&state=${b.state}`, `${names.flow}=${b.state}`), signal);
     expect(r).toEqual({ location: "/", cookies: [{ name: names.flow, value: "", maxAgeSeconds: 0 }] });
+    expect(Object.getOwnPropertyDescriptor(r, "unproven")?.value).toBe(true); // no call reached the provider (#2150); not enumerable
     await expect(b.finish()).rejects.toBeInstanceOf(OidcError); // that start is gone
   });
 
@@ -457,8 +458,9 @@ describe("loaded as a plugin", () => {
     const r = await load(options);
     expect((await redirectIdentity("start", req("/"))).kind).toBe("error");
     expect((await redirectIdentity("start", req("/"))).kind).toBe("error");
-    expect(r.problems.filter((p) => p.reason.includes("redirect() failed"))).toHaveLength(1);
-    expect(JSON.stringify(r.problems)).not.toContain(gone.issuer);
+    const shown = pluginProblems(r, r.entries);
+    expect(shown.filter((p) => p.reason.includes("redirect() failed"))).toHaveLength(1);
+    expect(JSON.stringify(shown)).not.toContain(gone.issuer);
   });
 });
 
