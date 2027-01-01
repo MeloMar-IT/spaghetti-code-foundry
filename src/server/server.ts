@@ -112,6 +112,7 @@ import { ACCOUNT_SWEEP_MS, accountActive, accountSweeper } from "./account-work.
 import { adoptRuns } from "../auth/run-owner.js";
 import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin, replayJiraAccountAudit, type User } from "../auth/users.js";
+import { auditIdsKeeperLocked, replayAuditIdsChange } from "../auth/audit-ids-cli.js";
 import { repoRoutes } from "./api-repos.js";
 import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
@@ -843,7 +844,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       const copilot = copilotPurgeKeeperLocked();
       const deploy = deployPurgeKeeperLocked();
       const environments = environmentsPurgeKeeperLocked();
-      return (r: AuditRecord) => copilot(r) || deploy(r) || environments(r);
+      const auditIds = auditIdsKeeperLocked();
+      return (r: AuditRecord) => copilot(r) || deploy(r) || environments(r) || auditIds(r);
     }));
     // before the clean-up, so it sees the lines a removal that stopped partway left behind
     resolvePendingAiAudit(ctx.diagLog);
@@ -857,6 +859,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (!retired()) smokeServiceOf(ctx, retired).start();
     // Audit sinks of plugins (#1713) go on where they stopped; before the clean-up, so it knows which lines are not sent yet.
     startAuditDelivery({ off: queueWaits });
+    // a pending switch change is settled before the clean-up, so its line is never removed and written again (#2168)
+    replayAuditIdsChange(ctx.diagLog);
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     replayRoleAudits(ctx.diagLog);
