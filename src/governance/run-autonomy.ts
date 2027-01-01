@@ -16,13 +16,13 @@ const kindOf = (e: unknown): string => (e instanceof StoreError ? e.kind : "erro
  * The autonomy of a run that starts now. The repository is found by its GitHub name across all accounts (several records
  * on an old install: the lowest level wins). A store that cannot be read counts as `observe`. Never throws.
  */
-export function runAutonomyAtStart(o: { githubRepo?: string; flow: string }): RunAutonomyStart {
+export function runAutonomyAtStart(o: { githubRepo?: string; flow: string; host?: string }): RunAutonomyStart {
   const problems: string[] = [];
   let ids: string[] = [];
   let repoUnknown = false;
   if (o.githubRepo) {
     try {
-      ids = repoIdsOf(o.githubRepo);
+      ids = o.host ? repoIdsOf(o.githubRepo, o.host) : repoIdsOf(o.githubRepo);
     } catch (e) {
       repoUnknown = true;
       problems.push(`repos.json could not be read (${kindOf(e)}); the repository counts as observe`);
@@ -52,9 +52,9 @@ function sameAutonomy(stored: unknown, now: RunAutonomy): boolean {
 }
 
 /** The autonomy of a run that is resumed: worked out again from the stores as they are now. Never throws. */
-export function runAutonomyOnResume(run: { flow: string; vars?: Record<string, string>; autonomy?: unknown }): RunAutonomyResume {
+export function runAutonomyOnResume(run: { flow: string; vars?: Record<string, string>; autonomy?: unknown }, host?: string): RunAutonomyResume {
   const githubRepo = typeof run.vars?.github_repo === "string" ? run.vars.github_repo : undefined;
-  const r = runAutonomyAtStart({ githubRepo, flow: run.flow });
+  const r = runAutonomyAtStart({ githubRepo, flow: run.flow, host });
   return { ...r, changed: !sameAutonomy(run.autonomy, r.autonomy), was: autonomyOfRun(run) };
 }
 
@@ -107,13 +107,13 @@ export function recordRunAutonomy(r: RunAutonomyStart, log: (l: string) => void,
 const SAFE_FLOW = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 
 /** The repository or flow whose level limits a run. Undefined with no id, a store that cannot be read, or an unsafe name. Never throws. */
-export function limitingComponent(run: { flow?: string; vars?: Record<string, string> }): { kind: "repos" | "flows"; id: string; level: AutonomyLevel } | undefined {
+export function limitingComponent(run: { flow?: string; vars?: Record<string, string> }, host?: string): { kind: "repos" | "flows"; id: string; level: AutonomyLevel } | undefined {
   try {
     const flow = run.flow;
     if (flow !== undefined && !SAFE_FLOW.test(flow)) return undefined;
     const store = readAutonomy();
     const github = run.vars?.github_repo;
-    const ids = typeof github === "string" && github ? repoIdsOf(github) : [];
+    const ids = typeof github === "string" && github ? (host ? repoIdsOf(github, host) : repoIdsOf(github)) : [];
     let repo: { id: string; level: AutonomyLevel } | undefined;
     for (const id of ids) {
       const level = levelIn(store, "repos", id);
@@ -133,8 +133,8 @@ export function limitingComponent(run: { flow?: string; vars?: Record<string, st
  * The command that raises the level that limits a run, as advice. Undefined when there is none to name: at the top, or no
  * component (see `limitingComponent`). Never throws.
  */
-export function raiseCommand(run: { flow?: string; vars?: Record<string, string> }): string | undefined {
-  const part = limitingComponent(run);
+export function raiseCommand(run: { flow?: string; vars?: Record<string, string> }, host?: string): string | undefined {
+  const part = limitingComponent(run, host);
   const next = part && nextLevel(part.level);
   return next ? `scf autonomy promote ${part.kind} ${part.id} ${next} --reason "<why>"` : undefined;
 }

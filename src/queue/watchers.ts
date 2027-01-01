@@ -347,6 +347,7 @@ export class WatcherManager {
     };
     const monitor = new Monitor(cfg, {
       scheduler: this.o.scheduler,
+      runsDir: this.o.runsDir,
       watchers: () => this.tracked().map(({ watcher, status, issues }) => ({ cfg: watcher, status, issues })),
       restart: this.o.restart,
       needsYou: this.o.needsYou,

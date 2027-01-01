@@ -22,6 +22,7 @@ import { aiAccountIdsOf, type RunAiAccounts } from "../auth/ai-accounts.js";
 import { projectDailyBudget as storedProjectBudget } from "../auth/repos.js";
 import type { AutonomyLevel } from "../governance/autonomy.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
+import { platformHostOf } from "../code-platforms/project.js";
 
 /**
  * A schedule chore of a watcher (the daily release, the daily report): `watcher <id> schedule`. Chores have their own lane:
@@ -87,10 +88,10 @@ export interface QueuedJob {
 }
 
 /** The level a run job has now, or undefined for a resume or when a store has a problem. Never throws. */
-function levelAtQueue(job: Job): AutonomyLevel | undefined {
+function levelAtQueue(job: Job, host?: string): AutonomyLevel | undefined {
   if (job.kind !== "run") return undefined;
   try {
-    const r = runAutonomyAtStart({ githubRepo: job.vars.github_repo ?? job.flow.vars?.github_repo, flow: job.flow.name });
+    const r = runAutonomyAtStart({ githubRepo: job.vars.github_repo ?? job.flow.vars?.github_repo, flow: job.flow.name, host });
     return r.problems.length ? undefined : r.autonomy.level;
   } catch {
     return undefined;
@@ -588,9 +589,18 @@ export class Scheduler {
       if (job.kind === "resume") return queuedWorkspace({ workspace: loadRun(this.o.runsDir, job.runId)?.workspace });
       if (validWorkspaceId(given)) return given;
       const vars = job.kind === "run" && job.frozenVars ? job.vars : effectiveVars(job.flow, job.repo, job.vars);
-      return workspaceForJob({ githubRepo: vars.github_repo, owner });
+      return workspaceForJob({ githubRepo: vars.github_repo, owner, host: this.platformHostFor(vars.github_repo) });
     } catch {
       return DEFAULT_WORKSPACE;
+    }
+  }
+
+  /** The listed host of the plugin platform a repository is on (#2008); undefined for GitHub, or when the config cannot be read. Never throws. */
+  private platformHostFor(repo: string | undefined): string | undefined {
+    try {
+      return platformHostOf(this.o.config(), repo)?.host;
+    } catch {
+      return undefined;
     }
   }
 
@@ -618,7 +628,7 @@ export class Scheduler {
     if (!knownWorkspace(workspace)) throw new Error(WORKSPACE_REMOVED);
     // the id is looked up here, once, and never taken from the caller: a file edited while the job waits keeps its id
     const flowId = job.kind === "run" && !this.o.localTest ? flowFileId(job.flow, job.repo) : undefined;
-    const autonomy = levelAtQueue(job);
+    const autonomy = levelAtQueue(job, job.kind === "run" ? this.platformHostFor(job.vars.github_repo ?? job.flow.vars?.github_repo) : undefined);
     const q: QueuedJob = {
       runId,
       job,

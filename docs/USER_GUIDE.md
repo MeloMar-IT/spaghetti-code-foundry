@@ -5821,7 +5821,7 @@ A story with a bug label is repaired before the Foundry builds anything new, up 
 - **What goes first:** in every check the watcher handles bug stories before all others: questions up front, starting, resuming and answering. When a slot is free, a waiting bug story gets it before any other story, also before stories that were queued earlier and stories of other repositories, unless bug stories already have their share (below). Among bug stories the oldest issue goes first.
 - **At most a third of the slots:** while other stories are ready to start, new bug stories take at most 33% of the runs at the same time (rounded down, at least one). With 4 runs that is 1 bug story, with 7 it is 2. When nothing else is ready, bug stories use the free slots, and they are not stopped when other work arrives. The setting **Slots for bug fixes** (`bug_slots_percent`) changes the number; 100 means no limit. A run that is resumed and the fix of a red base branch are never held back.
 - **No per-check limit:** bug stories are not counted against `max_per_tick`. Concurrency, the daily budget and `one_at_a_time` still limit what runs.
-- **Code areas:** when several stories wait for the same code area, a bug story gets it first when it becomes free. The other stories wait up to one check longer.
+- **Code areas:** when several stories wait for the same code area, a bug story gets it first when it becomes free. The other stories wait up to one check longer. A bug story that is held for its own dependency or a limit does not keep the area, so the other story goes on; a story then waits for the area only while its holder run is live, a bug story is live, or a bug story of another watcher is ready to take the area (#2176).
 - **What a bug story still waits for:** its own "Depends on" stories, the answers to its own questions, a daily budget or usage limit, and an open release pull request (`pause_while_pr_open`). It goes first after that.
 - **Nothing running is stopped.** A bug story only takes the next free slot.
 - **Taking the label off** ends it: the story goes back to its place in the queue.
@@ -9618,7 +9618,13 @@ GitHub Enterprise) is never used, and neither is the server's own access or the 
   (`containers.runs`), `sign` on a step, and a Docker-image step that needs the CA file.
 - A run whose owner has no such record stops at the step that needs a sign-in. Without a record, git does not
   run at all.
-- The resume check of a run on such a host does not ask GitHub. The release sign-in is not used there.
+- A user who owns only the platform host's repository can start a published flow. The workspace limits still apply,
+  and a GitHub repository of the same name is not used for the check.
+- Repository limits (autonomy) and the workspace of a run are read from the platform host's record only.
+- Resume and approve of a run that has an issue on such a host are refused with a fixed message. The run's GitHub
+  issue is not read, and the plugin checks that would decide it do not exist yet. A run with no issue is not refused
+  by this check.
+- The release sign-in is not used there.
 
 ### Approved connectors
 
@@ -14202,7 +14208,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `stuck-run` | fixes alone | a running run wrote nothing to its log for too long (major) |
 | `same-step-failing` | fixes alone | the same step ended runs as failed for different issues; runs that waited too long for the merge turn of develop are not counted, `develop-turn-held` reports them (major); a `findings_confirm` stop by the story's own blocking findings (its last line `FINDINGS_STOP: story — …`) is not counted either, while a check stop (`FINDINGS_STOP: check — …`) is; a `baseline_failed` stop is not counted when the red base state names its commit and every failing test it names (see [A red base branch](#a-red-base-branch)) |
 | `develop-turn-held` | asks you first | a story failed waiting for the merge turn of develop while another run held it; the finding names the holder's issue, flow and step (major) |
-| `develop-turn-long` | asks you first | a run has held the merge turn of develop for more than 2 hours while other runs wait; the finding names the holder's issue, flow and step and why it still holds the turn (major) |
+| `develop-turn-long` | asks you first | a run has held the merge turn of develop for more than 2 hours while other runs wait; the finding names the holder's issue, flow and step and why it still holds the turn (major). A holder whose run the monitor cannot read is reported without a name or step. After a wake-up from sleep the finding stays open only while the hold or its waiters remain, or while a lock cannot be read |
 | `label-mismatch` | fixes alone | an issue's status label does not match its newest run (major) |
 | `waiting-unlisted` | fixes alone | an open issue has a waiting label, but Needs you does not list it (minor) |
 | `held-unknown` | fixes alone | a watcher keeps a story back for no known reason (major) |
