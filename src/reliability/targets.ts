@@ -4,6 +4,7 @@
 import { isRefinementRun } from "../auth/run-owner.js";
 import type { RunSummary } from "../engine/state.js";
 import type { Finding } from "../monitor/findings.js";
+import { wholeResumesBy } from "../monitor/healing.js";
 import type { Incident } from "../monitor/incidents.js";
 import type { OutcomeFacts } from "../outcome-facts.js";
 import { endOfRun, firstDeliveries, round4 } from "../outcomes.js";
@@ -141,9 +142,11 @@ export function helpResumes(r: RunSummary, f: OutcomeFacts | undefined): { help:
   const malformed = r.resumes !== undefined && r.resumes !== null && (typeof r.resumes !== "number" || !Number.isFinite(r.resumes) || r.resumes < 0);
   const total = Math.max(whole(f?.resumes), whole(r.resumes), malformed ? 1 : 0);
   const log = Array.isArray(r.resumeLog) ? r.resumeLog.filter((e) => !!e && typeof e === "object") : [];
-  const rule = Math.min(total, Math.max(whole(r.resumesByRule), log.filter((e) => e.by === "rule").length));
+  // #2163: resumesBy counts who made each resume, when it covers them all
+  const made = wholeResumesBy(r);
+  const rule = Math.min(total, Math.max(whole(r.resumesByRule), log.filter((e) => e.by === "rule").length, made?.rule ?? 0));
   // a person's resume in the record is kept even when the counter lost it
-  const owner = Math.max(whole(r.resumesByOwner), log.filter((e) => e.by === "owner").length);
+  const owner = Math.max(whole(r.resumesByOwner), log.filter((e) => e.by === "owner").length, made?.owner ?? 0);
   const help = Math.max(total - rule, owner);
   return { help, unknown: Math.max(0, help - owner) };
 }
