@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Changed (#2142, part 1 of #2102): with self-healing on, a failed story run that the Foundry still looks into, or is repairing, is the Foundry's turn and no longer counts or is listed under "Needs your check" (Today, Runs list, Your turn, Simple view). It comes back when the look ends with a question, nothing found, the daily limit, "looked into before" or a failed investigation. A story whose newest run is running, queued or succeeded is never shown as failed. Code: `src/help/self-heal.ts` (`healPending`, `planClaim`, `readHealView`), `src/help/self-heal-runs.ts` (new: the pure checks, moved out of `src/server/`), `src/server/next.ts`, `src/next-step.ts`, `src/words.ts`, `ui/simple-model.js`, `ui/simple-words.js`. Tests: `tests/help-self-heal-pending.test.ts` (new), `tests/help-self-heal.test.ts`, `tests/ui-home.test.ts`. User guide: Today and "Investigate failed runs by itself".
+
 ## 0.18.0 — 2026-12-31
 
 - Fixed: the `container run` check in GitHub's workflows failed at once with `The "path" argument must be of type string`, because its script gave the run no runs folder.
