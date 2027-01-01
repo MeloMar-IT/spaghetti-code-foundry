@@ -78,6 +78,7 @@ import { sweepHeldRun } from "./held-run.js";
 import { codePlatformLine, codePlatformRefused, platformHostOf } from "../code-platforms/project.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { PLATFORM_HOST_NO_CONTAINER, githubHostRefused, githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
+import { subFlowHostRefused } from "./sub-flow-host.js";
 import { keptStepUncollected, keptStepWaitsLine, runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
 import { failureOf, healerOfResume, healingAtEnd, healingOf, noteFailure, noteStart, storyKeyOf, type HealedBy, type RunHealing } from "../monitor/healing.js";
 import { healingBeforeResume, healingForNewRun } from "../monitor/healing-history.js";
@@ -299,13 +300,15 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
   const earlyRefused = workspaceRefused(flow.workspace, owner, opts.workspace) ?? skillWriteRefused(flow.name, owner);
   // a user's run never works in the server's folder or a branch of it: refused before the folder's settings are read or a worktree or a branch is made
   const vars = earlyRefused ? { ...flow.vars, ...opts.vars } : opts.frozenVars ? { ...opts.vars } : effectiveVars(flow, opts.repo, opts.vars, opts.log);
-  const autonomy = runAutonomyAtStart({ githubRepo: vars.github_repo, flow: flow.name });
+  // on a plugin platform host (#2008) only the records on that host decide the level and the workspace
+  const platformHost = platformHostOf(config, vars.github_repo)?.host;
+  const autonomy = runAutonomyAtStart({ githubRepo: vars.github_repo, flow: flow.name, host: platformHost });
   // the flow's own `workspace` setting plays no part: "empty" only means "no checkout" (#816)
-  const workspace = validWorkspaceId(opts.workspace) ? opts.workspace : workspaceForJob({ githubRepo: vars.github_repo, owner });
+  const workspace = validWorkspaceId(opts.workspace) ? opts.workspace : workspaceForJob({ githubRepo: vars.github_repo, owner, host: platformHost });
   // a workspace that is not in the list is read-only: nothing is written for a new run
   if (!knownWorkspace(workspace)) throw new Error(WORKSPACE_REMOVED);
   // a team's run (also one whose workspace came from the repository) never works in the server's folder or a branch of it
-  const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace) ?? githubHostRefused(vars, owner, undefined, opts.source, platformHostOf(config, vars.github_repo)?.host);
+  const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace) ?? githubHostRefused(vars, owner, undefined, opts.source, platformHostOf(config, vars.github_repo)?.host) ?? subFlowHostRefused(flow, vars, config, opts.repo);
   const runDir = join(workspaceRunsDir(opts.runsDir, workspace), runId);
   const referenceRepos = checkedReferences(opts.references);
   const watcherConnectors = checkedConnectorIds(opts.connectors);
@@ -557,7 +560,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   // one issue cannot both use the last retry.
   // The level is worked out again from the stores as they are now: a raise or a demotion since the stop counts.
   delete summary.refused; // a later failure for another reason is never taken for a refusal
-  const autonomy = runAutonomyOnResume(summary);
+  const autonomy = runAutonomyOnResume(summary, platformHostOf(config, summary.vars?.github_repo)?.host);
   summary.autonomy = autonomy.autonomy;
   const retry = pendingRetry(summary, from, summary.state.next);
   const retryOver = retry && timeLimitsUsed(summary, listRunBriefs(opts.runsDir)) >= retry.of ? retry : undefined;
@@ -663,7 +666,7 @@ async function drive(
   // Linux: what a step made of the server's files in a run that was cut off is removed before the run goes on (held-run.ts)
   sweepHeldRun(summary.runDir, process.env.FACTORY_HOME ?? factoryHome());
   // a user's run in the server's own folder or a branch of it never runs a step (start, resume, approve, reject, answer and the queue all pass here)
-  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner) ?? githubHostRefused(summary.vars, summary.owner, undefined, summary.source, platformHostOf(config, summary.vars.github_repo)?.host) ?? codePlatformRefused(config, summary.vars.github_repo);
+  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner) ?? githubHostRefused(summary.vars, summary.owner, undefined, summary.source, platformHostOf(config, summary.vars.github_repo)?.host) ?? (summary.flowDef ? subFlowHostRefused(summary.flowDef, summary.vars, config, summary.repo) : undefined) ?? codePlatformRefused(config, summary.vars.github_repo);
   if (refused) return finish(summary, opts, config, { outcome: "failed", reason: refused, next: summary.state.next, lastOutput: "" });
   // a user's run that cannot be held in an OS sandbox never runs a step (also on resume), unless an admin allowed it; a team's run always needs it
   // With containers.runs on, the run's container holds every step: the OS sandbox and its refusals do not apply. A run that cannot
@@ -758,7 +761,7 @@ async function drive(
     // fails before any step, as before, when the run starts with the machine's login and has a step that uses the token
     // (shell, or a sub-flow whose steps are not known yet) — unless a mandatory policy cannot be used: then every step
     // with that login is denied, and no token is fetched at all
-    if (!stepIsolated(summary.owner, summary.vars.github_repo, summary.workspace) && !policy.mandatoryUnusable && flowUsesBot(summary.flowDef)) await botEnv();
+    if (!stepIsolated(summary.owner, summary.vars.github_repo, summary.workspace, config) && !policy.mandatoryUnusable && flowUsesBot(summary.flowDef)) await botEnv();
   } catch (e) {
     return startRefused(e);
   }

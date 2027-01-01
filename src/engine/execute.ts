@@ -534,11 +534,11 @@ export function refuseByPolicy(engine: Engine, step: StepIdentity, denied: Polic
  * fixed sentence and the denial goes into the evidence. Undefined when the action is allowed. Unlike `refuseByPolicy` it does not
  * stop the run: the flow's own `on_failure` path runs.
  */
-export function autonomyStop(engine: Pick<Engine, "summary" | "log" | "evidence">, step: StepIdentity, action: AutonomyAction): StepResult | undefined {
+export function autonomyStop(engine: Pick<Engine, "summary" | "log" | "evidence"> & Partial<Pick<Engine, "config">>, step: StepIdentity, action: AutonomyAction): StepResult | undefined {
   const level = autonomyOfRun(engine.summary);
   if (!autonomyRefuses(level, action)) return undefined;
   const sentence = autonomyRefusal(level, action);
-  const cmd = action === "push" || action === "pull-request" ? raiseCommand(engine.summary ?? {}) : undefined;
+  const cmd = action === "push" || action === "pull-request" ? raiseCommand(engine.summary ?? {}, engine.config ? platformHostOf(engine.config, engine.summary?.vars?.github_repo)?.host : undefined) : undefined;
   const reason = cmd ? `${sentence}: ${cmd}, then approve it and resume this run` : sentence;
   engine.evidence?.stepDenied(step, { kind: "policy", policy: AUTONOMY_POLICY, reasonCode: AUTONOMY_DENIED });
   if (engine.summary) noteRefusal(engine.summary, autonomyRecord(engine.summary, action, stepAt(step)));
