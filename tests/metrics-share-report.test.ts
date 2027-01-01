@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { shareReportFrom } from "../src/metrics-share/build.js";
 import {
-  CUSTOM, DEFAULT_MODEL, DURATION_EDGES_MS, KNOWN_MODELS, NO_INSTALL, SHARE_SOURCES, SHIPPED_FLOWS, SHIPPED_STEPS, ShareReportSchema, bucketOf, flowKeyOf, modelKeyOf, stepKeyOf,
+  CUSTOM, DEFAULT_MODEL, DURATION_EDGES_MS, KNOWN_MODELS, NO_INSTALL, SHARE_SOURCES, SHIPPED_FLOWS, SHIPPED_STEPS, ShareReportSchema, UNSHARED_STEPS, bucketOf, flowKeyOf, modelKeyOf, stepKeyOf,
 } from "../src/metrics-share/report.js";
 import { watcherSources } from "../src/metrics-share/sources.js";
 import { WATCHER_SOURCES } from "../src/telemetry/envelope.js";
@@ -87,7 +87,13 @@ describe("the fixed lists", () => {
       walk(y.steps);
     }
     expect([...SHIPPED_FLOWS].sort()).toEqual(flows.sort());
-    expect([...SHIPPED_STEPS].sort()).toEqual([...steps].sort());
+    expect([...SHIPPED_STEPS, ...UNSHARED_STEPS].sort()).toEqual([...steps].sort());
+  });
+
+  it("a step that receivers do not know yet is shared as custom (an older collector rejects an unknown key)", () => {
+    expect(stepKeyOf("wait_for_test_slot", "issue-gitflow")).toBe(CUSTOM);
+    expect(SHIPPED_STEPS as readonly string[]).not.toContain("wait_for_test_slot");
+    expect(ShareReportSchema.safeParse(JSON.parse(JSON.stringify({ ...empty(), speed: { ...empty().speed, stepTime: { wait_for_test_slot: H() } } }))).success).toBe(false);
   });
 
   it("KNOWN_MODELS has every model of the price table; SHARE_SOURCES every watcher source", () => {

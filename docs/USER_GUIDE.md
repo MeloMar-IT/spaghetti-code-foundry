@@ -6256,10 +6256,15 @@ with its reason:
 - **Required docs.** The docs step writes them after the coder.
 - **Security gate.** It only decides whether a security review runs.
 
-A check that says **not run** (no test slot came free within the wait, or the folder of the slots is
-missing) is run by the gate after the coder. The gate still runs every check after the code is written
-and gives the same verdict as before; no gate is weakened or removed. In a run container the list says
-"not available in this session" and the gate runs every check.
+When no test slot came free for the chain tests (the check says **not run** because of that), the story does not fail and nobody is asked. The run steps aside and stops without holding a
+runner slot; its page shows **waiting for a test slot**. The watcher runs the chain tests again when
+the run goes on (a gitflow run takes its code areas back first). Each attempt is bounded by the wait
+limit below, and there is no retry count.
+
+A check that says **not run** for another reason (the folder of the slots is missing, the deadline
+passed, or a test gave no proof) is still run by the gate after the coder. The gate still runs every
+check after the code is written and gives the same verdict as before; no gate is weakened or removed.
+In a run container the list says "not available in this session" and the gate runs every check.
 
 The `factory-check` checks use the same rules as their gates. `guard` works on a temporary copy of the
 git index, so the real index is not changed. The wait for a test slot is limited by

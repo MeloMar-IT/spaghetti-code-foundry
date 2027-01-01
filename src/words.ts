@@ -56,6 +56,8 @@ export interface WordFacts {
   restart?: boolean;
   /** `area_lock`: the run waits for the develop branch (its merge turn), not for a code area. */
   develop?: boolean;
+  /** `queued`: the run stepped aside because no test slot came free for its chain tests (#2133). */
+  testSlot?: boolean;
 }
 
 interface Words {
@@ -188,7 +190,12 @@ const GLOSSARY: Record<NextKind, Words> = {
   capped: { status: "waiting — fewer runs at once for now", help: "A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near, or this computer has room for fewer run containers. Nothing to do — it starts by itself when there is room." },
   decision: { status: "waits for your decision", help: "Autonomy or a policy refused an action, and the next run would be refused the same way. Make the change shown on Your turn, or archive the refused runs, and the work goes on by itself." },
   held_unknown: { status: "held, reason unknown", help: "The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page." },
-  queued: { status: "queued", help: "It waits in the queue until a run finishes. Nothing to do — it starts by itself." },
+  queued: {
+    status: (f) => (f.testSlot ? "waiting for a test slot" : "queued"),
+    help: (f) => (f.testSlot
+      ? "No test slot was free for the chain tests of this story, so the run stepped aside. Nothing to do — it goes on with the chain tests by itself."
+      : "It waits in the queue until a run finishes. Nothing to do — it starts by itself."),
+  },
   running: { status: "working", help: "The Foundry is working on it right now. Nothing to do — you can follow it on the run page." },
   interrupted: { status: "interrupted", help: "The run was cut off, for example by a restart of the server. A watched issue, and a chore, CI, pull request, release-build or pre-check run that a watcher started, resumes by itself at the next check; any other run you resume on its page." },
   cancelled: {

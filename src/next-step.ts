@@ -2,7 +2,7 @@ import { isLocalRepoName } from "./auth/local-name.js";
 import { validGithubName } from "./auth/repo-url.js";
 import type { WatcherConfig } from "./config.js";
 import { explainError, isRestartStop, isSignInStop, matchesRule, NO_AI_SIGN_IN, RESTART_STOP_WHAT, SIGN_IN_STEPS } from "./errors.js";
-import { isIssueLimitStop, isPausedForUpdate, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, type RunSummary } from "./engine/state.js";
+import { isIssueLimitStop, isPausedForUpdate, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, TEST_SLOT_WAIT_STEP, type RunSummary } from "./engine/state.js";
 import { classifyFailure, failureSummary, isEnvironmentFailure, type FailureCause, type FailureSummary } from "./failure.js";
 import { parseWaitsFor } from "./queue/waits-for.js";
 import { statusHelp, statusName } from "./words.js";
@@ -211,6 +211,8 @@ export interface NextData {
   maxPerTick?: number;
   /** Area lock: the run that holds the areas. */
   areaWait?: AreaWait;
+  /** `queued`: the run stepped aside because no test slot came free for its chain tests (#2133). */
+  testSlot?: boolean;
   /** Label of the schedule watcher's release, e.g. "17:00". */
   releaseAt?: string;
   /** When a usage limit is tried again. */
@@ -1012,7 +1014,8 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       w = RUNS;
       break;
     case "queued":
-      why = "It is in the queue"; say = "nothing to do, it starts when a slot is free";
+      why = d.testSlot ? "It waits for a free test slot for its chain tests" : "It is in the queue";
+      say = d.testSlot ? "nothing to do, the chain tests run again by themselves" : "nothing to do, it starts when a slot is free";
       break;
     case "checking":
       why = d.baseCheck ? `The tests of ${d.baseCheck.branch} run once before stories start` : "It is being checked for open questions";
@@ -1079,7 +1082,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { hotfix: kind === "monitor_needs_you" && !!d.fault && !d.fault.person, faultPerson: kind === "monitor_needs_you" && !!d.fault?.person, ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
+  const facts = { hotfix: kind === "monitor_needs_you" && !!d.fault && !d.fault.person, faultPerson: kind === "monitor_needs_you" && !!d.fault?.person, ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", testSlot: kind === "queued" && !!d.testSlot, restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
@@ -1276,6 +1279,8 @@ export function runNextStep(run: RunSummary, o: RunNextOptions = {}): NextStep {
       const step = stoppedStep(reason);
       if (step === "wait_for_story") return make("dependency", { blockers: storyBlockers(run) });
       if (step === "wait_for_area") return make("area_lock");
+      // The chain tests found no free test slot (#2133): the run waits in the queue, for the watcher to go on with it.
+      if (step === TEST_SLOT_WAIT_STEP) return o.watched ? make("queued", { testSlot: true }) : make("stopped");
       if (step?.startsWith("wait_")) return make("release");
       return make("stopped");
     }

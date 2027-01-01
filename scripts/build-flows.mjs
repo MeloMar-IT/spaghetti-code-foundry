@@ -1984,7 +1984,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const RISKY_STALE = (source, onError) => RISKY_APPROVAL + ' mark-stale "{{run.dir}}" ' + source + ' || ' + onError;
   // The check of one step: the story's own (`risky_check`) and the hotfix's recheck after a repair of the merge (`risky_check_back`,
   // which holds the develop lock and so has a shorter deadline). A code change after the approval is checked again by these.
-  const riskyCheckStep = (id, { ok, missing, none, after, sec, failTo }) => ({
+  // `slotWait`: the step that a check which only lacked a test slot (the tool's RISKY_WAIT line, #2133) goes to instead of failing.
+  const riskyCheckStep = (id, { ok, missing, none, after, sec, failTo, slotWait }) => ({
     id,
     type: "shell",
     on_failure: failTo ?? "fail",
@@ -2001,15 +2002,16 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
       'out="{{run.dir}}/risky-step.out"; rm -f "$out" "$out.code"',
       '{ node "$FACTORY_TOOLS/risky-check.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" 2>&1; echo "$?" > "$out.code"; } | tee "$out"',
-      'code=$(cat "$out.code" 2>/dev/null); last=$(grep \'^RISKY: \' "$out" 2>/dev/null | tail -1); rm -f "$out" "$out.code"',
+      'code=$(cat "$out.code" 2>/dev/null); last=$(grep \'^RISKY: \' "$out" 2>/dev/null | tail -1); ' + (slotWait ? 'slot=$(grep -c \'^RISKY_WAIT: \' "$out" 2>/dev/null || true); ' : "") + 'rm -f "$out" "$out.code"',
       'case "${code:-x}:$last" in',
       '  "0:RISKY: none"|"0:RISKY: ok"|"1:RISKY: missing") exit 0 ;;',
-      '  "3:RISKY: cannot-check") echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;',
+      ...(slotWait ? ['  "3:RISKY: cannot-check") if [ "${slot:-0}" -gt 0 ]; then echo "WAIT_TEST_SLOT: no test slot came free for the chain tests — the run steps aside and runs them again later"; exit 0; fi; echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;'] : []),
+      ...(slotWait ? [] : ['  "3:RISKY: cannot-check") echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;']),
       '  *) echo "risky check: the check gave no verdict (exit ${code:-unknown}) — the run stops here" ;;',
       "esac",
       "exit 1",
     ].join("\n"),
-    routes: [{ if: "^RISKY: ok\\s*$", goto: ok }, { if: "^RISKY: none\\s*$", goto: none }, { if: "^RISKY: missing\\s*$", goto: missing }],
+    routes: [...(slotWait ? [{ if: "^WAIT_TEST_SLOT:", goto: slotWait }] : []), { if: "^RISKY: ok\\s*$", goto: ok }, { if: "^RISKY: none\\s*$", goto: none }, { if: "^RISKY: missing\\s*$", goto: missing }],
     on_success: after,
   });
   // The reliability review: for the story, and for the hotfix's recheck (`back`: no fix round, a blocking finding stops it).
@@ -2084,7 +2086,21 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const riskySteps = () => {
     const [runTests3, fixTests3] = tests("run_tests_3", "fix_tests_3", "risky_check");
     return [
-      riskyCheckStep("risky_check", { ok: "reliability_review", none: "risky_approve", missing: "risky_round", after: "docs" }),
+      riskyCheckStep("risky_check", { ok: "reliability_review", none: "risky_approve", missing: "risky_round", after: "docs", slotWait: "wait_for_test_slot" }),
+      // No test slot came free for the chain tests (#2133): the run stops without holding a runner slot, and the watcher goes on with it
+      // later (the reason "stopped at step "wait_…""). The engine sends a run that took code areas back through claim_areas first.
+      // No count and no cap: every attempt is bounded by the tool's deadline, and nothing is written here that a restart could repeat.
+      {
+        id: "wait_for_test_slot",
+        type: "shell",
+        jump_only: true,
+        on_failure: "fail",
+        resume_from: "risky_check",
+        max_visits: 1000,
+        description: "No test slot came free for the chain tests: stop without holding a slot; the run goes on with the chain tests later (gitflow takes its code areas back first)",
+        run: 'echo "waiting for a test slot: no test slot came free for the chain tests; the run steps aside and runs them again when it goes on"',
+        on_success: "stop",
+      },
       {
         id: "risky_round",
         type: "shell",

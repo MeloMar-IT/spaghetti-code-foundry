@@ -41,6 +41,7 @@ describe("glossary", () => {
     ["bug_first", {}, "waiting — a bug story goes first"],
     ["budget_first", {}, "waiting — reliability work goes first"],
     ["queued", {}, "queued"],
+    ["queued", { testSlot: true }, "waiting for a test slot"],
     ["running", {}, "working"],
     ["interrupted", {}, "interrupted"],
     ["cancelled", {}, "cancelled"],

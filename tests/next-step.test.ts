@@ -764,6 +764,14 @@ describe("runNextStep: a story waiting for another story", () => {
   const stoppedAt = (id: string, history: ReturnType<typeof entry>[]) =>
     runNextStep(run({ status: "stopped", reason: `stopped at step "${id}" — needs attention`, history }), watched);
 
+  it("a run that stepped aside for a test slot is queued, and only when a watcher follows it (#2133)", () => {
+    const n = stoppedAt("wait_for_test_slot", []);
+    expect(n).toMatchObject({ kind: "queued", status: "waiting for a test slot", who: "Foundry" });
+    expect(n.why).toContain("test slot");
+    expect(runNextStep(run({ status: "stopped", reason: 'stopped at step "wait_for_test_slot" — needs attention', history: [] })).kind).toBe("stopped");
+    expect(stoppedAt("wait_for_merge", []).kind).toBe("release");
+  });
+
   it("is a dependency whose blockers come from the step output", () => {
     const n = stoppedAt("wait_for_story", [entry("WAITS_FOR: #12, #13\nRecorded in Depends on of #7.\nPARKED")]);
     expect(n.kind).toBe("dependency");
