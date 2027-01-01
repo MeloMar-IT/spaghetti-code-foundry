@@ -4,6 +4,13 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2170, follow-up of the reliability review of #2116): two automatic `/defaults` answers followed by a planner question now request the investigation of the technical questions even when the planner recommended every one of them.
+  - **Trigger.** `wantsInvestigation` in `tools/decide-questions.mjs` no longer depends on which questions the round decided. It fires when the text has a technical question that is not a duplicate, and either the loop guard gave up or the watcher answered twice with `/defaults`. The once-per-issue, ambiguous-text and no-technical-question guards are unchanged.
+  - **Failed investigation.** An investigation whose answer cannot be used (a plain "went on" after it) is now a give-up: the planner's questions go to the owner as a plain comment (exit 4). It used to fail with exit 1. A retry posts nothing twice.
+  - Code: `tools/decide-questions.mjs` (`wantsInvestigation` without the `decided` parameter, `postInvestigation`, the `GAVE_UP` message).
+  - Tests: `tests/investigate-questions.test.ts` (a fully recommended text after two `/defaults` answers, an empty investigation answer, a recommended technical question next to a product question, the one-`/defaults` case).
+  - Docs: `docs/USER_GUIDE.md` ("Investigation once per issue" and "If it still needs you" under "Questions the Foundry decides itself").
+
 ## 0.19.0 — 2027-01-01
 
 - Fixed (#2189, follow-up of the reliability review of #2175): the monitor's lock checks no longer hang the server, and one broken lock no longer hides healthy repositories.

@@ -116,6 +116,48 @@ describe("investigating questions that came back", () => {
     expect(plan(q(1, "Who is the user?", "product", "none"), product).code).toBe(0);
   });
 
+  it("investigates after two auto-defaults answers even when every technical question has a recommendation", () => {
+    const g = memGh({ seed: marks(2) });
+    expect(plan(ALL, g).code).toBe(5);
+    expect(g.posted).toHaveLength(0);
+    expect(rounds()).toHaveLength(0);
+    expect(inv(ALL, GOOD, g).code).toBe(3);
+    expect(g.posted[0]).toContain(INVESTIGATED_LINE);
+    expect(rounds().at(-1)).toMatchObject({ outcome: "went_on", via: "investigation" });
+  });
+
+  it("investigates a recommended technical question next to a product question, and goes on below two answers", () => {
+    const text = q(1, "Which cache?", "technical", "Use lru.") + "\n" + q(2, "Who is the user?", "product", "none");
+    expect(plan(text, memGh({ seed: marks(2) })).code).toBe(5);
+    expect(plan(ALL, memGh({ seed: marks(1) })).code).toBe(3);
+  });
+
+  it("asks the owner about the recommended technical question too, when the investigation fails next to a product question", () => {
+    const text = q(1, "Which cache?", "technical", "Use lru.") + "\n" + q(2, "Who is the user?", "product", "none");
+    const g = memGh({ seed: marks(2) });
+    expect(plan(text, g).code).toBe(5);
+    expect(inv(text, "", g).code).toBe(4);
+    expect(g.posted).toHaveLength(1);
+    expect(g.posted[0]).toContain("**Q1.");
+    expect(g.posted[0]).toContain("**Q2.");
+    expect(g.posted[0]).not.toContain(DECIDED_HEADING);
+    expect(rounds().at(-1)).toMatchObject({ outcome: "gave_up", via: "investigation" });
+  });
+
+  it("asks the owner when that investigation fails", () => {
+    const g = memGh({ seed: marks(2) });
+    expect(plan(ALL, g).code).toBe(5);
+    expect(inv(ALL, "", g).code).toBe(4);
+    expect(g.posted).toHaveLength(1);
+    expect(g.posted[0]).toContain("needs more information");
+    expect(g.posted[0]).toContain("**Q1.");
+    expect(g.posted[0]).not.toContain(DECIDED_HEADING);
+    expect(rounds().at(-1)).toMatchObject({ outcome: "gave_up", via: "investigation", questions: [] });
+    expect(inv(ALL, "", g).code).toBe(4);
+    expect(plan(ALL, g, { FACTORY_NEW_ROUND: "0" }).code).toBe(4);
+    expect(g.posted).toHaveLength(1);
+  });
+
   it("decides what is technical and always asks the rest word for word", () => {
     for (const kind of ["owner_action", "product", "policy"]) {
       const text = NONE + "\n" + q(2, "Who does it?", kind, "a person");
@@ -207,11 +249,14 @@ describe("investigating questions that came back", () => {
   it("decides when to investigate", () => {
     const rec = { version: 1, rounds: [] as unknown[] };
     const read = { ambiguous: undefined, questions: [{ n: 1, kind: "technical", dup: false }] };
-    expect(wantsInvestigation(rec, 7, "gave_up", read, { decided: [] }, 0)).toBe(true);
-    expect(wantsInvestigation(rec, 7, "asked", read, { decided: [] }, AUTO_DEFAULTS_MAX - 1)).toBe(false);
-    expect(wantsInvestigation(rec, 7, "asked", read, { decided: [{ n: 1 }] }, AUTO_DEFAULTS_MAX)).toBe(false);
-    expect(wantsInvestigation(rec, 7, "asked", { ...read, ambiguous: "x" }, { decided: [] }, AUTO_DEFAULTS_MAX)).toBe(false);
-    expect(wantsInvestigation({ version: 1, rounds: [{ issue: 7, via: "investigation", questions: [] }] }, 7, "gave_up", read, { decided: [] }, 0)).toBe(false);
+    expect(wantsInvestigation(rec, 7, "gave_up", read, 0)).toBe(true);
+    expect(wantsInvestigation(rec, 7, "asked", read, AUTO_DEFAULTS_MAX - 1)).toBe(false);
+    expect(wantsInvestigation(rec, 7, "asked", read, AUTO_DEFAULTS_MAX)).toBe(true);
+    expect(wantsInvestigation(rec, 7, "went_on", read, AUTO_DEFAULTS_MAX)).toBe(true);
+    expect(wantsInvestigation(rec, 7, "went_on", read, AUTO_DEFAULTS_MAX - 1)).toBe(false);
+    expect(wantsInvestigation(rec, 7, "went_on", { ...read, questions: [{ n: 1, kind: "product", dup: false }] }, AUTO_DEFAULTS_MAX)).toBe(false);
+    expect(wantsInvestigation(rec, 7, "asked", { ...read, ambiguous: "x" }, AUTO_DEFAULTS_MAX)).toBe(false);
+    expect(wantsInvestigation({ version: 1, rounds: [{ issue: 7, via: "investigation", questions: [] }] }, 7, "gave_up", read, 0)).toBe(false);
   });
 
   describe("child process", () => {

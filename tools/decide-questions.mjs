@@ -364,7 +364,7 @@ export function checkRound(record, issue, source, decided) {
 }
 
 const WANT_OTHER = "Want a different answer? Reply `/overrule Q<n> <your answer>` on this issue.";
-const GAVE_UP = "post-plan: the Foundry gave up deciding these questions itself (it decided the same question before, or went on twice in a row). The questions are in the plan step and on the issue; answer them on the issue.";
+const GAVE_UP = "post-plan: the Foundry gave up deciding these questions itself (it decided the same question before, or went on twice in a row, or an investigation of the code did not settle them). The questions are in the plan step and on the issue; answer them on the issue.";
 const CODES = { went_on: 3, asked: 0, gave_up: 4 };
 const GH_TIMEOUT_MS = 60_000;
 
@@ -398,12 +398,11 @@ export function autoDefaultsCount(comments) {
  * (`gave_up`: every technical question; `asked`: the ones not decided this round) and either the loop guard gave up, or the
  * watcher already answered twice with /defaults. Never a second time for an issue, never for a text that is odd in any way.
  */
-export function wantsInvestigation(record, issue, outcome, read, decided, autoDefaults) {
+export function wantsInvestigation(record, issue, outcome, read, autoDefaults) {
   if (investigated(record, issue) || read.ambiguous) return false;
-  const taken = new Set((decided?.decided ?? []).map((d) => d.n));
-  const left = read.questions.filter((q) => q.kind === "technical" && !q.dup && (outcome === "gave_up" || !taken.has(q.n)));
-  if (!left.length) return false;
-  return outcome === "gave_up" || (outcome === "asked" && autoDefaults >= AUTO_DEFAULTS_MAX);
+  if (!read.questions.some((q) => q.kind === "technical" && !q.dup)) return false;
+  // The two-defaults trigger does not depend on which questions this round decided (#2170).
+  return outcome === "gave_up" || autoDefaults >= AUTO_DEFAULTS_MAX;
 }
 
 const quoteAll = (t) => t.split("\n").map((l) => (l.trim() ? `> ${l}` : ">")).join("\n");
@@ -541,7 +540,7 @@ export function postPlan(runDir, text, env = process.env, gh = defaultGh(env)) {
     }
 
     const outcome = checkRound(rec, n, "planner", d);
-    if (mayInvestigate && wantsInvestigation(rec, n, outcome, read, d, autoDefaultsCount(comments))) {
+    if (mayInvestigate && wantsInvestigation(rec, n, outcome, read, autoDefaultsCount(comments))) {
       abandonPending(runDir);
       return { code: INVESTIGATE_CODE, out: investigationInput(body, rec, n) + "\n" };
     }
@@ -613,7 +612,9 @@ export function postInvestigation(runDir, text, env = process.env, gh = defaultG
     } else {
       // Not used: the round the plain path would have made. The ID covers the decisions of the text (as decideRound hashes them), not the investigation.
       outcome = checkRound(rec, n, "planner", d);
-      if (outcome === "went_on") throw new Error("the round changed since the investigation was asked for");
+      // The investigation did not settle the questions. After two /defaults answers the planner's own recommendations must not
+      // decide the technical questions (that is why the investigation was asked), so the owner gets every question.
+      if (outcome === "went_on" || (outcome === "asked" && autoDefaultsCount(comments) >= AUTO_DEFAULTS_MAX)) outcome = "gave_up";
       questions = d.decided;
       shown = outcome === "gave_up" || !d.decided.length ? body : d.body;
     }

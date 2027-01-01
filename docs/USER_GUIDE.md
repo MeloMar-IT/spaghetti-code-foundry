@@ -6039,7 +6039,9 @@ a key or secret, or money. A file you must add (a question with `**Needs:** file
   decided earlier in this issue.
 - **Investigation once per issue:** when a round would give up, or the planner asks again after the
   watcher already answered twice with `/defaults` (`auto_defaults`), the Foundry does not ask you at once. It
-  first investigates the technical questions in the code, once per issue. The investigation is read-only: it
+  first investigates the technical questions in the code, once per issue. After two `/defaults` answers the
+  investigation is asked even when the planner recommended every technical question: the planner's own
+  recommendations do not decide them on their own. The investigation is read-only: it
   reads the code, the planner's questions and the Foundry's earlier decisions on the issue, and writes each
   technical question again with a recommendation. It has a cost limit. If it answers every technical question,
   the Foundry posts one comment under **Decided by the Foundry**, with the line "decided once after an
@@ -6048,7 +6050,8 @@ a key or secret, or money. A file you must add (a question with `**Needs:** file
   investigated.
 - **If it still needs you:** when the investigation fails or does not answer every technical question, or when a
   question comes back after the investigation, the run waits for you as before. Giving up posts the planner's
-  questions as a plain comment. Answer them on the issue.
+  questions as a plain comment. Answer them on the issue. An investigation whose answer cannot be used counts as
+  a give-up, so the owner still gets the questions and nothing is posted twice on a retry.
 
 #### Stories that fix failing tests
 
