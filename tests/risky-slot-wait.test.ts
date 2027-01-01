@@ -61,7 +61,7 @@ describe("the real risky_check step with every test slot taken (#2133)", () => {
     const runDir = join(p.root, "runs", "r-1");
     mkdirSync(runDir, { recursive: true });
     // the slots folder of the step is {{run.dir}}/../../test-slots; its one slot is held by this live process
-    const slot = join(p.root, "runs", "test-slots", "slot-1");
+    const slot = join(p.root, "test-slots", "slot-1");
     mkdirSync(slot, { recursive: true });
     writeFileSync(join(slot, "pid"), String(process.pid));
     const r = await runShellStepAlone({
