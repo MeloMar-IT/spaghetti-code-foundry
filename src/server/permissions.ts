@@ -250,6 +250,7 @@ export const RULES: Rule[] = [
   r("PUT", "service-accounts/:id", "no", "change the name, scope or `actsFor` of a service account (same checks as when it is added; `actsFor: null` clears it)"),
   r("POST", "service-accounts/:id/rotate", "no", "give a service account a new token; the old one stops at once; the answer has the new token, shown once"),
   r("POST", "service-accounts/:id/revoke", "no", "revoke the token of a service account; it stops at once; rotate gives a new one"),
+  r("GET", "skills/library", "no", "the skills published or imported that no run can select, each with its next step as text, and problem lines; ids, versions, digests and fixed sentences only"),
   r("GET", "skills/lifecycle", "no", "the skill versions that are deprecated, quarantined, retired or revoked (a release revocation wins over a local state), and a `problem` when the lifecycle record cannot be read"),
   r("POST", "skills/lifecycle", "no", "set the lifecycle state of one approved or built-in skill version (`key`, `state`, `reason`, optional `replacement`); the answer has the `transition` and the `lockedRuns`; a revoked version never changes again (409)"),
   r("POST", "skills/lifecycle/allow-run", "no", "let one run go on with a quarantined skill version (`runId`, `key`, `reason`); the version is checked against the skills folder of the run's own workspace; 409 for a revoked version or a run that does not lock it; resume the run afterwards"),
