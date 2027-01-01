@@ -39,7 +39,7 @@ export function resumeProjectStopped(deps: ProjectBudgetSweepDeps): string[] {
     }
     // a run another process drives is left to it; it must not end the sweep for the others
     if (deps.scheduler.heldBy?.(b.runId)) continue;
-    deps.scheduler.submit({ kind: "resume", runId: b.runId }, { source: "project limit", owner });
+    deps.scheduler.submit({ kind: "resume", runId: b.runId, healer: "rule" }, { source: "project limit", owner });
     queued.push(b.runId);
   }
   return queued;

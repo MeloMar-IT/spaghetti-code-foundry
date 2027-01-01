@@ -86,7 +86,7 @@ import { lockRoot, markRunning, recoverRunBeforeRead, restartInterrupted, runAwa
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pauseEntry, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
-import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isPausedForUpdate, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, replaceRunFile, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, runUpdatedAt, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
+import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isPausedForUpdate, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, replaceRunFile, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, runUpdatedAt, STOPPED_CANCEL_REASON, taskWithAnswers, withResume, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
 import { outsideGateStep, outsideRequestBase, resolveGateName, type OutsideOutcome } from "./outside-gate.js";
 import { approveExactCommit, prepareExactCommit, recordApprovalOutcome, verifyChange } from "../merge-approval.js";
 import { gateCommands } from "../merge-scan-gate.js";
@@ -574,7 +574,8 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   if (!(restartInterrupted(summary) || summary.status === "running") || !validKeptStep(summary.containerStep)) delete summary.containerStep;
   // going on after a planned pause is not a repair (#1568); a status "running" means the process died, which is one
   if (!keepVisits || summary.status === "running") recordResume(opts, summary, beforeHeal, healingAt); // before the status below replaces the stored one
-  Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), ...(opts.dependencyRetry ? { dependencyRetriedAt: new Date().toISOString() } : {}), resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
+  const by = resumeHealer(opts);
+  Object.assign(summary, { ...withResume(summary, { at: new Date().toISOString(), from, by }), status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), ...(opts.dependencyRetry ? { dependencyRetriedAt: new Date().toISOString() } : {}), });
   summary.pid = process.pid;
   summary.stepStartedAt = undefined; // an old step time must not show on the resumed run
   summary.modelWait = undefined;
@@ -586,7 +587,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   dropRunEvidence(summary.runDir); // the run is no longer at the end its manifest describes
   const evidence = runRecorder(summary);
   evidence.queued(opts.queuedAt);
-  evidence.resumed(from, opts.actor ?? SYSTEM_ACTOR, resumeHealer(opts));
+  evidence.resumed(from, opts.actor ?? SYSTEM_ACTOR, by);
   // the setup of this start (#2108), right after the resume: the policy is built here once, and `drive` goes on with it
   const packs = loadRunPacks(summary, config);
   const policy = runPolicy(summary, config, liveLog(summary, opts), evidence, undefined, packs);
