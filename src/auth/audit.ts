@@ -1,10 +1,12 @@
 import { isUtf8 } from "node:buffer";
+import { randomUUID } from "node:crypto";
 import { closeSync, createReadStream, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { basename, join } from "node:path";
 import { z } from "zod";
 import { clientOf } from "./audit-client.js";
+import { auditIdsOn } from "./audit-ids.js";
 import { authLockHeld, dataHome, openAppendLocked, replaceFileLocked, StoreError, withAuthLock } from "./store.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 import { auditCleanUp, auditLineWritten } from "../audit-sinks/contract.js";
@@ -19,6 +21,8 @@ import type { RemovedLine } from "../audit-sinks/cursor.js";
  * shape, and never a token. A `service-start`, `service-stop` or `service-refuse` line (#941) is written when a change to `services:`
  * in config.yaml is applied; its target is the service name and its detail a fixed sentence.
  * A change the company directory makes through SCIM (#1709) has the actor `scim`; its lines never hold a user or group name.
+ * A line may carry an `id` (a UUID, #2132) that a SIEM drops repeats by. A reader accepts it; a writer adds it only while
+ * `audit-ids.json` is on, because an older version skips a line with a key it does not know.
  * After an append the audit sinks of plugins (#1713) are told to read the log; that never fails or delays the write.
  */
 export const auditPath = () => join(dataHome(), "audit.jsonl");
@@ -28,7 +32,9 @@ const Role = z.enum(["admin", "user"]);
 export const MONITOR_ACTOR = "monitor";
 /** The actor of a change the company directory made through SCIM (#1709): not an account, so the audit shows it as `scim`. */
 export const SCIM_ACTOR = "scim";
-const Base = { time: z.iso.datetime(), by: z.union([z.literal("cli"), z.literal(SCIM_ACTOR), z.uuid()]), userId: z.uuid() };
+/** The id of an audit line: a random UUID stored in the line, so a retry or a restart sends the same one. */
+export const AuditIdSchema = z.uuid();
+const Base = { id: AuditIdSchema.optional(), time: z.iso.datetime(), by: z.union([z.literal("cli"), z.literal(SCIM_ACTOR), z.uuid()]), userId: z.uuid() };
 
 /** Actions of an event line. Later parts add names here. */
 export const EVENT_ACTIONS = [
@@ -141,6 +147,7 @@ const EventSchema = z
     action: z.enum(EVENT_ACTIONS),
     result: z.enum(["ok", "failed"]),
     userId: z.uuid().optional(),
+    id: AuditIdSchema.optional(),
     target: short(TARGET_MAX).optional(),
     detail: short(DETAIL_MAX).optional(),
   })
@@ -169,7 +176,16 @@ export interface ActionAuditEvent {
   target?: string;
   detail?: string;
 }
-export type AuditEvent = AccountAuditEvent | ActionAuditEvent;
+/**
+ * An event to write. `id` is set when the event must keep one id across a replay (a pending record holds it, #2132): the
+ * line gets that id while ids are on, and a fresh one when it has none.
+ */
+export type AuditEvent = (AccountAuditEvent | ActionAuditEvent) & { id?: string };
+
+/** The events with an id each, when ids are on: an event that already has one keeps it, so a pending record can hold it. */
+export function withAuditIds<T extends AuditEvent>(events: readonly T[], ids: boolean): T[] {
+  return events.map((e) => (ids && e.id === undefined ? { ...e, id: randomUUID() } : e));
+}
 
 export interface PreparedAudit {
   /** Adds the line. */
@@ -181,8 +197,8 @@ export interface PreparedAudit {
  * Checks the entry and opens the log, so a log that cannot be written stops the action before it changes anything.
  * Only inside withAuthLock. Nothing is written until `write()`.
  */
-export function prepareAuditLocked(by: string, event: AuditEvent, time = new Date().toISOString()): PreparedAudit {
-  const entry = entryOf(by, event, time);
+export function prepareAuditLocked(by: string, event: AuditEvent, time = new Date().toISOString(), ids = auditIdsOn()): PreparedAudit {
+  const entry = entryOf(by, event, time, ids);
   const file = openAppendLocked(auditPath());
   return {
     write() {
@@ -205,8 +221,8 @@ export function prepareAuditLocked(by: string, event: AuditEvent, time = new Dat
  * write() adds the lines through that one handle, in order. It tries every line, then throws when one could not be
  * written. Only inside withAuthLock. `time` is given by a replay of lines of an earlier change.
  */
-export function prepareAuditBatchLocked(by: string, events: readonly AuditEvent[], time = new Date().toISOString()): PreparedAudit {
-  const entries = events.map((event) => entryOf(by, event, time));
+export function prepareAuditBatchLocked(by: string, events: readonly AuditEvent[], time = new Date().toISOString(), ids = auditIdsOn()): PreparedAudit {
+  const entries = events.map((event) => entryOf(by, event, time, ids));
   const file = openAppendLocked(auditPath());
   return {
     write() {
@@ -226,7 +242,9 @@ export function prepareAuditBatchLocked(by: string, events: readonly AuditEvent[
 }
 
 /** The entry of one line, checked against the schema. */
-function entryOf(by: string, event: AuditEvent, time: string) {
+function entryOf(by: string, event: AuditEvent, time: string, ids: boolean) {
+  // the id is written only while ids are on: an older reader refuses a line with a key it does not know
+  const id = ids ? (event.id ?? randomUUID()) : undefined;
   const entry =
     "result" in event
       ? {
@@ -237,6 +255,7 @@ function entryOf(by: string, event: AuditEvent, time: string) {
           ...(event.userId !== undefined ? { userId: event.userId } : {}),
           ...(event.target !== undefined ? { target: event.target } : {}),
           ...(event.detail !== undefined ? { detail: event.detail } : {}),
+          ...(id !== undefined ? { id } : {}),
         }
       : {
           time,
@@ -245,6 +264,7 @@ function entryOf(by: string, event: AuditEvent, time: string) {
           userId: event.userId,
           ...(event.action === "block" ? { stopWork: event.stopWork === true } : {}),
           ...("oldRole" in event ? { oldRole: event.oldRole, newRole: event.newRole } : {}),
+          ...(id !== undefined ? { id } : {}),
         };
   if (!AuditEntrySchema.safeParse(entry).success) throw new Error("audit: the entry is not valid");
   return entry;
@@ -344,6 +364,8 @@ export interface AuditRecord {
   userId?: string;
   target?: string;
   detail?: string;
+  /** The durable id of the line, when it was written with one (#2132). */
+  id?: string;
 }
 
 export interface AuditFilter {
@@ -370,9 +392,10 @@ export function auditRecord(e: AuditEntry): AuditRecord {
       ...(e.userId !== undefined ? { userId: e.userId } : {}),
       ...(e.target !== undefined ? { target: e.target } : {}),
       ...(e.detail !== undefined ? { detail: e.detail } : {}),
+      ...(e.id !== undefined ? { id: e.id } : {}),
     };
   }
-  const base = { time: e.time, by: e.by, action: e.action, result: "ok" as const, userId: e.userId };
+  const base = { time: e.time, by: e.by, action: e.action, result: "ok" as const, userId: e.userId, ...(e.id !== undefined ? { id: e.id } : {}) };
   if (e.action === "role") return { ...base, detail: `${e.oldRole} -> ${e.newRole}` };
   if (e.action === "block" && e.stopWork === true) return { ...base, detail: "stop work" };
   return base;

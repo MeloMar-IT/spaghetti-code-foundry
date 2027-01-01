@@ -16,6 +16,7 @@ import { unexplainedFailure, unexplainedFingerprint, type Unexplained } from "..
 import { recordRepair, repairRecorded, type RepairInput } from "../monitor/repair-log.js";
 import type { ClaudeRunOptions, ClaudeRunResult } from "../steps/claude.js";
 import { ownAccessScope } from "./access-scope.js";
+import { stepsBefore } from "./help-actions.js";
 import { ALONE_FLOWS, runMayGoAlone } from "./help-alone.js";
 import { actOnHeal, healActOn, type HealActDeps, type HealActed } from "./help-self-heal-act.js";
 import { helpTools } from "./help-tools.js";
@@ -292,6 +293,7 @@ export class SelfHeal {
   /** Investigates a claimed failure and stores the result. */
   private async investigateOne(run: RunSummary, failure: Unexplained, asker: Asker, target: Target, config: Config): Promise<void> {
     const key = healKey(run.runId, failure.step);
+    const steps = stepsBefore(run, failure.step);
     const limits = config.help.self_heal;
     const abort = (this.abort = new AbortController());
     const timer = setTimeout(() => abort.abort(), limits.max_seconds * 1000);
@@ -330,7 +332,7 @@ export class SelfHeal {
         guard,
         floorUsd: FLOOR_USD,
         prepare: (sources) => prepareTurn({ owner: asker.id, role: "admin", question: "Why did this run fail?", history: [] }, sources, guard, null),
-        prompt: (ready, lookups) => healPrompt(data, ready, lookups, healActOn(this.ctx.config())),
+        prompt: (ready, lookups) => healPrompt(data, ready, lookups, healActOn(this.ctx.config()), steps),
         call: async (prompt, caps) => {
           // what the call may cost is stored before it is made: questions see it, and no call is made unrecorded
           if (!target.free) {
@@ -378,7 +380,7 @@ export class SelfHeal {
         paused: () => !selfHealOn(this.ctx.config()),
         log: (m) => this.ctx.diagLog?.(m),
       });
-      answer = end.kind === "reply" ? cleanAnswer(end.raw, guard, (t) => hidePaths(t, run)) : undefined;
+      answer = end.kind === "reply" ? cleanAnswer(end.raw, guard, (t) => hidePaths(t, run), steps) : undefined;
     } catch {
       this.log("an investigation of a failed run could not be done");
     } finally {

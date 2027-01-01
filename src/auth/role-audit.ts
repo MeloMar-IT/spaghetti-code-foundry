@@ -29,6 +29,8 @@ const IntentSchema = z
     expect: Expect,
     /** Set as soon as the change is saved. A committed intent is replayed whatever the state is later (the account may be deleted since). */
     committed: z.literal(true).optional(),
+    /** The id of the audit line, kept so a replay writes the same id (#2132). Only while audit ids are on. */
+    eventId: z.uuid().optional(),
   })
   .strict();
 export type Intent = z.infer<typeof IntentSchema>;

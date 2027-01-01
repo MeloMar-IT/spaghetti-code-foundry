@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { SCIM_ACTOR, prepareAuditBatchLocked, type AuditEvent, type PreparedAudit } from "./audit.js";
+import { SCIM_ACTOR, prepareAuditBatchLocked, withAuditIds, type AuditEvent, type PreparedAudit } from "./audit.js";
+import { auditIdsOn } from "./audit-ids.js";
 import { GroupNameSchema } from "./group-roles.js";
 import { providerEmail } from "./provider-users.js";
 import { removeSessionsLocked, sessionId } from "./sessions.js";
@@ -27,7 +28,7 @@ const EXTERNAL = z.string().min(1).max(256).refine((s) => s === s.trim() && !CON
 
 /** One audit event as kept in `pending`: ids, fixed words and the group id only, never a name. */
 const PendingEvent = z
-  .object({ action: z.string().max(40), result: z.enum(["ok", "failed"]).optional(), userId: z.uuid().optional(), target: z.string().max(255).optional(), detail: z.string().max(2000).optional(), stopWork: z.boolean().optional() })
+  .object({ action: z.string().max(40), result: z.enum(["ok", "failed"]).optional(), userId: z.uuid().optional(), target: z.string().max(255).optional(), detail: z.string().max(2000).optional(), stopWork: z.boolean().optional(), id: z.uuid().optional() })
   .strict();
 const LinkSchema = z.object({ id: z.uuid(), userName: EXTERNAL, created: z.iso.datetime(), changed: z.iso.datetime() }).strict();
 /**
@@ -148,11 +149,14 @@ interface AccountWrite {
  */
 function commit(file: ScimFile, events: readonly AuditEvent[], write?: AccountWrite, by: string = SCIM_ACTOR): void {
   const time = now();
+  // the ids are made here, once, and kept in the pending record: a replay writes the same line again (#2132)
+  const ids = auditIdsOn();
+  const stamped = withAuditIds(events, ids);
   // a log that cannot be opened stops the change before anything is written
-  prepareAuditBatchLocked(by, events, time).close();
+  prepareAuditBatchLocked(by, stamped, time, ids).close();
   const batch: PendingBatch = {
     time,
-    events: events as PendingBatch["events"],
+    events: stamped as PendingBatch["events"],
     ...(by !== SCIM_ACTOR ? { by } : {}),
     ...(write ? { account: { id: write.account.id, change: write.account.scim.change, undo: write.undo } } : {}),
   };

@@ -309,12 +309,14 @@ describe("BaseStopReader", () => {
   it("yields to the event loop between records, and after every 25 candidate runs", async () => {
     const bytes = Buffer.from(JSON.stringify(FILE));
     const runs = Array.from({ length: 30 }, (_, i) => mkRun(`n${i}`, undefined));
+    const MAX_TICKS = 100_000;
     let ticks = 0;
     let running = true;
-    // a callback that reschedules itself: each yield of the reader lets it run once more
+    // a callback that reschedules itself: each yield of the reader lets it run once more.
+    // It also stops by itself after MAX_TICKS, so it never outlives a timed-out test.
     const spin = (): void => {
       ticks++;
-      if (running) setImmediate(spin);
+      if (running && ticks < MAX_TICKS) setImmediate(spin);
     };
     const ticksAtOpen: number[] = [];
     const r = new BaseStopReader({ openFile: async () => {
@@ -325,12 +327,20 @@ describe("BaseStopReader", () => {
     try {
       expect(await r.read(runs)).toHaveLength(30);
       // the first read parses each record, so the reader yields after each of them
-      expect(ticksAtOpen[1]!).toBeGreaterThan(ticksAtOpen[0]!);
+      expect(ticksAtOpen).toHaveLength(30);
+      for (let i = 1; i < ticksAtOpen.length; i++) {
+        expect(ticksAtOpen[i] ?? -1).toBeGreaterThan(ticksAtOpen[i - 1] ?? Number.POSITIVE_INFINITY);
+      }
       // the second read parses nothing: only the yield after every 25 candidates remains
       ticksAtOpen.length = 0;
       expect(await r.read(runs)).toHaveLength(30);
       expect(r.parsed).toBe(30);
-      expect(ticksAtOpen[25]!).toBeGreaterThan(ticksAtOpen[24]!);
+      expect(ticksAtOpen).toHaveLength(30);
+      // control: no yield between the first 25 candidates, so the probe does not rise by itself
+      expect(ticksAtOpen[24]).toBe(ticksAtOpen[0]);
+      expect(ticksAtOpen[25] ?? -1).toBeGreaterThan(ticksAtOpen[24] ?? Number.POSITIVE_INFINITY);
+      // the probe was never capped, so the comparisons above are meaningful
+      expect(ticks).toBeLessThan(MAX_TICKS);
     } finally {
       running = false;
     }
