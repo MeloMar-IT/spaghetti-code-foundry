@@ -12,7 +12,7 @@ import { branchRed, redFixBlocked, redFixFailed, redFixWaiting } from "./branch-
 import { deadChains } from "./chains.js";
 import { alikeParts, batchRed, firstOwnFix, redVisitKeys, staticChecksFailed, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
-import { developTurnHeld, developTurnTimeout } from "./develop-turn.js";
+import { developTurnHeld, developTurnLong, developTurnTimeout } from "./develop-turn.js";
 import { DETECTORS, failure, HOUR, rootFailure, iso, latest, nthOldest, ownerRepo, plural, reportable, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
 import type { Finding, FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
@@ -795,7 +795,7 @@ const longWait: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, developTurnHeld, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed, redFixWaiting];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, developTurnHeld, developTurnLong, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed, redFixWaiting];
 
 export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
 

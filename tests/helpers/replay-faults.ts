@@ -109,6 +109,12 @@ export const FAULTS: Fault[] = [
     at: (t) => ({ runs: t < 0 ? [] : ["1", "2", "3"].map((i) => failedRun(at(t).getTime(), "boom", { vars: { github_repo: "acme/app", issue: i }, flowDef: flowDef(stepsFor) })) }) },
   { id: "stories fail waiting for the merge turn of develop", detector: "develop-turn-held", fingerprint: "develop-turn-held|acme/app", limitMinutes: 5,
     at: (t) => ({ runs: t < 0 ? [] : ["1", "2"].map((i) => failedRun(at(t).getTime(), "exit 1", { vars: { github_repo: "acme/app", issue: i }, flowDef: flowDef([{ id: "wait_develop", type: "shell", run: "x" }]), history: [rec(at(t).getTime(), { id: "wait_develop", error: "exit 1", output: "TIMEOUT: waiting for run 20261122-090000-abcd (@develop)\n" })] }, "wait_develop")) }) },
+  { id: "a run holds the merge turn of develop for hours", detector: "develop-turn-long", fingerprint: "develop-turn-long|acme/app", limitMinutes: 5,
+    at: (t) => {
+      const holder = running(t, { runId: "h1", startedAt: iso(T0.getTime() - 3 * HOUR), state: { next: "test_develop", steps: {}, visits: {} }, vars: { github_repo: "acme/app", issue: "42" } });
+      const waiter = running(t, { runId: "w1", state: { next: "wait_develop", steps: {}, visits: {} }, vars: { github_repo: "acme/app", issue: "43" } });
+      return { active: [holder, waiter], developLocks: t < 0 ? [] : [{ repo: "acme_app", runId: "h1", at: iso(T0.getTime() - 121 * MIN), workspace: "default" }] };
+    } },
   { id: "the tests after merges into develop fail", detector: "develop-red", fingerprint: "develop-red|acme/app", limitMinutes: 5,
     at: (t) => ({ runs: t < 0 ? [] : [30, 10].map((m) => run(at(t).getTime(), { history: [rec(at(t).getTime(), { id: "test_develop", ok: false, startedAt: iso(at(t).getTime() - m * MIN), durationMs: 1000 })] })) }) },
   { id: "a step gets slow", detector: "slow-step", fingerprint: "slow-step|acme/app|issue-gitflow|b", limitMinutes: 5,
