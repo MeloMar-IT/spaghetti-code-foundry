@@ -1,24 +1,25 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { readdirSync, statSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
 import { isRefinementRun } from "../auth/run-owner.js";
 import type { DiskInput } from "../disk.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
-import { pidAlive, runFile, type RunBrief, type RunSummary } from "../engine/state.js";
+import { pidAlive, readRunForLock, type LockRun, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, GITHUB_LIMIT_RE } from "../errors.js";
 import { notAFixOf } from "../failure.js";
 import { buildHistory, type DurationHistory } from "../estimate.js";
-import { factoryHome } from "../flow/load.js";
 import type { RateReading } from "../github.js";
 import { parseInterval, type TrackedIssue, type WatcherStatus } from "../queue/watcher.js";
 import type { Scheduler } from "../queue/scheduler.js";
 import { markAutoDemotions, runAutoDemotions } from "../governance/auto-demote.js";
 import { appendLiveLog } from "../engine/state.js";
-import { allLockRoots } from "../engine/running.js";
+import { markerPathIn } from "../engine/running.js";
+import { AreaLockScanner, lockReadComplete, lockScanRoots, lockWorkspaceOf, MAX_LOCKS, type LockFile, type LockRoot } from "./lock-scan.js";
 import { detectAll, repairBlind } from "./blind.js";
 import { mergeKeepingUnknown, redReader, redStoryRuns, type RedUnsure } from "./branch-red.js";
 import { checkIncidents, type IncidentSources } from "./incident-check.js";
 import { checkPostmortems } from "./postmortem-check.js";
-import { clearedFingerprints, ownerRepo, unjudgedFingerprints, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LockGaps, type LogLine, type WaitingUnlisted } from "./detectors.js";
+import { clearedFingerprints, ownerRepo, unjudgedFingerprints, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
 import { DEFAULT_WORKSPACE } from "../workspaces/list.js";
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
 import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
@@ -42,7 +43,7 @@ import { SloInputCache, sloLookbackHours } from "./slo-input.js";
 import { markerHash } from "./story.js";
 import { adoptUpdateStories } from "./update-story.js";
 import { ALL_DETECTORS, isAskDetector } from "./work-detectors.js";
-import { developTurnOf } from "./develop-turn.js";
+import { ALL_FOLDERS, developTurnOf } from "./develop-turn.js";
 import { chainLists } from "./chains.js";
 import { newestSlotWait } from "../steps/slot-waits.js";
 import { collectTestTimes, readTestTimesFile, type TestTimeSample } from "./test-times.js";
@@ -81,6 +82,8 @@ export interface MonitorDeps {
   errorBudgets?: () => DetectorInput["errorBudgets"] | Promise<DetectorInput["errorBudgets"]>;
   /** The repositories whose budget is watched, in lower case; without it, those of the enabled issue watchers of `watchers`. */
   budgetRepos?: () => ReadonlySet<string>;
+  /** The runs folder: where the owner of a lock is read from, by run id (raw stored record). Without it the scheduler is asked (tests). */
+  runsDir?: string;
   /** For tests. */
   file?: string;
   detectors?: DetectorLike[];
@@ -116,7 +119,16 @@ const HOUR = 3_600_000;
 const REPAIR_WINDOW_MS = 30 * 24 * HOUR;
 /** How many succeeded runs make the usual step times (as many as the estimates read). */
 export const USUAL_RUNS = 500;
-const MAX_LOCKS = 500;
+/** How long the run record of a lock's owner may take to read. */
+const OWNER_READ_MS = 2_000;
+
+/** Whether a marker file is there. A missing one is no marker; any other failure is thrown, and the caller keeps the holder. */
+const markerPresent = (path: string): Promise<boolean> =>
+  stat(path).then(() => true, (e: unknown) => {
+    const code = (e as { code?: unknown } | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw e;
+  });
 
 /** The newest time anything was written to the logs of a run (live.log, the step logs and the wait files of test-slot). Undefined when there is none. */
 export function lastLogWrite(runDir: string): string | undefined {
@@ -163,75 +175,7 @@ export function memoryTakenOver(f: Pick<Finding, "due" | "needsYou" | "report">,
   return Date.parse(at) <= Date.parse(m.clockAt) || Date.parse(m.at) >= Date.parse(at);
 }
 
-/** Where the lock tool keeps its locks (a folder per repository). */
-export const areaLockDir = (): string => process.env.SCF_LOCK_DIR || process.env.FACTORY_LOCK_DIR || join(process.env.FACTORY_HOME ?? factoryHome(), "locks");
-
-export interface LockFile { key: string; repo: string; runId: string; runDir: string; areas: string[]; at: string }
-
-/** The lock files of the lock tool. Skips unreadable files and entries without a string runId, an absolute runDir, areas or at. At most 500. Never throws. */
-export function readAreaLocks(dir: string = areaLockDir(), gaps?: LockGaps): LockFile[] {
-  const out: LockFile[] = [];
-  // A gap is a file or folder that could not be read, other than "not there": its lock may exist, so its folder is not complete.
-  const gap = (folder: string, e: unknown) => {
-    const code = (e as { code?: unknown } | null)?.code;
-    if (gaps && code !== "ENOENT" && code !== "ENOTDIR") gaps.folders.push(folder);
-  };
-  try {
-    for (const repo of readdirSync(dir)) {
-      let files: string[];
-      try {
-        files = readdirSync(join(dir, repo)).filter((f) => f.endsWith(".json"));
-      } catch (e) {
-        gap(repo, e); // a file, not a repository folder (ENOTDIR: no gap)
-        continue;
-      }
-      for (const f of files) {
-        if (out.length >= MAX_LOCKS) return out;
-        try {
-          const l = JSON.parse(readFileSync(join(dir, repo, f), "utf8")) as Record<string, unknown>;
-          if (typeof l.runId !== "string" || typeof l.runDir !== "string" || !isAbsolute(l.runDir) || typeof l.at !== "string" || !Array.isArray(l.areas) || !l.areas.every((a) => typeof a === "string")) {
-            if (gaps) gaps.folders.push(repo); // a lock of unknown shape: its holder is unknown
-            continue;
-          }
-          out.push({ key: `${repo}/${f}`, repo, runId: l.runId, runDir: l.runDir, areas: l.areas as string[], at: l.at });
-        } catch (e) {
-          // half-written or broken: left out (a file that vanished meanwhile was released: ENOENT, no gap)
-          gap(repo, e);
-        }
-      }
-    }
-  } catch (e) {
-    // no lock folder: no locks; a folder that is there but cannot be listed leaves every folder unknown
-    const code = (e as { code?: unknown } | null)?.code;
-    if (gaps && code !== "ENOENT" && code !== "ENOTDIR") gaps.all++;
-  }
-  return out;
-}
-
-/** One lock folder; its gaps are named with the workspace, so a gap of one workspace does not touch another. */
-function rootLocks(dir: string, workspace: string, gaps?: LockGaps): LockFile[] {
-  const local: LockGaps | undefined = gaps ? { all: 0, folders: [] } : undefined;
-  const out = readAreaLocks(dir, local);
-  if (gaps && local) {
-    gaps.all += local.all;
-    gaps.folders.push(...local.folders.map((f) => `${workspace}/${f}`));
-  }
-  return out;
-}
-
-/** The locks of the default lock folder and of every workspace lock folder (key prefix `workspaces/<id>/`, #824). At most 500 in all. Never throws. */
-export function readAllAreaLocks(gaps?: LockGaps): LockFile[] {
-  const out = rootLocks(areaLockDir(), DEFAULT_WORKSPACE, gaps);
-  for (const r of allLockRoots()) {
-    if (r.workspace === undefined) continue;
-    if (out.length >= MAX_LOCKS) break;
-    for (const l of rootLocks(r.dir, r.workspace, gaps)) {
-      if (out.length >= MAX_LOCKS) break;
-      out.push({ ...l, key: `workspaces/${r.workspace}/${l.key}` });
-    }
-  }
-  return out;
-}
+export { areaLockDir, readAreaLocks, readAllAreaLocks, type LockFile } from "./lock-scan.js";
 
 /** The newest log lines. Lines that match `keep` have their own short list, so a busy log cannot push them out. */
 export function logRing(max = 2000, keep: RegExp = GITHUB_LIMIT_RE, maxKept = 100): { push(text: string): void; lines(): LogLine[] } {
@@ -281,6 +225,10 @@ export class Monitor {
   private freed = new Map<string, number>();
   /** The merge turn of develop could not be judged at the last check (logged once per stretch). */
   private developUnsure = false;
+  /** The one bounded read of the lock folders; a read that does not settle keeps it busy (see lock-scan.ts). */
+  private readonly lockScanner = new AreaLockScanner();
+  /** The trusted-storage or marker read that has not settled yet (one at a time, see guarded). */
+  private ioPending?: Promise<void>;
   private freedNotices = 0;
 
   /** The server freed locks of these repositories: their `orphan-lock` findings are closed at the next check that reads the locks afterwards. */
@@ -413,14 +361,25 @@ export class Monitor {
     const activeIds = queue.active.map((a) => a.runId);
     // Taken just before the locks are read: a lock freed before this point is not in the list the detectors see.
     const freedNow = new Map(this.freed);
-    const lockGaps: LockGaps = { all: 0, folders: [] };
-    const allLocks = readAllAreaLocks(lockGaps);
+    // One bounded, asynchronous read of all lock folders: a stalled file system cannot hold the check (see lock-scan.ts).
+    const scan = await this.lockScanner.scan(lockScanRoots);
+    const allLocks = scan.locks;
+    // The owners (trusted storage by run id, never a lock's runDir) and the markers are read here, without blocking (see guarded).
+    const owners = await this.storedRuns([...new Set(allLocks.map((l) => l.runId))]);
+    const markers = await this.markersOf(allLocks, scan.roots);
     const turn = developTurnOf({
-      locks: allLocks, max: MAX_LOCKS, gaps: lockGaps, loaded: allActive, activeIds,
-      loadRun: (id) => this.d.scheduler.get(id), lastWriteOf: (run) => lastLogWrite(run.runDir),
+      locks: allLocks, max: MAX_LOCKS, gaps: scan.gaps, loaded: allActive, activeIds,
+      loadRun: (id) => {
+        const s = owners.get(id) ?? { unreadable: true as const };
+        if ("unreadable" in s) throw new Error("the run cannot be read"); // developTurnOf counts it as an anonymous holder
+        return "run" in s ? s.run : undefined;
+      },
+      lastWriteOf: (run) => lastLogWrite(run.runDir),
+      isMarked: (id, ws) => markers.get(`${ws}|${id}`) ?? true,
     });
-    if (turn === undefined && !this.developUnsure) this.d.log(`[${this.cfg.id}] the merge turn of develop could not be judged (the lock list is cut, or a list or a run that holds it could not be read)`);
-    this.developUnsure = turn === undefined;
+    const unsureNow = turn.unsure.some((k) => k === ALL_FOLDERS || k.endsWith("/*"));
+    if (unsureNow && !this.developUnsure) this.d.log(`[${this.cfg.id}] some lock folders of the merge turn of develop could not be read; nothing is closed for them`);
+    this.developUnsure = unsureNow;
     const seen = withoutStoryRuns(
       { runs: allRuns, active: allActive, watchers: this.d.watchers(), locks: allLocks },
       stories,
@@ -445,7 +404,7 @@ export class Monitor {
       queue: noStories(queue), liveQueue: queue, holders: { runs: allRuns, active: allActive }, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       unreadableRunSince: (since) => this.d.scheduler.unreadableRunSince?.(since) === true,
-      active: seen.active, ...(turn ? { developLocks: turn.locks, developUnsure: turn.unsure, developExternal: turn.external } : {}), areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), storyStart: this.d.scheduler.lastStoryStart?.(), restart: this.d.restart?.(), history,
+      active: seen.active, developLocks: turn.locks, developUnsure: turn.unsure, developExternal: turn.external, developAnonymous: turn.anonymous, areaLocks: this.areaLocks(start, activeIds, seen.locks, owners, lockReadComplete(allLocks, scan.gaps)), areaLocksUnsure: !lockReadComplete(allLocks, scan.gaps), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), storyStart: this.d.scheduler.lastStoryStart?.(), restart: this.d.restart?.(), history,
       update, memory, disk, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
       ciWatch: this.d.ciWatch?.(),
@@ -851,23 +810,22 @@ export class Monitor {
    * is not alive is an orphan; the monitor counts its age from the check that first saw it (a file time would be the
    * last write of a long step, so every server restart would look like a dead owner).
    */
-  private areaLocks(now: Date, activeIds: string[], locks: LockFile[]): AreaLock[] {
+  private areaLocks(now: Date, activeIds: string[], locks: LockFile[], owners: ReadonlyMap<string, LockRun>, complete: boolean): AreaLock[] {
     const seen = new Map<string, string>();
     const out: AreaLock[] = [];
     for (const lock of locks) {
-      let owner: { status?: unknown; pid?: unknown };
-      try {
-        owner = JSON.parse(readFileSync(runFile(lock.runDir), "utf8")) as typeof owner;
-      } catch (e) {
-        // Missing: the tool ignores the lock. Cannot be parsed: the tool takes the owner as alive (it may be written right
-        // now), so the clock starts; only a file that stays broken for the whole interval is reported.
-        if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+      const read = owners.get(lock.runId) ?? { unreadable: true as const };
+      if ("missing" in read) continue; // the tool ignores the lock
+      if ("unreadable" in read) {
+        // The tool takes an owner it cannot read as alive (it may be written right now), so the clock starts; only an owner
+        // that stays unreadable for the whole interval is reported.
         const orphanSince = this.orphans.get(lock.key) ?? now.toISOString();
         seen.set(lock.key, orphanSince);
         out.push({ repo: lock.repo, areas: lock.areas, at: lock.at, orphanSince });
         continue;
       }
-      if (owner?.status !== "running") continue;
+      const owner = read.run;
+      if (owner.status !== "running") continue;
       const pid = owner.pid;
       if (activeIds.includes(lock.runId) || (typeof pid === "number" && pid !== process.pid && pidAlive(pid))) {
         out.push({ repo: lock.repo, areas: lock.areas, at: lock.at });
@@ -877,8 +835,69 @@ export class Monitor {
       seen.set(lock.key, orphanSince);
       out.push({ repo: lock.repo, areas: lock.areas, at: lock.at, orphanSince });
     }
+    // A read that was cut short or had gaps did not see every lock: the clocks of the keys it did not see go on.
+    if (!complete) for (const [key, since] of this.orphans) if (!seen.has(key) && !locks.some((l) => l.key === key)) seen.set(key, since);
     this.orphans = seen;
     return out;
+  }
+
+  /** The stored run of each id (the owners of the locks and the holders of the turn), read one after the other. */
+  private async storedRuns(ids: string[]): Promise<Map<string, LockRun>> {
+    const out = new Map<string, LockRun>();
+    for (const id of ids) out.set(id, await this.storedRun(id));
+    return out;
+  }
+
+  /** One run from trusted storage by id: the raw record, never `scheduler.get` (which applies markStale) and never a lock's runDir. */
+  private storedRun(id: string): Promise<LockRun> {
+    const { runsDir } = this.d;
+    if (!runsDir) {
+      // without a runs folder (tests only): what the scheduler knows
+      return Promise.resolve().then((): LockRun => {
+        const r = this.d.scheduler.get(id);
+        return r ? { run: r } : { missing: true };
+      }).catch((): LockRun => ({ unreadable: true }));
+    }
+    return this.guarded(() => readRunForLock(runsDir, id), { unreadable: true });
+  }
+
+  /** Whether each lock's marker is there, keyed `workspace|runId`: only locks that say they have one are looked at. */
+  private async markersOf(locks: readonly LockFile[], roots: readonly LockRoot[]): Promise<Map<string, boolean>> {
+    const dirOf = new Map(roots.map((r) => [r.workspace, r.dir] as const));
+    const out = new Map<string, boolean>();
+    for (const l of locks) {
+      if (l.marker !== true) continue;
+      const ws = lockWorkspaceOf(l.key);
+      const key = `${ws}|${l.runId}`;
+      const dir = dirOf.get(ws);
+      if (out.has(key)) continue;
+      // a marker that cannot be looked at counts as there (the tool counts a lock with a marker as live)
+      out.set(key, dir === undefined ? true : await this.guarded(() => markerPresent(markerPathIn(dir, l.runId)), true));
+    }
+    return out;
+  }
+
+  /**
+   * One read of the trusted storage or of a marker, with a time limit. Only one is in flight: while an earlier one has not
+   * settled, the others give `fallback` at once (uncertainty, never a release). A read that ends after its limit is still
+   * waited for by the guard, so a stalled disk holds at most one read.
+   */
+  private async guarded<T>(start: () => Promise<T>, fallback: T): Promise<T> {
+    if (this.ioPending) return fallback;
+    const work = (async () => start())().then((v): T => v, (): T => fallback);
+    const tracked = work.then(() => {
+      this.ioPending = undefined;
+    });
+    this.ioPending = tracked;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(fallback), OWNER_READ_MS);
+    });
+    try {
+      return await Promise.race([work, late]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**

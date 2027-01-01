@@ -3,7 +3,7 @@ import type { DependencyFolder } from "../containers/deps-volume.js";
 import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
 import { isHeldRunDir, writeHeldRun } from "./held-run.js";
-import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, lstatSync,mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync,mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { appendFile, lstat, open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
@@ -994,6 +994,41 @@ export async function loadRunAsync(runsDir: string, runId: string): Promise<RunS
     }
   }
   return undefined;
+}
+
+/** What a run by id was, as far as trusted storage can say (see readRunForLock). */
+export type LockRun = { run: RunSummary } | { missing: true } | { unreadable: true };
+
+/**
+ * A run by id from trusted storage, for a lock's owner: without blocking, and with the two answers kept apart. `missing` only when
+ * every runs folder could be listed and none holds the run; a folder that cannot be listed, a run.json that cannot be opened
+ * or parsed, or a run.json that is not a regular file (a pipe cannot stall the read: it is opened without waiting) is `unreadable`.
+ * Never rejects.
+ */
+export async function readRunForLock(runsDir: string, runId: string): Promise<LockRun> {
+  if (!RUN_ID_RE.test(runId)) return { missing: true };
+  const listing = await listRunsDirsAsync(runsDir);
+  const archive = await runsArchiveInAsync(runsDir);
+  for (const dir of [...listing.dirs, ...(archive ? [archive] : [])]) {
+    const file = runFile(join(dir, runId));
+    let fh: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      fh = await open(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+      if (!(await fh.stat()).isFile()) return { unreadable: true };
+      const s = fromStoredRun(parseRunText(await fh.readFile({ encoding: "utf8" })) as RunSummary);
+      return { run: dir === archive ? fromArchive(s, join(dir, runId)) : s };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+      return { unreadable: true };
+    } finally {
+      try {
+        await fh?.close();
+      } catch {
+        // a handle that fails to close is dropped
+      }
+    }
+  }
+  return listing.complete ? { missing: true } : { unreadable: true };
 }
 
 /** Reads one run from one runs folder; undefined when it is not there. */

@@ -276,10 +276,16 @@ describe("developTurnOf and lockFolder", () => {
     ]);
   });
 
-  it("is not known when the list is full, a whole list could not be read, or an active run without a lock could not be loaded", () => {
-    expect(turnOf({ locks: [lk(), lk()], max: 2 })).toBeUndefined();
-    expect(turnOf({ gaps: { all: 1, folders: [] } })).toBeUndefined();
-    expect(turnOf({ loaded: [], activeIds: ["w1"] })).toBeUndefined();
+  it("marks everything unsure, and keeps the locks it read, when the list is full, a whole list could not be read, or an active run without a lock could not be loaded", () => {
+    const cut = turnOf({ locks: [lk(), lk()], max: 2 });
+    expect(cut.unsure).toEqual(["*"]);
+    expect(cut.locks).toHaveLength(2);
+    const whole = turnOf({ gaps: { all: 1, folders: [] } });
+    expect(whole.unsure).toEqual(["*"]);
+    expect(whole.locks).toHaveLength(1);
+    const lost = turnOf({ loaded: [], activeIds: ["w1"] });
+    expect(lost.unsure).toContain("*");
+    expect(lost.locks).toHaveLength(1);
   });
 
   it("leaves only the folder unsure when one of its lock files could not be read, and keeps the other folders", () => {
@@ -307,9 +313,10 @@ describe("developTurnOf and lockFolder", () => {
     expect(out?.unsure).toEqual([]);
   });
 
-  it("leaves the folder unsure when an external holder cannot be loaded, or loads as another run", () => {
+  it("keeps an external holder that cannot be read as an anonymous holder (the tool counts an unreadable run as running), and leaves the folder unsure when it loads as another run", () => {
     const thrown = turnOf({ locks: [lk({ runId: "r7" })], loaded: [], activeIds: [], loadRun: () => { throw new Error("unreadable"); } });
-    expect(thrown?.unsure).toEqual(["default/acme_app"]);
+    expect(thrown?.unsure).toEqual([]);
+    expect(thrown?.anonymous).toEqual([{ repo: "acme_app", runId: "r7", at: "2026-10-01T10:00:00Z", workspace: "default" }]);
     const other = turnOf({ locks: [lk({ runId: "r7" })], loaded: [], activeIds: [], loadRun: () => holder({ runId: "r8" }) });
     expect(other?.unsure).toEqual(["default/acme_app"]);
   });

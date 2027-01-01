@@ -301,6 +301,10 @@ const orphanLock: Detector = {
   name: "orphan-lock",
   repair: "auto",
   description: "A lock is held by a run that is not running any more. Other runs wait for it and nothing frees it by itself.",
+  // While the lock read is unsure (cut, or with gaps), an area finding that is not listed is kept: the read failing is not a release.
+  // Otherwise, and for a run-lock finding, the 24-hour rule applies as before (abandoned).
+  clears: () => false,
+  abandoned: ({ asleep, areaLocksUnsure }, fingerprint) => !(fingerprint.startsWith("orphan-lock|area|") && areaLocksUnsure && !asleep),
   run({ now, asleep, config, areaLocks, active, queue, wokeAt }) {
     if (asleep) return [];
     const t = now.getTime();
