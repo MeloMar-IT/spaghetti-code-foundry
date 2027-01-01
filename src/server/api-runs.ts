@@ -12,9 +12,10 @@ import { runEvidenceView } from "./evidence-view.js";
 import { runTestTimesView } from "./test-times-view.js";
 import { auditAction } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
-import { briefInScope, callerWorkspaces, findScopedRepo, inWorkspaces, runInScope, seesRunId, userWorkspaces } from "./workspace-scope.js";
+import { briefInScope, callerWorkspaces, findScopedRunRepo, inWorkspaces, runInScope, seesRunId, userWorkspaces } from "./workspace-scope.js";
 import { DELETED_OWNER, isRefinementRun, ownerNames } from "../auth/run-owner.js";
 import { isRefinementFlow } from "../flow/usage.js";
+import { platformHostOf } from "../code-platforms/project.js";
 import { AnswerRefused, effectiveVars } from "../engine/runner.js";
 import { heldMessage, RunHeldError } from "../engine/run-driver.js";
 import { ANSWER_MAX_CHARS, answerRoom, runDirOf, RUN_IN_ARCHIVE, WORKSPACE_REMOVED, type RunSummary } from "../engine/state.js";
@@ -120,13 +121,13 @@ export function runsFor(ctx: ApiContext, user: User, filter: RunFilter): RunSumm
  * Every place a new run works in (#1710), whoever owns it: the repository of its final variables, the local project they name, and the
  * connected local project whose folder it uses. Without any of them the workspace the job gets.
  */
-function placesOfStart(user: User, flow: Flow, folder: string, vars: Record<string, string>): GrantTarget[] {
+function placesOfStart(user: User, flow: Flow, folder: string, vars: Record<string, string>, host?: string): GrantTarget[] {
   const name = vars.github_repo || undefined;
   const project = vars.repo_id ? getRepo(vars.repo_id) : undefined;
   const connected = flow.workspace === "empty" ? [] : listAllRepos().filter((r) => r.method === "local" && resolve(r.url) === folder);
   const projects = [...(project ? [project] : []), ...connected].map(targetOfRepo);
   if (name === undefined && projects.length) return projects;
-  return [...placesOfName(name, user.id, workspaceForJob({ githubRepo: name, owner: user.id })), ...projects];
+  return [...placesOfName(name, user.id, workspaceForJob({ githubRepo: name, owner: user.id, host }), host), ...projects];
 }
 
 export type ResumeAction ="resume" | "approve" | "reject";
@@ -311,28 +312,28 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
       if (given === undefined) {
         // A repository from the flow or the folder is fine only when it is one of the user's own.
         const dflt = runVars.github_repo;
-        if (dflt !== undefined && !guardedRepos(ctx, () => findScopedRepo(user, dflt) !== undefined)) {
+        if (dflt !== undefined && !guardedRepos(ctx, () => findScopedRunRepo(user, dflt, ctx.config()) !== undefined)) {
           const input = flow.publish?.vars.github_repo?.mode === "input";
           throw new HttpError(403, input ? 'set the var "github_repo" to one of your repositories' : "this flow works on a repository that is not one of yours");
         }
       } else if (given === "" || given.toLowerCase() === "owner/repo") {
         throw new HttpError(403, 'set the var "github_repo" to one of your repositories');
-      } else if (!guardedRepos(ctx, () => findScopedRepo(user, given) !== undefined)) {
+      } else if (!guardedRepos(ctx, () => findScopedRunRepo(user, given, ctx.config()) !== undefined)) {
         throw new HttpError(403, `"${given}" is not one of your repositories`);
       }
       // release-build: a user builds the default branch only (the repository's mainBranch setting, else main).
       if (isReleaseBuildFlow(flow)) {
         const repoName = runVars.github_repo ?? "";
-        const dflt = guardedRepos(ctx, () => findScopedRepo(user, repoName)?.settings?.mainBranch) ?? "main";
+        const dflt = guardedRepos(ctx, () => findScopedRunRepo(user, repoName, ctx.config())?.settings?.mainBranch) ?? "main";
         runVars = checkReleaseRef(flow, vars, runVars, dflt);
       }
       // The roles granted to the account (#1702): start-work, and release for a release build, on the repository the run works on.
       // A repository lookup that fails answers a sanitized 500: the run does not start.
       if (user.grants?.length) {
         const name = runVars.github_repo;
-        const rec = name === undefined ? undefined : guardedRepos(ctx, () => findScopedRepo(user, name));
+        const rec = name === undefined ? undefined : guardedRepos(ctx, () => findScopedRunRepo(user, name, ctx.config()));
         // without a repository the run is in the workspace of the job, so the workspace grants still apply
-        const target = rec ? targetOfRepo(rec) : { workspace: workspaceForJob({ githubRepo: name, owner: user.id }) };
+        const target = rec ? targetOfRepo(rec) : { workspace: workspaceForJob({ githubRepo: name, owner: user.id, host: platformHostOf(ctx.config(), name)?.host }) };
         requirePermission(ctx, user, isReleaseBuildFlow(flow) ? ["start-work", "release"] : ["start-work"], target);
       }
     }
@@ -345,7 +346,7 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
         runVars = effectiveVars(flow, repo, vars, (m) => opts.log?.(m));
         frozen = true;
       }
-      const places = guardedRepos(ctx, () => placesOfStart(user, flow, repo, runVars));
+      const places = guardedRepos(ctx, () => placesOfStart(user, flow, repo, runVars, platformHostOf(ctx.config(), runVars.github_repo)?.host));
       // a request that disconnects while the decider is asked is not submitted (its slot is released when the decider settles)
       if (!(await askWhileOpen(res, user, isReleaseBuildFlow(flow) ? ["start-work", "release"] : ["start-work"], places))) return true;
     }

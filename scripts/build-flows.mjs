@@ -1200,12 +1200,21 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
       type: "shell",
       repo_access: true,
       jump_only: true,
-      description: "Decide the technical questions and plan again, or post why the issue can't be planned yet and stop (resumes when someone replies)",
-      max_visits: 3,
-      routes: [{ if: "^DECIDED: went_on\\s*$", goto: "pull_ticket" }],
+      description: "Decide the technical questions and plan again (questions that come back are investigated in the code once first), or post why the issue can't be planned yet and stop (resumes when someone replies)",
+      // 4 visits: two rounds that went on, the one that asked for the investigation, and its result coming back here.
+      max_visits: 4,
+      routes: [{ if: "^DECIDED: went_on\\s*$", goto: "pull_ticket" }, { if: "^DECIDED: investigate\\s*$", goto: "investigate_questions" }],
       resume_from: "pull_ticket",
       run: [
         FRESH_PLAN,
+        // The result of post_investigation comes back here. It counts only when it belongs to this planner round (newer than the plan)
+        // and was not seen yet (newer than this step's last visit), and only an asked or gave_up result stops here: went_on goes to pull_ticket itself.
+        'pi="${FACTORY_RAN_POST_INVESTIGATION:-0}"',
+        'if [ "$pi" -gt "${FACTORY_RAN_PLAN:-0}" ] && [ "$pi" -gt "${FACTORY_RAN_SEND_BACK:-0}" ] && printf \'%s\\n\' "$FACTORY_OUT_POST_INVESTIGATION" | grep -qE \'^DECIDED: (asked|gave_up)[[:space:]]*$\'; then',
+        '  printf \'%s\\n\' "$FACTORY_OUT_POST_INVESTIGATION" | sed \'/^DECIDED:/d\'',
+        '  if printf \'%s\\n\' "$FACTORY_OUT_POST_INVESTIGATION" | grep -qE \'^DECIDED: gave_up[[:space:]]*$\'; then exit 4; fi',
+        "  exit 0",
+        "fi",
         `out=$(printf '%s\\n' ${SPLIT_OUT}| sed '/^SKILL_REQUEST:/d; /^DECIDED:/d')`,
         'status=$(printf \'%s\\n\' "$out" | sed -n \'s/^PLAN_STATUS: *\\([A-Z_]*\\).*/\\1/p\' | tail -1)',
         "# NEEDS_INFO: tools/decide-questions.mjs decides the technical questions, posts the one comment and records the round.",
@@ -1215,8 +1224,10 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         // An owner_action question (only a person can do it, e.g. edit the issue text) is never answered by auto_defaults: its comment asks the person.
         '  fq="$FACTORY_FIRST_PLANNER_QUESTIONS"; nq="$FACTORY_NEXT_PLANNER_QUESTIONS"',
         '  if printf \'%s\\n\' "$out" | grep -qiE \'[*][*][[:space:]]*kind[^a-z]*owner[[:space:]_-]*action\'; then fq="$FACTORY_FIRST_PLANNER_QUESTIONS_PERSON"; nq="$FACTORY_NEXT_PLANNER_QUESTIONS_PERSON"; fi',
-        '  body=$(printf \'%s\\n\' "$out" | sed \'/^PLAN_STATUS:/d\' | FACTORY_NEW_ROUND="$new" FACTORY_FIRST_PLANNER_QUESTIONS="$fq" FACTORY_NEXT_PLANNER_QUESTIONS="$nq" node "$FACTORY_TOOLS/decide-questions.mjs" post-plan "{{run.dir}}" 2>&1); code=$?',
+        '  body=$(printf \'%s\\n\' "$out" | sed \'/^PLAN_STATUS:/d\' | FACTORY_NEW_ROUND="$new" FACTORY_INVESTIGATE=1 FACTORY_FIRST_PLANNER_QUESTIONS="$fq" FACTORY_NEXT_PLANNER_QUESTIONS="$nq" node "$FACTORY_TOOLS/decide-questions.mjs" post-plan "{{run.dir}}" 2>&1); code=$?',
         '  if [ "$code" -eq 3 ]; then printf \'%s\\n\' "$body"; echo "DECIDED: went_on"; exit 0; fi',
+        // The questions came back: investigate the technical ones in the code once (nothing is posted yet).
+        '  if [ "$code" -eq 5 ]; then printf \'%s\\n\' "$body"; echo "DECIDED: investigate"; exit 0; fi',
         '  if [ "$code" -ne 0 ]; then printf \'%s\\n\' "$body"; exit "$code"; fi',
         "else",
         '  park=""; extra=""',
@@ -1256,8 +1267,72 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
       ].join("\n"),
       on_success: "stop",
     },
+    // Questions that came back after the Foundry decided its technical ones are investigated in the code once (read-only), then
+    // post_investigation decides them in one comment or asks the person as today. Only the technical questions can be decided.
+    {
+      id: "investigate_questions",
+      type: "claude",
+      model: PLANNER_MODEL,
+      effort: "high",
+      jump_only: true,
+      max_visits: 1,
+      max_budget_usd: 3,
+      permission_mode: "dontAsk",
+      allowed_tools: ["Read", "Glob", "Grep"],
+      description: "Read-only: check the technical questions that came back in the code once, so the Foundry can decide them itself",
+      prompt: [
+        "Investigate these questions in the code, once, so the Foundry can decide them itself. Do NOT modify files.",
+        "",
+        "Below are the questions the planner asks again and what the Foundry already decided for this issue.",
+        "For every question of kind technical: look in the code, the docs and the tests, and rewrite it with the same number and",
+        "the same title, in this form:",
+        "  **Q<n>. <the same title>**",
+        "  **Kind:** technical",
+        "  <what the code shows, with the paths you read>",
+        "  **Recommendation:** <the answer you would pick> — <why>",
+        "The recommendation is a real answer, never `none`. Keep an earlier decision or answer that still fits.",
+        "Copy every question of another kind (product, policy, owner_action) word for word; the Foundry asks the person those.",
+        "Write only the questions, no plan.",
+        "",
+        "{{context.index}}",
+        "",
+        "=== QUESTIONS AND EARLIER DECISIONS ===",
+        "{{steps.send_back.output}}",
+        "",
+        "End with exactly one line: INVESTIGATION: DONE",
+      ].join("\n"),
+      on_success: "post_investigation",
+      on_failure: "post_investigation",
+    },
+    {
+      id: "post_investigation", on_failure: "fail",
+      type: "shell",
+      repo_access: true,
+      jump_only: true,
+      description: "Decide the investigated technical questions in one comment and plan again, or post the questions as today and ask the person",
+      max_visits: 2,
+      routes: [{ if: "^DECIDED: went_on\\s*$", goto: "pull_ticket" }],
+      resume_from: "pull_ticket",
+      run: [
+        FRESH_PLAN,
+        `out=$(printf '%s\\n' ${SPLIT_OUT}| sed '/^SKILL_REQUEST:/d; /^DECIDED:/d')`,
+        'fq="$FACTORY_FIRST_PLANNER_QUESTIONS"; nq="$FACTORY_NEXT_PLANNER_QUESTIONS"',
+        'if printf \'%s\\n\' "$out" | grep -qiE \'[*][*][[:space:]]*kind[^a-z]*owner[[:space:]_-]*action\'; then fq="$FACTORY_FIRST_PLANNER_QUESTIONS_PERSON"; nq="$FACTORY_NEXT_PLANNER_QUESTIONS_PERSON"; fi',
+        // Only an answer of this round counts; a step that failed or said nothing is no investigation (the tool then asks the person).
+        'inv="$FACTORY_OUT_INVESTIGATE_QUESTIONS"',
+        'if [ "${FACTORY_RAN_INVESTIGATE_QUESTIONS:-0}" -le "${FACTORY_RAN_SEND_BACK:-0}" ] || [ -n "$FACTORY_FAILED_INVESTIGATE_QUESTIONS" ]; then inv=""; fi',
+        'body=$(printf \'%s\\n\' "$out" | sed \'/^PLAN_STATUS:/d\' | FACTORY_NEW_ROUND=0 FACTORY_INVESTIGATE=1 FACTORY_INVESTIGATION="$inv" FACTORY_FIRST_PLANNER_QUESTIONS="$fq" FACTORY_NEXT_PLANNER_QUESTIONS="$nq" node "$FACTORY_TOOLS/decide-questions.mjs" post-investigation "{{run.dir}}" 2>&1); code=$?',
+        'if [ "$code" -eq 3 ]; then printf \'%s\\n\' "$body"; echo "DECIDED: went_on"; exit 0; fi',
+        'if [ "$code" -eq 0 ]; then printf \'%s\\n\' "$body"; echo "DECIDED: asked"; exit 0; fi',
+        'if [ "$code" -eq 4 ]; then printf \'%s\\n\' "$body"; echo "DECIDED: gave_up"; exit 0; fi',
+        'printf \'%s\\n\' "$body"; exit "$code"',
+      ].join("\n"),
+      on_success: "send_back",
+    },
     ...(alreadyFixed ? alreadyFixedSteps() : []),
 ];
+// The steps that decide or ask the questions of a plan: issue-code-daily has only these of the planning steps.
+const QUESTION_STEP_IDS = ["send_back", "investigate_questions", "post_investigation"];
 
 write("issue-plan", {
   title: "Plan a GitHub issue and post the plan (label-driven)",
@@ -1272,6 +1347,7 @@ write("issue-plan", {
     "   ├─ WAITS_FOR #N → recorded in Depends on → stop (continues when #N is done; an invalid wait is asked)",
     "   └─ NEEDS_INFO / NOT_CODE / TOO_BIG → post why → stop (resumes and re-plans when you reply)",
     "     (technical questions with a recommendation: the Foundry decides them, posts them and plans again)",
+    "     (questions that come back: the technical ones are investigated in the code once, decided in one comment, and planned again)",
   ],
 }, {
   description: "Plan an issue with Opus (xhigh effort), have the reviewer (Codex by default) check it against the code, revise, post; send back unclear/non-code/too-big issues",
@@ -1995,7 +2071,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const RISKY_STALE = (source, onError) => RISKY_APPROVAL + ' mark-stale "{{run.dir}}" ' + source + ' || ' + onError;
   // The check of one step: the story's own (`risky_check`) and the hotfix's recheck after a repair of the merge (`risky_check_back`,
   // which holds the develop lock and so has a shorter deadline). A code change after the approval is checked again by these.
-  const riskyCheckStep = (id, { ok, missing, none, after, sec, failTo }) => ({
+  // `slotWait`: the step that a check which only lacked a test slot (the tool's RISKY_WAIT line, #2133) goes to instead of failing.
+  const riskyCheckStep = (id, { ok, missing, none, after, sec, failTo, slotWait }) => ({
     id,
     type: "shell",
     on_failure: failTo ?? "fail",
@@ -2012,15 +2089,16 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
       'out="{{run.dir}}/risky-step.out"; rm -f "$out" "$out.code"',
       '{ node "$FACTORY_TOOLS/risky-check.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" 2>&1; echo "$?" > "$out.code"; } | tee "$out"',
-      'code=$(cat "$out.code" 2>/dev/null); last=$(grep \'^RISKY: \' "$out" 2>/dev/null | tail -1); rm -f "$out" "$out.code"',
+      'code=$(cat "$out.code" 2>/dev/null); last=$(grep \'^RISKY: \' "$out" 2>/dev/null | tail -1); ' + (slotWait ? 'slot=$(grep -c \'^RISKY_WAIT: \' "$out" 2>/dev/null || true); ' : "") + 'rm -f "$out" "$out.code"',
       'case "${code:-x}:$last" in',
       '  "0:RISKY: none"|"0:RISKY: ok"|"1:RISKY: missing") exit 0 ;;',
-      '  "3:RISKY: cannot-check") echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;',
+      ...(slotWait ? ['  "3:RISKY: cannot-check") if [ "${slot:-0}" -gt 0 ]; then echo "WAIT_TEST_SLOT: no test slot came free for the chain tests — the run steps aside and runs them again later"; exit 0; fi; echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;'] : []),
+      ...(slotWait ? [] : ['  "3:RISKY: cannot-check") echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;']),
       '  *) echo "risky check: the check gave no verdict (exit ${code:-unknown}) — the run stops here" ;;',
       "esac",
       "exit 1",
     ].join("\n"),
-    routes: [{ if: "^RISKY: ok\\s*$", goto: ok }, { if: "^RISKY: none\\s*$", goto: none }, { if: "^RISKY: missing\\s*$", goto: missing }],
+    routes: [...(slotWait ? [{ if: "^WAIT_TEST_SLOT:", goto: slotWait }] : []), { if: "^RISKY: ok\\s*$", goto: ok }, { if: "^RISKY: none\\s*$", goto: none }, { if: "^RISKY: missing\\s*$", goto: missing }],
     on_success: after,
   });
   // The reliability review: for the story, and for the hotfix's recheck (`back`: no fix round, a blocking finding stops it).
@@ -2095,7 +2173,21 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const riskySteps = () => {
     const [runTests3, fixTests3] = tests("run_tests_3", "fix_tests_3", "risky_check");
     return [
-      riskyCheckStep("risky_check", { ok: "reliability_review", none: "risky_approve", missing: "risky_round", after: "docs" }),
+      riskyCheckStep("risky_check", { ok: "reliability_review", none: "risky_approve", missing: "risky_round", after: "docs", slotWait: "wait_for_test_slot" }),
+      // No test slot came free for the chain tests (#2133): the run stops without holding a runner slot, and the watcher goes on with it
+      // later (the reason "stopped at step "wait_…""). The engine sends a run that took code areas back through claim_areas first.
+      // No count and no cap: every attempt is bounded by the tool's deadline, and nothing is written here that a restart could repeat.
+      {
+        id: "wait_for_test_slot",
+        type: "shell",
+        jump_only: true,
+        on_failure: "fail",
+        resume_from: "risky_check",
+        max_visits: 1000,
+        description: "No test slot came free for the chain tests: stop without holding a slot; the run goes on with the chain tests later (gitflow takes its code areas back first)",
+        run: 'echo "waiting for a test slot: no test slot came free for the chain tests; the run steps aside and runs them again when it goes on"',
+        on_success: "stop",
+      },
       {
         id: "risky_round",
         type: "shell",
@@ -3110,7 +3202,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     },
     // A rejected split stops the run and keeps the unfinished work: the daily flow has no planner to plan again,
     // and pull_ticket → daily_branch would reset the folder and code the issue straight away.
-    steps: [...dailySteps, dailyForceSplit, planPhase("risk_gate").find((x) => x.id === "send_back"), ...splitSteps.map((x) => (x.id === "approve_split" ? { ...x, on_failure: "stop" } : x))],
+    steps: [...dailySteps, dailyForceSplit, ...planPhase("risk_gate").filter((x) => QUESTION_STEP_IDS.includes(x.id)), ...splitSteps.map((x) => (x.id === "approve_split" ? { ...x, on_failure: "stop" } : x))],
   });
 
   // A local project (github_repo "local:…"): the run clones the owner's folder, keeps feature branches in its own workspace, and

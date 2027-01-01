@@ -602,6 +602,9 @@ else if (prompt.includes("CI failed on this branch")) {
   }
   if (process.env.FAKE_RESOLVE_NO_RESULT) noResult = true;
   canned = files.map((f) => `- ${f}: kept both${process.env.FAKE_RESOLVE_PICK ? " with conflict-pick" : ""}`).join("\n") || "nothing to resolve";
+} else if (prompt.includes("Investigate these questions in the code")) {
+  // The one investigation of questions that came back (investigate_questions). FAKE_INVESTIGATE replaces the answer (default: an answer that cannot be used).
+  canned = process.env.FAKE_INVESTIGATE ?? "The fake did not investigate.";
 } else if (prompt.includes("Check each review point in the code")) {
   if (process.env.FAKE_REVISE_COST) cost = Number(process.env.FAKE_REVISE_COST);
   canned = process.env.FAKE_REVISE ?? "## Goal\nAdd feature.txt (revised)\n## Review notes\n- adopted: add an edge-case test\nPLAN_STATUS: READY";

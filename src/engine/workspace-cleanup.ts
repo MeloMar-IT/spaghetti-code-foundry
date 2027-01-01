@@ -51,8 +51,12 @@ export interface WorkspaceCleanupOptions {
   isBusy: (runId: string) => boolean;
   /** True while the run is queued or active in this server. Asked under the driver lock, so it must not read that lock. */
   isScheduled: (runId: string) => boolean;
-  /** Ids and folders of the runs that hold a code area (see tools/area-lock and running.ts). */
-  holders: () => ReadonlySet<string>;
+  /**
+   * Ids and folders of the runs that hold a code area (see tools/area-lock and running.ts). With `complete: false` the lock read
+   * left something out (a lock file or folder that could not be read, or a cut list): no workspace is removed then, because
+   * a lock that could not be read may name any run.
+   */
+  holders: () => ReadonlySet<string> | { ids: ReadonlySet<string>; complete: boolean };
   now?: () => number;
   log?: (line: string) => void;
   /** Gives the event loop a turn between two runs (default: setImmediate). */
@@ -294,6 +298,12 @@ export async function removeLeftoverWorkspaces(o: WorkspaceCleanupOptions, only?
   return result;
 }
 
+/** The holder set of the options, with whether the lock read behind it was complete. A plain set counts as complete. */
+function holdersOf(o: Pick<WorkspaceCleanupOptions, "holders">): { ids: ReadonlySet<string>; complete: boolean } {
+  const h = o.holders();
+  return "ids" in h ? h : { ids: h, complete: true };
+}
+
 /**
  * Removes the `workspace/` folder of runs that ended more than `days` days ago (at most `LOW_DISK_KEEP_DAYS` while the
  * disk is nearly full). The same runs, and the archived ones past the same time, also lose what tools left in `home/`
@@ -355,13 +365,18 @@ export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<Works
         keep("an earlier removal is not finished");
         continue;
       }
-      const holders = o.holders();
+      const held = holdersOf(o);
+      const holders = held.ids;
       if (o.isBusy(b.runId) || o.isBusy(b.dirName)) {
         keep("running or queued");
         continue;
       }
       if (holders.has(b.runId) || holders.has(b.dirName) || holders.has(resolve(runDir))) {
         keep("holds a code area");
+        continue;
+      }
+      if (!held.complete) {
+        keep("a lock folder could not be read");
         continue;
       }
       // One run.json at a time, never all at once.
@@ -405,8 +420,9 @@ export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<Works
     runsDir: o.runsDir,
     due: (name, runDir) => {
       try {
-        const holders = o.holders();
-        if (o.isBusy(name) || holders.has(name) || holders.has(resolve(runDir))) return false;
+        const held = holdersOf(o);
+        const holders = held.ids;
+        if (o.isBusy(name) || holders.has(name) || holders.has(resolve(runDir)) || !held.complete) return false;
         const s = loadRun(o.runsDir, name);
         if (!s || !ENDED.has(s.status)) return false;
         // The disk is read again for each run: a disk that got room in this pass keeps the younger homes.

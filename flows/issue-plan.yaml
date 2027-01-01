@@ -10,6 +10,7 @@
 #    ├─ WAITS_FOR #N → recorded in Depends on → stop (continues when #N is done; an invalid wait is asked)
 #    └─ NEEDS_INFO / NOT_CODE / TOO_BIG → post why → stop (resumes and re-plans when you reply)
 #      (technical questions with a recommendation: the Foundry decides them, posts them and plans again)
+#      (questions that come back: the technical ones are investigated in the code once, decided in one comment, and planned again)
 # ────────────────────────────────────────────────────────────────────────
 name: issue-plan
 description: Plan an issue with Opus (xhigh effort), have the reviewer (Codex by default) check it against the code, revise, post; send back unclear/non-code/too-big issues
@@ -361,11 +362,13 @@ steps:
     type: shell
     repo_access: true
     jump_only: true
-    description: Decide the technical questions and plan again, or post why the issue can't be planned yet and stop (resumes when someone replies)
-    max_visits: 3
+    description: Decide the technical questions and plan again (questions that come back are investigated in the code once first), or post why the issue can't be planned yet and stop (resumes when someone replies)
+    max_visits: 4
     routes:
       - if: "^DECIDED: went_on\\s*$"
         goto: pull_ticket
+      - if: "^DECIDED: investigate\\s*$"
+        goto: investigate_questions
     resume_from: pull_ticket
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
@@ -380,6 +383,12 @@ steps:
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
       # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
       fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
+      pi="${FACTORY_RAN_POST_INVESTIGATION:-0}"
+      if [ "$pi" -gt "${FACTORY_RAN_PLAN:-0}" ] && [ "$pi" -gt "${FACTORY_RAN_SEND_BACK:-0}" ] && printf '%s\n' "$FACTORY_OUT_POST_INVESTIGATION" | grep -qE '^DECIDED: (asked|gave_up)[[:space:]]*$'; then
+        printf '%s\n' "$FACTORY_OUT_POST_INVESTIGATION" | sed '/^DECIDED:/d'
+        if printf '%s\n' "$FACTORY_OUT_POST_INVESTIGATION" | grep -qE '^DECIDED: gave_up[[:space:]]*$'; then exit 4; fi
+        exit 0
+      fi
       out=$(printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"| sed '/^SKILL_REQUEST:/d; /^DECIDED:/d')
       status=$(printf '%s\n' "$out" | sed -n 's/^PLAN_STATUS: *\([A-Z_]*\).*/\1/p' | tail -1)
       # NEEDS_INFO: tools/decide-questions.mjs decides the technical questions, posts the one comment and records the round.
@@ -387,8 +396,9 @@ steps:
         new=1; [ "${FACTORY_RAN_SEND_BACK:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && new=0
         fq="$FACTORY_FIRST_PLANNER_QUESTIONS"; nq="$FACTORY_NEXT_PLANNER_QUESTIONS"
         if printf '%s\n' "$out" | grep -qiE '[*][*][[:space:]]*kind[^a-z]*owner[[:space:]_-]*action'; then fq="$FACTORY_FIRST_PLANNER_QUESTIONS_PERSON"; nq="$FACTORY_NEXT_PLANNER_QUESTIONS_PERSON"; fi
-        body=$(printf '%s\n' "$out" | sed '/^PLAN_STATUS:/d' | FACTORY_NEW_ROUND="$new" FACTORY_FIRST_PLANNER_QUESTIONS="$fq" FACTORY_NEXT_PLANNER_QUESTIONS="$nq" node "$FACTORY_TOOLS/decide-questions.mjs" post-plan "{{run.dir}}" 2>&1); code=$?
+        body=$(printf '%s\n' "$out" | sed '/^PLAN_STATUS:/d' | FACTORY_NEW_ROUND="$new" FACTORY_INVESTIGATE=1 FACTORY_FIRST_PLANNER_QUESTIONS="$fq" FACTORY_NEXT_PLANNER_QUESTIONS="$nq" node "$FACTORY_TOOLS/decide-questions.mjs" post-plan "{{run.dir}}" 2>&1); code=$?
         if [ "$code" -eq 3 ]; then printf '%s\n' "$body"; echo "DECIDED: went_on"; exit 0; fi
+        if [ "$code" -eq 5 ]; then printf '%s\n' "$body"; echo "DECIDED: investigate"; exit 0; fi
         if [ "$code" -ne 0 ]; then printf '%s\n' "$body"; exit "$code"; fi
       else
         park=""; extra=""
@@ -420,6 +430,76 @@ steps:
       fi
       printf '%s\n' "$body"
     on_success: stop
+  - id: investigate_questions
+    type: claude
+    model: claude-opus-5-5
+    effort: high
+    jump_only: true
+    max_visits: 1
+    max_budget_usd: 3
+    permission_mode: dontAsk
+    allowed_tools:
+      - Read
+      - Glob
+      - Grep
+    description: "Read-only: check the technical questions that came back in the code once, so the Foundry can decide them itself"
+    prompt: |-
+      Investigate these questions in the code, once, so the Foundry can decide them itself. Do NOT modify files.
+
+      Below are the questions the planner asks again and what the Foundry already decided for this issue.
+      For every question of kind technical: look in the code, the docs and the tests, and rewrite it with the same number and
+      the same title, in this form:
+        **Q<n>. <the same title>**
+        **Kind:** technical
+        <what the code shows, with the paths you read>
+        **Recommendation:** <the answer you would pick> — <why>
+      The recommendation is a real answer, never `none`. Keep an earlier decision or answer that still fits.
+      Copy every question of another kind (product, policy, owner_action) word for word; the Foundry asks the person those.
+      Write only the questions, no plan.
+
+      {{context.index}}
+
+      === QUESTIONS AND EARLIER DECISIONS ===
+      {{steps.send_back.output}}
+
+      End with exactly one line: INVESTIGATION: DONE
+    on_success: post_investigation
+    on_failure: post_investigation
+  - id: post_investigation
+    on_failure: fail
+    type: shell
+    repo_access: true
+    jump_only: true
+    description: Decide the investigated technical questions in one comment and plan again, or post the questions as today and ask the person
+    max_visits: 2
+    routes:
+      - if: "^DECIDED: went_on\\s*$"
+        goto: pull_ticket
+    resume_from: pull_ticket
+    run: |-
+      fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
+      fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
+      fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
+      fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
+      fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
+      # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
+      fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
+      fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      # A fitted plan (fit_plan) counts only when it is newer than the plan and the revision it rewrote.
+      fresh "$FACTORY_RAN_FIT_PLAN" && [ "$FACTORY_RAN_FIT_PLAN" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_FIT_PLAN=""
+      out=$(printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"| sed '/^SKILL_REQUEST:/d; /^DECIDED:/d')
+      fq="$FACTORY_FIRST_PLANNER_QUESTIONS"; nq="$FACTORY_NEXT_PLANNER_QUESTIONS"
+      if printf '%s\n' "$out" | grep -qiE '[*][*][[:space:]]*kind[^a-z]*owner[[:space:]_-]*action'; then fq="$FACTORY_FIRST_PLANNER_QUESTIONS_PERSON"; nq="$FACTORY_NEXT_PLANNER_QUESTIONS_PERSON"; fi
+      inv="$FACTORY_OUT_INVESTIGATE_QUESTIONS"
+      if [ "${FACTORY_RAN_INVESTIGATE_QUESTIONS:-0}" -le "${FACTORY_RAN_SEND_BACK:-0}" ] || [ -n "$FACTORY_FAILED_INVESTIGATE_QUESTIONS" ]; then inv=""; fi
+      body=$(printf '%s\n' "$out" | sed '/^PLAN_STATUS:/d' | FACTORY_NEW_ROUND=0 FACTORY_INVESTIGATE=1 FACTORY_INVESTIGATION="$inv" FACTORY_FIRST_PLANNER_QUESTIONS="$fq" FACTORY_NEXT_PLANNER_QUESTIONS="$nq" node "$FACTORY_TOOLS/decide-questions.mjs" post-investigation "{{run.dir}}" 2>&1); code=$?
+      if [ "$code" -eq 3 ]; then printf '%s\n' "$body"; echo "DECIDED: went_on"; exit 0; fi
+      if [ "$code" -eq 0 ]; then printf '%s\n' "$body"; echo "DECIDED: asked"; exit 0; fi
+      if [ "$code" -eq 4 ]; then printf '%s\n' "$body"; echo "DECIDED: gave_up"; exit 0; fi
+      printf '%s\n' "$body"; exit "$code"
+    on_success: send_back
   - id: post_plan
     on_failure: fail
     type: shell

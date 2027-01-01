@@ -277,6 +277,8 @@ describe("phase and now sentence", () => {
     expect(now(run({ status: "waiting" }))).toBe(T.waiting);
     expect(now(run({ status: "stopped", questions: "Which db?" }))).toBe(T.questions);
     expect(now(run({ status: "stopped" }))).toBe(T.stopped);
+    // a run that stepped aside for a test slot waits in the queue (#2133)
+    expect(now(run({ status: "stopped", next: { kind: "queued" } }))).toBe(T.queued);
     expect(now(run({ status: "failed" }))).toBe(T.failed);
     expect(now(run({ status: "cancelled" }))).toBe(T.cancelled);
     expect(now(run({ status: "succeeded" }))).toBe(T.succeeded);
