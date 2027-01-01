@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunSummary } from "../src/engine/state.js";
 import { detectableTime, mergeFindings, readFindings, saveFindings } from "../src/monitor/findings.js";
-import type { OutcomeFacts } from "../src/outcome-facts.js";
+import type { EvidenceEvent } from "../src/evidence/schema.js";
+import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
+import type { PolicyDecision } from "../src/policy/schema.js";
+import { outcomeFactsOf, type OutcomeFacts } from "../src/outcome-facts.js";
 import { UpRecorder, downBetween, markUp, noteRelease, readReleases, readUpFile, recordRelease, releasesFile, upFile, upMinutes, type UpRecord } from "../src/reliability/record.js";
 import { DEFAULT_SETTINGS, TARGET_DEFINITIONS, TARGET_IDS, budgetOf, computeReliability, faultEvents, redIntervals, releaseEvents, storyEvents, type ReliabilityInput } from "../src/reliability/targets.js";
 import { ConfigSchema } from "../src/config.js";
@@ -76,6 +79,50 @@ describe("stories done without help (target 1)", () => {
     const { events } = storyEvents(runs, fx);
     expect(events.filter((e) => e.good)).toHaveLength(1);
     expect(events.filter((e) => !e.good)).toHaveLength(3);
+  });
+
+  it("does not count a resume the Foundry made itself as help, but counts one by a person or of an unknown maker (#2139)", () => {
+    const own = run(1);
+    const person = run(2);
+    const runs = [own, person];
+    const fx = facts(runs, { [own.runId]: { resumes: 2, personResumes: 0 }, [person.runId]: { resumes: 1, personResumes: 1 } });
+    expect(storyEvents(runs, fx).events.map((e) => e.good).sort((a, b) => Number(a) - Number(b))).toEqual([false, true]);
+  });
+
+  it("counts every resume when the record of the run is not whole (#2139)", () => {
+    const incomplete = run(1);
+    const noCount = run(2);
+    const earlier = run(3, { resumes: 1, finishedAt: ago(8 * HOUR) });
+    const noFacts = run(3);
+    const runs = [incomplete, noCount, earlier, noFacts];
+    const fx = facts(runs, {
+      [incomplete.runId]: { resumes: 1, personResumes: 0, evidence: { stream: true, read: true, manifest: true, incomplete: true } },
+      [noCount.runId]: { resumes: 1 },
+    });
+    fx.delete(earlier.runId);
+    const { events } = storyEvents(runs, fx);
+    expect(events).toHaveLength(3);
+    expect(events.every((e) => !e.good)).toBe(true);
+  });
+
+  it("counts a story whose stream lost its only resume as bad, with the real facts (#2139)", () => {
+    const r = run(1, { resumes: 1 });
+    const decision: PolicyDecision = { policy: { id: "p", version: "1" }, boundary: "push", mode: "enforce", outcome: "allow", reasonCode: "policy.no-rule-matched", version: 1, packSha256: "a".repeat(64), inputSha256: "b".repeat(64), evaluatedAt: ago(4 * HOUR) };
+    const evs = [
+      { version: EVIDENCE_EVENT_VERSION, id: "e1", seq: 1, runId: r.runId, time: ago(5 * HOUR), type: "run.started" },
+      { version: EVIDENCE_EVENT_VERSION, id: "e3", seq: 2, runId: r.runId, time: ago(4 * HOUR), type: "policy.decided", decision },
+      { version: EVIDENCE_EVENT_VERSION, id: "e2", seq: 3, runId: r.runId, time: ago(4 * HOUR), type: "run.completed" },
+    ] satisfies EvidenceEvent[];
+    const f = outcomeFactsOf(r, evs, { stream: true, read: true, manifest: true, incomplete: false });
+    expect(f.personResumes).toBeUndefined();
+    expect(storyEvents([r], new Map([[r.runId, f]])).events.map((e) => e.good)).toEqual([false]);
+  });
+
+  it("keeps a story with only the Foundry's own resumes within the budget (#2139)", () => {
+    const runs = Array.from({ length: 10 }, (_, i) => run(i + 1));
+    const fx = facts(runs, { [runs[9]!.runId]: { resumes: 2, personResumes: 0 } });
+    const t = result({ ...empty(), runs, facts: fx }, "stories_unaided");
+    expect(t).toMatchObject({ good: 10, bad: 0 });
   });
 
   it("counts a story whose newest run failed as bad, and leaves out one that is still open, cancelled or a pull request", () => {
