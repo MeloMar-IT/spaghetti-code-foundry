@@ -11,7 +11,9 @@ import { backLines, readBudgetFile, setOverride, settleBudget } from "../src/rel
 import { markUp, type UpRecord } from "../src/reliability/record.js";
 import { DEFAULT_SETTINGS, computeReliability, pendingAnalysis, pendingBadStories, type ReliabilityInput } from "../src/reliability/targets.js";
 import { deliveryEvidenceUncertain } from "../src/server/budget-service.js";
-import type { OutcomeFacts } from "../src/outcome-facts.js";
+import type { EvidenceEvent } from "../src/evidence/schema.js";
+import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
+import { outcomeFactsOf, type OutcomeFacts } from "../src/outcome-facts.js";
 import { reliabilityRoutes } from "../src/server/api-reliability.js";
 import { epicOf } from "../src/queue/issue-list.js";
 
@@ -100,6 +102,24 @@ describe("stories still running that already needed help (#2036)", () => {
   it("finds a waiting run that was resumed, with no facts", () => {
     const r = openRun(12, "waiting", { resumes: 1 });
     expect(pendingBadStories([r], new Map())).toEqual({ count: 1, issues: [12] });
+  });
+
+  it("counts only the resumes a person made on an ended run (#2139)", () => {
+    const own = [story(40), openRun(40)];
+    expect(pendingOf(own, { [own[0]!.runId]: { delivered: false, resumes: 1, personResumes: 0 } }).count).toBe(0);
+    const person = [story(41), openRun(41)];
+    expect(pendingOf(person, { [person[0]!.runId]: { delivered: false, resumes: 1, personResumes: 1 } })).toEqual({ count: 1, issues: [41] });
+  });
+
+  it("counts the recorded resumes when the evidence of an ended run lost one (#2139)", () => {
+    const ended = story(42, { resumes: 1 });
+    const evs = [
+      { version: EVIDENCE_EVENT_VERSION, id: "e1", seq: 1, runId: ended.runId, time: ago(5 * HOUR), type: "run.started" },
+      { version: EVIDENCE_EVENT_VERSION, id: "e2", seq: 2, runId: ended.runId, time: ago(4 * HOUR), type: "run.completed" },
+    ] satisfies EvidenceEvent[];
+    const lost = { ...outcomeFactsOf(ended, evs, { stream: true, read: true, manifest: true, incomplete: false }), delivered: false };
+    const open = openRun(42);
+    expect(pendingBadStories([ended, open], new Map([[ended.runId, lost], ...factsFor([open])]))).toEqual({ count: 1, issues: [42] });
   });
 
   it("finds an undelivered run with a decided approval plus a running run", () => {

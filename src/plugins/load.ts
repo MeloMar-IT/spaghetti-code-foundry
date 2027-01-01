@@ -148,7 +148,7 @@ export interface PluginApi {
   readonly connector: (server: PluginConnector) => void;
   /**
    * Supplies an audit sink (#1713): `sink.send(lines, signal)` gets each line of audit.jsonl after it is written, by the server or
-   * a command, as the exact JSON text, in file order, in batches, and answers true (delivered) or false. A slow sink never delays an
+   * a command, as the exact JSON text, in file order, in batches, and answers true (delivered) or false; it may answer "refused" (a wrong token or address) only when its third argument lists it. A slow sink never delays an
    * audit write: lines wait in audit.jsonl and are retried, also after a restart, so a line can come twice; lines that the clean-up
    * removes first are counted and reported. Only the running server sends. Once per plugin, and only while register(api) runs; an
    * invalid sink stops the start. Detect it with `typeof api.auditSink === "function"`.

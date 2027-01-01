@@ -1,9 +1,10 @@
 import { api } from "./api.js";
-import { h, mount, table } from "./dom.js";
+import { confirmDialog, h, mount, table } from "./dom.js";
 import { statusPill } from "./icons.js";
 import { field, textArea, textInput } from "./kit/forms.js";
 import {
-  approveFormShown, campaignHref, campaignStateView, countsText, listRows, parseApproveForm, parseCreateForm, parseStartForm, repoRows, spendText, startShown,
+  approveFormShown, campaignHref, campaignStateView, controlDoneText, controlsShown, countsText, listRows, noAnswerText, parseApproveForm, parseCreateForm,
+  parseStartForm, repoRows, spendText, startShown, takeBackItems,
 } from "./campaigns-model.js";
 import { emptyState, errorState, explainError, loadingState, permissionState, staleNote } from "./states.js";
 import { collectionPage, detailPage } from "./templates.js";
@@ -153,7 +154,7 @@ export async function renderCampaigns(box, opts) {
 
 /** Draws the page of one campaign into `box`. Returns the cleanup function. */
 export async function renderCampaign(box, opts) {
-  const { id, readOnly = false, a = api, onName } = opts ?? {};
+  const { id, readOnly = false, a = api, onName, ask = confirmDialog } = opts ?? {};
   let closed = false;
   let seq = 0;
   let view = null;
@@ -179,12 +180,89 @@ export async function renderCampaign(box, opts) {
       textField(start, "dryRun", "Repositories in the dry run", { hint: "1 to 5. Leave empty for the default." }),
       h("button", { type: "submit", class: "primary", "data-focus": "start-campaign", disabled: start.busy }, start.busy ? "Starting…" : "Start the dry run")));
 
+  const ctl = { busy: false, error: null, message: "" };
+  const LABEL = { pause: "Pause", resume: "Resume", stop: "Stop", "take-back": "Take back" };
+  const WHAT = { pause: "Could not pause the campaign.", resume: "Could not resume the campaign.", stop: "Could not stop the campaign.", "take-back": "Could not take the campaign back." };
+
+  const controlSection = () => section("control", "Control",
+    h("p", { class: "muted" }, "Pause stops filing new changes. Stop ends the campaign for good. Take back closes what it filed."),
+    h("div", { class: "row" }, controlsShown(view.state).map((action) => h("button", {
+      type: "button",
+      class: action === "stop" || action === "take-back" ? "danger" : "",
+      "data-focus": `campaign-${action}`,
+      disabled: ctl.busy,
+      onClick: () => void control(action),
+    }, LABEL[action]))));
+
+  /** The body of the take-back dialog: what would be closed, and what is left alone. */
+  function takeBackBody(items) {
+    const unknownText = "These repositories are not known yet. Confirm checks them too and closes what it finds.";
+    return h("div", { class: "stack" },
+      items.stories.length
+        ? h("ul", {}, items.stories.map((s) => h("li", {},
+          h("strong", {}, s.name), " ",
+          s.story ? (s.story.href ? external(s.story.href, s.story.text) : s.story.text) : "",
+          s.pullRequests.map((p) => h("span", {}, " ", external(p.href, `pull request ${p.text}`))),
+          h("div", { class: "muted" }, `${s.cancel} waiting ${s.cancel === 1 ? "run is" : "runs are"} cancelled, ${s.running} running ${s.running === 1 ? "run is" : "runs are"} left running.`))))
+        : h("p", {}, "No filed changes are known yet."),
+      items.unknown.length ? h("p", {}, `Not known yet: ${items.unknown.join(", ")}. ${unknownText}`) : null,
+      items.notFiled.length ? h("p", { class: "muted" }, `Never filed: ${items.notFiled.join(", ")}.`) : null,
+      h("p", {}, items.notReverted));
+  }
+
+  /** Runs one control action. Nothing is sent twice by itself; after any outcome but a cancel the state is read again. */
+  async function control(action) {
+    if (ctl.busy) return;
+    ctl.busy = true;
+    ctl.error = null;
+    ctl.message = "";
+    draw();
+    try {
+      let answer;
+      if (action === "pause") answer = await a.pauseCampaign(id);
+      else if (action === "resume") answer = await a.resumeCampaign(id);
+      else if (action === "stop") {
+        const yes = await ask({ title: "Stop this campaign?", text: "No more changes are filed and the trigger labels come off the filed ones. This cannot be undone.", confirm: "Stop campaign", cancel: "Cancel" });
+        if (closed) return;
+        if (!yes) {
+          ctl.busy = false;
+          draw();
+          return;
+        }
+        answer = await a.stopCampaign(id);
+      } else {
+        const preview = await a.takeBackPreview(id);
+        if (closed) return;
+        const yes = await ask({ title: "Take back this campaign?", body: takeBackBody(takeBackItems(preview)), confirm: "Take back", cancel: "Cancel" });
+        if (closed) return;
+        if (!yes) {
+          ctl.busy = false;
+          draw();
+          return;
+        }
+        answer = await a.takeBackCampaign(id, preview?.confirm?.token);
+      }
+      if (closed) return;
+      ctl.message = controlDoneText(action, answer);
+    } catch (e) {
+      if (closed) return;
+      const words = noAnswerText(e);
+      ctl.error = errorState(explainError(words ? { message: words } : e, { what: WHAT[action] }));
+      // The alert is drawn now, before the reload, so a slow or failed reload cannot hide it.
+      draw();
+    }
+    await load();
+    ctl.busy = false;
+    draw();
+  }
+
   const sectionsOf = () => {
     const rows = repoRows(view);
     return [
       view.state === "dry_run" ? h("p", { class: "muted" }, "The approve form appears when the dry run is done.") : null,
       !readOnly && approveFormShown(view.state) ? approveSection() : null,
       !readOnly && startShown(view.state) ? startSection() : null,
+      !readOnly && controlsShown(view.state).length ? controlSection() : null,
       section("repos", "Repositories",
         rows.length ? table(["Repository", "State", "Change", "Pull request", "Reason"], rows.map(repoRow), { cards: true, caption: "Repositories of this campaign" })
           : h("p", { class: "muted" }, "No repositories to show.")),
@@ -198,7 +276,7 @@ export async function renderCampaign(box, opts) {
       title,
       back: { href: "#/campaigns", label: "Campaigns", focus: "back-campaigns" },
       actions: [view ? staleNote(at) : null, h("button", { type: "button", class: "small", "data-focus": "refresh", onClick: () => void load() }, "↻ Refresh")],
-      notices: notice,
+      notices: [notice, ctl.error, ctl.message ? h("p", { role: "status" }, ctl.message) : null],
       meta: view ? [
         statusPill(state.semantic, state.word),
         h("p", {}, countsText(view.repos, view.hiddenRepos ?? 0)),

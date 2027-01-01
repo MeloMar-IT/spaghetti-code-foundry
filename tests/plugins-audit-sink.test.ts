@@ -94,6 +94,20 @@ describe("api.auditSink", () => {
     expect(log.some((m) => m.startsWith('plugin p0.mjs: audit sink "fake": audit lines are not delivered'))).toBe(true);
     expect(JSON.stringify([log, pluginProblems(reg, reg.entries)])).not.toContain("private-name");
   });
+  it("shows a refusing sink in the plugin problems at once", async () => {
+    const log: string[] = [];
+    const reg = await loadPlugins([entry("/abs/p0.mjs")], {
+      blockedDirs: [],
+      resolve: (s) => s,
+      log: (m) => log.push(m),
+      importModule: async () => ({ register: (api: PluginApi) => api.auditSink({ name: "fake", send: (_l, _s, answers) => (answers?.includes("refused") ? "refused" : false) }) }),
+    });
+    loaded.push(reg);
+    startAuditDelivery({ limits: { retryFirstMs: 1, retryMaxMs: 1 } });
+    writeAudit("cli", { action: "sign-in", result: "ok", target: "x" });
+    await vi.waitFor(() => expect(pluginProblems(reg, reg.entries)[0]?.reason).toContain('audit sink "fake": audit lines are not delivered: the receiver refuses them'));
+    expect(log.some((m) => m.startsWith('plugin p0.mjs: audit sink "fake"'))).toBe(true);
+  });
   it("reports the api version 0.17", async () => {
     let version = "";
     await load([(api) => { version = api.version; }]);
