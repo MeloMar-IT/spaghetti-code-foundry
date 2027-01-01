@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Added (#2143, part 2 of 4 of #2102): with acting alone on, self-healing can resume a failed run from an earlier step (`resume-from-step`) when going on from the failed step would not help. The investigation may name a `step` only from the steps the run can go on from, before the failed step; any other step is a rejected proposal. The same checks as `resume-run` apply (`runMayGoAlone`, owner check, the alone limit, an audit line before the change, the intent saved first, the outcome never guessed), and the switches and the failure are checked again before the confirmation and the write. Never done for a waiting run, a refinement run, or with Hotfixes on. The status comment and the repair log (`self-heal-action`) name the step. After a restart, an open intent keeps its note with the step and is shown as not confirmed. Code: `src/server/help-actions.ts` (`stepsBefore`), `src/help/self-heal-answer.ts` (`HEAL_ACTIONS`, `cleanAnswer`, `healPrompt`), `src/server/help-self-heal.ts`, `src/server/help-self-heal-act.ts`, `src/help/self-heal-acts.ts`, `src/monitor/repairs.ts`. Tests: `tests/help-self-heal-act.test.ts`. Docs: `docs/USER_GUIDE.md` (acting alone on the investigation).
+
 ## 0.18.0 — 2026-12-31
 
 - Fixed: the `container run` check in GitHub's workflows failed at once with `The "path" argument must be of type string`, because its script gave the run no runs folder.

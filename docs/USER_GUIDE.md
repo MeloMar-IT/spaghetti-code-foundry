@@ -14185,7 +14185,7 @@ The automatic repairs the Foundry does today:
 | `release-held` | fixes alone | the release to `main` is held because the tests or the GitHub CI on `develop` are red, and one fix story is filed for the red commit (see "The release gate" under Gitflow) |
 | `close-bot-pr` | fixes alone | a repository set to Close bot pull requests has an open pull request of a dependency-update bot, which is closed and its branch deleted (see [Dependency-update bot pull requests](#dependency-update-bot-pull-requests)) |
 | `ask-foundry-action` | fixes alone | with `help.act_alone` on, you told Ask Foundry to resume your failed run or restart your story, and it did so without a press (see "Act alone, then say so" under Ask Foundry) |
-| `self-heal-action` | fixes alone | with `help.self_heal` and `help.act_alone` on, Ask Foundry's investigation of a failed run named one safe repair (resume, retry with a hint, label correction or a filed story), and it carried it out without a press (see "Acting alone on the investigation" under Investigate failed runs by itself) |
+| `self-heal-action` | fixes alone | with `help.self_heal` and `help.act_alone` on, Ask Foundry's investigation of a failed run named one safe repair (resume, resume from an earlier step, retry with a hint, label correction or a filed story), and it carried it out without a press (see "Acting alone on the investigation" under Investigate failed runs by itself) |
 
 **Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
 or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the
@@ -15042,6 +15042,7 @@ changes without you. It does one of these, and no more than one per failure:
 | Repair | Done alone only when |
 |---|---|
 | **Resume the run** | the run may go alone (it failed, is not waiting, and no Hotfixes are on) |
+| **Resume the run from an earlier step** | the same checks as resume, and the step is one the run can go on from, before the failed step; the cause lies there, so going on from the failed step would not help. The step is named in the status comment and the repair log |
 | **Retry the story with a hint** | the same checks as a restart apply, including that a watcher runs the story's flow; the hint is posted as a comment signed "Self-healing", then the failed label comes off |
 | **Correct the status label** | the story still says working or queued while its newest run failed; the watcher corrects it |
 | **File a story** | the story is about the failure, with a fixed title and text (the flow, the step and one line of cause), no path, and no secret; it gets no build label |
