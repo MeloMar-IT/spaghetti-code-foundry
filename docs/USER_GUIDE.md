@@ -12452,7 +12452,7 @@ counted, 2 may be bad; if 1 was, half of the budget is left. A target with no ev
 
 | Target | What counts as good | Default objective |
 |---|---|---|
-| Stories done without help | A story (a GitHub issue) delivered by one run: no earlier run failed, and no resume or approval by a person. A resume the Foundry made itself (after a restart, an update, a limit or an outage) does not count. A story whose newest run failed is bad. | 90% |
+| Stories done without help | A story (a GitHub issue) delivered by one run: no earlier run failed, and no resume or approval by a person. A resume the Foundry made itself (after a restart, an update, a limit or an outage) does not count; a resume whose maker neither the evidence nor the run record shows counts as help. A story whose newest run failed is bad. | 90% |
 | Release installed in time | A commit of `main` that the self-update installed within 24 hours of first seeing it. An install holds every earlier commit, so it ends their wait too. | 95% |
 | develop and main not red | A minute in which no watched repository had a develop or main branch red for more than 1 hour. | 99% |
 | Fault found in time | A fault the monitor found within 60 minutes of when it could first be found. | 90% |

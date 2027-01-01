@@ -4,6 +4,7 @@
 import { isRefinementRun } from "../auth/run-owner.js";
 import type { RunSummary } from "../engine/state.js";
 import type { Finding } from "../monitor/findings.js";
+import { wholeResumesBy } from "../monitor/healing.js";
 import type { Incident } from "../monitor/incidents.js";
 import type { OutcomeFacts } from "../outcome-facts.js";
 import { endOfRun, firstDeliveries, round4 } from "../outcomes.js";
@@ -47,7 +48,7 @@ export interface TargetDefinition {
 export const TARGET_DEFINITIONS: readonly TargetDefinition[] = [
   {
     id: "stories_unaided", label: "Stories done without help", counts: "stories", setting: "reliability.stories_unaided", owner: "admin",
-    definition: "The share of stories (GitHub issues the Foundry worked on) that reached done with no help: delivered by a run, with no earlier run that failed, no resume by a person and no approval by a person. Resumes the Foundry made itself (after a restart, an update, a limit or an outage) are no help; a resume whose maker the evidence does not show counts as help. A story that ended failed counts as not done. Counted by when it was delivered or failed.",
+    definition: "The share of stories (GitHub issues the Foundry worked on) that reached done with no help: delivered by a run, with no earlier run that failed, no resume by a person and no approval by a person. Resumes the Foundry made itself (after a restart, an update, a limit or an outage) are no help; a resume whose maker neither the evidence nor the run record shows counts as help. A story that ended failed counts as not done. Counted by when it was delivered or failed.",
     exclusions: "Stories still in progress, cancelled or stopped. Refinement runs. Runs without readable evidence cannot show a delivery.",
   },
   {
@@ -129,6 +130,9 @@ const stamp = (t: string | undefined): number => (typeof t === "string" ? Date.p
 function helpResumes(r: RunSummary, f: OutcomeFacts | undefined): number {
   if (f && typeof f.personResumes === "number" && f.evidence?.read && !f.evidence.incomplete) return f.personResumes;
   const recorded = typeof r.resumes === "number" ? r.resumes : 0;
+  // #2163: a running run has no facts; the run record says who made each resume, when it covers them all
+  const made = wholeResumesBy(r);
+  if (made && (f?.resumes ?? 0) <= recorded) return made.owner;
   return Math.max(f?.resumes ?? 0, recorded);
 }
 

@@ -21,7 +21,7 @@ import type { RunSkillPlan } from "../skills/run-plan.js";
 import type { SessionToolGrant } from "../skills/tool-policy.js";
 import type { PlanPoint } from "./plan-points.js";
 import type { DecidedRound } from "./questions.js";
-import type { RunHealing } from "../monitor/healing.js";
+import type { ResumesBy, RunHealing } from "../monitor/healing.js";
 import type { OutputLabel } from "./untrusted.js";
 
 export type RunStatus = "running" | "succeeded" | "failed" | "cancelled" | "stopped" | "waiting";
@@ -245,6 +245,8 @@ export interface RunSummary {
   failureNote?: FailureNote;
   /** How many times the run was resumed. */
   resumes?: number;
+  /** Who made the resumes (#2163), counted from this version on: whole only when rule + owner equals resumes. Absent on older runs. */
+  resumesBy?: ResumesBy;
   /** How many times a watcher restarted the run by itself after a failure of the environment (a cut network). At most 3 (see queue/env-restart.ts). */
   envRestarts?: number;
   /** The run ended because its workspace could not be made: nothing ran, so a watcher may replace it with a new run. Absent on older runs. */

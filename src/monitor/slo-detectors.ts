@@ -435,7 +435,7 @@ const errorBudgetPending: Detector = {
   description: "Stories that already needed help are still running. If they end as bad, they use up a repository's 7-day error budget for stories done without help, before any other budget warning shows it.",
   slo: {
     owner: "admin",
-    threshold: () => `at least 1 story that already needed help (a failed, cancelled or resumed run, or a decided approval) is still running, and counting it as bad would use up the ${BUDGET_DAYS}-day error budget of Stories done without help, which is not used up yet`,
+    threshold: () => `at least 1 story that already needed help (a failed or cancelled run, a resume by a person, or a decided approval) is still running, and counting it as bad would use up the ${BUDGET_DAYS}-day error budget of Stories done without help, which is not used up yet`,
     window: () => `last ${BUDGET_DAYS} days`,
     action: "Open the stories named in the finding, find why their runs failed or needed help, and fix that cause before they end.",
   },
