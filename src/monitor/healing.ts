@@ -224,8 +224,36 @@ export function healerOfResume(o: { decision: boolean; healer?: HealedBy; envRes
   return o.person ? "owner" : "rule";
 }
 
+/** Who made the resumes of a run (#2163): counted from this version on. Whole only when rule + owner equals the run's resumes. */
+export interface ResumesBy { rule: number; owner: number }
+
+const count = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
+
+function readResumesBy(v: unknown): ResumesBy | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const o = v as Record<string, unknown>;
+  const rule = count(o.rule);
+  const owner = count(o.owner);
+  return rule === undefined || owner === undefined ? undefined : { rule, owner };
+}
+
+/** The record with one more resume by `by`. A missing or malformed record starts from zero, so it stays short of `resumes` and is not trusted. */
+export function addResume(prev: unknown, by: HealedBy): ResumesBy {
+  const base = readResumesBy(prev) ?? { rule: 0, owner: 0 };
+  return by === "owner" ? { rule: base.rule, owner: base.owner + 1 } : { rule: base.rule + 1, owner: base.owner };
+}
+
+/** The record of who made the resumes, only when it covers every resume of the run. Otherwise undefined. Never throws. */
+export function wholeResumesBy(r: { resumes?: unknown; resumesBy?: unknown }): ResumesBy | undefined {
+  const made = readResumesBy(r.resumesBy);
+  if (!made) return undefined;
+  const resumes = r.resumes === undefined ? 0 : count(r.resumes);
+  if (resumes === undefined) return undefined;
+  return made.rule + made.owner === resumes ? made : undefined;
+}
+
 /** A repository watcher queues with the owner's account, so the actor alone would say "person": its jobs are a rule unless it says otherwise. */
-export function healerOfQueued(jobHealer: "owner" | undefined, watcherSource: boolean): HealedBy | undefined {
+export function healerOfQueued(jobHealer: HealedBy | undefined, watcherSource: boolean): HealedBy | undefined {
   return jobHealer ?? (watcherSource ? "rule" : undefined);
 }
 

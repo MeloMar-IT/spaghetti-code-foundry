@@ -4,6 +4,8 @@
 //   risky-check.mjs <run-dir> <slots-dir> <test-cmd>
 //       Run in the top folder of the repository. Writes <run-dir>/risky-check.json after each result; the work folders are
 //       in <run-dir>/risky-check/. The last line is `RISKY: none`, `ok`, `missing` or `cannot-check`.
+//       Before `RISKY: cannot-check`, a line `RISKY_WAIT: …` says that only a test slot was missing (#2133): the flow steps aside
+//       and runs the check again later.
 //   Env: FACTORY_RISKY_CHECK_SEC (one deadline for all slot waits and test runs; 1 to 7200, default 3000),
 //        FACTORY_VAR_DEVELOP_BRANCH (default develop), FACTORY_TOOLS.
 //   Exit 0 for none and ok, 1 for missing, 3 for cannot-check, 2 for bad usage.
@@ -177,15 +179,28 @@ function clearOldReports(folder, target) {
   }
 }
 
+/**
+ * What test-slot prints when it waited and found no slot: the machine slot, a workspace slot or the machine slot of a
+ * workspace-limited run. Any other exit 75 (a folder that cannot be used, a run that cannot be recorded) is no wait.
+ */
+const NO_FREE_SLOT = /^test-slot: no free (?:slot|machine slot|workspace \S+ slot) after \d+ s\b/;
+
+/** True when a test only lacked a slot: some test is `no-slot`, and none is `no-proof` or `timeout`. */
+export function waitsForSlot(tests) {
+  const results = tests.map((t) => t.result);
+  return results.includes("no-slot") && !results.includes("no-proof") && !results.includes("timeout");
+}
+
 /** The result of one run from how it ended and what its report says. */
-export function classify({ error, status, signal, lastLine = "", late = false, queued = false, proof }) {
+export function classify({ error, status, signal, lastLine = "", late = false, queued = false, started = false, proof }) {
   const is = (result, detail) => ({ result, detail });
   // On a busy machine the deadline can pass before the slot tool ends its own wait: the test never started.
   if (late && queued) return is("no-slot", "no test slot came free");
   if (late) return is("timeout", "the deadline passed before the test finished");
   if (error) return is("no-proof", "the test run could not be started");
   if (signal) return is("timeout", "the test run was stopped");
-  if (status === 75) return is("no-slot", "no test slot came free");
+  // The command's own output can say anything: only a command that never started can have had this line from test-slot.
+  if (status === 75) return !started && NO_FREE_SLOT.test(lastLine) ? is("no-slot", "no test slot came free") : is("no-proof", "the test slot tool did not start the test");
   if (status === 124 && lastLine.startsWith("test-slot: stopped after")) return is("timeout", "the test was stopped at the deadline");
   if (status === 126 || status === 127) return is("no-proof", "the test command could not be run");
   if (status !== 0) return is("failed", `the test command ended with exit code ${status}`);
@@ -351,11 +366,13 @@ async function check(runDir, slotsDir, cmd) {
     Object.assign(test, out);
     save();
     say(`${PREFIX[out.result]}  ${escaped(test.file)} — ${out.detail}`);
+    // No slot came free for this test: the deadline is used up, so the others stay pending (they would only time out).
+    if (out.result === "no-slot") break;
   }
 
   let status = plan.status === "cannot-check" || interrupted ? "cannot-check" : lib.riskyStatus(report);
   report.status = status;
-  if (quiet) return status;
+  if (quiet) return { status, wait: false };
   save();
   const back = lib.readRiskyReport(runDir);
   const same = back && back.status === status && JSON.stringify(back.tests) === JSON.stringify(report.tests);
@@ -363,7 +380,9 @@ async function check(runDir, slotsDir, cmd) {
     say("risky: the report cannot be written and read back");
     status = "cannot-check";
   }
-  return status;
+  // Only a wait for a slot: the plan is sound, the run was not cut off, and the report was written and read back.
+  const wait = status === "cannot-check" && plan.status === "check" && !plan.blocked && !interrupted && !broken && !!same && waitsForSlot(report.tests);
+  return { status, wait };
 }
 
 async function main() {
@@ -381,7 +400,9 @@ async function main() {
   }
   let status = "cannot-check";
   try {
-    status = await check(runDir, slotsDir, cmd.trim());
+    const result = await check(runDir, slotsDir, cmd.trim());
+    status = result.status;
+    if (result.wait) say("RISKY_WAIT: no test slot came free for a chain test — the check can run again later");
   } catch (e) {
     say(`risky: the check stopped with an error (${e.code ?? "error"}) — is the Foundry built?`);
   }

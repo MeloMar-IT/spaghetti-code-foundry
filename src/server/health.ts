@@ -25,6 +25,7 @@ import { pluginConnectorProblems } from "../connectors/plugin-contract.js";
 import { pluginHostLookup } from "../plugins/needs.js";
 import type { ServiceView } from "../services/supervisor.js";
 import type { SupervisorView } from "../supervise.js";
+import { auditIdsProblem } from "../auth/audit-ids.js";
 import { send } from "./http.js";
 import { nextFor, runSince, watcherProblem } from "./next.js";
 import { asideCheck, withNotNow } from "./your-turn.js";
@@ -59,6 +60,8 @@ export interface Health {
   governor?: { changesToday: number };
   /** Problems with plugins: labels and reasons, never paths or options. At most 20 are listed. Absent when there are none. */
   pluginProblems?: PluginProblem[];
+  /** `audit-ids.json` cannot be read: audit lines get no id until it is fixed (#2168). Counts as a problem. Absent while it can be used. */
+  auditIdsProblem?: { reason: string; since: string };
   /** The managed services (#867): state, restarts and last exit. Absent when none is configured. */
   services?: ServiceView[];
   /** Set while the run index is built after a start: the checks that read runs are left out until it is done. Not a problem: it does not change `ok`. */
@@ -232,7 +235,11 @@ export function health(ctx: ApiContext, now = new Date()): Health {
   const pluginAll = [...(ctx.plugins ? pluginProblems(ctx.plugins, readFilePlugins()) : []), ...codePlatformProblems(cfg), ...pluginConnectorProblems(cfg.connectors, (l) => pluginHostLookup(l).kind)];
   const services = ctx.services?.view() ?? [];
   const serviceProblems = services.filter((x) => x.state === "refused" || x.state === "waiting" || x.problem !== undefined).length;
-  const count = list.length + skillAll.length + pluginAll.length + serviceProblems;
+  const idsProblem = auditIdsProblem();
+  const auditIdsText = idsProblem
+    ? { reason: `audit-ids.json cannot be used (${idsProblem.kind}): new audit lines get no id until it is fixed; "scf audit ids status" shows the error`, since: idsProblem.since }
+    : undefined;
+  const count = list.length + skillAll.length + pluginAll.length + serviceProblems + (auditIdsText ? 1 : 0);
   const self = ctx.selfUpdate?.view();
   const status = self?.status;
   const selfUpdate = status?.stage?.kind === "tested" ? { ...status, stage: { ...status.stage, runs: q.active.map((a) => a.runId) } } : status;
@@ -249,6 +256,7 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     ...(skillProblems.length ? { skillProblems } : {}),
     ...(skillAll.length > skillProblems.length ? { skillProblemsMore: skillAll.length - skillProblems.length } : {}),
     ...(pluginAll.length ? { pluginProblems: pluginAll.slice(0, MAX_PLUGIN_PROBLEMS) } : {}),
+    ...(auditIdsText ? { auditIdsProblem: auditIdsText } : {}),
     ...(services.length ? { services } : {}),
     ...(monitorFindings ? { monitorFindings } : {}),
     ...(backup ? { backup } : {}),

@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Config } from "../config.js";
 import type { RunSummary } from "../engine/state.js";
 import { factoryHome } from "../flow/load.js";
 import type { GapSignal } from "./gap-signals.js";
 import { IMPROVE_MARKER_RE, improveKey, improveMarker, type ImproveSignal } from "./improve.js";
+import { readRegular } from "./package.js";
 import { discoverSkills, findSkill } from "./registry.js";
 import { SKILL_ID_RE } from "./schema.js";
 
@@ -148,28 +149,69 @@ export const gapLedgerFile = (): string => join(process.env.FACTORY_HOME ?? fact
 const URL_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d{1,10}$/;
 const MAX_LEDGER = 200;
 const MAX_LIBRARY = 500;
+/** A ledger is a few hundred short entries; anything larger is refused rather than read. */
+const LEDGER_READ_BYTES = 1_048_576;
+const BROKEN_LEDGER = "skill-gaps.json in the data folder cannot be read";
+const BAD_LIBRARY = "skill-gaps.json in the data folder has library entries that cannot be read; the others are listed";
 
 const emptyLedger = (repository: string): GapLedger => ({ version: 1, repository, at: "", topics: {}, library: {} });
 
 /** The ledger of `repository` (any case). A missing or broken file, or a ledger of another repository, reads as empty. Never throws. */
 export function readGapLedger(file: string = gapLedgerFile(), repository = ""): GapLedger {
+  return readGapLedgerChecked(file, repository).ledger;
+}
+
+/**
+ * Like readGapLedger, but says when the file exists and cannot be used: `problem` is a fixed sentence (no path). A missing file, or a
+ * ledger of another repository, is no problem. `allLibrary` keeps every library name (the writer caps them; a reader that only lists need not).
+ */
+export function readGapLedgerChecked(file: string = gapLedgerFile(), repository = "", opts: { allLibrary?: boolean } = {}): { ledger: GapLedger; problem?: string } {
   const want = repository.trim().toLowerCase();
+  const broken = { ledger: emptyLedger(want), problem: BROKEN_LEDGER };
+  let text: string;
   try {
-    const j = JSON.parse(readFileSync(file, "utf8")) as GapLedger;
-    if (!j || j.version !== 1 || typeof j.repository !== "string" || !j.topics || typeof j.topics !== "object") return emptyLedger(want);
-    if (want !== "" && j.repository.toLowerCase() !== want) return emptyLedger(want);
+    lstatSync(file);
+  } catch (e) {
+    return (e as NodeJS.ErrnoException)?.code === "ENOENT" ? { ledger: emptyLedger(want) } : broken;
+  }
+  // Bounded and non-blocking: a link, a pipe or a folder is refused, and a large file is not read into memory.
+  const bytes = (() => {
+    try {
+      return readRegular(file, LEDGER_READ_BYTES);
+    } catch {
+      return "other" as const;
+    }
+  })();
+  if (bytes === "link" || bytes === "other" || bytes === "large") return broken;
+  try {
+    const j = JSON.parse(Buffer.from(bytes).toString("utf8")) as GapLedger;
+    if (!j || j.version !== 1 || typeof j.repository !== "string" || !j.topics || typeof j.topics !== "object") return broken;
+    if (want !== "" && j.repository.toLowerCase() !== want) return { ledger: emptyLedger(want) };
     const topics: Record<string, GapLedgerEntry> = {};
     for (const [k, v] of Object.entries(j.topics)) {
       if (!SKILL_ID_RE.test(k) || !v || !Number.isInteger(v.issue) || typeof v.url !== "string" || !URL_RE.test(v.url)) continue;
       topics[k] = { issue: v.issue, url: v.url, state: v.state === "closed" ? "closed" : "open", ...(typeof v.closedAt === "string" ? { closedAt: v.closedAt } : {}) };
     }
+    // An absent `library` is an old ledger (no names). A present one must be an object of valid names and times; any other
+    // entry is reported, and the valid ones are kept.
     const library: Record<string, string> = {};
-    if (j.library && typeof j.library === "object" && !Array.isArray(j.library)) {
-      for (const [k, v] of Object.entries(j.library).slice(0, MAX_LIBRARY)) if (SKILL_ID_RE.test(k) && typeof v === "string" && !Number.isNaN(Date.parse(v))) library[k] = v;
+    let malformed = false;
+    if (j.library !== undefined) {
+      if (j.library === null || typeof j.library !== "object" || Array.isArray(j.library)) {
+        malformed = true;
+      } else {
+        const all = Object.entries(j.library);
+        const entries = opts.allLibrary ? all : all.slice(0, MAX_LIBRARY);
+        for (const [k, v] of entries) {
+          if (SKILL_ID_RE.test(k) && typeof v === "string" && !Number.isNaN(Date.parse(v))) library[k] = v;
+          else malformed = true;
+        }
+      }
     }
-    return { version: 1, repository: j.repository.toLowerCase(), at: typeof j.at === "string" ? j.at : "", topics, library };
+    const ledger: GapLedger = { version: 1, repository: j.repository.toLowerCase(), at: typeof j.at === "string" ? j.at : "", topics, library };
+    return malformed ? { ledger, problem: BAD_LIBRARY } : { ledger };
   } catch {
-    return emptyLedger(want);
+    return broken;
   }
 }
 
