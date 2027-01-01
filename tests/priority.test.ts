@@ -1,3 +1,4 @@
+// test-budget: end-to-end watcher cases run real scheduler jobs (steppedAside runs two stories to the end); the file was over the budget before #2176.
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,8 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema, type Config } from "../src/config.js";
 import { parseFlow } from "../src/flow/load.js";
 import { Scheduler, type Job } from "../src/queue/scheduler.js";
-import { goesFirst, Watcher } from "../src/queue/watcher.js";
-import { loadRun, saveRun } from "../src/engine/state.js";
+import { goesFirst, Watcher, type WatcherDeps } from "../src/queue/watcher.js";
+import { loadRun, saveRun, type RunSummary } from "../src/engine/state.js";
 import { claudeBin, fakeGithub, oldFlowFor } from "./helpers/fake-github.js";
 
 const PLAIN = parseFlow(`name: plain
@@ -190,9 +191,9 @@ describe("watcher priority", () => {
   let scheduler: Scheduler;
   let concurrency = 0;
   const cfg = (): Config => ({ ...ConfigSchema.parse({ protected_branches: [] }), concurrency });
-  const watcher = (over: Record<string, unknown> = {}, config?: () => Config) =>
+  const watcher = (over: Record<string, unknown> = {}, config?: () => Config, peers?: WatcherDeps["peers"]) =>
     new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", vars: { test_cmd: "test -f feature.txt" }, ...over, flow: oldFlowFor(over) }), {
-      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => {}, ...(config ? { config } : {}),
+      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => {}, ...(config ? { config } : {}), ...(peers ? { peers } : {}),
     });
   const noShare = (): Config => ({ ...cfg(), bug_slots_percent: 100 });
   const issues = (...list: [number, string[]?, string?][]) => {
@@ -295,13 +296,28 @@ describe("watcher priority", () => {
     const AREA = "waiting for run holder-1 (src/shared)";
     const labels = (n: number) => (n === 6 ? ["bug"] : ["normal"]);
     const runOf = (n: string) => scheduler.list().find((r) => r.vars.issue === n)!.runId;
+    /** Waits until the run files of #5 and #6 are no longer "running" (an event, polled with a deadline). */
+    const untilRunsEnd = async () => {
+      const deadline = Date.now() + 10_000;
+      while (["5", "6"].some((n) => loadRun(join(gh.tmp, "runs"), runOf(n))?.status === "running")) {
+        if (Date.now() > deadline) throw new Error("the runs of #5 and #6 did not end");
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+    /** Writes (or updates) the run `holder-1`, the run that holds the code area, with the given status. */
+    const setHolder = (status: "running" | "stopped") => {
+      const dir = join(gh.tmp, "runs", "holder-1");
+      const base = loadRun(join(gh.tmp, "runs"), runOf("5"))!;
+      mkdirSync(dir, { recursive: true });
+      saveRun({ ...base, runId: "holder-1", runDir: dir, status, vars: { ...base.vars, issue: "holder" } } as RunSummary);
+    };
     /** Runs #5 and #6 to the end, then sets them back to "stepped aside for holder-1". */
     const steppedAside = async () => {
       concurrency = 2;
       issues([5, labels(5)], [6, labels(6)]);
       await watcher({ id: "seed", max_per_tick: 5 }).tick();
       await scheduler.idle();
-      await new Promise((r) => setTimeout(r, 300));
+      await untilRunsEnd();
       for (const n of ["5", "6"]) {
         const s = loadRun(join(gh.tmp, "runs"), runOf(n))!;
         Object.assign(s, { status: "stopped", reason: 'stopped at step "wait_for_area"', finishedAt: undefined });
@@ -333,6 +349,69 @@ describe("watcher priority", () => {
       expect(scheduler.queue().pending).toHaveLength(1);
       expect(scheduler.queue().pending[0]!.priority).toBe(true);
       expect(normal.status.holds!.find((h) => h.issue === 5)!.next.kind).toBe("bug_first");
+    });
+
+    /** #4 is open; #6 is a bug story that waits for it; #5 is a normal story. Both stepped aside for holder-1. */
+    const blockedBug = () => {
+      const item = (number: number, extra: string[], body = "", trigger = true) => ({
+        number, title: `issue ${number}`, state: "OPEN", body, createdAt: `2026-01-0${number}T00:00:00Z`,
+        labels: [...(trigger ? [{ name: "claude-factory" }] : []), ...extra.map((name) => ({ name }))],
+      });
+      process.env.FAKE_GH_ISSUES = JSON.stringify([
+        item(4, [], "", false),
+        item(5, ["factory:working", "normal"]),
+        item(6, ["factory:working", "bug"], "### Depends on\n#4"),
+      ]);
+    };
+
+    it("does not hold a story for a bug story that cannot take the area", async () => {
+      await steppedAside();
+      blockedBug();
+      const w = watcher({ max_per_tick: 5 });
+      await w.tick();
+      expect(w.status.holds!.find((h) => h.issue === 6)!.next.kind).toBe("dependency");
+      const kinds = w.status.holds!.filter((h) => h.issue === 5).map((h) => h.next.kind);
+      expect(kinds).not.toContain("held_unknown");
+      expect(kinds).not.toContain("bug_first");
+      expect(scheduler.queue().pending.map((p) => p.runId)).toContain(runOf("5"));
+      expect(scheduler.queue().pending.some((p) => p.priority)).toBe(false);
+    });
+
+    /** The normal watcher and the bug watcher of one repository, each seeing the other as a peer. */
+    const pair = () => {
+      const peers = () => [normal, bug].map((x) => ({ watcher: x.cfg, status: x.status, issues: x.tracked }));
+      const normal = watcher({ id: "n", max_per_tick: 5, exclude_labels: ["bug"] }, undefined, peers);
+      const bug = watcher({ id: "b", max_per_tick: 5, exclude_labels: ["normal"] }, undefined, peers);
+      return { normal, bug };
+    };
+
+    it("does not hold a story for a peer's bug story that cannot take the area", async () => {
+      await steppedAside();
+      blockedBug();
+      const { normal, bug } = pair();
+      await bug.tick();
+      await normal.tick();
+      expect(bug.status.holds!.find((h) => h.issue === 6)!.next.kind).toBe("dependency");
+      const kinds = normal.status.holds!.filter((h) => h.issue === 5).map((h) => h.next.kind);
+      expect(kinds).not.toContain("held_unknown");
+      expect(kinds).not.toContain("bug_first");
+      expect(scheduler.queue().pending.map((p) => p.runId)).toContain(runOf("5"));
+    });
+
+    it("holds a normal story while a peer's bug story can still go", async () => {
+      await steppedAside();
+      setHolder("running"); // the holder still works: the bug story waits for the area
+      const { normal, bug } = pair();
+      await bug.tick();
+      expect(bug.status.holds!.find((h) => h.issue === 6)!.next.kind).toBe("area_lock");
+      setHolder("stopped"); // the holder has ended; the normal watcher checks before the bug watcher
+      await normal.tick();
+      expect(normal.status.holds!.find((h) => h.issue === 5)!.next.kind).toBe("bug_first");
+      expect(scheduler.queue().pending.map((p) => p.runId)).not.toContain(runOf("5"));
+      await bug.tick();
+      const pending = scheduler.queue().pending;
+      expect(pending.map((p) => p.runId)).toContain(runOf("6"));
+      expect(pending.find((p) => p.runId === runOf("6"))!.priority).toBe(true);
     });
   });
 
