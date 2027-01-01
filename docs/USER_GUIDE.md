@@ -8966,7 +8966,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/your-turn/act` | yes | yes | inbox | answer, approve, reject or retry an item, as a comment on the issue (on a local project: on the story, with no GitHub call); retry of a closed issue is 409, as for resume; a user: only on an item of a project they own, not with the server's own GitHub login (any other item: 404), and the answer is that of `your-turn/mine` |
 | `POST /api/your-turn/change` | yes | yes | inbox | the one-off repository change that a question of an item names (`key`, `stamp`, `digest`): without `shown`, the commands, the branch and the files they change in a fresh clone; with the `shown` of that answer, exactly that is committed, pushed (only the develop branch or a feature branch, never forced) and the question is answered. Only the owner of the repository's watcher may do it (an admin gets no exception; for a watcher of config.yaml, an admin); the repository's autonomy level must allow a push; writes an audit line; any other item: 404 |
 | `GET /api/your-turn/mine` | yes | yes | inbox | the items you may answer, approve or retry: `{ items: [{ key, kind, runId?, campaign?, acts }] }` with opaque keys (a user: only items of projects they own, not with the server's own GitHub login, and the campaigns they own that wait for approval, with `campaign` set and no acts; an admin: all); no repository name and no comment text |
-| `GET /api/clarity` | yes | no | inbox | how long items waited for you, and what Your turn missed |
+| `GET /api/clarity` | yes | no | inbox | how long items waited for you; `missedNow` (items missing from Your turn now) and `missedRecent` (times something was missing in the last 30 days); `countSince` (the day the count started, only when it is less than 30 days old). The old `missed` total is no longer returned |
 | `POST /api/password` | yes | yes | secret | change your own password (the other sessions of the account end) |
 | `GET /api/me/view` | yes | yes | admin | your view (Simple, Advanced or Admin) and the views your role may choose; without a choice an admin gets Admin and a user Advanced; also the contact text of the Help page (`helpContact`, empty when not set) |
 | `PUT /api/me/view` | yes | yes | admin | choose your view (`view`: `simple`, `advanced` or `admin`); it is kept for your account and used at the next sign-in on any device; a view your role may not use is refused with 403. The view changes only what the display shows, never what the server allows |
@@ -9901,6 +9901,8 @@ The `skill-write` flow turns an issue of a skill library into a skill on `main`:
 6. **Review.** A reviewer sorts its points under **Blocking**, **Worth fixing later** and **For a person**. It approves when nothing blocks. The first review with blocking points goes back to the writer; the second asks the owner.
 7. **Publish.** The measured folder is committed to `main`, and the issue gets the scores and the review notes that did not block, then is closed.
 
+A published skill reaches runs only through its skill library's release: the library is checked, the release waits, and the owner approves it under **Approved releases** (see [Skill library sources](#skill-library-sources)). The library path never approves, promotes or signs by itself.
+
 A reply on the issue resumes the run at the start, and the run keeps the draft it wrote: the writer builds on it with the answer instead of starting over. The agent runs of the screen and the measurement count toward the run's cost; the flow's budget is $40.
 
 A skill that fails a gate in an automatic update of a library source (#775) gets one issue, `Skill <id> failed the <gate> gate`, in the source's repository. The issue has the label `skills.authoring.label`, so the `skill-write` flow picks it up. See [Skill library sources](#skill-library-sources).
@@ -10188,7 +10190,7 @@ sources:
   - **Your file wins.** An entry in `skill-sources.yaml` for the same repository (any status) is used, and nothing is added. If the file uses the id `skill-library` for another repository, the file wins and the command prints `NOTE the source skill-library in skill-sources.yaml names another repository; the skill library of skills.authoring.repository is not added`.
   - **No approved commit.** The library has no `ref.approved`, so `scf skills import skill-library` imports the commit that `main` points at now and prints `NOTE the source skill-library has no approved commit; importing <commit>, the commit main points at now`. Nothing is recorded as approved, and the import is staged the same way as any other. A track that is missing or ambiguous prints a `PROBLEM`, and nothing is staged.
   - **Licence.** Give the library a licence file (for example `LICENSE`) in its root, or in the folder of each skill. Without one, the licence check reports every skill of the library as `missing`. The source accepts every licence in the list of `licence.allow`.
-  - **Updates wait for you.** The library is checked daily by the due sweep (`scf skills update --due`, and the server), and `scf skills update skill-library` checks it at once. A new commit of `ref.track` is staged and run through the same gates as an automatic update, plus the evaluation suite of the catalogue when it has one. The result is published as a release `skill-library@1.0.<n>` and waits. Nothing is approved, signed or recorded as approved, so nothing reaches runs yet. The run prints `APPROVE skill-library <version> <digest>` and `NOTE the release waits for the owner's approval`. A skill that fails a gate is left out and gets one issue in the library repository, as in an automatic update. An unchanged commit prints `UNCHANGED`, and the `APPROVE` and `NOTE` lines repeat while the release still waits.
+  - **Updates wait for you.** The library is checked daily by the due sweep (`scf skills update --due`, and the server), and `scf skills update skill-library` checks it at once. A new commit of `ref.track` is staged and run through the same gates as an automatic update, plus the evaluation suite of the catalogue when it has one. The result is published as a release `skill-library@1.0.<n>` and waits. Nothing is approved, signed or recorded as approved, so nothing reaches runs yet. The run prints `APPROVE skill-library <version> <digest>` and `NOTE the release waits for the owner's approval`. A skill that fails a gate is left out and gets one issue in the library repository, as in an automatic update. An unchanged commit prints `UNCHANGED`, and the `APPROVE` and `NOTE` lines repeat while the release still waits. The library path never approves, promotes or signs by itself: approve the release under **Approved releases** on the Skills card; then its skills are in the catalogue and runs can select them. Sources in `skill-sources.yaml` with `update.auto: true` still approve their own releases.
 
 A community source that is not yet reviewed is kept disabled. This entry goes under `sources:`. It is an example for `github.com/jiangxianze/spring-agent-skills`; the folder and licence are to be confirmed at review:
 
@@ -12499,11 +12501,17 @@ counted, 2 may be bad; if 1 was, half of the budget is left. A target with no ev
 
 | Target | What counts as good | Default objective |
 |---|---|---|
-| Stories done without help | A story (a GitHub issue) delivered by one run: no earlier run failed, and no resume or approval by a person. A resume the Foundry made itself (after a restart, an update, a limit or an outage) does not count. A story whose newest run failed is bad. | 90% |
+| Stories done without help | A story (a GitHub issue) delivered by one run: no earlier run of it failed, was cancelled or was stopped (also when the Foundry started the next run by itself), and no help by a person in any of its runs: a resume or restart by a person, an approval or a rejection, or an answer to a question. A resume the Foundry made by itself does not count, whatever the reason: a wait for a code area, a restart or update, a usage or time limit, a network failure, or dependencies that are done. A resume whose maker is not recorded (runs of older versions) counts as help. A story whose newest run failed is bad. | 90% |
 | Release installed in time | A commit of `main` that the self-update installed within 24 hours of first seeing it. An install holds every earlier commit, so it ends their wait too. | 95% |
 | develop and main not red | A minute in which no watched repository had a develop or main branch red for more than 1 hour. | 99% |
 | Fault found in time | A fault the monitor found within 60 minutes of when it could first be found. | 90% |
 | Server answers its health route | A minute in which the server's heartbeat was written at least once. | 99.5% |
+
+- **The rule of stories done without help changed on 1 January 2027.** Before that date every resume counted as help, so
+  the numbers of earlier weeks are higher than the rule now gives. The weekly report says so next to the stories line when
+  its two weeks span that date. Where a run does not record who resumed it (runs of older versions), the story counts as
+  helped; the target shows this as `assumed` in `GET /api/reliability` (the stories counted that way in 7 and 30 days), and
+  the weekly report gives the number of such stories when it is above 0.
 
 The defaults are in `reliability` in `config.yaml` (and on the Settings page, under their own names): `stories_unaided`,
 `release_installed`, `branches_green`, `fault_found` and `health_up` are shares from 0 to 1; `release_hours` (24) and
@@ -12541,7 +12549,7 @@ features do not pile on top of an unstable base. This applies to each repository
   day, the minor `error-budget-burn` detector shows it sooner, while the target is not yet low; the finding names the days
   left at that pace. When one more bad story, release or fault would use up the budget of a target that is not yet low or
   burning, and less than 75% of it is used, the minor `error-budget-edge` detector shows it too; the finding names the bad
-  events left before the budget is used up. When a target that is not yet low has its budget used up within 24 hours only because good events older than 6 days leave the 7-day window (the bad ones stay), the minor `error-budget-shrink` detector shows it a day ahead; the finding names the target and the events that leave. When stories that already needed help (a failed, cancelled or resumed by a person, or a decided approval) are still running, and counting them as bad would use up the 7-day budget of Stories done without help, the minor `error-budget-pending` detector names them; it is shown before they end, and it stays open while the budget is used up. Records that cannot be read never end such a finding: when a record
+  events left before the budget is used up. When a target that is not yet low has its budget used up within 24 hours only because good events older than 6 days leave the 7-day window (the bad ones stay), the minor `error-budget-shrink` detector shows it a day ahead; the finding names the target and the events that leave. When stories that already needed help (a failed, cancelled or stopped earlier run, a resume or restart by a person, a decided approval or rejection, or an answer; see the table above) are still running, and counting them as bad would use up the 7-day budget of Stories done without help, the minor `error-budget-pending` detector names them; it is shown before they end, and it stays open while the budget is used up. Records that cannot be read never end such a finding: when a record
   of a target is damaged or not readable, lost history in the last 7 days (a damaged file that was replaced; the data
   folder then has an empty `<name>.lost` or a `<name>.broken` file beside it), or a finished run has no readable evidence,
   that target keeps its open finding. The other targets are judged as usual.
@@ -12642,8 +12650,11 @@ the steps where runs fail most, and eval results. If one part cannot be loaded, 
 
 - *Half waited X or less* and *the longest* — measured to the minute, and only while the server runs. A wait ends when you act in the app (the item moves to "Done — continuing") or the item leaves the page.
 - *Dismissed items are not counted* — they are counted apart.
-- *Waiting for you without being on Your turn* — 0 is normal. A higher number lists what was missing; "still missing" means it is missing now.
+- *Missing from Your turn now* — items that wait for you but are not on Your turn at this moment. 0 is normal. Each is listed below the numbers, and "(still missing)" marks the ones that are still missing.
+- *Times something was missing from Your turn, last 30 days* — how many times that happened in the last 30 days (UTC days). It is not a count of items waiting now. When the count was started again (after an upgrade from a version that counted differently, or when the stored data was unreadable), the line says "since YYYY-MM-DD" and counts from that day.
+- A failed or stopped run does not count as missing when its story is already being retried: a newer run or a resume of the same story is queued, running or waiting, or a later run of it succeeded. A failed run that Your turn should show and does not is still counted.
 - The data is in `clarity.json` in the data folder and never leaves the computer.
+- On the command line, `scf turn clarity` shows the same numbers as "missing from Your turn now", "missed (last 30 days)" and "counting since".
 
 A server that waits to restart shows in the
 [health line](#the-health-line), not on the Dashboard.
@@ -15772,7 +15783,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 
 | Setting | What it does | Default | Values | Takes effect | Where |
 | --- | --- | --- | --- | --- | --- |
-| `reliability.stories_unaided` | **Target: stories done without help:** The share of stories (0 to 1) that should reach done with no failed run, resume or approval by a person; what it leaves is the error budget. | `0.9` | number from 0 to 1 | at once | Settings |
+| `reliability.stories_unaided` | **Target: stories done without help:** The share of stories (0 to 1) that should reach done with no failed run and no help by a person (a resume, restart, approval, rejection or answer); a resume the Foundry made by itself is no help; what it leaves is the error budget. | `0.9` | number from 0 to 1 | at once | Settings |
 | `reliability.release_installed` | **Target: release installed in time:** The share of commits of main (0 to 1) the self-update should install within the hours below. | `0.95` | number from 0 to 1 | at once | Settings |
 | `reliability.branches_green` | **Target: develop and main not red:** The share of minutes (0 to 1) in which no watched develop or main branch should be red for more than 1 hour. | `0.99` | number from 0 to 1 | at once | Settings |
 | `reliability.fault_found` | **Target: fault found in time:** The share of faults (0 to 1) the monitor should find within the minutes below of the moment the fault could first be found. | `0.9` | number from 0 to 1 | at once | Settings |

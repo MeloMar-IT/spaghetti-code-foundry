@@ -4,6 +4,7 @@
 import { isRefinementRun } from "../auth/run-owner.js";
 import type { RunSummary } from "../engine/state.js";
 import type { Finding } from "../monitor/findings.js";
+import { wholeResumesBy } from "../monitor/healing.js";
 import type { Incident } from "../monitor/incidents.js";
 import type { OutcomeFacts } from "../outcome-facts.js";
 import { endOfRun, firstDeliveries, round4 } from "../outcomes.js";
@@ -44,10 +45,13 @@ export interface TargetDefinition {
   exclusions: string;
 }
 
+/** The day the rule of "stories done without help" changed: the Foundry's own resumes are no help (#2139, #2169). */
+export const STORIES_RULE_SINCE = "2027-01-01";
+
 export const TARGET_DEFINITIONS: readonly TargetDefinition[] = [
   {
     id: "stories_unaided", label: "Stories done without help", counts: "stories", setting: "reliability.stories_unaided", owner: "admin",
-    definition: "The share of stories (GitHub issues the Foundry worked on) that reached done with no help: delivered by a run, with no earlier run that failed, no resume by a person and no approval by a person. Resumes the Foundry made itself (after a restart, an update, a limit or an outage) are no help; a resume whose maker the evidence does not show counts as help. A story that ended failed counts as not done. Counted by when it was delivered or failed.",
+    definition: "The share of stories (GitHub issues the Foundry worked on) that reached done with no help: delivered by a run, with no earlier run of the story that failed, was cancelled or was stopped (also when the Foundry started the next run by itself), and no help by a person in any of its runs: a resume or restart by a person, an approval or a rejection, or an answer to a question. A resume the Foundry made by itself is no help, whatever the reason: a wait for a code area, a restart or update, a usage or time limit, a network failure, or dependencies that are done. A resume whose maker is not recorded (runs of older versions) counts as help; the weekly report says how many stories that is. A story that ended failed counts as not done. Counted by when it was delivered or failed. This rule holds since 1 January 2027.",
     exclusions: "Stories still in progress, cancelled or stopped. Refinement runs. Runs without readable evidence cannot show a delivery.",
   },
   {
@@ -93,6 +97,8 @@ export interface TargetWindow {
   budget: ErrorBudget;
   /** Whether the target is met; null when nothing was counted. */
   met: boolean | null;
+  /** Stories counted as helped only because a resume of their runs has no recorded maker (#2169). Set only when above 0. */
+  assumed?: number;
 }
 export interface TargetResult {
   id: TargetId;
@@ -105,7 +111,7 @@ export interface TargetResult {
 }
 
 /** One event of a target: when it happened, whether it was good, or that it did not count. */
-interface Event { at: number; good: boolean }
+interface Event { at: number; good: boolean; /** Bad only because a resume has no recorded maker (#2169). */ assumed?: true }
 interface Counted { events: Event[]; leftOut: number }
 
 export interface ReliabilityInput {
@@ -126,10 +132,43 @@ const stamp = (t: string | undefined): number => (typeof t === "string" ? Date.p
 /** The resumes of a run that count as help (#2139): made by a person, or by a maker that cannot be told. A resume the
  *  Foundry made itself (healer "rule": a restart, an update, a limit, an outage) is no help. Without a whole record of
  *  the run's resumes, the larger of the observed and the recorded count counts, so lost records never make a story look better. */
-function helpResumes(r: RunSummary, f: OutcomeFacts | undefined): number {
-  if (f && typeof f.personResumes === "number" && f.evidence?.read && !f.evidence.incomplete) return f.personResumes;
-  const recorded = typeof r.resumes === "number" ? r.resumes : 0;
-  return Math.max(f?.resumes ?? 0, recorded);
+export function helpResumes(r: RunSummary, f: OutcomeFacts | undefined): { help: number; unknown: number } {
+  if (f && typeof f.personResumes === "number" && f.evidence?.read && !f.evidence.incomplete) {
+    const help = whole(f.personResumes);
+    return { help, unknown: Math.min(f.unknownResumes === undefined ? help : whole(f.unknownResumes), help) };
+  }
+  // No whole evidence (#2169): what run.json records says which resumes the Foundry made itself. Resumes it does not cover count as help.
+  // a counter that is present but not a number cannot say "none": it counts as one resume of an unknown maker
+  const malformed = r.resumes !== undefined && r.resumes !== null && (typeof r.resumes !== "number" || !Number.isFinite(r.resumes) || r.resumes < 0);
+  const total = Math.max(whole(f?.resumes), whole(r.resumes), malformed ? 1 : 0);
+  const log = Array.isArray(r.resumeLog) ? r.resumeLog.filter((e) => !!e && typeof e === "object") : [];
+  // #2163: resumesBy counts who made each resume, when it covers them all
+  const made = wholeResumesBy(r);
+  const rule = Math.min(total, Math.max(whole(r.resumesByRule), log.filter((e) => e.by === "rule").length, made?.rule ?? 0));
+  // a person's resume in the record is kept even when the counter lost it
+  const owner = Math.max(whole(r.resumesByOwner), log.filter((e) => e.by === "owner").length, made?.owner ?? 0);
+  const help = Math.max(total - rule, owner);
+  return { help, unknown: Math.max(0, help - owner) };
+}
+
+/** A count from a stored record: a whole number of 0 or more, else 0. */
+function whole(n: unknown): number {
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/** Whether a story needed help from a person, or only has resumes whose maker is not recorded, over its runs so far. */
+function helpOf(list: readonly RunSummary[], fx: (r: RunSummary) => OutcomeFacts | undefined, delivered: RunSummary | undefined, endedOnly: boolean): { person: boolean; unknown: boolean } {
+  const ended = (r: RunSummary) => Number.isFinite(endOfRun(r));
+  let person = list.some((r) => (!endedOnly || ended(r)) && r !== delivered && r.status !== "succeeded");
+  let unknown = false;
+  for (const r of list) {
+    const h = helpResumes(r, fx(r));
+    if (h.help - h.unknown > 0) person = true;
+    if (h.unknown > 0) unknown = true;
+    if ((!endedOnly || ended(r)) && (fx(r)?.approvals.decided ?? 0) > 0) person = true;
+    if (Array.isArray(r.answers) && r.answers.length > 0) person = true;
+  }
+  return { person, unknown };
 }
 
 /** The stories of the runs, each with the time it was delivered or failed and whether it needed help. Pure. */
@@ -145,9 +184,8 @@ export function storyEvents(runsIn: readonly RunSummary[], facts: ReadonlyMap<st
     if (delivered) {
       const end = endOfRun(delivered);
       const before = list.filter((r) => Number.isFinite(endOfRun(r)) && endOfRun(r) <= end);
-      const helped = before.some((r) => r !== delivered && r.status !== "succeeded")
-        || before.some((r) => helpResumes(r, fx(r)) > 0 || (fx(r)?.approvals.decided ?? 0) > 0);
-      events.push({ at: end, good: !helped });
+      const { person, unknown } = helpOf(before, fx, delivered, false);
+      events.push({ at: end, good: !(person || unknown), ...(!person && unknown ? { assumed: true as const } : {}) });
       continue;
     }
     const ended = list.filter((r) => Number.isFinite(endOfRun(r))).sort((a, b) => endOfRun(b) - endOfRun(a));
@@ -182,10 +220,8 @@ export function pendingAnalysis(runsIn: readonly RunSummary[], facts: ReadonlyMa
       const ended = (r: RunSummary) => Number.isFinite(endOfRun(r));
       if (list.every(ended)) continue;
       openKeys.push(key);
-      const helped = list.some((r) => ended(r) && r.status !== "succeeded")
-        || list.some((r) => helpResumes(r, fx(r)) > 0)
-        || list.some((r) => ended(r) && (fx(r)?.approvals.decided ?? 0) > 0);
-      if (!helped) continue;
+      const h = helpOf(list, fx, undefined, true);
+      if (!h.person && !h.unknown) continue;
       count++;
       const suffix = key.slice(at + 7);
       const n = /^\d+$/.test(suffix) ? Number.parseInt(suffix, 10) : Number.NaN;
@@ -275,7 +311,9 @@ function windowOf(days: number, objective: number, good: number, bad: number, le
 
 const eventsWindow = (c: Counted, from: number, to: number, days: number, objective: number): TargetWindow => {
   const inside = c.events.filter((e) => e.at >= from && e.at <= to);
-  return windowOf(days, objective, inside.filter((e) => e.good).length, inside.filter((e) => !e.good).length, c.leftOut);
+  const w = windowOf(days, objective, inside.filter((e) => e.good).length, inside.filter((e) => !e.good).length, c.leftOut);
+  const assumed = inside.filter((e) => e.assumed).length;
+  return assumed > 0 ? { ...w, assumed } : w;
 };
 
 const hoursText = (ms: number) => `${Math.round((ms / HOUR) * 10) / 10} hours`;

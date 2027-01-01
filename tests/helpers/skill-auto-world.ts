@@ -113,8 +113,9 @@ const libRecord: RepoRecord = {
   settings: { kind: "skill-library" },
 };
 /** The derived source for `repository` (default example/library); undefined when it is not usable. */
-export const libraryOf = (repository = "example/library") =>
-  librarySource({ authoring: { repository } }, [{ ...libRecord, url: `https://github.com/${repository}` }]);
+export const libraryOf = (repository = "example/library") => librarySource({ authoring: { repository } }, [libRecordOf(repository)]);
+/** The registered skill-library record for `repository` (default example/library). */
+export const libRecordOf = (repository = "example/library"): RepoRecord => ({ ...libRecord, url: `https://github.com/${repository}` });
 /** The qualified id of a skill of the library. */
 export const L = (name: string) => sourceQualifiedId({ source: "skill-library", repositoryKey: LIB_KEY }, name);
 export const libReleaseNames = () =>
