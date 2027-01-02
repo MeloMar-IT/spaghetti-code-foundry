@@ -8949,7 +8949,10 @@ write("skill-write", {
         SKILL_TREE_SH,
         // A resumed publish does not pass publish_turn again, so it takes both locks itself: the publish turn and the turn of the skill (held
         // until the run ends). A short wait only: another run that holds them makes this one stop and report, never overwrite.
-        '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @skill-publish "@skill:$name" --wait-sec "${FACTORY_SKILL_PUBLISH_RESUME_WAIT_SEC:-600}" >/dev/null || { echo "the publish turn or the turn of skills/$name is held by another run; resume this run when it is done"; exit 1; }',
+        // one "@" area per call (area-lock refuses more); the skill first, then the short publish turn, so a run never waits for a skill while it holds the publish turn
+        'for area in "@skill:$name" "@skill-publish"; do',
+        '  "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" "$area" --wait-sec "${FACTORY_SKILL_PUBLISH_RESUME_WAIT_SEC:-600}" >/dev/null || { echo "the publish turn or the turn of skills/$name ($area) is held by another run, or could not be taken; resume this run when it is done"; exit 1; }',
+        "done",
         SKILL_REC_SH,
         'subject="Add skill $name (#$issue)"; [ "$change" = change ] && subject="Change skill $name (#$issue)"',
         'git fetch -q origin "$main" || { echo "could not fetch $main"; exit 1; }',

@@ -459,7 +459,9 @@ steps:
       case "$issue" in ''|*[!0-9]*) echo "set the issue variable to an issue number"; exit 1;; esac
       tree=$(printf '%s\n' "$FACTORY_OUT_MEASURE" | sed -n 's/^SKILL_TREE: *//p' | head -n 1)
       printf '%s\n' "$tree" | grep -Eq '^[0-9a-f]{40,64}$' || { echo "the measured skill is not known"; exit 1; }
-      "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @skill-publish "@skill:$name" --wait-sec "${FACTORY_SKILL_PUBLISH_RESUME_WAIT_SEC:-600}" >/dev/null || { echo "the publish turn or the turn of skills/$name is held by another run; resume this run when it is done"; exit 1; }
+      for area in "@skill:$name" "@skill-publish"; do
+        "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" "$area" --wait-sec "${FACTORY_SKILL_PUBLISH_RESUME_WAIT_SEC:-600}" >/dev/null || { echo "the publish turn or the turn of skills/$name ($area) is held by another run, or could not be taken; resume this run when it is done"; exit 1; }
+      done
       rec=$(cat "{{run.dir}}/skill-base" 2>/dev/null)
       printf '%s\n' "$rec" | grep -Eq '^[0-9a-f]{40}$' || rec="$base"
       subject="Add skill $name (#$issue)"; [ "$change" = change ] && subject="Change skill $name (#$issue)"
