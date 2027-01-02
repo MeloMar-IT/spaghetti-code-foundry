@@ -12098,6 +12098,11 @@ source and a code platform, both named `gitlab`. A repository that names `gitlab
 `story pr-merge`). **No watcher reads GitLab issues yet, and flows cannot run their checks or CI commands on
 GitLab, so a story cannot yet run end to end on GitLab.** Those parts follow in later releases.
 
+**Issue writes.** The GitLab work source can also create, edit, close and reopen issues. Later parts use these
+writes; no watcher does yet. Both close reasons (`completed` and `not_planned`) simply close the issue, because
+GitLab keeps no close reason for an issue. The access token's `api` scope covers these writes. A write is sent
+once: if GitLab's answer is lost, the issue may already have been changed, so check it in GitLab.
+
 1. **Create an access token** in GitLab with the `api` scope, for an account that may read and write the
    project.
 2. **Store the token** as an admin, as a `token` credential, with the credentials API. Choose a name, such

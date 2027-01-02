@@ -31,6 +31,7 @@ const supply = (source: WorkSource, plugin = "p1", owner = "test") => {
   const r = supplyWorkSource({ owner, plugin, source, report: (x) => void reports.push(x) });
   return { r, reports };
 };
+const NEW = { title: "New", body: "b", statuses: [] as string[] };
 const comment = { id: "c1", author: "a", body: "b", createdAt: "2026-01-01T00:00:00Z", mine: false };
 const rejection = async (p: Promise<unknown>): Promise<Error> => {
   try {
@@ -53,6 +54,25 @@ describe("workSourceProblem", () => {
     expect(workSourceProblem({ ...full, name: "github" })).toContain("built-in");
     expect(workSourceProblem({ ...full, isClosed: undefined })).toContain("isClosed() is missing");
     expect(workSourceProblem({ ...full, read: "x" })).toContain("read must be a function");
+  });
+  it("accepts a source with all four writes, and refuses one with some of them", () => {
+    const w = fakeWorkSource({ writes: true }).source;
+    expect(workSourceProblem(w)).toBeUndefined();
+    const SET = "create(), edit(), close() and reopen() come as a set: give all four or none";
+    const { reopen: _r, ...noReopen } = w;
+    expect(workSourceProblem(noReopen)).toBe(SET);
+    expect(workSourceProblem({ ...full, create: w.create })).toBe(SET);
+    expect(workSourceProblem({ ...full, create: w.create, edit: w.edit })).toBe(SET);
+    expect(workSourceProblem({ ...w, create: "x" })).toBe("create must be a function");
+  });
+  it("reads each write function once", () => {
+    const w = fakeWorkSource({ writes: true }).source;
+    let reads = 0;
+    const src = { ...w, get create() { reads++; return w.create; } };
+    const read = readWorkSource(src);
+    expect("source" in read).toBe(true);
+    expect(reads).toBe(1);
+    expect(readWorkSource({ ...full, create: w.create })).toEqual({ problem: "create(), edit(), close() and reopen() come as a set: give all four or none" });
   });
 });
 
@@ -284,7 +304,7 @@ describe("the guard", () => {
     expect(readWorkSource({ ...fakeWorkSource().source, name: "github" })).toEqual({ problem: 'the name "github" is the built-in source' });
   });
   it("rejects answers that are not valid", async () => {
-    const base = fakeWorkSource().source;
+    const base = fakeWorkSource({ writes: true }).source;
     const cases: [string, Partial<WorkSource>, (h: NonNullable<ReturnType<typeof suppliedWorkSource>>) => Promise<unknown>][] = [
       ["id 0", { listOpen: () => [workItem(0)] }, (h) => h.listOpen("x", 5)],
       ["no title", { listOpen: () => [{ ...workItem(1), title: undefined } as never] }, (h) => h.listOpen("x", 5)],
@@ -295,6 +315,9 @@ describe("the guard", () => {
       ["other id", { read: () => ({ item: workItem(2), comments: [] }) }, (h) => h.read(1)],
       ["no comment id", { postComment: () => ({}) as never }, (h) => h.postComment(1, "b")],
       ["not a boolean", { isClosed: () => "yes" as never }, (h) => h.isClosed(1)],
+      ["create answers {}", { create: () => ({}) as never }, (h) => h.create(NEW)],
+      ["create answers id 0", { create: () => workItem(0) }, (h) => h.create(NEW)],
+      ["create answers a closed item", { create: () => workItem(5, { state: "closed" }) }, (h) => h.create(NEW)],
     ];
     for (const [what, patch, run] of cases) {
       disposeWorkSources("test");
@@ -316,6 +339,104 @@ describe("the guard", () => {
       expect(await rejection(p)).toBeInstanceOf(TypeError);
     }
     expect(f.calls).toEqual([]);
+  });
+});
+
+describe("the four writes (#2201)", () => {
+  const writes = () => {
+    const f = fakeWorkSource({ writes: true, items: [{ item: workItem(1, { statuses: ["ready"] }) }] });
+    supply(f.source);
+    return { f, h: suppliedWorkSource("fake")! };
+  };
+  it("creates, edits, closes and reopens through the handle", async () => {
+    const { f, h } = writes();
+    const made = await h.create({ title: "New", body: "b", statuses: ["ready"] });
+    expect(made).toMatchObject({ id: 2, state: "open", title: "New", statuses: ["ready"] });
+    expect((await h.read(2))!.item.title).toBe("New");
+    await h.edit(2, { title: "T2", body: "b2" });
+    await h.edit(2, { body: "b3" });
+    expect((await h.read(2))!.item).toMatchObject({ title: "T2", body: "b3" });
+    await h.close(2, "not_planned");
+    expect(await h.isClosed(2)).toBe(true);
+    expect(f.calls).toContain("close 2 not_planned");
+    await h.reopen(2);
+    expect(await h.isClosed(2)).toBe(false);
+  });
+  it("gives the plugin frozen copies", async () => {
+    const f = fakeWorkSource({ writes: true });
+    let got: { title: string; statuses: readonly string[] } | undefined;
+    let change: object | undefined;
+    supply({ ...f.source, create: (i) => { got = i; return workItem(1); }, edit: (_id, c) => { change = c; } });
+    const input = { title: "A", body: "b", statuses: ["x"] };
+    await suppliedWorkSource("fake")!.create(input);
+    input.statuses.push("y");
+    expect(got).not.toBe(input);
+    expect(Object.isFrozen(got)).toBe(true);
+    expect(Object.isFrozen(got!.statuses)).toBe(true);
+    expect(got!.statuses).toEqual(["x"]);
+    await suppliedWorkSource("fake")!.edit(1, { body: "c" });
+    expect(Object.isFrozen(change)).toBe(true);
+    expect(change).not.toHaveProperty("title");
+  });
+  it("rejects with a fixed text, reports nothing and calls nothing when the source has no writes", async () => {
+    const f = fakeWorkSource();
+    const { reports } = supply(f.source);
+    const h = suppliedWorkSource("fake")!;
+    const all: [string, Promise<unknown>][] = [["create", h.create(NEW)], ["edit", h.edit(1, { body: "b" })], ["close", h.close(1, "completed")], ["reopen", h.reopen(1)]];
+    for (const [fn, p] of all) {
+      const e = await rejection(p);
+      expect(e).toBeInstanceOf(WorkSourceError);
+      expect(e.message).toBe(`work source "fake": ${fn}() is not supported`);
+    }
+    expect(reports).toEqual([]);
+    expect(f.calls).toEqual([]);
+    disposeWorkSources("test");
+    expect((await rejection(h.create(NEW))).message).toContain("is no longer supplied");
+  });
+  it("refuses bad arguments with a TypeError before the plugin is called", async () => {
+    const { f, h } = writes();
+    const ok = { title: "T", body: "b", statuses: [] };
+    const bad: Promise<unknown>[] = [
+      h.create(null as never),
+      h.create({ ...ok, title: "" }),
+      h.create({ ...ok, title: "a\u0000b" }),
+      h.create({ ...ok, title: "x".repeat(1001) }),
+      h.create({ ...ok, body: 5 as never }),
+      h.create({ ...ok, statuses: "a" as never }),
+      h.create({ ...ok, statuses: Array.from({ length: 101 }, (_, i) => `s${i}`) }),
+      h.create({ ...ok, statuses: ["a", "a"] }),
+      h.edit(1, null as never),
+      h.edit(1, { title: "", body: "" }),
+      h.edit(1, { body: 5 as never }),
+      h.close(1, "done" as never),
+      h.reopen(0),
+    ];
+    for (const p of bad) expect(await rejection(p)).toBeInstanceOf(TypeError);
+    expect(f.calls).toEqual([]);
+  });
+  it("says create() failed without the text of the plugin, and reports it once", async () => {
+    const f = fakeWorkSource({ writes: true });
+    const { reports } = supply({ ...f.source, create: () => { throw new Error("secret-xyz"); } });
+    const e = await rejection(suppliedWorkSource("fake")!.create(NEW));
+    expect(e.message).toBe('work source "fake": create() failed');
+    expect(reports).toEqual(['work source "fake": create() failed']);
+  });
+  it("stops a close that never answers, and aborts its signal", async () => {
+    fakeClock();
+    let signal: AbortSignal | undefined;
+    supply({ ...fakeWorkSource({ writes: true }).source, close: (_id, _r, s) => { signal = s; return new Promise(() => {}); } });
+    const r = rejection(suppliedWorkSource("fake", { timeoutMs: 50 })!.close(1, "completed"));
+    await vi.advanceTimersByTimeAsync(50);
+    expect((await r).message).toBe('work source "fake": close() did not answer within 50 ms');
+    expect(signal!.aborted).toBe(true);
+  });
+  it("uses the write functions bound at supply time", async () => {
+    const f = fakeWorkSource({ writes: true, items: [{ item: workItem(1, { state: "closed" }) }] });
+    const mutable = { ...f.source };
+    supply(mutable);
+    mutable.reopen = () => { throw new Error("changed"); };
+    await suppliedWorkSource("fake")!.reopen(1);
+    expect(await suppliedWorkSource("fake")!.isClosed(1)).toBe(false);
   });
 });
 

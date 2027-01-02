@@ -51,4 +51,9 @@ describe("requests", () => {
     expect(all.length).toBeGreaterThan(20);
     expect(all.every((r) => r.url.startsWith(`${ORIGIN}/api/v4/`) && r.headers["private-token"] === TOKEN && r.redirect === "error")).toBe(true);
   });
+  it("sent the writes of create and reopen", () => {
+    const all = made.flatMap((f) => f.requests);
+    expect(all.some((r) => r.method === "POST" && r.pathname.endsWith("/issues"))).toBe(true);
+    expect(all.some((r) => r.method === "PUT" && (r.body as { state_event?: string }).state_event === "reopen")).toBe(true);
+  });
 });

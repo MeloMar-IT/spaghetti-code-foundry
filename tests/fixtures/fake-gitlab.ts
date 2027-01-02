@@ -156,6 +156,17 @@ export function fakeGitlab(o: FakeGitlabOptions) {
         .sort((a, b) => Date.parse(a.created_at ?? when(a.iid)) - Date.parse(b.created_at ?? when(b.iid)) || a.iid - b.iid);
       return json(page(hits, url).map(issueShape));
     }
+    if (sub === "/issues" && method === "POST") {
+      const made: FakeIssue = {
+        iid: Math.max(0, ...issues.map((i) => i.iid)) + 1,
+        title: String(body.title),
+        labels: typeof body.labels === "string" ? body.labels.split(",").filter((l) => l !== "") : [],
+        state: "opened",
+        ...(typeof body.description === "string" ? { description: body.description } : {}),
+      };
+      issues.push(made);
+      return done(json(issueShape(made), 201));
+    }
     const im = /^\/issues\/(\d+)(\/notes(?:\/(\d+))?)?$/.exec(sub);
     if (im) {
       const issue = issues.find((i) => i.iid === Number.parseInt(im[1]!, 10));
@@ -166,6 +177,10 @@ export function fakeGitlab(o: FakeGitlabOptions) {
         const remove = typeof body.remove_labels === "string" ? body.remove_labels.split(",") : [];
         for (const l of add) if (!issue.labels.includes(l)) issue.labels.push(l);
         issue.labels = issue.labels.filter((l) => !remove.includes(l));
+        if (typeof body.title === "string") issue.title = body.title;
+        if (typeof body.description === "string") issue.description = body.description;
+        if (body.state_event === "close") issue.state = "closed";
+        if (body.state_event === "reopen") issue.state = "opened";
         return done(json(issueShape(issue)));
       }
       if (im[2] === "/notes" && method === "GET") return json(page([...(issue.notes ?? [])].sort((a, b) => a.id - b.id), url).map(noteShape));

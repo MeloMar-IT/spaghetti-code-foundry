@@ -26,7 +26,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.17";
+export const PLUGIN_API_VERSION = "0.18";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -90,7 +90,7 @@ export interface PluginApi {
    * Supplies a work source (#1767): a named source of work items with seven functions (listOpen, read, postComment, editComment,
    * addStatus, removeStatus, isClosed). Once per plugin, and only while register(api) runs; an invalid source stops the start. A
    * second plugin with the same name is reported in the problem list. No watcher uses a plugin source yet. Detect it with
-   * `typeof api.workSource === "function"`.
+   * `typeof api.workSource === "function"`. Plugin API 0.18 adds the optional create/edit/close/reopen of a source (#2201).
    */
   readonly workSource: (source: WorkSource) => void;
   /**

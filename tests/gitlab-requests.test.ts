@@ -245,6 +245,63 @@ describe("code platform", () => {
   });
 });
 
+describe("work source writes", () => {
+  it("creates an issue with one POST and the labels", async () => {
+    const { fake, src } = setup();
+    const it = await src.create({ title: "New", body: "text", statuses: ["a", "b"] }, signal());
+    expect(it).toMatchObject({ id: 2, state: "open", title: "New", body: "text", statuses: ["a", "b"] });
+    const posts = fake.requests.filter((r) => r.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.pathname).toBe(`/api/v4/projects/${ENC}/issues`);
+    expect(posts[0]!.body).toEqual({ title: "New", description: "text", labels: "a,b" });
+    await src.create({ title: "Bare", body: "", statuses: [] }, signal());
+    expect(fake.requests.filter((r) => r.method === "POST").at(-1)!.body).not.toHaveProperty("labels");
+  });
+  it("refuses a status with a comma, the name None or a control character, without a request", async () => {
+    const { fake, src } = setup();
+    for (const st of ["a,b", "None", "x\u0001"]) await reasonOf(src.create({ title: "t", body: "", statuses: [st] }, signal()));
+    expect(fake.requests).toHaveLength(0);
+  });
+  it("edits the text, and the title only when it is given", async () => {
+    const { fake, src } = setup();
+    await src.edit(1, { title: "T2", body: "B2" }, signal());
+    expect(fake.requests.at(-1)).toMatchObject({ method: "PUT", pathname: `/api/v4/projects/${ENC}/issues/1`, body: { description: "B2", title: "T2" } });
+    await src.edit(1, { body: "B3" }, signal());
+    expect(fake.requests.at(-1)!.body).toEqual({ description: "B3" });
+    expect(fake.issues[0]).toMatchObject({ title: "T2", description: "B3" });
+  });
+  it("closes with either reason, reopens, and refuses another reason without a request", async () => {
+    const { fake, src } = setup();
+    for (const reason of ["completed", "not_planned"]) {
+      await src.close(1, reason, signal());
+      expect(fake.requests.at(-1)!.body).toEqual({ state_event: "close" });
+      expect(fake.issues[0]!.state).toBe("closed");
+      await src.reopen(1, signal());
+      expect(fake.requests.at(-1)!.body).toEqual({ state_event: "reopen" });
+      expect(fake.issues[0]!.state).toBe("opened");
+    }
+    const before = fake.requests.length;
+    await reasonOf(src.close(1, "x", signal()));
+    expect(fake.requests).toHaveLength(before);
+  });
+  it("sends a write once when its answer is lost", async () => {
+    const a = setup({ loseWriteResponse: true });
+    expect((await reasonOf(a.src.create({ title: "New", body: "", statuses: [] }, signal()))).message).toBe(UNKNOWN_OUTCOME);
+    expect(a.fake.requests.filter((r) => r.method === "POST")).toHaveLength(1);
+    expect(a.fake.issues.map((i) => i.title)).toContain("New");
+    const reader = setup({ issues: a.fake.issues }).src;
+    expect((await reader.read(2, signal())).item.title).toBe("New");
+    const b = setup({ loseWriteResponse: true });
+    expect((await reasonOf(b.src.close(1, "completed", signal()))).message).toBe(UNKNOWN_OUTCOME);
+    expect(b.fake.requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+    expect(b.fake.issues[0]!.state).toBe("closed");
+  });
+  it("says so when the issue is not there", async () => {
+    const { src } = setup();
+    expect((await reasonOf(src.close(999, "completed", signal()))).message).toBe("GitLab answered 404");
+  });
+});
+
 describe("failure rules", () => {
   it("sends a write once when its answer is lost, and the written result is there afterwards", async () => {
     const { fake, src } = setup({ loseWriteResponse: true });
@@ -335,6 +392,14 @@ describe("malformed successful answers are refused", () => {
     const s = setup();
     await refuses(withFetch(routed(s.fake, "/notes", {})).src.read(1, signal()));
     await refuses(withFetch(routed(s.fake, "/notes", [{ id: 1, body: "x", author: {}, created_at: "2026-01-01T00:00:00.000Z" }])).src.read(1, signal()));
+  });
+  it("work source write answers", async () => {
+    const s = setup();
+    const made = { title: "t", body: "b", statuses: [] };
+    await expect(withFetch(routed(s.fake, "/issues", {})).src.create(made, signal())).rejects.toThrow(NOT_VALID);
+    await expect(withFetch(routed(s.fake, "/issues", { iid: 5, title: "t", labels: [], state: "closed" })).src.create(made, signal())).rejects.toThrow(NOT_VALID);
+    await expect(withFetch(routed(s.fake, "/issues/1", { iid: 1, title: "t", labels: [], state: "opened" })).src.close(1, "completed", signal())).rejects.toThrow(NOT_VALID);
+    await expect(withFetch(routed(s.fake, "/issues/1", { iid: 1, title: "t", labels: [], state: "closed" })).src.reopen(1, signal())).rejects.toThrow(NOT_VALID);
   });
   it("code platform answers", async () => {
     const s = setup({ pipelines: [{ id: 1, ref: "feature/x", sha: sha(2), jobs: [] }] });
