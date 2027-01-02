@@ -2,6 +2,8 @@ import type { NextKind } from "./next-step.js";
 
 /** What the glossary fills in from a record. */
 export interface WordFacts {
+  /** `monitor_needs_you`: a rollback proposal waits for a person (#1793). */
+  rollback?: boolean;
   /** `monitor_needs_you`: the finding asks first and waits for an approval. */
   ask?: boolean;
   /** `monitor_needs_you`: a story for a gap of a postmortem was filed without the build label. */
@@ -227,8 +229,10 @@ const GLOSSARY: Record<NextKind, Words> = {
   monitor_stopped: { status: "bug stories stopped", help: "The monitor stopped making bug stories, because many new problems appeared at once or its fixes kept failing. Look at what went wrong, then switch bug stories on again on the Watchers page." },
   monitor_silent: { status: "monitor not running", help: "The monitor is off or has not finished a check for 2 hours. Self-repair, SLO checks and CI watching do not run until it works again." },
   monitor_needs_you: {
-    status: (f) => (f.faultPerson ? "waiting for you — only a person can fix it" : f.hotfix ? "waiting for you — approve a hotfix" : f.person ? "waiting for you — only a person can fix it" : f.gap ? "waiting for you — a story for a gap" : f.ask ? "waiting for you — approve a change" : "waiting for you — two fixes did not work"),
-    help: (f) => f.faultPerson
+    status: (f) => (f.rollback ? "waiting for you — approve a rollback" : f.faultPerson ? "waiting for you — only a person can fix it" : f.hotfix ? "waiting for you — approve a hotfix" : f.person ? "waiting for you — only a person can fix it" : f.gap ? "waiting for you — a story for a gap" : f.ask ? "waiting for you — approve a change" : "waiting for you — two fixes did not work"),
+    help: (f) => f.rollback
+      ? "The checks of an environment failed twice in a row after a deploy. The Foundry proposes to roll it back to the last good deploy, and does nothing until you decide. Open the repository page and press Roll back…, or Dismiss."
+      : f.faultPerson
       ? "The Foundry looked at a fault your product reported and found that no change of the code fixes it. Open the fault to read what a person should do, then dismiss the item. It shows again when the fault is looked at again."
       : f.hotfix
       ? "A product fault is urgent. Its bug story waits for you: approve a hotfix to put the fix straight on main, or build it as a normal bug. Open the fault to decide."

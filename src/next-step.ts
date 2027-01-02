@@ -276,6 +276,8 @@ export interface NextData {
   monitor?: MonitorAct;
   /** `monitor_needs_you`: an urgent product fault whose story waits for "Approve hotfix" (#1805), or (`person`) a fault only a person can fix (#1808). */
   fault?: { id: string; person?: true };
+  /** `monitor_needs_you`: a rollback proposal waits for a person (#1793); the commits are short. */
+  rollback?: { environment: string; repoId: string; from: string; to: string; failing?: string };
   /** `failed`: see NextStep.asked. */
   asked?: { lead: string; block: string };
   /** `failed`: self-healing still looks into the run, is looking into it now, or has repaired it: the Foundry's turn. */
@@ -900,6 +902,15 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
     }
     case "monitor_needs_you": {
+      if (d.rollback) {
+        const r = d.rollback;
+        who = "You";
+        why = `The checks of ${clean(r.environment)} failed twice in a row after the deploy of ${clean(r.from)}${r.failing ? ` (${clean(r.failing)})` : ""}`;
+        action = `Roll ${clean(r.environment)} back to commit ${clean(r.to)}, or dismiss the proposal, on the repository page`;
+        say = lowerFirst(action);
+        w = { label: "Repository page", url: `#/repos/${encodeURIComponent(r.repoId)}` };
+        break;
+      }
       if (d.fault?.person) {
         who = "You";
         why = `A product fault of ${base.repo ?? "the repository"} can only be fixed by a person, not by a change of the code`;
@@ -1132,7 +1143,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { hotfix: kind === "monitor_needs_you" && !!d.fault && !d.fault.person, faultPerson: kind === "monitor_needs_you" && !!d.fault?.person, ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", healing: kind === "failed" && !!d.healing, user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", testSlot: kind === "queued" && !!d.testSlot, restart: restartStopped(kind, d) };
+  const facts = { rollback: kind === "monitor_needs_you" && !!d.rollback, hotfix: kind === "monitor_needs_you" && !!d.fault && !d.fault.person, faultPerson: kind === "monitor_needs_you" && !!d.fault?.person, ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", healing: kind === "failed" && !!d.healing, user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", testSlot: kind === "queued" && !!d.testSlot, restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,

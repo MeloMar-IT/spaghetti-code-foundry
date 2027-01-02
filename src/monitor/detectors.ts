@@ -1,4 +1,5 @@
 import type { BotPrsAsk } from "../bot-prs.js";
+import type { RollbackInput } from "../environments/watch-store.js";
 import type { CiMainRed, CiRed } from "../ci-watch.js";
 import type { LiveRed } from "../red-base.js";
 import type { BurningTarget, EdgeTarget, LowTarget, PendingTarget, ShrinkTarget } from "../reliability/budget.js";
@@ -132,6 +133,8 @@ export interface DetectorInput {
   botPrs?: BotPrsAsk[];
   /** The newest error-budget answers of the watched repositories; undefined: not known (then nothing is judged). */
   errorBudgets?: ErrorBudgetReading[];
+  /** The open rollback proposals after deploys (#1793); undefined: not known (then nothing is judged and nothing is closed). */
+  rollbacks?: RollbackInput[];
 }
 
 /** The newest error-budget answer of a watched repository (#1274). */

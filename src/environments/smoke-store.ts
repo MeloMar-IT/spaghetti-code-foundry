@@ -162,6 +162,20 @@ export function allChecks(repos: CheckRepos): { githubRepo: string; env: string;
   return out;
 }
 
+/**
+ * Whether every entry and every record of the file can be read. `allChecks` leaves out what it cannot read, so a record that is
+ * missing from it is only known to be deleted when this is true (#1793 review: a bad deploy must not return as a target).
+ */
+export function historyComplete(repos: CheckRepos): boolean {
+  for (const envs of Object.values(repos)) {
+    for (const raw of Object.values(envs)) {
+      const r = EntrySchema.safeParse(raw);
+      if (!r.success || !(r.data.checks ?? []).every((c) => CheckRecordSchema.safeParse(c).success)) return false;
+    }
+  }
+  return true;
+}
+
 /** The readable records of one environment. */
 export function checksOf(repos: CheckRepos, githubRepo: string, env: string): CheckRecord[] {
   return allChecks({ [repoKey(githubRepo)]: { [env]: repos[repoKey(githubRepo)]?.[env] } }).map((x) => x.rec);
@@ -211,7 +225,8 @@ function withQueued(raw: Record<string, unknown>, queued: unknown[]): Record<str
 
 // ── the owed audit line ──
 
-function auditWritten(op: string): boolean {
+/** Inside withAuthLock: whether the `smoke-start` line of this operation id is in the log (the watch rounds use it too). */
+export function smokeAuditWrittenLocked(op: string): boolean {
   let found = false;
   scanAuditLocked(
     (r) => {
@@ -224,7 +239,7 @@ function auditWritten(op: string): boolean {
 }
 
 function settle(repos: CheckRepos, key: string, env: string, entry: Entry, owed: z.infer<typeof AuditOwedSchema>): void {
-  if (!auditWritten(owed.op)) appendAuditLocked(owed.by, { action: "smoke-start", result: owed.result, target: owed.target, detail: owed.detail });
+  if (!smokeAuditWrittenLocked(owed.op)) appendAuditLocked(owed.by, { action: "smoke-start", result: owed.result, target: owed.target, detail: owed.detail });
   const { pendingAudit: _done, ...rest } = entry;
   withEntry(repos, key, env, rest);
   write(repos);

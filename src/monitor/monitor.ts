@@ -84,6 +84,8 @@ export interface MonitorDeps {
   budgetRepos?: () => ReadonlySet<string>;
   /** The runs folder: where the owner of a lock is read from, by run id (raw stored record). Without it the scheduler is asked (tests). */
   runsDir?: string;
+  /** The watch after deploys (#1793): called once per check; answers the open rollback proposals, undefined when not known. `signal` fires when the monitor stops. */
+  deployWatch?: (now: Date, signal: AbortSignal) => Promise<DetectorInput["rollbacks"]>;
   /** For tests. */
   file?: string;
   detectors?: DetectorLike[];
@@ -212,6 +214,8 @@ export class Monitor {
   private timer?: NodeJS.Timeout;
   private stopped = false;
   private inFlight?: Promise<void>;
+  /** Aborted by `stop()`: the watch after deploys sends nothing more and cancels its requests. */
+  private cancel = new AbortController();
   private prevEnd?: number;
   private prevStart?: number;
   private manual = false;
@@ -266,6 +270,7 @@ export class Monitor {
 
   start() {
     this.stopped = false;
+    if (this.cancel.signal.aborted) this.cancel = new AbortController();
     this.status.startedAt = new Date().toISOString();
     const loop = async () => {
       await this.tick();
@@ -285,6 +290,8 @@ export class Monitor {
 
   stop() {
     this.stopped = true;
+    // the watch after deploys stops dispatching and cancels its requests (#1793)
+    this.cancel.abort();
     clearTimeout(this.timer);
     this.status.nextTick = undefined;
   }
@@ -411,6 +418,7 @@ export class Monitor {
       baseReds, ciReds, fixRuns,
       botPrs: this.d.botPrs?.(),
       errorBudgets: await Promise.resolve(this.d.errorBudgets?.()).catch(() => undefined), // no answer: nothing is judged, and nothing is closed
+      rollbacks: await Promise.resolve(this.d.deployWatch?.(start, this.cancel.signal)).catch(() => undefined), // same: not known
     };
     // The monitor checks itself (blind.ts): a measure that stands still while no detector speaks is a finding of its own.
     const detectors = this.d.detectors ?? ALL_DETECTORS;
