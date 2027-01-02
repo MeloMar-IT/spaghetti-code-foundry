@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -116,7 +116,33 @@ const stringifySorted = (v: unknown): string =>
 
 const shippedCache = new Map<string, string | null>();
 
-/** Is this flow a built-in flow of that name, exactly as shipped? Fails closed to false. */
+/** The SHA-256 (hex) of everything that runs in a flow: what a saved run keeps of its definition. */
+export function flowDigest(flow: Flow): string {
+  return createHash("sha256").update(canonical(flow)).digest("hex");
+}
+
+/**
+ * Earlier shipped definitions of a built-in flow that still count as shipped, by the digest of the definition (see flowDigest).
+ * A run saved before an upgrade keeps its own copy of the flow; without this list the upgrade would take its grant away. A digest
+ * is added when a shipped flow changes, never for a copy a person made.
+ */
+export const PREVIOUS_SHIPPED_DIGESTS: Readonly<Record<string, readonly string[]>> = {
+  // before the runs of one skill library went parallel (skill_turn, skill_base, publish_turn): one_per_repo, a publish without the turn
+  "skill-write": ["e468c87495d7338c256e014e2ec46cd5abde1a6135080cb3929beb540821a3f8"],
+};
+
+/** Is this flow one of the recorded earlier shipped definitions of its name? Fails closed to false. */
+export function isPreviousShippedFlow(flow: Pick<Flow, "name"> | undefined, table: Readonly<Record<string, readonly string[]>> = PREVIOUS_SHIPPED_DIGESTS): boolean {
+  try {
+    const name = flow?.name;
+    if (typeof name !== "string" || !Object.hasOwn(table, name)) return false;
+    return (table[name] ?? []).includes(flowDigest(flow as Flow));
+  } catch {
+    return false;
+  }
+}
+
+/** Is this flow a built-in flow of that name, exactly as shipped (or exactly as an earlier version shipped it)? Fails closed to false. */
 export function isShippedFlow(flow: Pick<Flow, "name"> | undefined): boolean {
   try {
     const name = flow?.name;
@@ -127,7 +153,8 @@ export function isShippedFlow(flow: Pick<Flow, "name"> | undefined): boolean {
       want = existsSync(file) ? canonical(parseFlow(readFileSync(file, "utf8"), file)) : null;
       shippedCache.set(name, want);
     }
-    return want !== null && canonical(flow as Flow) === want;
+    if (want === null) return false;
+    return canonical(flow as Flow) === want || isPreviousShippedFlow(flow);
   } catch {
     return false;
   }

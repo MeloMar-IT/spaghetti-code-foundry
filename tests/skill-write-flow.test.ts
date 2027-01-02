@@ -9,6 +9,7 @@ import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
+// test-budget: 18 end-to-end runs of the whole flow (real git, real step processes, about 4 s each); the decisions of single steps are tested in tests/skill-write-turns.test.ts
 // The skill-write flow end to end: fake claude, fake scf, fake gh and a bare repository as the remote.
 const REPO = "acme/app";
 const DEMO = resolve("tests/fixtures/skill-write/demo-skill");
@@ -90,8 +91,13 @@ describe("skill-write flow", () => {
 
   it("is shaped as planned: no issue text in shell commands, a bounded writer, a read-only reviewer, one stop step", () => {
     const flow = flowOf();
-    expect(flow.one_per_repo).toBe(true);
-    expect(flow.steps.map((s) => s.id)).toEqual(["clone", "read_issue", "plan", "pick", "write", "check", "screen", "measure", "review", "after_review", "publish", "report", "ask_for_info"]);
+    // runs of one library go on at the same time: only skill_turn (same skill) and publish_turn (the push) take turns, with area locks
+    expect(flow.one_per_repo).toBeUndefined();
+    expect(flow.steps.map((s) => s.id)).toEqual(["clone", "read_issue", "plan", "pick", "skill_turn", "skill_base", "write", "check", "screen", "measure", "review", "after_review", "publish_turn", "publish", "report", "ask_for_info"]);
+    // a wait of hours sits in a step without repository access: the token of the step after it is made when the wait is over
+    for (const [id, access] of [["skill_turn", undefined], ["skill_base", true], ["publish_turn", undefined], ["publish", true]] as const) {
+      expect((flow.steps.find((s) => s.id === id) as { repo_access?: boolean }).repo_access, id).toBe(access);
+    }
     for (const s of flow.steps) if (s.type === "shell") expect(s.run, s.id).not.toMatch(/\{\{\s*(task|steps\.)/);
     const write = flow.steps.find((s) => s.id === "write") as { max_visits: number; allowed_tools: string[] };
     expect(write.max_visits).toBe(10);
@@ -115,7 +121,7 @@ describe("skill-write flow", () => {
     const run = runOf("5")!;
     expect(run.reason).toBeUndefined();
     expect(run.status).toBe("succeeded");
-    expect(ids("5")).toEqual(["clone", "read_issue", "plan", "pick", "write", "check", "screen", "measure", "review", "publish", "report"]);
+    expect(ids("5")).toEqual(["clone", "read_issue", "plan", "pick", "skill_turn", "skill_base", "write", "check", "screen", "measure", "review", "publish_turn", "publish", "report"]);
     expect(mainLog()[0]).toBe("Add skill demo-skill (#5)");
     const files = gh.remoteGit("show", "--name-only", "--format=", "main").trim().split("\n");
     expect(files.length).toBeGreaterThan(3);
@@ -293,7 +299,7 @@ describe("skill-write flow", () => {
     expect(run.status).toBe("stopped");
     expect(run.reason).toContain('stopped at step "ask_for_info"');
     // the first measurement without effect sends the sample tasks back to the writer once; the second one asks
-    expect(ids("8")).toEqual(["clone", "read_issue", "plan", "pick", "write", "check", "screen", "measure", "write", "check", "screen", "measure", "ask_for_info"]);
+    expect(ids("8")).toEqual(["clone", "read_issue", "plan", "pick", "skill_turn", "skill_base", "write", "check", "screen", "measure", "write", "check", "screen", "measure", "ask_for_info"]);
     const measures = run.history.filter((h) => h.id === "measure").map((h) => h.output);
     expect(measures[0]).toMatch(/^MEASURE: retask$/m);
     expect(measures[1]).toMatch(/^MEASURE: no-help$/m);
@@ -336,7 +342,7 @@ describe("skill-write flow", () => {
     await watcher().tick();
     await settle();
     expect(runOf("9")!.status).toBe("stopped");
-    expect(ids("9").slice(4)).toEqual(["write", "check", "screen", "measure", "review", "after_review", "write", "check", "screen", "measure", "review", "after_review", "ask_for_info"]);
+    expect(ids("9").slice(6)).toEqual(["write", "check", "screen", "measure", "review", "after_review", "write", "check", "screen", "measure", "review", "after_review", "ask_for_info"]);
     expect(runOf("9")!.history.filter((h) => h.id === "after_review").map((h) => h.output?.trim())).toEqual(["REVIEW: rewrite", "REVIEW: ask"]);
     const asked = gh.comments().find((c) => c.body.includes("the review asks for changes"))!;
     expect(asked.body).toContain("overlaps the java skill");
@@ -365,7 +371,7 @@ describe("skill-write flow", () => {
     await settle();
     const run = runOf("20")!;
     expect(run.status).toBe("succeeded");
-    expect(ids("20").slice(4, 10)).toEqual(["write", "check", "screen", "write", "check", "screen"]);
+    expect(ids("20").slice(6, 12)).toEqual(["write", "check", "screen", "write", "check", "screen"]);
     const screens = run.history.filter((h) => h.id === "screen").map((h) => h.output);
     expect(screens[0]).toMatch(/^SCREEN first-task: passes without the skill/m);
     expect(screens[0]).toMatch(/^SCREEN_ROUND: 1\nSCREEN: retask$/m);

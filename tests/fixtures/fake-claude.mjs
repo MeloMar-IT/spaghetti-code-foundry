@@ -523,12 +523,30 @@ if (process.env.FAKE_RELIABILITY_REVIEW_EXPECT && prompt.includes("Reliability r
 } else if (prompt.includes("You write one skill for a skill library")) {
   // skill-write: copies the skill folder FAKE_SKILL_SRC to skills/<FAKE_SKILL_NAME>/ (default demo-skill). FAKE_SKILL_BAD_ONCE (a marker path outside the folder):
   // while the marker is missing it also writes the invalid root file notes.txt and creates the marker; the next call removes notes.txt first.
-  const skill = process.env.FAKE_SKILL_NAME ?? "demo-skill";
+  // A line "FAKE_PLAN_SKILL <name>" in the issue (see the plan below) names the skill: the writer then writes that folder, renames the skill in
+  // SKILL.md and, for a folder that exists already, raises its version. FAKE_SKILL_INDEX=1 adds a line "- <name>" to the README.md and the
+  // CHANGELOG.md of the folder when they exist and lack it (the index lines of a skill library).
+  const planned = /^FAKE_PLAN_SKILL ([a-z0-9-]+)$/m.exec(prompt)?.[1];
+  const skill = process.env.FAKE_SKILL_NAME ?? planned ?? "demo-skill";
   const marker = process.env.FAKE_SKILL_BAD_ONCE;
   const first = marker && !existsSync(marker);
   if (marker && !first) rmSync("notes.txt", { force: true });
+  const oldVersion = existsSync(`skills/${skill}/SKILL.md`) ? /^version: (\d+)\.(\d+)\.(\d+)$/m.exec(readFileSync(`skills/${skill}/SKILL.md`, "utf8")) : null;
   rmSync(`skills/${skill}`, { recursive: true, force: true });
   cpSync(process.env.FAKE_SKILL_SRC, `skills/${skill}`, { recursive: true });
+  if (planned && !process.env.FAKE_SKILL_NAME) {
+    const file = `skills/${skill}/SKILL.md`;
+    let md = readFileSync(file, "utf8").replace(/^name: .*$/m, `name: ${skill}`);
+    const bumped = oldVersion ? `${oldVersion[1]}.${oldVersion[2]}.${Number(oldVersion[3]) + 1}` : undefined;
+    const current = /^version: (\d+\.\d+\.\d+)$/m.exec(md)?.[1];
+    if (bumped && current && current.localeCompare(bumped, undefined, { numeric: true }) <= 0) md = md.replace(/^version: .*$/m, `version: ${bumped}`);
+    writeFileSync(file, md);
+  }
+  if (process.env.FAKE_SKILL_INDEX === "1") {
+    for (const f of ["README.md", "CHANGELOG.md"]) {
+      if (existsSync(f) && !readFileSync(f, "utf8").split("\n").includes(`- ${skill}`)) appendFileSync(f, `- ${skill}\n`);
+    }
+  }
   if (first) {
     writeFileSync("notes.txt", "scratch\n");
     writeFileSync(marker, "x\n");
@@ -537,7 +555,10 @@ if (process.env.FAKE_RELIABILITY_REVIEW_EXPECT && prompt.includes("Reliability r
 } else if (prompt.includes("You review one skill for a skill library")) {
   canned = process.env.FAKE_SKILL_REVIEW ?? "No problems.\nVERDICT: APPROVE";
 } else if (prompt.includes("You plan one skill for a skill library")) {
-  canned = process.env.FAKE_SKILL_PLAN ?? "SKILL_NAME: demo-skill\nSKILL_CHANGE: new\n## What it must teach\n- commit offsets late\n## Sample tasks\n- three tasks\nPLAN_STATUS: READY";
+  // A line "FAKE_PLAN_SKILL <name>" in the issue names the skill; the plan says `change` when the repository lists skills/<name>/ already.
+  const asked = /^FAKE_PLAN_SKILL ([a-z0-9-]+)$/m.exec(prompt)?.[1];
+  const planFor = (n) => `SKILL_NAME: ${n}\nSKILL_CHANGE: ${new RegExp(`^skills/${n}/$`, "m").test(prompt) ? "change" : "new"}\n## What it must teach\n- commit offsets late\n## Sample tasks\n- three tasks\nPLAN_STATUS: READY`;
+  canned = process.env.FAKE_SKILL_PLAN ?? (asked ? planFor(asked) : undefined) ?? "SKILL_NAME: demo-skill\nSKILL_CHANGE: new\n## What it must teach\n- commit offsets late\n## Sample tasks\n- three tasks\nPLAN_STATUS: READY";
 } else if (prompt.includes("You triage tickets")) canned = process.env.FAKE_TRIAGE ?? "Small change.\nROUTE: SMALL";
 else if (prompt.includes("Write the whole plan again")) { // plan_rewrite: FAKE_PLAN_REWRITE replaces the clean answer; FAKE_PLAN_REWRITE_CAPTURE (a file path) gets the prompt
   if (process.env.FAKE_PLAN_REWRITE_CAPTURE) appendFileSync(process.env.FAKE_PLAN_REWRITE_CAPTURE, `${JSON.stringify({ args, prompt })}\n`);

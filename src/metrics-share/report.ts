@@ -31,7 +31,7 @@ export const SHIPPED_FLOWS = [
  * Step ids of the shipped flows that the report does not name yet. An older collector rejects a whole report that has a step key it
  * does not know, so a new step is reported as `custom` until the collector accepts its key; then it moves to SHIPPED_STEPS.
  */
-export const UNSHIPPED_STEPS: readonly string[] = ["fit_plan"];
+export const UNSHIPPED_STEPS: readonly string[] = ["fit_plan", "skill_turn", "skill_base", "publish_turn"];
 
 /** The step ids of the shipped flows. */
 export const SHIPPED_STEPS = [

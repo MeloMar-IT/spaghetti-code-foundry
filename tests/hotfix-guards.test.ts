@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { grantedBranch } from "../src/repos/local-branch.js";
-import { finalReleaseState, grantPush, hotfixState, isShippedFlow, protectedBranchEnv, pushAllowEnv, selfBuild, selfContains, skillPublishState } from "../src/engine/guards.js";
+import { finalReleaseState, flowDigest, grantPush, hotfixState, isPreviousShippedFlow, isShippedFlow, PREVIOUS_SHIPPED_DIGESTS, protectedBranchEnv, pushAllowEnv, selfBuild, selfContains, skillPublishState } from "../src/engine/guards.js";
 import { runFlow, SKILL_WRITE_REFUSED, skillLibraryRun, skillWriteRefused } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 import type { Flow } from "../src/flow/schema.js";
@@ -92,6 +92,36 @@ describe("isShippedFlow", () => {
     changed.steps = changed.steps.slice(1);
     expect(isShippedFlow(changed)).toBe(false);
     for (const f of [{ name: "nope" }, { name: "../x" }, { name: "My flow" }, undefined, {}]) expect(isShippedFlow(f as never)).toBe(false);
+  });
+
+  describe("an earlier shipped definition (a run saved before an upgrade)", () => {
+    const skillFlow = (): Flow => parseFlow(readFileSync("flows/skill-write.yaml", "utf8"), "flows/skill-write.yaml");
+
+    it("is accepted by its recorded digest, and a copy with one changed step is not", () => {
+      const old = skillFlow();
+      old.one_per_repo = true; // what the earlier definition had
+      const table = { "skill-write": [flowDigest(old)] };
+      expect(isPreviousShippedFlow(old, table)).toBe(true);
+      // after a JSON round-trip, the way a saved run keeps its flow
+      expect(isPreviousShippedFlow(JSON.parse(JSON.stringify(old)) as Flow, table)).toBe(true);
+      const changed = skillFlow();
+      changed.one_per_repo = true;
+      changed.steps = changed.steps.map((s) => (s.id === "publish" && s.type === "shell" ? { ...s, run: `${s.run}\necho changed` } : s));
+      expect(isPreviousShippedFlow(changed, table)).toBe(false);
+      expect(isPreviousShippedFlow({ ...old, name: "other" }, table)).toBe(false);
+      expect(isPreviousShippedFlow({ ...old, name: "__proto__" }, table)).toBe(false);
+      expect(isPreviousShippedFlow(undefined, table)).toBe(false);
+    });
+
+    it("keeps a recorded digest well formed, apart from the flow as shipped now, and refuses a changed copy of it", () => {
+      for (const list of Object.values(PREVIOUS_SHIPPED_DIGESTS)) for (const d of list) expect(d).toMatch(/^[0-9a-f]{64}$/);
+      expect(PREVIOUS_SHIPPED_DIGESTS["skill-write"]).not.toContain(flowDigest(skillFlow()));
+      expect(isShippedFlow(skillFlow())).toBe(true);
+      const changed = skillFlow();
+      changed.steps = changed.steps.slice(1);
+      expect(isShippedFlow(changed)).toBe(false);
+      expect(isPreviousShippedFlow(changed)).toBe(false);
+    });
   });
 });
 

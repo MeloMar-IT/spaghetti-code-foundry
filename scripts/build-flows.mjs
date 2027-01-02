@@ -192,7 +192,7 @@ ${header.lines.map((l) => `# ${l}`).join("\n")}
 `;
   // Flows that change code: one run per repository at a time. Planning / PR-only flows run in parallel.
   const { description, workspace, vars, var_info, steps: flowSteps, ...rest } = flow;
-  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "base-check", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "pr-review", "pr-fix", "deps-weekly", "nightly-slow-tests", "contracts-nightly"].includes(name);
+  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "base-check", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "pr-review", "pr-fix", "deps-weekly", "nightly-slow-tests", "contracts-nightly", "skill-write"].includes(name);
   // Retired flows are no longer shipped; they stay as test material (tests/fixtures/flows) and get no var_info.
   const retired = RETIRED.has(name);
   const described = vars === undefined || retired ? {} : { var_info: describeVars(vars, var_info) };
@@ -8413,9 +8413,20 @@ const SKILL_TREE_SH = [
   'tree=$(printf \'%s\\n\' "$FACTORY_OUT_MEASURE" | sed -n \'s/^SKILL_TREE: *//p\' | head -n 1)',
   'printf \'%s\\n\' "$tree" | grep -Eq \'^[0-9a-f]{40,64}$\' || { echo "the measured skill is not known"; exit 1; }',
 ].join("\n");
+// The commit of main this run's skill is built on: written at the first clone of a try and kept when a draft is restored over a newer main
+// (a reply on the issue). It is a file of the run folder, so a later clone does not replace it.
+const SKILL_REC_SH = [
+  'rec=$(cat "{{run.dir}}/skill-base" 2>/dev/null)',
+  'printf \'%s\\n\' "$rec" | grep -Eq \'^[0-9a-f]{40}$\' || rec="$base"',
+].join("\n");
+// Has another run changed skills/<name> on main since the recorded base? Sets `mine` (the folder at the recorded base) and `theirs` (on main).
+const SKILL_MOVED_SH = [
+  'mine=$(git rev-parse -q --verify "$rec:skills/$name" 2>/dev/null)',
+  'theirs=$(git rev-parse -q --verify "origin/$main:skills/$name" 2>/dev/null)',
+].join("\n");
 const SKILL_FORMAT_LINES = [
   "The format of a skill (a check enforces it; a wrong skill is sent back to you):",
-  "- The skill is the folder skills/<name>/ and nothing else in the repository, except one added line in a CHANGELOG.md or docs/CHANGELOG.md the repository already has.",
+  "- The skill is the folder skills/<name>/ and nothing else in the repository, except one added line for this skill in the README.md (the index) and one in a CHANGELOG.md or docs/CHANGELOG.md the repository already has. Only add lines to these files: never change or remove a line.",
   "- skills/<name>/SKILL.md starts with a frontmatter block. `name` is exactly <name>, the name of the folder (lower case letters, digits and single hyphens, at most 64).",
   '- `description` is one text of at most 1024 characters that says what the skill does and then when to use it: "Does X. Use when Y."',
   "- The skill declares what it is about under `metadata:` with `capabilities: [..]` and/or `technologies: [..]` (lower-case slugs, at most 32 of each).",
@@ -8453,12 +8464,14 @@ write("skill-write", {
     "(a watcher with flow skill-write on a repository of kind skill-library runs this; the owner must be an admin)",
     "",
     "clone → read issue → plan ─┬─ NEEDS_INFO ──────────────────────┐",
-    "                           └─ READY → pick → write ⟲ check (the writer runs the check itself first)",
+    "                           └─ READY → pick → skill_turn → skill_base (one run per skill; another run published it: back to clone)",
+    "                                   → write ⟲ check (the writer runs the check itself first)",
     "  → screen (each sample task once without the skill; a task that passes is too easy → write, at most twice)",
     "  → measure (scf skills effect, with and without the skill; a change also against the old version)",
     "      ├─ no help / not better than the old version ──┤  (an improve issue: the 2nd failure deprecates the skill)",
     "      └─ helps → review ─┬─ blocking points: write once more, then ──┤",
-    "                         └─ APPROVE (no blocking point) → publish (push main) → report (with the non-blocking notes)",
+    "                         └─ APPROVE (no blocking point) → publish_turn → publish (one run at a time: newest main, index lines kept, push) → report (with the non-blocking notes)",
+    "  Runs of one library work at the same time; only publishing, and runs for the same skill, take turns.",
     "  ask_for_info: comments, then stops; a reply on the issue resumes the run at clone, which keeps the draft of the skill",
   ],
 }, {
@@ -8485,6 +8498,10 @@ write("skill-write", {
         "git clean -fdxq",
         'if [ -n "$keep" ]; then rm -rf "skills/$keep" && tar -xf .git/scf-draft.tar && rm -f .git/scf-draft.tar || { echo "could not restore the draft"; exit 1; }; fi',
         'echo "BASE: $(git rev-parse HEAD)"',
+        // the base of this try: a fresh try records the newest main; a restored draft keeps the base it was written on (skill_base and publish compare it)
+        'if [ -z "$keep" ] || [ ! -f "{{run.dir}}/skill-base" ]; then',
+        '  git rev-parse HEAD > "{{run.dir}}/skill-base.tmp" && mv -f "{{run.dir}}/skill-base.tmp" "{{run.dir}}/skill-base" || { echo "could not record the base"; exit 1; }',
+        "fi",
         'echo "Skills in this repository:"; s=$(git ls-tree -d --name-only HEAD skills/ 2>/dev/null); if [ -n "$s" ]; then printf \'%s/\\n\' $s; else echo "(none)"; fi',
         '[ -z "$keep" ] || echo "DRAFT: skills/$keep holds the draft of the last try (kept, not on main): build on it"',
       ].join("\n"),
@@ -8575,6 +8592,44 @@ write("skill-write", {
       ].join("\n"),
     },
     {
+      // No repository access: a wait of hours must not run on a token that has expired by the time it ends (skill_base fetches after it).
+      id: "skill_turn", on_failure: "fail",
+      type: "shell",
+      timeout_sec: 90000,
+      // the again loop of skill_base
+      max_visits: 5,
+      description: "Take the turn of this skill: a run for the same skill waits until the other one is done (the area @skill:<name>); other skills go on at once",
+      run: [
+        SKILL_VARS_SH,
+        '"$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" >/dev/null 2>&1 || { echo "could not give up an earlier lock of this run"; exit 1; }',
+        'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" "@skill:$name" --wait-sec "${FACTORY_SKILL_TURN_WAIT_SEC:-86400}"); code=$?',
+        'printf \'%s\\n\' "$out"',
+        '[ "$code" -eq 0 ] || { echo "another run held the turn of skills/$name too long (skill turn): look at that run, then resume this one"; exit 1; }',
+        'echo "SKILL_TURN: ok"',
+      ].join("\n"),
+    },
+    {
+      id: "skill_base", on_failure: "fail",
+      type: "shell",
+      repo_access: true,
+      timeout_sec: 90000,
+      max_visits: 5,
+      description: "Fetch the newest main; when another run changed skills/<name> since this run's base, drop the working copy of the folder, give the turn back and start again at clone",
+      routes: [{ if: "^SKILL_TURN: again\\s*$", goto: "clone" }],
+      run: [
+        SKILL_VARS_SH,
+        SKILL_REC_SH,
+        'git fetch -q origin "$main" || { echo "could not fetch $main"; exit 1; }',
+        SKILL_MOVED_SH,
+        'if [ "$mine" = "$theirs" ]; then echo "SKILL_TURN: ok"; exit 0; fi',
+        // a restored draft is never taken over a newer main: the folder goes, and the next clone records the new base
+        '"$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" "@skill:$name" >/dev/null 2>&1 || { echo "could not give up the turn of skills/$name"; exit 1; }',
+        'rm -rf "skills/$name" || { echo "could not remove the old working copy of skills/$name"; exit 1; }',
+        'echo "NOTE: skills/$name changed on $main since this run started (another run published it); starting again from the newest $main"',
+        'echo "SKILL_TURN: again"',
+      ].join("\n"),
+    },
+    {
       id: "write",
       type: "claude",
       // tries to pass the check, up to two rewrites after the screen, one after a measurement without effect, and one after a review
@@ -8584,7 +8639,8 @@ write("skill-write", {
       description: "Write or change skills/<name>/SKILL.md and skills/<name>/evals/ (takes the messages of a failed check)",
       prompt: [
         "You write one skill for a skill library. Write the files of the skill described by the plan below, in the folder skills/<name>/ of the current folder.",
-        "Create or change files only under that folder (and, if the repository has one, add one line to its CHANGELOG.md or docs/CHANGELOG.md). Do not run git.",
+        "Create or change files only under that folder, and in the files the repository already has, add one line for this skill to README.md (the index of the skills)",
+        "and one to its CHANGELOG.md or docs/CHANGELOG.md. Only add lines to those files: never change or remove a line, and put the new line at the end of the list it belongs to. Do not run git.",
         "If skills/<name>/ already holds a draft from an earlier try of this run (the run was answered on the issue and resumed), build on it with the answers;",
         "start over only when the plan or an answer asks for it.",
         "",
@@ -8735,11 +8791,11 @@ write("skill-write", {
         "## Worth fixing later",
         "Everything else that would make the skill better: wording, more cases, tighter checks, links, overlap that does not contradict.",
         "## For a person",
-        "What the issue asks that the Foundry may not do here: anything outside skills/<name>/ (a README index, another skill's folder, CI). Never blocking.",
+        "What the issue asks that the Foundry may not do here: anything outside skills/<name>/ except the one added line in README.md and the changelog (another skill's folder, CI, a rewrite of the index). Never blocking.",
         "",
         "End with exactly one line: VERDICT: APPROVE when Blocking is none, otherwise VERDICT: CHANGES.",
       ].join("\n"),
-      routes: [{ if: "^VERDICT: APPROVE\\s*$", goto: "publish" }],
+      routes: [{ if: "^VERDICT: APPROVE\\s*$", goto: "publish_turn" }],
       on_success: "after_review",
     },
     {
@@ -8755,18 +8811,39 @@ write("skill-write", {
       ].join("\n"),
     },
     {
+      // No repository access, for the same reason as skill_turn: the token of `publish` is made after the wait.
+      id: "publish_turn", on_failure: "fail",
+      type: "shell",
+      jump_only: true,
+      description: "Take the publish turn of this library (the area @skill-publish): one run at a time fetches main, merges the index lines and pushes",
+      on_success: "publish",
+      run: [
+        'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" "@skill-publish" --wait-sec "${FACTORY_SKILL_PUBLISH_WAIT_SEC:-1800}"); code=$?',
+        'printf \'%s\\n\' "$out"',
+        '[ "$code" -eq 0 ] || { echo "the publish turn was not free in time: another run is publishing; resume this run to try again"; exit 1; }',
+        'echo "PUBLISH_TURN: ok"',
+      ].join("\n"),
+    },
+    {
       id: "publish", on_failure: "fail",
       type: "shell",
       repo_access: true,
       sign: true,
       jump_only: true,
-      description: "Commit exactly the measured skill to main and push it (safe to run again)",
+      description: "Put exactly the measured skill and its index lines on the newest main and push it (safe to run again); gives the publish turn back on every exit",
       run: [
+        // the publish turn ends with this step, whatever happens in it; the lock of the skill stays until the run ends
+        'trap \'"$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" "@skill-publish" >/dev/null 2>&1\' EXIT',
         SKILL_VARS_SH,
         SKILL_TREE_SH,
+        // A resumed publish does not pass publish_turn again, so it takes both locks itself: the publish turn and the turn of the skill (held
+        // until the run ends). A short wait only: another run that holds them makes this one stop and report, never overwrite.
+        '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @skill-publish "@skill:$name" --wait-sec "${FACTORY_SKILL_PUBLISH_RESUME_WAIT_SEC:-600}" >/dev/null || { echo "the publish turn or the turn of skills/$name is held by another run; resume this run when it is done"; exit 1; }',
+        SKILL_REC_SH,
         'subject="Add skill $name (#$issue)"; [ "$change" = change ] && subject="Change skill $name (#$issue)"',
         'git fetch -q origin "$main" || { echo "could not fetch $main"; exit 1; }',
-        'changelogs=""; for c in CHANGELOG.md docs/CHANGELOG.md; do git cat-file -e "$base:$c" 2>/dev/null && changelogs="$changelogs $c"; done',
+        // the files that only get added lines: the changelogs and the README index, when the repository has them at the base
+        'changelogs=""; for c in CHANGELOG.md docs/CHANGELOG.md README.md; do git cat-file -e "$base:$c" 2>/dev/null && changelogs="$changelogs $c"; done',
         'if [ "$(git rev-parse HEAD)" = "$base" ]; then',
         '  chk=$(node "$FACTORY_TOOLS/skill-check" "$name" "$base") || { printf \'%s\\n\' "$chk"; echo "the check crashed"; exit 1; }',
         '  printf \'%s\\n\' "$chk" | grep -q \'^CHECK: ok\' || { printf \'%s\\n\' "$chk"; echo "the skill no longer passes the check"; exit 1; }',
@@ -8779,14 +8856,24 @@ write("skill-write", {
         "fi",
         'if git merge-base --is-ancestor HEAD "origin/$main"; then echo "already on $main"',
         "else",
+        // Against the base this run recorded at its first clone, not against HEAD~1: a draft restored over a newer main sits on that main, so HEAD~1 is
+        // the newest main and would let it overwrite what another run published.
+        SKILL_MOVED_SH.split("\n").map((l) => `  ${l}`).join("\n"),
+        '  [ "$mine" = "$theirs" ] || { echo "skills/$name changed on $main while this run worked; start a new run"; exit 1; }',
         '  if [ "$(git rev-parse HEAD~1)" != "$(git rev-parse "origin/$main")" ]; then',
-        '    git diff --quiet HEAD~1 "origin/$main" -- "skills/$name" || { echo "skills/$name changed on $main while this run worked; start a new run"; exit 1; }',
+        // index and changelog lines added by runs that meet are both kept (issue-gitflow does the same for its changelog)
+        '    for c in $changelogs; do grep -qxF "$c merge=union" .git/info/attributes 2>/dev/null || echo "$c merge=union" >> .git/info/attributes; done',
         '    git rebase -q "origin/$main" || { git rebase --abort; echo "could not rebase onto $main"; exit 1; }',
         "  fi",
         '  [ "$(git rev-list --count "origin/$main..HEAD")" = 1 ] || { echo "expected exactly one commit to publish"; exit 1; }',
         '  stray=$(git diff --name-only --no-renames HEAD~1 HEAD | while IFS= read -r p; do',
         '    case "$p" in ("skills/$name/"*) ;; (*) case " $changelogs " in (*" $p "*) ;; (*) echo "$p" ;; esac ;; esac; done)',
         '  [ -z "$stray" ] || { echo "the commit changes files outside skills/$name/"; exit 1; }',
+        // the merged commit only adds lines to the index and the changelogs (numstat: added, removed, path; a binary file shows "-")
+        '  if [ -n "$changelogs" ]; then',
+        '    gone=$(git diff --numstat HEAD~1 HEAD -- $changelogs | awk \'$2 != "0" { print $3 }\')',
+        '    [ -z "$gone" ] || { echo "the commit changes or removes lines of $(printf \'%s\' "$gone" | tr \'\\n\' \' \')— only add lines"; exit 1; }',
+        "  fi",
         '  [ "$(git rev-parse "HEAD:skills/$name")" = "$tree" ] || { echo "the commit is not the skill that was measured"; exit 1; }',
         '  git push -q origin "HEAD:refs/heads/$main" || { echo "push failed"; exit 1; }',
         "fi",
