@@ -9400,9 +9400,14 @@ tests skipped, or a file the runner left out does not count. There is no "covere
 Vitest, Jest, pytest, Maven, Gradle and Go are handled. Go runs with `-count=1`, so a cached result
 cannot count. A runner that cannot give this proof ends with `RISKY: cannot-check`.
 
-**Time.** One deadline covers all the test-slot waits and test runs: `FACTORY_RISKY_CHECK_SEC`
-(seconds, 1 to 7200, default 3000). When no slot is free or the deadline ends, the check says
-`cannot-check`. This is not a failed test, so it does not start a code-fix round.
+**Time.** Two budgets cover the chain tests. `FACTORY_RISKY_CHECK_SEC` (seconds, 1 to 7200, default 3000)
+is the working time of all the test runs together. `FACTORY_RISKY_CHECK_WAIT_SEC` (seconds, 0 to 21600,
+default 5400) is the total wait for a test slot. A test that waits does not use up the working time, and
+time the load governor keeps a test paused counts for neither budget. A bad value prints a note and uses the
+default. When no slot comes free within the wait, or the working time ends, the check says `cannot-check`.
+Before the verdict it prints a line `risky: cannot check — <reason>` that names the cause in counts and fixed
+words, for example "1 chain test(s) got no test slot within the wait". This is not a failed test, so it does
+not start a code-fix round.
 
 **Report.** The check writes `risky-check.json` in the run folder after each result, so an interrupted
 run keeps the finished results. A rerun starts clean. If the report cannot be written and read back,
@@ -9522,8 +9527,8 @@ review have run again on the revised change. Only a story that touches a risky p
   `risky_approve` then goes back to `merge_develop`, and the merge is tested again.
 - **Hotfix, merge of main into develop** (`resolve_back`, `finish_back`, `check_merge_back`, `fix_back`,
   `commit_back_fix`): this run holds develop from the merge to the push, so nothing is fixed there.
-  `risky_gate_back` sends a repaired merge to `risky_check_back` (a deadline of 1800 s unless
-  `FACTORY_RISKY_CHECK_SEC` is set) and `reliability_review_back`. If both pass, `push_back` goes on. A failed
+  `risky_gate_back` sends a repaired merge to `risky_check_back` (a working time of 1800 s unless
+  `FACTORY_RISKY_CHECK_SEC` is set, and a wait for a test slot of 600 s unless `FACTORY_RISKY_CHECK_WAIT_SEC` is set) and `reliability_review_back`. If both pass, `push_back` goes on. A failed
   chain test, a blocking finding, no proof or a failed review goes to `risky_back_stop`: develop is not pushed
   and stays without the fix, which is already on main (the same way as any merge that cannot be finished).
 
