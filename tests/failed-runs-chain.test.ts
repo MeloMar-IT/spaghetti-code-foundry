@@ -45,8 +45,9 @@ function gitflowStep(id: string): ShellStep {
 /** The real wait_develop, with its one --wait-sec made short. Throws when the step no longer has exactly one. */
 function shortWait(): ShellStep {
   const step = gitflowStep("wait_develop");
-  if ((step.run.match(/--wait-sec \d+/g) ?? []).length !== 1) throw new Error('wait_develop must have exactly one "--wait-sec N"');
-  return { ...step, run: step.run.replace(/--wait-sec \d+/, `--wait-sec ${SHORT_WAIT_SEC}`) };
+  // The step passes the time left of its 8 hours ("$left", #2171); only that argument is made short, the record of the start stays real.
+  if ((step.run.match(/--wait-sec "\$left"/g) ?? []).length !== 1) throw new Error('wait_develop must have exactly one --wait-sec "$left"');
+  return { ...step, run: step.run.replace('--wait-sec "$left"', `--wait-sec ${SHORT_WAIT_SEC}`) };
 }
 
 /** The real merge_develop with its real WAIT_DEVELOP route (the other routes lead to steps this flow does not have). */
