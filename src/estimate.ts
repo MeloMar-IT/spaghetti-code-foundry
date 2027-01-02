@@ -21,7 +21,7 @@ interface VisitRate { readonly total: number; readonly turn: number; readonly ca
  * and when the figures do not describe the visit: time lost to the network (they cover the final try only), a wait for a
  * lock (it is inside the tool time, at an unknown call), or more than 2 minutes of the visit outside the measured session.
  */
-function ratesOf(r: Pick<StepRecord, "type" | "agentTime" | "netLostMs" | "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "testRuns" | "testRunsMissing">): { turn: number; call: number } | undefined {
+function ratesOf(r: Pick<StepRecord, "type" | "agentTime" | "netLostMs" | "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "githubWaitMs" | "testRuns" | "testRunsMissing">): { turn: number; call: number } | undefined {
   const t = r.agentTime;
   if (r.type !== "claude" || !t || (validMs(r.netLostMs) && r.netLostMs > 0) || (validMs(r.lockWaitMs) && r.lockWaitMs > 0)) return undefined;
   if (!Number.isSafeInteger(t.turns) || t.turns < 1 || !Number.isSafeInteger(t.calls) || t.calls < 0 || !validMs(t.modelMs) || !validMs(t.toolMs)) return undefined;
@@ -108,9 +108,9 @@ export type DurationHistory = Map<string, FlowHistory>;
 
 const validMs = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
 
-/** A step's time without the wait for a test slot, for a lock of another run and overload pauses, never below 0. It can still hold retries. */
-export function workMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs">): number {
-  return Math.max(0, r.durationMs - (validMs(r.slotWaitMs) ? r.slotWaitMs : 0) - (validMs(r.pausedMs) ? r.pausedMs : 0) - (validMs(r.lockWaitMs) ? r.lockWaitMs : 0));
+/** A step's time without the wait for a test slot, for a lock of another run, for the tests on GitHub and overload pauses, never below 0. It can still hold retries. */
+export function workMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "githubWaitMs">): number {
+  return Math.max(0, r.durationMs - (validMs(r.slotWaitMs) ? r.slotWaitMs : 0) - (validMs(r.pausedMs) ? r.pausedMs : 0) - (validMs(r.lockWaitMs) ? r.lockWaitMs : 0) - (validMs(r.githubWaitMs) ? r.githubWaitMs : 0));
 }
 
 /**
@@ -157,7 +157,7 @@ const knownScale = (r: Pick<StepRecord, "type" | "testRunsMissing">): boolean =>
  * nothing long after it: neither a work sample nor judged as slow. Some steps build or run slow tests after a reuse without
  * any count, so a visit over SLOW_FLOOR_MS stays.
  */
-export function skippedAsReused(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "testRuns">): boolean {
+export function skippedAsReused(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "githubWaitMs" | "testRuns">): boolean {
   const t = r.testRuns;
   return count(t?.reused) > 0 && !count(t?.full) && !count(t?.below) && workMs(r) <= SLOW_FLOOR_MS;
 }
@@ -166,12 +166,12 @@ export function skippedAsReused(r: Pick<StepRecord, "durationMs" | "slotWaitMs" 
  * A step's working time per full test-suite run: a visit that ran the full suite N times on purpose
  * (a batch search, a retry) is judged per run.
  */
-export function perRunWorkMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "testRuns" | "testRunsMissing">): number {
+export function perRunWorkMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "githubWaitMs" | "testRuns" | "testRunsMissing">): number {
   return workMs(r) / fullRuns(r);
 }
 
 /** The figure slow-step compares: an agent step's whole working time; else the time per test file of a per-file visit, or per full test run. */
-export function judgedWorkMs(r: Pick<StepRecord, "type" | "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "testRuns" | "testRunsMissing">): number {
+export function judgedWorkMs(r: Pick<StepRecord, "type" | "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "githubWaitMs" | "testRuns" | "testRunsMissing">): number {
   return workMs(r) / (aloneFiles(r) || judgedRuns(r));
 }
 
