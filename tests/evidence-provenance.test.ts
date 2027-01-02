@@ -9,7 +9,9 @@ import { sha256Hex } from "../src/evidence/identity.js";
 import {
   foundryVersion, gatherProvenance, provenanceProbesSettled, resetProvenanceProbes, startProvenanceProbes, versionNumberOf, type ProvenanceProbeDeps, type ProvenanceRun,
 } from "../src/evidence/provenance.js";
+import { startBlockProvenance, type BlockScanDeps } from "../src/evidence/provenance-blocks.js";
 import { ProvenanceFieldsSchema } from "../src/evidence/schema.js";
+import { readPlainBytesAsync } from "../src/evidence/stream.js";
 import { parseFlow } from "../src/flow/load.js";
 
 const STEPS = `
@@ -360,6 +362,13 @@ describe("the probes", () => {
 });
 
 describe("the flow, the policy packs, the blocks and the skill locks", () => {
+  /** Runs one block scan of the repository to its end. */
+  const scanned = async (deps?: Partial<BlockScanDeps>) => {
+    startBlockProvenance(repo, deps ? { deps } : {});
+    await provenanceProbesSettled();
+  };
+  const blocks = () => gatherProvenance(run(), { inContainer: false }).blocks;
+
   it("has the flow hash unknown when the definition cannot be hashed", () => {
     const circular: Record<string, unknown> = { name: "x", steps: [] };
     circular.self = circular;
@@ -377,31 +386,182 @@ describe("the flow, the policy packs, the blocks and the skill locks", () => {
     expect(gatherProvenance(run(), { inContainer: false, policy: { packHashes: () => { throw new Error("no"); } } }).policyPacks).toBe("unknown");
   });
 
-  it("lists a block whose steps are all steps of the flow, with the hash of its file", () => {
+  it("lists a block whose steps are all steps of the flow, with the hash of its file", async () => {
     blockFile("mine.yaml", BLOCK());
-    expect(gatherProvenance(run(), { inContainer: false }).blocks).toEqual([{ id: "mine", sha256: sha256Hex(BLOCK()) }]);
+    await scanned();
+    expect(blocks()).toEqual([{ id: "mine", sha256: sha256Hex(BLOCK()) }]);
   });
 
-  it("leaves out a block that has one step changed (same id and type) or one step missing", () => {
+  it("leaves out a block that has one step changed (same id and type) or one step missing", async () => {
     blockFile("changed.yaml", BLOCK("echo changed"));
     blockFile("longer.yaml", `${BLOCK()}  - {id: three, type: shell, run: "echo three"}\n`);
-    expect(gatherProvenance(run(), { inContainer: false }).blocks).toEqual([]);
+    await scanned();
+    expect(blocks()).toEqual([]);
   });
 
-  it("skips a block that is a link, a pipe or too large, and one that is not a block", () => {
+  it("lists a link, a pipe and a too large file as unknown, and leaves out what is not a block", async () => {
     blockFile("real.yaml", BLOCK());
     symlinkSync(join(repo, ".claude-factory", "blocks", "real.yaml"), join(repo, ".claude-factory", "blocks", "link.yaml"));
     execFileSync("mkfifo", [join(repo, ".claude-factory", "blocks", "pipe.yaml")]);
     blockFile("big.yaml", `${BLOCK()}# ${"x".repeat(300 * 1024)}\n`);
     blockFile("junk.yaml", "not: a block");
     blockFile("note.txt", BLOCK());
-    expect(gatherProvenance(run(), { inContainer: false }).blocks).toEqual([{ id: "real", sha256: sha256Hex(BLOCK()) }]);
+    blockFile("-bad.yaml", BLOCK());
+    await scanned();
+    expect(blocks()).toEqual([
+      { id: "big", sha256: "unknown" }, { id: "link", sha256: "unknown" }, { id: "pipe", sha256: "unknown" }, { id: "real", sha256: sha256Hex(BLOCK()) },
+    ]);
   });
 
-  it("lets a block of the repository hide a built-in block of the same id", () => {
+  it("lets a block of the repository hide a built-in block of the same id", async () => {
     // the built-in `ci` block does not match this flow, and neither does the repository's block of that name
     blockFile("ci.yaml", BLOCK("echo changed"));
-    expect(gatherProvenance(run(), { inContainer: false }).blocks).toEqual([]);
+    await scanned();
+    expect(blocks()).toEqual([]);
+  });
+
+  it("is unknown before a scan has finished, at once and without waiting, and [] for a flow without steps", async () => {
+    blockFile("mine.yaml", BLOCK());
+    expect(blocks()).toBe("unknown"); // no scan started
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    startBlockProvenance(repo, { deps: { readPlain: async (p, m) => { await gate; return readPlainBytesAsync(p, m); } } });
+    expect(blocks()).toBe("unknown");
+    release();
+    await provenanceProbesSettled();
+    expect(blocks()).toEqual([{ id: "mine", sha256: sha256Hex(BLOCK()) }]);
+    expect(gatherProvenance(run({ flowDef: { name: "x" } as unknown as ProvenanceRun["flowDef"] }), { inContainer: false }).blocks).toEqual([]);
+  });
+
+  it("lists a block that cannot be read, or that vanishes after it was listed, as unknown, and does not reuse that scan", async () => {
+    blockFile("mine.yaml", BLOCK());
+    blockFile("gone.yaml", BLOCK());
+    await scanned({ readPlain: async (p, m) => {
+      if (p.endsWith("mine.yaml")) throw Object.assign(new Error("io"), { code: "EIO" });
+      return p.endsWith("gone.yaml") ? undefined : readPlainBytesAsync(p, m);
+    } });
+    expect(blocks()).toEqual([{ id: "gone", sha256: "unknown" }, { id: "mine", sha256: "unknown" }]);
+    const reads: string[] = [];
+    await scanned({ readPlain: async (p, m) => { if (p.startsWith(repo)) reads.push(p); return readPlainBytesAsync(p, m); } }); // the folder did not change: still read again
+    expect(reads).toHaveLength(2);
+    expect(blocks()).toEqual([{ id: "gone", sha256: sha256Hex(BLOCK()) }, { id: "mine", sha256: sha256Hex(BLOCK()) }]);
+  });
+
+  it("stops at the total byte cap, also when a file grew after it was listed", async () => {
+    blockFile("a.yaml", BLOCK());
+    blockFile("b.yaml", BLOCK());
+    await scanned({ totalMaxBytes: BLOCK().length + 5 });
+    // the built-in blocks come after the repository's and are past the cap
+    const mine = (blocks() as { id: string; sha256: string }[]).filter((b) => b.id === "a" || b.id === "b");
+    expect(mine).toEqual([{ id: "a", sha256: sha256Hex(BLOCK()) }, { id: "b", sha256: "unknown" }]);
+    // the cap is given to the reader, so a file that is bigger than when it was looked at is refused before it is read
+    const asked: number[] = [];
+    blockFile("c.txt", "changes the state of the folder, so that the next scan reads again");
+    await scanned({ totalMaxBytes: 1000, readPlain: async (p, m) => { asked.push(m); return readPlainBytesAsync(p, m); } });
+    expect(asked[0]).toBe(1000);
+    expect(asked[1]).toBe(1000 - BLOCK().length);
+  });
+
+  it("makes blocks unknown for a folder with more than 200 entries, but not with exactly 200", async () => {
+    for (let i = 0; i < 201; i++) blockFile(`n${String(i).padStart(3, "0")}.txt`, "x");
+    await scanned();
+    expect(blocks()).toBe("unknown");
+    rmSync(join(repo, ".claude-factory", "blocks", "n000.txt"));
+    blockFile("mine.yaml", BLOCK());
+    rmSync(join(repo, ".claude-factory", "blocks", "n001.txt"));
+    await scanned();
+    expect(blocks()).toEqual([{ id: "mine", sha256: sha256Hex(BLOCK()) }]);
+  });
+
+  it("makes blocks unknown for a folder that cannot be read, and skips one that is missing or not a folder", async () => {
+    await scanned({ listDir: async (dir) => { if (dir.startsWith(repo)) throw Object.assign(new Error("no"), { code: "EACCES" }); return []; } });
+    expect(blocks()).toBe("unknown");
+    await scanned({ listDir: async (dir) => { if (dir.startsWith(repo)) throw Object.assign(new Error("no"), { code: "ENOTDIR" }); return []; } });
+    expect(blocks()).toEqual([]);
+  });
+
+  it("gives a job that never ends up at its deadline, does not keep its result, and starts no second one while it runs", async () => {
+    let lists = 0;
+    startBlockProvenance(repo, { deps: { deadlineMs: 20, listDir: () => { lists++; return new Promise<string[]>(() => undefined); } } });
+    expect(blocks()).toBe("unknown");
+    await provenanceProbesSettled(); // resolves at the deadline
+    expect(blocks()).toBe("unknown");
+    startBlockProvenance(repo, { deps: { listDir: () => { lists++; return new Promise<string[]>(() => undefined); } } });
+    startBlockProvenance(repo);
+    await provenanceProbesSettled();
+    expect(lists).toBe(1); // the work of the first job has not ended: nothing piles up behind it
+    resetProvenanceProbes(); // drops it
+    blockFile("mine.yaml", BLOCK());
+    await scanned();
+    expect(blocks()).toEqual([{ id: "mine", sha256: sha256Hex(BLOCK()) }]);
+  });
+
+  it("reads no file for an unchanged folder, and reads a changed one again", async () => {
+    blockFile("mine.yaml", BLOCK());
+    const reads: string[] = [];
+    const all: string[] = [];
+    const counting: Partial<BlockScanDeps> = { readPlain: async (p, m) => { all.push(p); if (p.startsWith(repo)) reads.push(p); return readPlainBytesAsync(p, m); } };
+    await scanned(counting);
+    expect(blocks()).toEqual([{ id: "mine", sha256: sha256Hex(BLOCK()) }]);
+    const first = all.length;
+    await scanned(counting);
+    await scanned(counting);
+    expect(all).toHaveLength(first); // no file of any folder was read again
+    expect(reads).toHaveLength(1);
+    blockFile("mine.yaml", BLOCK("echo changed twice"));
+    await scanned(counting);
+    expect(reads).toHaveLength(2);
+    expect(blocks()).toEqual([]); // its steps are no longer the flow's
+  });
+
+  it("keeps at most 32 repositories, drops the oldest, and never drops one whose work runs", async () => {
+    const counting: Partial<BlockScanDeps> = { listDir: async () => { throw Object.assign(new Error("none"), { code: "ENOENT" }); } };
+    for (let i = 0; i <= 32; i++) {
+      startBlockProvenance(join(tmp, `r${i}`), { deps: counting });
+      await provenanceProbesSettled();
+    }
+    expect(gatherProvenance(run({ repo: join(tmp, "r0") }), { inContainer: false }).blocks).toBe("unknown");
+    expect(Array.isArray(gatherProvenance(run({ repo: join(tmp, "r32") }), { inContainer: false }).blocks)).toBe(true);
+    expect(Array.isArray(gatherProvenance(run({ repo: join(tmp, "r1") }), { inContainer: false }).blocks)).toBe(true);
+  });
+
+  it("gives unknown, not a cached list of older blocks, when a refresh cannot start because every scan slot is busy", async () => {
+    blockFile("mine.yaml", BLOCK());
+    await scanned();
+    expect(blocks()).toEqual([{ id: "mine", sha256: sha256Hex(BLOCK()) }]);
+    blockFile("mine.yaml", `${BLOCK()}# changed after the scan\n`); // same steps, other bytes: the old hash is no longer right
+    // eight scans that never finish their folder reads fill every slot; they publish at their deadline but keep running
+    const stuck = (dir: string) => startBlockProvenance(join(tmp, dir), { deps: { deadlineMs: 20, listDir: () => new Promise<string[]>(() => undefined) } });
+    for (let i = 0; i < 8; i++) stuck(`stuck${i}`);
+    await provenanceProbesSettled();
+    startBlockProvenance(repo); // no slot: the refresh does not start
+    expect(blocks()).toBe("unknown");
+    expect(blocks()).not.toEqual([{ id: "mine", sha256: sha256Hex(BLOCK()) }]);
+  });
+
+  it("does not let a scan that ended late overwrite a newer result", async () => {
+    blockFile("mine.yaml", BLOCK());
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    startBlockProvenance(repo, { deps: { readPlain: async () => { await gate; return Buffer.from("name: x\nsteps: []\n"); } } });
+    resetProvenanceProbes();
+    await scanned();
+    release();
+    await new Promise((r) => setImmediate(r));
+    expect(blocks()).toEqual([{ id: "mine", sha256: sha256Hex(BLOCK()) }]);
+  });
+
+  it("reads a plain file without blocking, and refuses a link, a pipe and a file that is too large", async () => {
+    const dir = join(repo, ".claude-factory", "blocks");
+    blockFile("f.yaml", "hello");
+    symlinkSync(join(dir, "f.yaml"), join(dir, "l.yaml"));
+    execFileSync("mkfifo", [join(dir, "p.yaml")]);
+    expect((await readPlainBytesAsync(join(dir, "f.yaml"), 100))?.toString()).toBe("hello");
+    expect(await readPlainBytesAsync(join(dir, "missing.yaml"))).toBeUndefined();
+    await expect(readPlainBytesAsync(join(dir, "l.yaml"))).rejects.toThrow();
+    await expect(readPlainBytesAsync(join(dir, "p.yaml"))).rejects.toThrow("not a plain file");
+    await expect(readPlainBytesAsync(join(dir, "f.yaml"), 4)).rejects.toThrow("too large");
+    await expect(readPlainBytesAsync(dir)).rejects.toThrow("not a plain file");
   });
 
   it("hashes the lock of the run and the lock of the install, a folder in the place of a lock as unknown, and none with skills off", () => {

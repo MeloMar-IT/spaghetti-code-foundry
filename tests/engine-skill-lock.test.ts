@@ -114,12 +114,15 @@ describe("ensureSkillLock with a carry", () => {
       await provenanceProbesSettled();
       const t = setup(undefined, { skillCarry: carry(), flow: "demo" });
       const seen: string[] = [];
-      const engine = { ...t.engine, claudeBin: "/chosen/claude", evidence: { provenance: (p: { agents: { claude: string } }) => seen.push(p.agents.claude) } };
+      const blocks: unknown[] = [];
+      const engine = { ...t.engine, claudeBin: "/chosen/claude", evidence: { provenance: (p: { agents: { claude: string }; blocks: unknown }) => { seen.push(p.agents.claude); blocks.push(p.blocks); } } };
       expect(ensureSkillLock(engine as unknown as Parameters<typeof ensureSkillLock>[0], { discover: () => reg(sk("a")), commitOf })).toBeUndefined();
       await provenanceProbesSettled();
       t.summary.skillCarry = carry(digestOf("2"));
       expect(ensureSkillLock(engine as unknown as Parameters<typeof ensureSkillLock>[0], { discover: () => reg(sk("a", { version: "1.1.0", digest: digestOf("b") }), sk("a")), commitOf })).toBeUndefined();
       expect(seen).toEqual(["unknown", "4.4.4"]);
+      // the block folders are checked again at each lock write in the background: unknown until that has finished (#2160)
+      expect(blocks).toEqual(["unknown", "unknown"]);
     } finally {
       resetProvenanceProbes();
     }

@@ -10,6 +10,7 @@ import { readEvidenceChain } from "../src/evidence/chain.js";
 import { sha256Hex } from "../src/evidence/identity.js";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
 import { provenanceProbesSettled, resetProvenanceProbes, startProvenanceProbes } from "../src/evidence/provenance.js";
+import { blockProvenanceOf, resetBlockProvenance } from "../src/evidence/provenance-blocks.js";
 import { verifyRunEvidence } from "../src/evidence/verify.js";
 import type { EvidenceEvent } from "../src/evidence/schema.js";
 import { parseFlow } from "../src/flow/load.js";
@@ -146,7 +147,9 @@ steps:
       const s = await start(TWO);
       expect(after(s, "run.started")).toEqual(["run.provenance"]);
       const [p] = provenance(s);
-      expect(p).toMatchObject({ foundry: { version: "1.0.0" }, node: process.versions.node, agents: { claude: "unknown", codex: "0.46.0" }, flow: { name: "two" }, blocks: [], policyPacks: [{ id: "foundry.baseline" }] });
+      expect(p).toMatchObject({ foundry: { version: "1.0.0" }, node: process.versions.node, agents: { claude: "unknown", codex: "0.46.0" }, flow: { name: "two" }, policyPacks: [{ id: "foundry.baseline" }] });
+      // the block scan runs in the background: its result is not fixed at the time the event is written (values: tests/evidence-provenance.test.ts)
+      expect(p!.blocks === "unknown" || (Array.isArray(p!.blocks) && p!.blocks.length === 0)).toBe(true);
       // the flow hash is the one of the manifest, and the pack hash the one the decisions of that pack carry
       expect(p!.flow.sha256).toBe(JSON.parse(readFileSync(join(s.runDir, "evidence.json"), "utf8")).flow.sha256);
       const decision = events(s).flatMap((e) => (e.type === "policy.decided" && e.decision.policy.id === "foundry.baseline" ? [e.decision] : []))[0];
@@ -162,6 +165,28 @@ steps:
       await provenanceProbesSettled();
       const r = await resumeRun({ runId: s.runId, runsDir, claudeBin, config: cfg(), decision: { approved: true, by: "someone" }, actor: { kind: "cli" } });
       expect(provenance(r).map((p) => p.agents.claude)).toEqual(["unknown", "0.46.0"]);
+    });
+
+    it("starts the block scan when a run starts and when it resumes (#2160)", async () => {
+      probes("1.0.0");
+      const BLOCK = "name: Demo\nsteps:\n  - {id: a, type: shell, run: echo one}\n";
+      mkdirSync(join(repo, ".claude-factory", "blocks"), { recursive: true });
+      writeFileSync(join(repo, ".claude-factory", "blocks", "mine.yaml"), BLOCK);
+      const expected = [{ id: "mine", sha256: sha256Hex(BLOCK) }];
+      const s = await start(FLOW);
+      // the event is written at once, so its blocks are unknown or already the list: the scan has not been waited for
+      const first = provenance(s)[0]!.blocks;
+      expect(first === "unknown" || JSON.stringify(first) === JSON.stringify(expected)).toBe(true);
+      await provenanceProbesSettled();
+      expect(blockProvenanceOf({ repo, flowDef: parseFlow(FLOW) })).toEqual(expected); // runFlow started the scan
+      resetBlockProvenance();
+      expect(blockProvenanceOf({ repo, flowDef: parseFlow(FLOW) })).toBe("unknown");
+      const r = await resumeRun({ runId: s.runId, runsDir, claudeBin, config: cfg(), decision: { approved: true, by: "someone" }, actor: { kind: "cli" } });
+      await provenanceProbesSettled();
+      expect(blockProvenanceOf({ repo, flowDef: parseFlow(FLOW) })).toEqual(expected); // resumeRun started it
+      const blocks = provenance(r).map((p) => p.blocks);
+      expect(blocks).toHaveLength(2);
+      for (const b of blocks) expect(b === "unknown" || JSON.stringify(b) === JSON.stringify(expected)).toBe(true);
     });
 
     it("is written after every resume, and a resume after an update shows both versions", async () => {
