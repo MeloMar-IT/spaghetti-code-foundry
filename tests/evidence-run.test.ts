@@ -278,6 +278,10 @@ steps:
     expect(all[5]).toMatchObject({ cause: "limit" });
     expect(all[6]).toMatchObject({ model: { agent: "codex", provider: "openai", model: "default" }, fallbackFrom: { agent: "claude", provider: "anthropic" } });
     expect(all[8]).toMatchObject({ model: { agent: "codex", provider: "openai", model: "default" } });
+    // why each model was picked (#2109): the first by the flow, the fallback by the limit, and the step end by the fallback
+    expect(all[3]).toMatchObject({ pick: "flow" });
+    expect(all[6]).toMatchObject({ pick: "fallback" });
+    expect(all[8]).toMatchObject({ pick: "fallback", reportedModel: "unknown" });
 
     const out = await start("name: un\nworkspace: inplace\nsteps:\n  - {id: a, type: claude, prompt: CLAUDE_UNREACHABLE}\n");
     expect(out.status).toBe("stopped");
@@ -289,6 +293,27 @@ steps:
     expect(types(d)).toContain("step.denied:a");
     expect(events(d).find((e) => e.type === "step.denied")).toMatchObject({ denial: { kind: "tool", tool: { name: "Bash" } } });
     expect(text(d)).not.toContain("secret-folder");
+  });
+
+  describe("the model of a step (#2109)", () => {
+    const ends = (s: Pick<RunSummary, "runDir">) => steps(s).filter((e) => e.type === "step.completed" || e.type === "step.failed") as Extract<EvidenceEvent, { type: "step.completed" | "step.failed" }>[];
+    const routed = (s: Pick<RunSummary, "runDir">) => steps(s).filter((e) => e.type === "step.routed") as Extract<EvidenceEvent, { type: "step.routed" }>[];
+
+    it("records the id a Claude step reported and why the model was picked, and nothing for a shell step", async () => {
+      const s = await start(TWO.replace("WRITE out.txt hello", "REPORT_MODEL claude-opus-4-5-20251101\\nWRITE out.txt hello"));
+      expect(s.status).toBe("succeeded");
+      const [agentEnd, shellEnd] = ends(s);
+      expect(agentEnd).toMatchObject({ model: { agent: "claude", provider: "anthropic" }, reportedModel: "claude-opus-4-5-20251101", pick: "flow" });
+      expect(agentEnd).not.toHaveProperty("containerImage");
+      expect(routed(s)[0]).toMatchObject({ pick: "flow" });
+      for (const k of ["model", "reportedModel", "pick", "containerImage"]) expect(shellEnd, k).not.toHaveProperty(k);
+    });
+
+    it("records the id a Codex step reported", async () => {
+      const s = await start("name: cx\nworkspace: inplace\nsteps:\n  - {id: a, type: claude, agent: codex, model: gpt-5, prompt: \"REPORT_MODEL gpt-5-codex\\nSAY hi\"}\n");
+      expect(s.status).toBe("succeeded");
+      expect(ends(s)[0]).toMatchObject({ model: { agent: "codex" }, reportedModel: "gpt-5-codex", pick: "flow" });
+    });
   });
 
   it("records the queue: when a run was queued, who asked, and who cancelled", async () => {

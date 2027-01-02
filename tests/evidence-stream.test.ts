@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
+import { canonicalJson, eventHash } from "../src/evidence/canonical.js";
+import { readEvidenceChain } from "../src/evidence/chain.js";
 import { ACCEPTED_PATH, acceptanceEntryRecord, acceptedFileContent } from "../src/merge-scan-gate.js";
 import { actorOf, isTestStep, RunRecorder, stepIdentity, targetModel } from "../src/evidence/record.js";
 import { EvidenceStream, evidenceEventId, hashPlainFile } from "../src/evidence/stream.js";
@@ -204,6 +206,74 @@ describe("what the engine records", () => {
     const text = readFileSync(file(), "utf8");
     for (const secret of ["sk-secret", "rm -rf", "it broke", tmp]) expect(text).not.toContain(secret);
     expect(said).toEqual([]);
+  });
+
+  it("continues a stream that an older Foundry began in version 16 without the fields of version 17 (#2109)", () => {
+    // the first two lines are what a version 16 Foundry wrote: its hashes, its version, no version 17 field
+    const old = (seq: number, prev: string | null, body: Record<string, unknown>) => {
+      const e = { version: 16, id: evidenceEventId(seq), seq, runId: "r1", time: "2026-01-31T12:00:00.000Z", prevHash: prev, ...body };
+      return { ...e, hash: eventHash(e) };
+    };
+    const first = old(0, null, { type: "run.created", flow: { name: "f" }, by: { kind: "cli" } });
+    const second = old(1, first.hash, { type: "run.started" });
+    writeFileSync(file(), [first, second].map((e) => `${canonicalJson(e)}\n`).join(""));
+
+    const s = stream();
+    s.append({ type: "step.routed", step: { id: "a", visit: 1, type: "claude" }, model: { agent: "claude", provider: "anthropic", model: "opus" }, pick: "flow" });
+    const end = s.append({
+      type: "step.completed",
+      step: { id: "a", visit: 1, type: "claude" },
+      model: { agent: "claude", provider: "anthropic", model: "opus" },
+      reportedModel: "claude-opus-4-5-20251101",
+      pick: "flow",
+      containerImage: "a".repeat(64),
+      durationMs: 1,
+      artifacts: [],
+    });
+    expect(said).toEqual([]);
+    const raw = readFileSync(file(), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    // every line of the stream is a version 16 line: the version 16 reader takes it, and none of the fields it lacks is in it
+    expect(raw.map((e) => e.version)).toEqual([16, 16, 16, 16]);
+    expect(raw[2]).not.toHaveProperty("pick");
+    expect(raw[3]).toMatchObject({ type: "step.completed", model: { agent: "claude" } });
+    for (const k of ["reportedModel", "pick", "containerImage"]) expect(raw[3], k).not.toHaveProperty(k);
+    // the chain reads back whole, and the event the caller gets is the current form of the same event
+    expect(readEvidenceChain(readFileSync(file(), "utf8").split("\n").filter(Boolean), "r1")).toMatchObject({ ok: true });
+    expect(end).toMatchObject({ version: EVIDENCE_EVENT_VERSION, type: "step.completed" });
+  });
+
+  it("records the reported model, the pick and the container image of an agent step, and leaves out what is not valid (#2109)", () => {
+    const r = new RunRecorder(stream(), runDir);
+    const agent = { type: "claude" as const, agent: "claude:anthropic:opus" };
+    const image = "a".repeat(64);
+    r.stepEnded(rec({ id: "a1", ...agent, reportedModel: "claude-opus-4-5-20251101", modelPick: "trial" }), { containerImage: `sha256:${image}` });
+    r.stepEnded(rec({ id: "a2", ...agent, reportedModel: "two words", modelPick: "router" as never }), { containerImage: "sha256:xyz" });
+    r.stepEnded(rec({ id: "a3", ...agent }), { containerImage: image });
+    // a shell step has no model, so none of the three facts
+    r.stepEnded(rec({ id: "s1", reportedModel: "gpt-5", modelPick: "flow" }), { containerImage: image });
+    // an API-backed step is named by the target the caller gives
+    r.stepEnded(rec({ id: "p1", type: "claude", agent: "api:anthropic:m" }), { target: "claude:anthropic:m" });
+    // a failed agent step keeps what the agent reported, and a Codex step names its model the same way
+    r.stepEnded(rec({ id: "f1", ok: false, error: "it broke", ...agent, reportedModel: "claude-sonnet-4-5", modelPick: "fallback" }));
+    const [a1, a2, a3, s1, p1, f1] = lines();
+    expect(f1).toMatchObject({ type: "step.failed", reportedModel: "claude-sonnet-4-5", pick: "fallback" });
+    expect(lines()).toHaveLength(6);
+    expect(a1).toMatchObject({ reportedModel: "claude-opus-4-5-20251101", pick: "trial", containerImage: image });
+    expect(a2).toMatchObject({ reportedModel: "unknown" });
+    expect(a2).not.toHaveProperty("pick");
+    expect(a2).not.toHaveProperty("containerImage");
+    expect(a3).toMatchObject({ reportedModel: "unknown", containerImage: image });
+    for (const k of ["model", "reportedModel", "pick", "containerImage"]) expect(s1, k).not.toHaveProperty(k);
+    expect(p1).toMatchObject({ model: { agent: "claude", provider: "anthropic", model: "m" }, reportedModel: "unknown" });
+    expect(said).toEqual([]);
+  });
+
+  it("gives a routed event its pick only when it is one (#2109)", () => {
+    const r = new RunRecorder(stream(), runDir);
+    const at = { id: "a", visit: 1, type: "claude" as const };
+    r.stepRouted(at, "claude:anthropic:opus", undefined, undefined, "routing-rule");
+    r.stepRouted(at, "codex:openai:gpt-5", undefined, "claude:anthropic:opus");
+    expect(lines().map((e) => ("pick" in e ? e.pick : undefined))).toEqual(["routing-rule", undefined]);
   });
 
   it("records a denial about the whole run without a step, and only for a policy", () => {

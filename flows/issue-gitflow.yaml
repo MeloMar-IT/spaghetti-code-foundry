@@ -5431,6 +5431,7 @@ steps:
     description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run"
     run: |-
       export FACTORY_RISKY_CHECK_SEC="${FACTORY_RISKY_CHECK_SEC:-1800}"
+      export FACTORY_RISKY_CHECK_WAIT_SEC="${FACTORY_RISKY_CHECK_WAIT_SEC:-600}"
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       out="{{run.dir}}/risky-step.out"; rm -f "$out" "$out.code"

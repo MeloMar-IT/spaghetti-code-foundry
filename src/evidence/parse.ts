@@ -10,7 +10,7 @@ import {
  * is it checked. Pure: these take the parsed JSON or the text, never a file name.
  */
 
-/** Steps from older event versions. 1 → 2 to 15 → 16 only set the version: each added an event type, a code or an optional field; no field changed. */
+/** Steps from older event versions. 1 → 2 to 16 → 17 only set the version: each added an event type, a code or an optional field; no field changed. */
 export const EVENT_MIGRATIONS: EvidenceMigrations = {
   1: (old) => ({ ...old, version: 2 }),
   2: (old) => ({ ...old, version: 3 }),
@@ -27,6 +27,7 @@ export const EVENT_MIGRATIONS: EvidenceMigrations = {
   13: (old) => ({ ...old, version: 14 }),
   14: (old) => ({ ...old, version: 15 }),
   15: (old) => ({ ...old, version: 16 }),
+  16: (old) => ({ ...old, version: 17 }),
 };
 /** Steps from older manifest versions. */
 export const MANIFEST_MIGRATIONS: EvidenceMigrations = {};

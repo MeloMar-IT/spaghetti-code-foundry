@@ -2855,6 +2855,10 @@ can be found.
   (#2108). Versions 1 to 15 are read as before; the migration 15 → 16 only sets the version. A delivery
   validator that only knows version 15 refuses version 16 lines, so the validator is 1.7.0 from this change
   on: update the pin first.
+  Version 17 adds `reportedModel`, `pick` and `containerImage` to the end of an agent step, and `pick` to
+  `step.routed` (#2109). Versions 1 to 16 are read as before, and the migration 16 → 17 only sets the version.
+  A delivery validator that only knows version 16 refuses version 17 lines, so the validator is 1.8.0 from
+  this change on: update the pin first.
 - **Provenance of a run (#2108).** `run.provenance` is written right after `run.started` and right after every
   `run.resumed`. It records which Foundry ran the step: the version from `package.json` and its commit, the Node
   version, the Claude Code and Codex CLI versions, the flow name and hash, and the SHA-256 of each block, skill
@@ -2862,6 +2866,12 @@ can be found.
   a run. So a run that was resumed after an update has two `run.provenance` events with different versions.
   A run whose skill lock changed (a new skill was locked) gets one more `run.provenance` after that write.
   Only versions, commit ids, hashes and names go in. Telemetry does not send this event.
+- **The model of each agent step (#2109).** The end event of an agent step (`step.completed` or `step.failed`)
+  records three facts next to the requested model: `reportedModel`, the exact model id the agent reported (not an
+  alias such as `opus`), or `"unknown"` when it reported none; `pick`, why that model was picked (`flow`,
+  `routing-rule`, `trial` or `fallback`, the last when the step moved on after a limit); and `containerImage`, the
+  Docker image id of the run container, for a step that ran in one. An administrator sees them in the evidence record
+  as **Step models**, one line per step. A run from an older Foundry shows "not recorded" for these fields.
 - **The base commit of every run.** The end events carry `base` when the run has a workspace with a commit at
   its start, so the manifest's `git.base` is set for a finished run on the host and in a container, and
   `git.final` is set when the run succeeded. A run in an empty workspace takes no base from a parent repository.
@@ -9391,9 +9401,14 @@ tests skipped, or a file the runner left out does not count. There is no "covere
 Vitest, Jest, pytest, Maven, Gradle and Go are handled. Go runs with `-count=1`, so a cached result
 cannot count. A runner that cannot give this proof ends with `RISKY: cannot-check`.
 
-**Time.** One deadline covers all the test-slot waits and test runs: `FACTORY_RISKY_CHECK_SEC`
-(seconds, 1 to 7200, default 3000). When no slot is free or the deadline ends, the check says
-`cannot-check`. This is not a failed test, so it does not start a code-fix round.
+**Time.** Two budgets cover the chain tests. `FACTORY_RISKY_CHECK_SEC` (seconds, 1 to 7200, default 3000)
+is the working time of all the test runs together. `FACTORY_RISKY_CHECK_WAIT_SEC` (seconds, 0 to 21600,
+default 5400) is the total wait for a test slot. A test that waits does not use up the working time, and
+time the load governor keeps a test paused counts for neither budget. A bad value prints a note and uses the
+default. When no slot comes free within the wait, or the working time ends, the check says `cannot-check`.
+Before the verdict it prints a line `risky: cannot check — <reason>` that names the cause in counts and fixed
+words, for example "1 chain test(s) got no test slot within the wait". This is not a failed test, so it does
+not start a code-fix round.
 
 **Report.** The check writes `risky-check.json` in the run folder after each result, so an interrupted
 run keeps the finished results. A rerun starts clean. If the report cannot be written and read back,
@@ -9513,8 +9528,8 @@ review have run again on the revised change. Only a story that touches a risky p
   `risky_approve` then goes back to `merge_develop`, and the merge is tested again.
 - **Hotfix, merge of main into develop** (`resolve_back`, `finish_back`, `check_merge_back`, `fix_back`,
   `commit_back_fix`): this run holds develop from the merge to the push, so nothing is fixed there.
-  `risky_gate_back` sends a repaired merge to `risky_check_back` (a deadline of 1800 s unless
-  `FACTORY_RISKY_CHECK_SEC` is set) and `reliability_review_back`. If both pass, `push_back` goes on. A failed
+  `risky_gate_back` sends a repaired merge to `risky_check_back` (a working time of 1800 s unless
+  `FACTORY_RISKY_CHECK_SEC` is set, and a wait for a test slot of 600 s unless `FACTORY_RISKY_CHECK_WAIT_SEC` is set) and `reliability_review_back`. If both pass, `push_back` goes on. A failed
   chain test, a blocking finding, no proof or a failed review goes to `risky_back_stop`: develop is not pushed
   and stays without the fix, which is already on main (the same way as any merge that cannot be finished).
 

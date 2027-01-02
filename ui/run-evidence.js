@@ -57,6 +57,9 @@ function failureGroup(code) {
   return "other";
 }
 
+/** Why a step's model was picked, in words (#2109). */
+export const PICK_LABELS = { flow: "the flow", "routing-rule": "a routing rule", trial: "an analyst trial", fallback: "a fallback", "not recorded": "not recorded" };
+
 function failureWhere(f, view, admin) {
   if (f.line != null) return admin ? `evidence.jsonl, line ${f.line}` : `Event ${f.line} of the event record`;
   if (f.path != null) {
@@ -177,6 +180,16 @@ export function evidenceRecordModel(view, { admin = false, ended = true, runId =
   row("Commits", commits.length ? commits : ["None recorded"]);
   if (admin && Array.isArray(m.models)) {
     row("Models", m.models.length ? m.models.map((x) => `${x.agent} · ${x.provider} · ${x.model}${x.effort ? ` · ${x.effort} effort` : ""}`) : ["None"]);
+  }
+  const sm = view.stepModels;
+  if (admin && sm && Array.isArray(sm.lines)) {
+    const lines = sm.lines.map((l) => {
+      const r = l.requested ?? {};
+      const visit = l.step?.visit > 1 ? ` (visit ${l.step.visit})` : "";
+      return `${l.step?.id ?? ""}${visit}: ${r.agent} · ${r.provider} · ${r.model} · reported ${l.reported} · picked by ${PICK_LABELS[l.pick] ?? l.pick} · image ${l.image}`;
+    });
+    if (sm.omitted > 0) lines.push(`… and ${sm.omitted} more`);
+    row("Step models", lines.length ? lines : ["None"]);
   }
   const approvals = list(m.approvals).map((a) => {
     const who = ACTOR_LABELS[a.by?.kind] ?? "someone";

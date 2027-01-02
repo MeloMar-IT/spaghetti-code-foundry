@@ -2072,11 +2072,12 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // The check of one step: the story's own (`risky_check`) and the hotfix's recheck after a repair of the merge (`risky_check_back`,
   // which holds the develop lock and so has a shorter deadline). A code change after the approval is checked again by these.
   // `slotWait`: the step that a check which only lacked a test slot (the tool's RISKY_WAIT line, #2133) goes to instead of failing.
-  const riskyCheckStep = (id, { ok, missing, none, after, sec, failTo, slotWait }) => ({
+  const riskyCheckStep = (id, { ok, missing, none, after, sec, wait, failTo, slotWait }) => ({
     id,
     type: "shell",
     on_failure: failTo ?? "fail",
-    // The tool's largest deadline is 7200 s (FACTORY_RISKY_CHECK_SEC), plus its kill margins.
+    // The tool's largest working time is 7200 s (FACTORY_RISKY_CHECK_SEC), plus its kill margins. Waits for a slot (up to
+    // FACTORY_RISKY_CHECK_WAIT_SEC) and load pauses are left out of the limit only up to FACTORY_TEST_SLOT_WAIT_SEC.
     timeout_sec: sec ? sec + 300 : 7500,
     // 3 for the story's own passes (the first and two fix rounds) and 3 more for rechecks after the code changed again;
     // the hotfix recheck runs once and never fixes.
@@ -2085,6 +2086,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run",
     run: [
       ...(sec ? [`export FACTORY_RISKY_CHECK_SEC="\${FACTORY_RISKY_CHECK_SEC:-${sec}}"`] : []),
+      ...(wait ? [`export FACTORY_RISKY_CHECK_WAIT_SEC="\${FACTORY_RISKY_CHECK_WAIT_SEC:-${wait}}"`] : []),
       'cmd="$FACTORY_VAR_TEST_CMD"',
       'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
       'out="{{run.dir}}/risky-step.out"; rm -f "$out" "$out.code"',
@@ -3767,7 +3769,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     // the outside approval (#1722) asks about main merged into develop, with any repair, before it is pushed; with no setting it goes on to push_back
     on_success: "backmerge_approval_facts",
   };
-  const riskyCheckBack = riskyCheckStep("risky_check_back", { ok: "reliability_review_back", none: "risky_approve", missing: "risky_back_stop", after: "risky_back_stop", sec: 1800, failTo: "risky_back_stop" });
+  const riskyCheckBack = riskyCheckStep("risky_check_back", { ok: "reliability_review_back", none: "risky_approve", missing: "risky_back_stop", after: "risky_back_stop", sec: 1800, wait: 600, failTo: "risky_back_stop" });
   const reliabilityReviewBack = reliabilityReviewStep("reliability_review_back", {
     checkId: "risky_check_back",
     blocked: "risky_back_stop",
