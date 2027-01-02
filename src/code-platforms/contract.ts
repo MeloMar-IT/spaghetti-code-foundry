@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { limitText } from "../work-sources/contract.js";
+import { RELEASE_UPLOAD_TIMEOUT_MS, readReleases, releasesHandle, releasesProblem } from "./releases.js";
+import type { CodePlatformReleases, CodePlatformReleasesHandle, ReleaseCallName } from "./releases.js";
 
 /**
  * The code platform contract (#1873, part 1 of #1776): a named code platform (pull requests, checks, reviews, comments) with six
- * functions (and three optional lookups, #2202), the strict check of what a plugin answers, and the guard every call goes through (checked arguments, a deadline, a cap
+ * functions (and three optional lookups, #2202, and an optional group of eleven release functions, #2203), the strict check of what a plugin answers, and the guard every call goes through (checked arguments, a deadline, a cap
  * of waiting calls). It imports only zod and `limitText`, so plugins/load.ts can use it without an import cycle. Nothing a plugin
  * says (an error text) is passed on: only the fixed reasons below. The deadline is cooperative: the signal is aborted, but a plugin
  * that blocks the thread cannot be interrupted; its overrun is caught when it returns.
@@ -18,7 +20,7 @@ export const CODE_PLATFORM_NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
 export const CODE_PLATFORM_FUNCTIONS = ["openChange", "updateChange", "mergeChange", "checks", "reviews", "comment"] as const;
 /** The three optional lookups (#2202): a platform gives all three or none. */
 export const CODE_PLATFORM_LOOKUPS = ["findChange", "changeState", "branchMerged"] as const;
-export type CodePlatformFunction = (typeof CODE_PLATFORM_FUNCTIONS)[number] | (typeof CODE_PLATFORM_LOOKUPS)[number];
+export type CodePlatformFunction = (typeof CODE_PLATFORM_FUNCTIONS)[number] | (typeof CODE_PLATFORM_LOOKUPS)[number] | ReleaseCallName;
 /** The state of a change request; `gone` when the platform has no such change. */
 export type PlatformChangeState = "open" | "merged" | "closed" | "gone";
 /** Whether a head is merged into a base; `gone` when the base or the head is not there. */
@@ -91,6 +93,8 @@ export interface CodePlatform {
   changeState?(repo: string, id: number, signal: AbortSignal): Answer<PlatformChangeState>;
   /** Optional, see `findChange`. `head` is a branch or a commit id. */
   branchMerged?(repo: string, base: string, head: string, signal: AbortSignal): Answer<PlatformBranchMerge>;
+  /** Optional (#2203): the eleven release functions, all or none. Nothing in the Foundry calls them yet. */
+  releases?: CodePlatformReleases;
 }
 
 /** What a caller may add to a call: its own cancel signal and a deadline; the deadline never exceeds the contract's. */
@@ -118,6 +122,8 @@ export interface CodePlatformHandle {
   findChange?(repo: string, head: string, call?: CallOptions): Promise<OpenedChange | null>;
   changeState?(repo: string, id: number, call?: CallOptions): Promise<PlatformChangeState>;
   branchMerged?(repo: string, base: string, head: string, call?: CallOptions): Promise<PlatformBranchMerge>;
+  /** Only when the platform gives the releases group. */
+  releases?: CodePlatformReleasesHandle;
 }
 
 export class CodePlatformError extends Error {
@@ -153,6 +159,7 @@ export function codePlatformProblem(platform: unknown): string | undefined {
     const missing = CODE_PLATFORM_LOOKUPS.filter((fn) => s[fn] === undefined);
     return `findChange(), changeState() and branchMerged() come together: ${missing.join("(), ")}() is missing`;
   }
+  if (s.releases !== undefined) return releasesProblem(s.releases);
   return undefined;
 }
 
@@ -164,6 +171,7 @@ export function readCodePlatform(platform: unknown): { platform: CodePlatform } 
   if (!platform || typeof platform !== "object") return { problem: "the platform must be an object" };
   const s = platform as Record<string, unknown>;
   let copy: Record<string, unknown>;
+  let rel: ReturnType<typeof readReleases> | undefined;
   try {
     copy = {
       name: s.name,
@@ -177,10 +185,12 @@ export function readCodePlatform(platform: unknown): { platform: CodePlatform } 
       changeState: s.changeState,
       branchMerged: s.branchMerged,
     };
+    rel = s.releases === undefined ? undefined : readReleases(s.releases);
+    if (rel && "group" in rel) copy.releases = rel.group;
   } catch {
     return { problem: "the platform could not be read" };
   }
-  const problem = codePlatformProblem(copy);
+  const problem = codePlatformProblem(copy) ?? (rel && "problem" in rel ? rel.problem : undefined);
   if (problem) return { problem };
   if (copy.name === GITHUB_PLATFORM_NAME) return { problem: `the name "${GITHUB_PLATFORM_NAME}" is the built-in platform` };
   const bound: Record<string, unknown> = { name: copy.name };
@@ -193,6 +203,7 @@ export function readCodePlatform(platform: unknown): { platform: CodePlatform } 
     const f = copy[fn] as (...a: unknown[]) => unknown; // codePlatformProblem has just checked it is a function
     bound[fn] = (...a: unknown[]): unknown => f.apply(s, a);
   }
+  if (rel && "group" in rel) bound.releases = rel.group;
   // codePlatformProblem has just checked the name and each of the six functions
   return { platform: Object.freeze(bound) as unknown as CodePlatform };
 }
@@ -281,8 +292,10 @@ export function supplyCodePlatform(s: { owner: string; plugin: string; platform:
     lookups.changeState = p.changeState.bind(p);
     lookups.branchMerged = p.branchMerged.bind(p);
   }
+  const rel = p.releases === undefined ? undefined : readReleases(p.releases);
   const fns = Object.freeze({
     ...lookups,
+    ...(rel && "group" in rel ? { releases: rel.group } : {}),
     name,
     openChange: p.openChange.bind(p),
     updateChange: p.updateChange.bind(p),
@@ -564,6 +577,15 @@ export function suppliedCodePlatform(name: string, o?: { timeoutMs?: number }): 
       }, opts?.signal);
       return r.state;
     };
+  }
+  if (f.releases) {
+    handle.releases = releasesHandle(f.releases, {
+      call: (fn, limit, invoke, check, outer) => call(reg, fn, limit, invoke, check, outer),
+      reject: (fn, what) => reject(reg, fn, what),
+      repo: validRepo,
+      timeoutMs: t,
+      uploadTimeoutMs: o?.timeoutMs ?? RELEASE_UPLOAD_TIMEOUT_MS,
+    });
   }
   return Object.freeze(handle);
 }

@@ -2,6 +2,8 @@ import { limitText } from "../work-sources/contract.js";
 import { ContractFailure, type ContractCase } from "../work-sources/contract-suite.js";
 import { CODE_PLATFORM_LOOKUPS, MAX_CHECKS, MAX_REVIEWS, codePlatformProblem } from "./contract.js";
 import type { ChangeEdit, CodePlatform, MergeOptions } from "./contract.js";
+import { RELEASE_CASES } from "./releases-suite.js";
+import { validTag } from "./releases.js";
 
 /**
  * The code platform contract as a test suite (#1874, part 2 of #1776). `codePlatformContract()` returns cases ({ name, run });
@@ -27,6 +29,11 @@ export interface CodePlatformContractSubject {
    * (`findChange`, `changeState`, `branchMerged`): a case asks `branchMerged` about the head by its commit id.
    */
   headCommit?: string;
+  /**
+   * A tag that is not in the repository yet (#2203). Needed only when the platform gives the `releases` group: the six release cases
+   * make releases and tags from it (a suffix is added to the name), so use a disposable repository. `headCommit` is needed too.
+   */
+  releaseTag?: string;
 }
 
 export interface CodePlatformContractOptions {
@@ -132,7 +139,7 @@ class Run {
     }
     return got;
   }
-  private async within(what: string, work: (signal: AbortSignal) => unknown): Promise<unknown> {
+  async within(what: string, work: (signal: AbortSignal) => unknown): Promise<unknown> {
     const got = await this.race(what, work);
     if ("threw" in got) throw this.fail(`${what} threw: ${got.threw}`);
     return got.v;
@@ -164,6 +171,10 @@ class Run {
   private plat(): CodePlatform {
     if (!this.platform) throw new ContractFailure("the subject is not made yet");
     return this.platform;
+  }
+  /** The platform under test (for the release cases). */
+  current(): CodePlatform {
+    return this.plat();
   }
   platformProblem(): string | undefined {
     return codePlatformProblem(this.plat());
@@ -246,6 +257,10 @@ function subjectProblem(raw: unknown): string | undefined {
   if (s.headCommit !== undefined && (typeof s.headCommit !== "string" || !SHA_RE.test(s.headCommit))) return "headCommit must be 7 to 64 lower-case hex digits";
   const merged = (s.platform as Partial<Record<string, unknown>>).branchMerged;
   if (s.headCommit === undefined && typeof merged === "function") return "headCommit is needed when the platform has branchMerged()";
+  if ((s.platform as Partial<Record<string, unknown>>).releases !== undefined) {
+    if (!validTag(s.releaseTag)) return "releaseTag must be a tag name (not empty, no whitespace or control character, no leading dash, no two dots) when the platform has releases";
+    if (s.headCommit === undefined) return "headCommit is needed when the platform has releases";
+  }
   return undefined;
 }
 
@@ -324,7 +339,7 @@ interface Def {
   run: (r: Run, s: CodePlatformContractSubject) => Promise<void>;
 }
 
-const DEFS: readonly Def[] = [
+const CORE_DEFS: readonly Def[] = [
   {
     name: "has a valid name and all six functions",
     run: async (r) => {
@@ -471,6 +486,8 @@ const DEFS: readonly Def[] = [
     },
   },
 ];
+/** The fifteen core cases and the six release cases (#2203). */
+const DEFS: readonly Def[] = [...CORE_DEFS, ...RELEASE_CASES];
 
 /**
  * The contract cases for a code platform. `make` builds a fresh subject for each case, when the case runs.

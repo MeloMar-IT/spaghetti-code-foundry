@@ -45,12 +45,27 @@ export interface FakeMr {
   /** The project the source branch lives in; another id than the project's own (1) is a fork. Default 1. */
   source_project_id?: number;
 }
+export interface FakeReleaseLink {
+  id: number;
+  name: string;
+  url: string;
+  link_type: string;
+}
+export interface FakeRelease {
+  tag_name: string;
+  description: string;
+  released_at: string;
+  created_at: string;
+  links: FakeReleaseLink[];
+}
 export interface FakeRequest {
   method: string;
   url: string;
   pathname: string;
   headers: Record<string, string>;
   body: unknown;
+  /** The raw bytes of a body that is not JSON (a file upload). */
+  bytes?: Uint8Array;
   redirect: string | undefined;
 }
 export interface FakeGitlabOptions {
@@ -78,6 +93,9 @@ export interface FakeGitlabOptions {
   rawAnswer?: string;
   /** The merge takes effect, but the answer has no valid state. */
   malformedMergeAnswer?: boolean;
+  /** The default branch of the project. Default `main`. */
+  defaultBranch?: string;
+  releases?: FakeRelease[];
 }
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
@@ -91,6 +109,11 @@ export function fakeGitlab(o: FakeGitlabOptions) {
   const pipelines = o.pipelines ?? [];
   const userId = o.userId ?? 7;
   const failures: number[] = [];
+  const failOns: { method: string; match: string; status: number }[] = [];
+  const releases: FakeRelease[] = o.releases ?? [];
+  const tags = new Map<string, { commit: string; message: string }>();
+  const packages = new Map<string, Uint8Array>();
+  let nextLink = 1;
   const overrides: { match: string; body: unknown }[] = [];
   let failRead = false;
   let nextNote = 1000;
@@ -111,6 +134,17 @@ export function fakeGitlab(o: FakeGitlabOptions) {
     source_project_id: m.source_project_id ?? 1,
     web_url: `${o.origin}/${o.project}/-/merge_requests/${m.iid}`,
     ...(m.merge_commit_sha ? { merge_commit_sha: m.merge_commit_sha } : {}),
+  });
+  const linkShape = (l: FakeReleaseLink) => ({ id: l.id, name: l.name, url: l.url, direct_asset_url: l.url, link_type: l.link_type });
+  const releaseShape = (r: FakeRelease) => ({
+    tag_name: r.tag_name,
+    name: r.tag_name,
+    description: r.description === "" ? null : r.description,
+    created_at: r.created_at,
+    released_at: r.released_at,
+    upcoming_release: Date.parse(r.released_at) > Date.now(),
+    assets: { count: r.links.length, sources: [], links: r.links.map(linkShape) },
+    _links: { self: `${o.origin}/${o.project}/-/releases/${encodeURIComponent(r.tag_name)}` },
   });
   // the commit graph: a commit and its parents; a commit that is not listed has none
   const parents = new Map<string, string[]>();
@@ -142,7 +176,8 @@ export function fakeGitlab(o: FakeGitlabOptions) {
     const signal = init.signal ?? undefined;
     const headers = Object.fromEntries(new Headers(init.headers).entries());
     const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
-    requests.push({ method, url: url.href, pathname: url.pathname, headers, body, redirect: init.redirect });
+    const bytes = init.body instanceof Uint8Array ? new Uint8Array(init.body) : undefined;
+    requests.push({ method, url: url.href, pathname: url.pathname, headers, body, ...(bytes ? { bytes } : {}), redirect: init.redirect });
     if (url.origin !== new URL(o.origin).origin) throw new TypeError("fetch failed");
     if (signal?.aborted) throw signal.reason;
     if (o.stall) await new Promise<never>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
@@ -153,6 +188,8 @@ export function fakeGitlab(o: FakeGitlabOptions) {
     }
     const failure = failures.shift();
     if (failure) return json({ message: "failed" }, failure);
+    const failOn = failOns.findIndex((x) => x.method === method && url.pathname.includes(x.match));
+    if (failOn >= 0) return json({ message: "failed" }, failOns.splice(failOn, 1)[0]!.status);
     const isWrite = method !== "GET";
     const done = (r: Response) => {
       if (isWrite && o.loseWriteResponse) throw new TypeError("fetch failed");
@@ -169,6 +206,72 @@ export function fakeGitlab(o: FakeGitlabOptions) {
     const pm = /^\/projects\/([^/]+)(\/.*)?$/.exec(p);
     if (!pm || decodeURIComponent(pm[1]!) !== o.project) return json({ message: "404 Project Not Found" }, 404);
     const sub = pm[2] ?? "";
+
+    if (sub === "" && method === "GET") return json({ id: 1, path_with_namespace: o.project, default_branch: o.defaultBranch ?? "main" });
+
+    if (sub === "/releases" && method === "GET") {
+      const hits = [...releases].sort((a, b) => Date.parse(b.released_at) - Date.parse(a.released_at));
+      return json(page(hits, url).map(releaseShape));
+    }
+    if (sub === "/releases" && method === "POST") {
+      const tag = String(body.tag_name);
+      if (releases.some((r) => r.tag_name === tag)) return json({ message: "Release already exists" }, 409);
+      if (!tags.has(tag)) {
+        const commit = resolveRef(String(body.ref ?? ""));
+        if (commit === undefined) return json({ message: "Ref is not specified" }, 400);
+        tags.set(tag, { commit, message: "" });
+      }
+      const made: FakeRelease = { tag_name: tag, description: String(body.description ?? ""), released_at: String(body.released_at ?? new Date().toISOString()), created_at: new Date().toISOString(), links: [] };
+      releases.push(made);
+      return done(json(releaseShape(made), 201));
+    }
+    const rm = /^\/releases\/([^/]+)(\/assets\/links(?:\/(\d+))?)?$/.exec(sub);
+    if (rm) {
+      const release = releases.find((r) => r.tag_name === decodeURIComponent(rm[1]!));
+      if (!release) return json({ message: "404 Not found" }, 404);
+      if (!rm[2] && method === "GET") return json(releaseShape(release));
+      if (!rm[2] && method === "PUT") {
+        if (typeof body.description === "string") release.description = body.description;
+        if (typeof body.released_at === "string") release.released_at = body.released_at;
+        return done(json(releaseShape(release)));
+      }
+      if (!rm[2] && method === "DELETE") {
+        releases.splice(releases.indexOf(release), 1);
+        return done(json(releaseShape(release)));
+      }
+      if (rm[2] === "/assets/links" && method === "POST") {
+        // GitLab needs the link URLs of a release to be unique
+        if (release.links.some((l) => l.url === String(body.url))) return json({ message: "Link already exists" }, 409);
+        const link: FakeReleaseLink = { id: nextLink++, name: String(body.name), url: String(body.url), link_type: String(body.link_type ?? "other") };
+        release.links.push(link);
+        return done(json(linkShape(link), 201));
+      }
+      if (rm[3] && method === "DELETE") {
+        const link = release.links.find((l) => l.id === Number.parseInt(rm[3]!, 10));
+        if (!link) return json({ message: "404 Not found" }, 404);
+        release.links.splice(release.links.indexOf(link), 1);
+        return done(json(linkShape(link)));
+      }
+    }
+    const pk = /^\/packages\/generic\/([^/]+)\/([^/]+)\/([^/]+)$/.exec(sub);
+    if (pk && method === "PUT") {
+      if (!/^[A-Za-z0-9_.+-]+$/.test(pk[2]!)) return json({ message: "version is invalid" }, 400);
+      packages.set(`${pk[1]}/${pk[2]}/${pk[3]}`, bytes ?? new Uint8Array());
+      return done(json({ message: "201 Created" }, 201));
+    }
+    const tm = /^\/repository\/tags\/([^/]+)$/.exec(sub);
+    if (tm && method === "GET") {
+      const name = decodeURIComponent(tm[1]!);
+      const t = tags.get(name);
+      return t ? json({ name, message: t.message, commit: { id: t.commit } }) : json({ message: "404 Tag Not Found" }, 404);
+    }
+    if (sub === "/repository/tags" && method === "POST") {
+      const name = String(body.tag_name);
+      const commit = resolveRef(String(body.ref ?? ""));
+      if (tags.has(name) || commit === undefined) return json({ message: "failed" }, 400);
+      tags.set(name, { commit, message: String(body.message ?? "") });
+      return done(json({ name, message: String(body.message ?? ""), commit: { id: commit } }, 201));
+    }
 
     if (sub === "/issues" && method === "GET") {
       const label = url.searchParams.get("labels");
@@ -294,8 +397,19 @@ export function fakeGitlab(o: FakeGitlabOptions) {
     issues,
     mrs,
     branches,
+    releases,
+    tags,
+    /** The bytes of each generic package file, by `name/version/file`. */
+    packages,
+    /** The bytes a package address (a release link URL) serves; undefined when there are none. */
+    bytesAt: (address: string): Uint8Array | undefined => {
+      const m = /\/packages\/generic\/(.+)$/.exec(new URL(address).pathname);
+      return m ? packages.get(m[1]!) : undefined;
+    },
     /** The next request (after the sign-in check) answers with this status. */
     failNext: (status: number) => void failures.push(status),
+    /** The next request with this method whose path holds `match` answers with this status. */
+    failOnce: (method: string, match: string, status: number) => void failOns.push({ method, match, status }),
     /** The next GET fails like a lost connection. */
     failReadOnce: () => void (failRead = true),
     /** Moves the head of a branch to a new commit. */
