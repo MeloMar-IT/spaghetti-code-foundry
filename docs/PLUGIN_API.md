@@ -87,7 +87,8 @@ plugin supplies (see [Connectors](#connectors)). Version `0.14` added `api.audit
 source of product faults (#1801; the built-in `plugins/sentry` uses it). Version `0.17` added the optional
 `poll(request, signal)` of such a source (#2038; see [Fault sources](#fault-sources)). Version `0.18` added
 the optional lookups of a code platform, `findChange`, `changeState` and `branchMerged` (#2202; see
-[Code platforms](#code-platforms)).
+[Code platforms](#code-platforms)), and the optional `create`, `edit`, `close` and `reopen` of a work
+source (#2201; see [Work sources](#work-sources)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -631,7 +632,8 @@ export function register(api) {
 }
 ```
 
-The source has seven functions. Each may return a value or a promise.
+The source has seven functions, and may also have four write functions (plugin API 0.18, #2201). Each may
+return a value or a promise.
 
 | Function | Arguments | Answer |
 |---|---|---|
@@ -642,6 +644,19 @@ The source has seven functions. Each may return a value or a promise.
 | `addStatus` | `id`, `status`, `signal` | anything; the answer is not read |
 | `removeStatus` | `id`, `status`, `signal` | anything; the answer is not read |
 | `isClosed` | `id`, `signal` | `true` or `false` |
+| `create` | `item` (`{ title, body, statuses }`), `signal` | the new item as a valid item with `state` `"open"`; the Foundry returns it |
+| `edit` | `id`, `change` (`{ body }`, or `{ title, body }`), `signal` | anything; the answer is not read |
+| `close` | `id`, `reason` (`"completed"` or `"not_planned"`), `signal` | anything; the answer is not read |
+| `reopen` | `id`, `signal` | anything; the answer is not read |
+
+- **Writes (#2201).** `create`, `edit`, `close` and `reopen` come as a set: give all four or none. A source
+  with one to three of them stops the start with a `PluginLoadError` ("come as a set"). A source without
+  them works as before; each write on its handle then rejects with `work source "<name>": <fn>() is not
+  supported`, with no call to the plugin and nothing in the problem list. `create` checks the title (1 to
+  1000 characters, no control characters), the body, and the statuses (at most 100, each a name, none
+  repeated); `edit` needs a body and may give a title; `close` takes only the two reasons above. A bad
+  argument is a `TypeError` before the plugin is called. The plugin gets frozen copies. Writes are sent once
+  and never repeated: a lost answer is not retried.
 
 - **Cursor.** `after` is `{ createdAt, ids }`: the creation time of the last item the Foundry took, and the ids
   (up to 1000 positive whole numbers) of the items already taken at exactly that time. An item is after the
@@ -663,16 +678,15 @@ The source has seven functions. Each may return a value or a promise.
   call fail with a message in fixed words, such as `work source "tracker": read() failed`. The text of
   your error is not passed on. Each problem is listed once in the problem list (`scf plugins`, `GET /api/plugins`).
 - **Wrong use stops the start.** A second `workSource` call (in this plugin or another), a call after
-  `register(api)` has ended, or a source without all seven functions gives a `PluginLoadError` that names
-  the plugin.
+  `register(api)` has ended, a source without all seven functions, or a source with only some of the four
+  writes gives a `PluginLoadError` that names the plugin.
 - **Names.** The name `github` is reserved for the built-in source. A second plugin with a name that is
   already supplied is not used; the problem list says which plugin holds the name, and the first one stays.
 - **Removal.** When the plugin is disposed, or the start fails after this plugin, its source is removed,
   and any handle kept from before refuses every call.
-- **Not in this part.** A source cannot create, close or reopen items, search for items, or tidy closed
-  items. A watcher that uses a plugin source will not run flows that read the item with the story tool,
-  and comments from a plugin source cannot approve or overrule a run. Branches, pull requests, merges and
-  CI stay with the repository.
+- **Not in this part.** A source cannot search for items or tidy closed items. A watcher that uses a plugin
+  source will not run flows that read the item with the story tool, and comments from a plugin source cannot
+  approve or overrule a run. Branches, pull requests, merges and CI stay with the repository.
 
 ### Contract tests
 
@@ -725,9 +739,17 @@ describe("tracker work source", () => {
   10. tells that a closed item is closed
   11. shows a posted and edited comment on the next read
   12. shows an added status, and not after removing it
+  13. creates an item and reads it back
+  14. edits the title and text of an item it created
+  15. closes an item it created, and tells that it is closed
+  16. reopens an item it closed
 
+- **Write cases (13 to 16).** They run only when the source has all four write functions. A source without
+  them passes these cases at once, with no call. A source with only some of them fails them, and case 1
+  fails too, with the "come as a set" text.
 - **The fixture changes.** Cases 7 to 9 and 11 to 12 post comments and add and remove a status on the
-  open item. Point them at a disposable fixture only.
+  open item. Cases 13 to 16 create up to five items per run, and some are left closed. Point all of them
+  at a disposable fixture only.
 - **Failures.** A broken rule rejects with `ContractFailure`. Its message names the source, the call and
   the rule, for example `work source "tracker": read(1) answered an item that is not valid: title: ...`.
   Text from your source is cut to 300 characters, and control characters are shown as spaces. A call
@@ -736,7 +758,7 @@ describe("tracker work source", () => {
   `open` and `closed` states, `null` for a missing item, `true` or `false` from `isClosed`, and
   that a comment or status you change is shown by the next `read` or `listOpen`.
 
-The Foundry's own tests run the same twelve cases against the built-in GitHub work source and against a
+The Foundry's own tests run the same sixteen cases against the built-in GitHub work source and against a
 test fake, so a source that passes them meets the same rules as the built-in one. Later contract parts add suites for other
 plugin kinds in the same style.
 
@@ -886,6 +908,11 @@ contract suites (`workSourceContract` and `codePlatformContract`) against its ow
 | `findChange` | open merge request whose `source_branch` is the head, from this project (forks are skipped) |
 | `changeState` | merge request `state`: `opened` and `locked` are `open`; 404 is `gone` |
 | `branchMerged` | repository compare call: no commits between base and head is `merged`; 404 is `gone` |
+| `create`, `edit`, `close`, `reopen` | issue `POST` (with `labels` as a comma list), issue `PUT` with `description` and `title`, and `PUT` with `state_event` `close` or `reopen` |
+
+- **Issue writes (#2201).** GitLab keeps no close reason for an issue, so both `completed` and `not_planned`
+  send `state_event: "close"`; any other reason is refused before a request. The GitLab plugin keeps
+  `apiVersion "0.9"`, so older Foundries still load it and ignore the four writes.
 
 - **Merges.** `mergeChange` reads the merge request first and merges only when it is open and its head is
   valid. It sends the head it read as `sha`, so a head that moved answers `merged: false`. A `rebase` merge is

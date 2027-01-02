@@ -34,8 +34,8 @@ const subject = () => {
 
 describe("githubWorkSource keeps the work source contract", () => {
   const cases = workSourceContract(subject, { timeoutMs: 20_000 });
-  it("has all twelve cases", () => {
-    expect(cases).toHaveLength(12);
+  it("has all sixteen cases", () => {
+    expect(cases).toHaveLength(16);
   });
   for (const c of cases) {
     it(`github: ${c.name}`, async () => {

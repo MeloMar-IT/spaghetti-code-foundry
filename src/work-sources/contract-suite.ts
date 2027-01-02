@@ -1,11 +1,12 @@
-import { MAX_COMMENTS, MAX_LIST, limitText, workCommentProblem, workItemProblem, workSourceProblem } from "./contract.js";
-import type { WorkComment, WorkItem, WorkSource } from "./contract.js";
+import { MAX_COMMENTS, MAX_LIST, WORK_SOURCE_WRITE_FUNCTIONS, limitText, workCommentProblem, workItemProblem, workSourceProblem } from "./contract.js";
+import type { NewWorkItem, WorkCloseReason, WorkComment, WorkItem, WorkItemEdit, WorkSource } from "./contract.js";
 
 /**
  * The work source contract as a test suite (#1770, part 4 of #1644). `workSourceContract()` returns cases ({ name, run });
  * a plugin author gives each one to their test runner. It imports no test framework, so the package needs none.
  * The cases call the source directly, with their own deadline, so the error text of the source reaches the author's test output.
- * The mutating cases (post a comment, add a status) need a disposable fixture: never point them at real work.
+ * The mutating cases (post a comment, add a status, and for a source with writes: create, edit, close, reopen an item) need a
+ * disposable fixture: never point them at real work. The four write cases (#2201) return at once for a source without writes.
  */
 
 /** What the author's `make()` builds, fresh for each case. */
@@ -157,6 +158,29 @@ class Run {
     const s = this.src();
     return this.within(`isClosed(${id})`, (sig) => s.isClosed(id, sig));
   }
+  /** Runs `work` on a write function; the caller has checked that the source has it. */
+  private write(what: string, work: (s: Required<WorkSource>, sig: AbortSignal) => unknown): Promise<unknown> {
+    // the write cases run only when writeCount() is 4, so the four functions are there
+    const s = this.src() as Required<WorkSource>;
+    return this.within(what, (sig) => work(s, sig));
+  }
+  create(item: NewWorkItem): Promise<unknown> {
+    return this.write(`create(${args(item.title)})`, (s, sig) => s.create(item, sig));
+  }
+  edit(id: number, change: WorkItemEdit): Promise<unknown> {
+    return this.write(`edit(${id})`, (s, sig) => s.edit(id, change, sig));
+  }
+  close(id: number, reason: WorkCloseReason): Promise<unknown> {
+    return this.write(`close(${args(id, reason)})`, (s, sig) => s.close(id, reason, sig));
+  }
+  reopen(id: number): Promise<unknown> {
+    return this.write(`reopen(${id})`, (s, sig) => s.reopen(id, sig));
+  }
+  /** How many of the four write functions the source has. */
+  writeCount(): number {
+    const s = this.src() as unknown as Record<string, unknown>;
+    return WORK_SOURCE_WRITE_FUNCTIONS.filter((fn) => s[fn] !== undefined).length;
+  }
   /** The name of the source, for the shape case. */
   sourceProblem(): string | undefined {
     return workSourceProblem(this.src());
@@ -239,6 +263,28 @@ interface Def {
   name: string;
   run: (r: Run, s: WorkSourceContractSubject) => Promise<void>;
 }
+
+/** A write case: returns with no calls when the source has none of the four, fails when it has only some, else runs. */
+function writeCase(d: Def): Def {
+  return {
+    name: d.name,
+    run: async (r, s) => {
+      const n = r.writeCount();
+      if (n === 0) return;
+      if (n < WORK_SOURCE_WRITE_FUNCTIONS.length) throw r.fail(workSourceProblem(s.source) ?? "create(), edit(), close() and reopen() come as a set: give all four or none");
+      await d.run(r, s);
+    },
+  };
+}
+
+async function createOk(r: Run, item: NewWorkItem): Promise<WorkItem> {
+  const call = `create(${args(item.title)})`;
+  const it = checkItem(r, call, await r.create(item));
+  if (it.state !== "open") throw r.fail(`${call} answered item ${it.id}, which is not open`);
+  if (it.title !== item.title || it.body !== item.body) throw r.fail(`${call} answered an item with other title or text than was sent`);
+  return it;
+}
+const newItem = (s: WorkSourceContractSubject, what: string): NewWorkItem => ({ title: `scf contract: ${what}`, body: "scf contract: the first text", statuses: [addedOf(s)] });
 
 const DEFS: readonly Def[] = [
   {
@@ -343,6 +389,55 @@ const DEFS: readonly Def[] = [
       if ((await readOk(r, id)).item.statuses.includes(st)) throw r.fail(`read(${id}) still shows the status ${args(st)} after removeStatus(${id})`);
     },
   },
+  writeCase({
+    name: "creates an item and reads it back",
+    run: async (r, s) => {
+      const sent = { title: "scf contract: a new item", body: "scf contract: the first text", statuses: [addedOf(s)] };
+      const it = await createOk(r, sent);
+      const got = (await readOk(r, it.id)).item;
+      if (got.state !== "open" || got.title !== sent.title || got.body !== sent.body || !got.statuses.includes(addedOf(s))) {
+        throw r.fail(`read(${it.id}) does not show the title, text and status that create() sent`);
+      }
+    },
+  }),
+  writeCase({
+    name: "edits the title and text of an item it created",
+    run: async (r, s) => {
+      const id = (await createOk(r, newItem(s, "an item to edit"))).id;
+      const title = "scf contract: a new title";
+      await r.edit(id, { title, body: "scf contract: the second text" });
+      const second = (await readOk(r, id)).item;
+      if (second.title !== title || second.body !== "scf contract: the second text") throw r.fail(`read(${id}) does not show the new title and text after edit(${id})`);
+      await r.edit(id, { body: "scf contract: the third text" });
+      const third = (await readOk(r, id)).item;
+      if (third.title !== title) throw r.fail(`read(${id}) shows another title after edit(${id}) without a title`);
+      if (third.body !== "scf contract: the third text") throw r.fail(`read(${id}) does not show the new text after edit(${id})`);
+    },
+  }),
+  writeCase({
+    name: "closes an item it created, and tells that it is closed",
+    run: async (r, s) => {
+      const reasons: WorkCloseReason[] = ["completed", "not_planned"];
+      for (const reason of reasons) {
+        const id = (await createOk(r, newItem(s, `an item to close as ${reason}`))).id;
+        await r.close(id, reason);
+        if (!(await isClosedOk(r, id))) throw r.fail(`isClosed(${id}) answered false after close(${args(id, reason)})`);
+        const state = (await readOk(r, id)).item.state;
+        if (state !== "closed") throw r.fail(`read(${id}) answered state "${state}" after close(${args(id, reason)})`);
+      }
+    },
+  }),
+  writeCase({
+    name: "reopens an item it closed",
+    run: async (r, s) => {
+      const id = (await createOk(r, newItem(s, "an item to reopen"))).id;
+      await r.close(id, "completed");
+      await r.reopen(id);
+      if (await isClosedOk(r, id)) throw r.fail(`isClosed(${id}) answered true after reopen(${id})`);
+      const state = (await readOk(r, id)).item.state;
+      if (state !== "open") throw r.fail(`read(${id}) answered state "${state}" after reopen(${id})`);
+    },
+  }),
 ];
 
 /**

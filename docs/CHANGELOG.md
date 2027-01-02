@@ -19,6 +19,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
   - Tests: `tests/code-platform-contract.test.ts`, `tests/plugins-code-platform.test.ts` (including a platform with one or two lookups, refused at load), `tests/gitlab-contract.test.ts`, `tests/gitlab-requests.test.ts` (paging, malformed entries, 401/403/500, the cut-short scan), and the fakes in `tests/fixtures/fake-code-platform.ts` and `tests/fixtures/fake-gitlab.ts`.
   - Docs: `docs/PLUGIN_API.md` (the version table, "Code platforms", "Code platform contract tests", "The GitLab plugin").
   - Not covered: real GitLab behaviour for compare with an unknown ref (expected 404), for very large compares (the 10 MB answer cap) and for squash merges is not checked against a live GitLab.
+- Added (#2201, part 1 of 7 of #1970): work sources can create, edit, close and reopen items (plugin API 0.18). The four optional functions come as a set (all four or none); a source with some of them stops the start. The contract suite has four more cases (13 to 16), which run only for a source with the writes. The GitLab plugin creates, edits, closes and reopens issues (`apiVersion` stays 0.9). Code: `src/work-sources/contract.ts`, `src/work-sources/contract-suite.ts`, `src/plugins/load.ts`, `plugins/gitlab/gitlab-source.js`. Tests: `tests/work-source-contract.test.ts`, `tests/work-source-contract-suite.test.ts`, `tests/gitlab-requests.test.ts`, `tests/gitlab-contract.test.ts`, and the fakes. Docs: `docs/PLUGIN_API.md`, the GitLab section of `docs/USER_GUIDE.md`.
 
 ## 0.19.0 — 2027-01-01
 

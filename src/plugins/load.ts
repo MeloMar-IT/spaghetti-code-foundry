@@ -90,7 +90,7 @@ export interface PluginApi {
    * Supplies a work source (#1767): a named source of work items with seven functions (listOpen, read, postComment, editComment,
    * addStatus, removeStatus, isClosed). Once per plugin, and only while register(api) runs; an invalid source stops the start. A
    * second plugin with the same name is reported in the problem list. No watcher uses a plugin source yet. Detect it with
-   * `typeof api.workSource === "function"`.
+   * `typeof api.workSource === "function"`. Plugin API 0.18 adds the optional create/edit/close/reopen of a source (#2201).
    */
   readonly workSource: (source: WorkSource) => void;
   /**
