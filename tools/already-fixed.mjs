@@ -72,9 +72,34 @@ export function hasReference(claim) {
   return false;
 }
 
-/** "reliability-followup", "monitor" or undefined: only the last non-empty line of the body counts. */
+// The dependency block the Foundry appends after a story's marker: the format of renderPart/mergeDependsOn in
+// src/queue/deps.ts. Change both. (This tool does not import dist/: a missing build must give "no", not a crash.)
+const DEPS_START = "<!-- claude-factory depends-on -->";
+const DEPS_END = "<!-- claude-factory depends-on end -->";
+const DEPS_HEADER = "### Depends on";
+const DEP_ITEM = /^- (?:[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})?#[1-9]\d{0,9}$/;
+const DEP_REASON = /^_Added by the Spaghetti Code Foundry(?:\.|: [^<>\n]{1,200})_$/;
+
+/** The line that should hold the marker: the last non-empty line, or the one before the Foundry's own dependency block. */
+function markerLine(body) {
+  const ls = lines(body).map((l) => l.trim()).filter(Boolean);
+  if (ls.at(-1) !== DEPS_END) return ls.at(-1);
+  let i = ls.length - 2;
+  if (i < 0 || !DEP_REASON.test(ls[i])) return undefined;
+  i--;
+  const items = i;
+  while (i >= 0 && DEP_ITEM.test(ls[i])) i--;
+  if (i === items) return undefined;
+  if (i < 0 || ls[i] !== DEPS_START) return undefined;
+  i--;
+  if (i < 0 || ls[i] !== DEPS_HEADER) return undefined;
+  i--;
+  return i >= 0 ? ls[i] : undefined;
+}
+
+/** "reliability-followup", "monitor" or undefined: the last non-empty line of the body counts, or the line before the Foundry's own dependency block. */
 export function foundryKind(body) {
-  const last = lastLine(body);
+  const last = markerLine(body);
   if (last === undefined) return undefined;
   return KINDS.find(([re]) => re.test(last))?.[1];
 }

@@ -116,6 +116,7 @@ function foundryRange(body: string): { start: number; end: number } | undefined 
   return { start: body.lastIndexOf(DEPS_MARK, e), end: e + DEPS_MARK_END.length };
 }
 
+// tools/already-fixed.mjs (foundryKind) reads this format: change both.
 function renderPart(issues: readonly number[], reason: string, eol: string, cross: readonly CrossRef[] = []): string {
   const reasonLine = reason ? `_Added by the Spaghetti Code Foundry: ${reason}_` : "_Added by the Spaghetti Code Foundry._";
   return [DEPS_MARK, ...issues.map((n) => "- #" + n), ...cross.map((c) => `- ${c.repo}#${c.issue}`), reasonLine, DEPS_MARK_END].join(eol);

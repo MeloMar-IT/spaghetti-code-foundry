@@ -5736,8 +5736,8 @@ asks, including the questions asked up front for a batch. A reply that says **ke
 
 **Already fixed.** Sometimes the planner finds that a point of the issue is already done in the code
 and answers "not a coding task", naming the commit or file that shows it. For a story the Foundry
-filed itself (a reliability follow-up or a monitor story, marked as such at the end of the issue)
-and written by the Foundry's own GitHub App account, an independent reviewer then checks that proof:
+filed itself (a reliability follow-up or a monitor story, marked as such at the end of the issue,
+or just above the `### Depends on` block the Foundry may add under that marker) and written by the Foundry's own GitHub App account, an independent reviewer then checks that proof:
 
 - **What it checks.** The reviewer reads the files named in the code as they are now, and writes one
   proof line for each point. A point is fixed only when all of it is in the code; if the reviewer is

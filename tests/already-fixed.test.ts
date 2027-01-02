@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { actingLogin, claimsOf, closeComment, closeText, foundryKind, gateDecision, hasReference, isBotLogin, normal, planStatus, snapshotOf, verdictOf } from "../tools/already-fixed.mjs";
+import { mergeDependsOn, removeFromDependsOn } from "../src/queue/deps.js";
 import { flowPath } from "./helpers/fake-github.js";
 
 // test-budget: about 16 s alone: every step case starts a few node processes (the stub story tool), and the last block runs the real tools/story and store.
@@ -30,6 +31,47 @@ describe("claims, references, markers", () => {
     expect(claimsOf("ALREADY_FIXED: a.ts — x\r\n  ALREADY_FIXED: b.ts — y\nsee ALREADY_FIXED: c.ts\nALREADY_FIXED: d.ts — z\r\n")).toEqual(["a.ts — x", "d.ts — z"]);
     expect(planStatus("PLAN_STATUS: READY\nPLAN_STATUS: NOT_CODE\r\n")).toBe("NOT_CODE");
     expect(planStatus("  PLAN_STATUS: NOT_CODE")).toBeUndefined();
+  });
+
+  it("foundryKind looks past the Foundry's own dependency block", () => {
+    const M2 = "<!-- claude-factory run=r0 reliability-followup=F3 -->";
+    const M3 = "<!-- claude-factory monitor=0123456789abcdef -->";
+    const B = "### Depends on\n<!-- claude-factory depends-on -->\n- #12\n_Added by the Spaghetti Code Foundry._\n<!-- claude-factory depends-on end -->";
+    expect(foundryKind(`x\n${MARK}\n\n${B}`)).toBe("reliability-followup");
+    expect(foundryKind(`x\n${M2}\n\n${B}`)).toBe("reliability-followup");
+    expect(foundryKind(`x\n${M3}\n\n${B}`)).toBe("monitor");
+    expect(foundryKind(`x\n${MARK}\n\n${B}`.replace(/\n/g, "\r\n"))).toBe("reliability-followup");
+    const rich = B.replace("- #12\n_Added by the Spaghetti Code Foundry._", "- #12\n- #7\n- acme/lib#3\n_Added by the Spaghetti Code Foundry: waits for the API_");
+    expect(foundryKind(`${MARK}\n\n${rich}`)).toBe("reliability-followup");
+    expect(foundryKind(`${MARK}\n\n${B}\nmore`)).toBeUndefined();
+    expect(foundryKind(`${MARK}\nlater text\n\n${B}`)).toBeUndefined();
+    expect(foundryKind(`${MARK}\n\n### Depends on\n- #5`)).toBeUndefined();
+    expect(foundryKind(`${MARK}\n\n${B.replace("- #12", "- #12 please")}`)).toBeUndefined();
+    expect(foundryKind(`${MARK}\n\n${B.replace("- #12", "- #12\nDo X too.")}`)).toBeUndefined();
+    expect(foundryKind(`${MARK}\n\n${B.replace("### Depends on\n", "")}`)).toBeUndefined();
+    expect(foundryKind(`${MARK}\n\n${B.replace("\n<!-- claude-factory depends-on end -->", "")}`)).toBeUndefined();
+    expect(foundryKind(`${MARK}\n\n${B.replace("- #12\n", "")}`)).toBeUndefined();
+    expect(foundryKind(`${MARK}\n\n${B.replace("Foundry.", "Foundry: a <b>")}`)).toBeUndefined();
+    expect(foundryKind(B)).toBeUndefined();
+    expect(foundryKind(`${MARK}\n\n${B}\n${B}`)).toBeUndefined();
+    expect(foundryKind(`${MARK}\n${"- #1\n".repeat(50_000)}<!-- claude-factory depends-on end -->`)).toBeUndefined();
+  });
+
+  it("foundryKind knows the bodies mergeDependsOn writes", () => {
+    for (const m of [MARK, "<!-- claude-factory run=r0 reliability-followup=F3 -->", "<!-- claude-factory monitor=0123456789abcdef -->"]) {
+      for (const eol of ["\n", "\r\n"]) {
+        const base = `Fix it.${eol}${eol}${m}`;
+        const want = m.includes("monitor") ? "monitor" : "reliability-followup";
+        const withReason = mergeDependsOn(base, [12, 5], "waits for #3 <x>", [{ repo: "acme/lib", issue: 3 }]);
+        expect(foundryKind(withReason)).toBe(want);
+        expect(foundryKind(mergeDependsOn(base, [12], ""))).toBe(want);
+        const partly = removeFromDependsOn(withReason, [5], []);
+        expect(foundryKind(partly)).toBe(want);
+        // Removing everything leaves a bare header: not recognised.
+        const none = removeFromDependsOn(withReason, [5, 12], [{ repo: "acme/lib", issue: 3 }]);
+        expect(foundryKind(none)).toBeUndefined();
+      }
+    }
   });
 
   it("hasReference: a commit id, path:line, a backticked path and a file name count; prose and 6-hex words do not", () => {
@@ -119,6 +161,16 @@ describe("gateDecision", () => {
     expect(d.check).toBe(true);
     expect(d.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(d.claims).toEqual(CLAIMS);
+  });
+  it("a Foundry story with its dependency block goes to the review; a person's story never does", () => {
+    const B = "### Depends on\n<!-- claude-factory depends-on -->\n- #12\n_Added by the Spaghetti Code Foundry._\n<!-- claude-factory depends-on end -->";
+    const d = gateDecision({ ...ok, body: `${BODY}\n\n${B}` });
+    expect(d.check).toBe(true);
+    expect(d.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(d.sha256).not.toBe(gateDecision(ok).sha256);
+    expect(why({ body: `${BODY}\n\n${B}`, mine: false })).toMatch(/did not write/);
+    expect(why({ body: `${BODY}\n\n${B}`, login: "foundry-owner" })).toMatch(/GitHub App/);
+    expect(why({ body: `${BODY}\nA person's line.\n\n${B}` })).toMatch(/marker/);
   });
   it("asks in every other case", () => {
     expect(why({ plan: "PLAN_STATUS: READY" })).toMatch(/not NOT_CODE/);
