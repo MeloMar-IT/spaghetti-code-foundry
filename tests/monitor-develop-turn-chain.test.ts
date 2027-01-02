@@ -28,8 +28,9 @@ const GITFLOW = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf
 function waitStep(sec: string): ShellStep {
   const step = GITFLOW.steps.find((x) => x.id === "wait_develop");
   if (step?.type !== "shell") throw new Error('issue-gitflow has no shell step "wait_develop"');
-  if ((step.run.match(/--wait-sec \d+/g) ?? []).length !== 1) throw new Error('wait_develop must have exactly one "--wait-sec N"');
-  return { ...step, run: step.run.replace(/--wait-sec \d+/, `--wait-sec ${sec}`), jump_only: false, on_success: "merged" };
+  // The step passes the time left of its 8 hours ("$left", #2171); only that argument is made short, the record of the start stays real.
+  if ((step.run.match(/--wait-sec "\$left"/g) ?? []).length !== 1) throw new Error('wait_develop must have exactly one --wait-sec "$left"');
+  return { ...step, run: step.run.replace('--wait-sec "$left"', `--wait-sec ${sec}`), jump_only: false, on_success: "merged" };
 }
 
 // The holder lives far longer than the whole case (30 s); the case releases it, and afterEach cancels it.
