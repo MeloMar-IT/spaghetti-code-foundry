@@ -297,6 +297,13 @@ describe("authorize for a service", () => {
     const deploy = rule("POST", "repos/x/environments/staging/deploy");
     expect(code(() => authorize(ctx, service(["POST repos/:id/environments/:env/deploy"]), deploy, ["repos", "x", "environments", "staging", "deploy"]))).toBe(403);
     expect(dataClassOf(deploy)).toBe("secret");
+    // so can a rollback (#1793) and the dismissal of its proposal
+    const rollback = rule("POST", "repos/x/environments/staging/rollback");
+    const dismiss = rule("POST", "repos/x/environments/staging/rollback/dismiss");
+    expect(code(() => authorize(ctx, service(["POST repos/:id/environments/:env/rollback"]), rollback, ["repos", "x", "environments", "staging", "rollback"]))).toBe(403);
+    expect(code(() => authorize(ctx, service(["POST repos/:id/environments/:env/rollback/dismiss"]), dismiss, ["repos", "x", "environments", "staging", "rollback", "dismiss"]))).toBe(403);
+    expect(dataClassOf(rollback)).toBe("secret");
+    expect(dataClassOf(dismiss)).toBe("secret");
     expect(serviceAllows({ scope: ["GET users"] }, rule("GET", "users"))).toBe(false);
     expect(serviceAllows({ scope: ["GET *"] }, rule("GET", "runs"))).toBe(false);
   });

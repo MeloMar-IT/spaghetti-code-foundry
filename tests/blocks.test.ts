@@ -134,7 +134,7 @@ describe("comment wording comes from the next-step module", () => {
       expect(run.trim().split("\n").at(-1), f).toBe(`printf '%s\\n' "$body"`);
       const def = parseYaml(readFileSync(flowPath(f), "utf8")) as { steps: { id: string; prompt?: string }[] };
       expect(def.steps.find((s) => s.id === "send_back"), f).toMatchObject({
-        routes: [{ if: "^DECIDED: went_on\\s*$", goto: "pull_ticket" }], max_visits: 3, resume_from: "pull_ticket", on_success: "stop",
+        routes: [{ if: "^DECIDED: went_on\\s*$", goto: "pull_ticket" }, { if: "^DECIDED: investigate\\s*$", goto: "investigate_questions" }], max_visits: 4, resume_from: "pull_ticket", on_success: "stop",
       });
       const p = def.steps.find((s) => s.id === "plan")?.prompt ?? "";
       expect(p, f).toContain("**Decided by the Foundry**");

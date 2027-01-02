@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { learningsFile, resumeRun, runFlow } from "../src/engine/runner.js";
 import { dockerCommand, TOOLS_DIR } from "../src/engine/guards.js";
-import { PROJECT_BUDGET_REASON, USER_BUDGET_REASON, liveLogFile, saveRun } from "../src/engine/state.js";
+import { PROJECT_BUDGET_REASON, USER_BUDGET_REASON, liveLogFile, saveRun, withResume } from "../src/engine/state.js";
 import { mirrorEnvPrefixes, withScfAliases } from "../src/engine/template.js";
 import { dropIssueStates, markIssueCheckFailed, saveIssueStates } from "../src/issue-states.js";
 import { notifyRun } from "../src/notify.js";
@@ -183,6 +183,33 @@ steps:
     expect(again.resumeLog).toHaveLength(50);
     expect(again.resumeLog![0]!.at).toBe(old[1]!.at);
     expect(again.resumeLog!.at(-1)).toMatchObject({ from: "b" });
+  });
+
+});
+
+describe("resume record (#2169)", () => {
+  const at = "2026-12-01T00:00:00.000Z";
+  const base = { resumeLog: undefined, resumesByRule: undefined, resumesByOwner: undefined };
+
+  it("writes who made the resume into the log and the counts", () => {
+    const one = withResume(base, { at, from: "b", by: "rule" });
+    expect(one).toEqual({ resumeLog: [{ at, from: "b", by: "rule" }], resumesByRule: 1, resumesByOwner: 0 });
+    const two = withResume(one, { at, from: "b", by: "owner" });
+    expect(two.resumeLog!.map((e) => e.by)).toEqual(["rule", "owner"]);
+    expect([two.resumesByRule, two.resumesByOwner]).toEqual([1, 1]);
+  });
+
+  it("keeps the counts beyond the last 50 entries, and keeps an older entry without `by` as it is", () => {
+    const old = { at: "2026-01-01T00:00:00.000Z", from: "a" };
+    const log = Array.from({ length: 50 }, () => ({ at, from: "a", by: "rule" as const }));
+    const capped = withResume({ resumeLog: [old, ...log], resumesByRule: 50, resumesByOwner: 2 }, { at, from: "b", by: "owner" });
+    expect(capped.resumeLog).toHaveLength(50);
+    expect(capped.resumeLog!.some((e) => e === old)).toBe(false);
+    expect(capped.resumeLog!.at(-1)).toMatchObject({ from: "b", by: "owner" });
+    expect([capped.resumesByRule, capped.resumesByOwner]).toEqual([50, 3]);
+    const mixed = withResume({ resumeLog: [old] }, { at, from: "b", by: "rule" });
+    expect(mixed.resumeLog![0]).toEqual(old);
+    expect(mixed.resumesByRule).toBe(1);
   });
 });
 

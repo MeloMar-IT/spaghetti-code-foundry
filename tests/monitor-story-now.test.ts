@@ -69,6 +69,14 @@ describe("make a story now", () => {
     expect(records).toEqual([expect.objectContaining({ event: "story-made", by: "admin-1", fingerprint: "restart-loop|a" })]);
   });
 
+  it("never makes a story for a rollback proposal (#1793): it is decided on the repository page", async () => {
+    const FP = "rollback-proposed|acme/app|staging|id-1";
+    const list = [finding("a", { detector: "rollback-proposed", fingerprint: FP })];
+    expect(await reporter().storyNow(list, FP, now(), "admin-1", (f) => saved.push(f))).toEqual({ ok: false, code: "unknown" });
+    expect(gh.createdBodies()).toEqual([]);
+    expect(saved).toEqual([]);
+  });
+
   describe("for a heavy test file", () => {
     const FP = "slow-test-file|acme/app|tests/a.test.ts";
     const slow = () => [finding("a", { detector: "slow-test-file", fingerprint: FP })];

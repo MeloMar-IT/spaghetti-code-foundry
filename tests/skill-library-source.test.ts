@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import type { RepoRecord } from "../src/auth/repos.js";
-import { addLibrarySource, libraryNote, librarySource, LIBRARY_SOURCE_ID, ownLibrarySource, withLibrarySource } from "../src/skills/library-source.js";
+import { addedLibrary, addLibrarySource, libraryNote, librarySource, LIBRARY_SOURCE_ID, ownLibrarySource, withLibrarySource } from "../src/skills/library-source.js";
 import { sourceQualifiedId } from "../src/skills/normalize.js";
 import { parseSources, type SkillLibrarySource, type SourcesRead } from "../src/skills/sources.js";
 import { libraryInputFromFiles } from "../src/server/skill-gap-sweep.js";
@@ -54,7 +54,7 @@ describe("librarySource", () => {
       adapter: "agent-skills",
       trust: "first-party",
       licence: expect.objectContaining({ allow: expect.arrayContaining(["MIT"]) }),
-      update: { cadence: "manual" },
+      update: { cadence: "daily" },
       owner: "@acme",
     });
     expect(s).not.toHaveProperty("access");
@@ -86,6 +86,29 @@ describe("librarySource", () => {
       ],
     };
     expect(parseSources(yaml, "2027-01-01").problems).toEqual([]);
+  });
+});
+
+describe("addedLibrary", () => {
+  it("returns the library when it was added, also to an absent file", () => {
+    const s = lib();
+    const added = addedLibrary(ok(other()), s);
+    expect(added.library).toBe(s);
+    expect(added.read.state === "ok" && added.read.manifest.sources.map((x) => x.id)).toEqual(["other", "skill-library"]);
+    const none = addedLibrary({ state: "none" }, s);
+    expect(none.library).toBe(s);
+    expect(none.read.state === "ok" && none.read.manifest.sources).toEqual([s]);
+  });
+
+  it("returns no library when a file entry wins, when the read is invalid or when there is no source", () => {
+    const byRepo = ok(other({ repository: lib().repository, repositoryKey: lib().repositoryKey }));
+    expect(addedLibrary(byRepo, lib()).library).toBeUndefined();
+    const lines: string[] = [];
+    expect(addedLibrary(ok(other({ id: LIBRARY_SOURCE_ID })), lib(), (l) => lines.push(l)).library).toBeUndefined();
+    expect(lines).toHaveLength(1);
+    const bad: SourcesRead = { state: "invalid", problems: [{ where: "x", message: "y" }] };
+    expect(addedLibrary(bad, lib())).toEqual({ read: bad });
+    expect(addedLibrary(ok(other()), undefined).library).toBeUndefined();
   });
 });
 

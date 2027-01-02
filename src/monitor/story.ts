@@ -123,6 +123,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the Reliability card (or `GET /api/reliability`) as an admin.", "Look at the 7-day error budget and the bad events of the target named in the evidence."],
     where: ["`src/reliability/targets.ts` (how the targets and their budgets are counted)", "the code behind the bad events of the target named in the evidence"],
   },
+  "error-budget-shrink": {
+    title: "A reliability target's error budget runs out as old events leave the window",
+    happened: "Good events older than 6 days are about to leave the 7-day window of a reliability target, while its bad events stay. Without new ones, its error budget is used up within 24 hours.",
+    effect: "When the budget is used up, the repository builds reliability work first and no new feature story starts while it waits.",
+    expected: "Each reliability target keeps room in its error budget when older events leave the window.",
+    reproduce: ["Open the Reliability card (or `GET /api/reliability`) as an admin.", "Look at the 7-day error budget and the bad events of the target named in the evidence.", "Compare the bad and allowed counts of the last 6 days in the evidence line."],
+    where: ["`src/reliability/targets.ts` (how the targets and their budgets are counted)", "the code behind the bad events of the target named in the evidence"],
+  },
   "error-budget-pending": {
     title: "Stories that needed help may use up a reliability target's error budget",
     happened: "Stories of a repository that already needed help are still running. If they end as bad, they use up the 7-day error budget of Stories done without help.",
@@ -361,6 +369,15 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the finding on the Problems page and read which issue held the merge turn.", "Open that issue and its run, and find the step it is at.", "Read the step's log to see why it does not finish."],
     where: ["the holder named in the evidence", "`tools/area-lock` (the `@develop` lock)", "`src/monitor/develop-turn.ts`"],
     criteria: ["A run that holds the merge turn of develop lets go of it, or a person is told why it cannot.", "Tests cover the case."],
+  },
+  "develop-turn-long": {
+    title: "A run holds the merge turn of develop for hours",
+    happened: "A run has held the merge turn of develop for more than 2 hours while other runs wait for it at `wait_develop`. The finding names the run's issue, flow and step, and what that step is doing.",
+    effect: "The stories waiting behind it stand still, and they fail at `wait_develop` after about 8 hours unless the holder lets go of the turn.",
+    expected: "A run holds the merge turn only for a short time, and a story waiting behind it gets its turn.",
+    reproduce: ["Open the finding on the Problems page and read which issue holds the merge turn and at which step.", "Open that issue's run and read the log of that step.", "Check whether the step still makes progress or hangs."],
+    where: ["the holder and the step named in the evidence", "the step in the flow's definition (for a built-in flow: `scripts/build-flows.mjs`)", "`tools/area-lock` (the `@develop` lock)", "`src/monitor/develop-turn.ts`"],
+    criteria: ["The step named in the evidence gives up the merge turn of develop in time, or tells a person why it cannot.", "Tests cover the case."],
   },
   "same-step-failing-baseline": {
     title: "The tests fail before any change, story after story",

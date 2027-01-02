@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import type { SkillsConfig } from "../config.js";
-import { discoverSkills, type SkillRegistry } from "../skills/registry.js";
+import { discoverSkills, findSkill, type SkillRegistry } from "../skills/registry.js";
 import { workspaceSkillsDir } from "../home.js";
 import { renderReviewPayload, renderSkillPayload, type PayloadSkill, type ReviewSkill, type SkillPayload } from "../skills/payload.js";
 import type { StepSkillRole } from "../skills/schema.js";
@@ -12,7 +12,10 @@ import { assessSkills } from "../skills/unresolved.js";
 import { draftSkillRequest, PLAN_PHASE_STEPS, planGateRecord, planSkillRequest, type SkillRequest } from "../skills/request.js";
 import { resolveOptionsFrom, resolveSkills, type ResolveOptions, type SkillResolution } from "../skills/resolve.js";
 import { CANONICAL_STOP_PREFIX } from "../skills/canonical-rules.js";
-import { canonicalResolve, liveCanonicalDeps, type CanonicalDeps, type CanonicalSelectionRecord } from "../skills/run-canonical.js";
+import { canonicalResolve, liveCanonicalDeps, type CanonicalDeps, type CanonicalResolved, type CanonicalSelectionRecord } from "../skills/run-canonical.js";
+import {
+  isLibraryFallbackCode, libraryLogLines, libraryPayloadFailures, payloadLimitsOf, planLibraryCopies, readLibraryChoices, withLibraryCopies, type LibraryChoicesRead, type LibraryUse,
+} from "../skills/library-versions.js";
 import { dataHome } from "../auth/store.js";
 import { boundContainerGit, containerHeadCommit } from "../containers/run-git.js";
 import { readProjectPinsAsync } from "../skills/project-pins.js";
@@ -47,6 +50,8 @@ export interface SkillLockDeps {
   commitOf?: (workdir: string) => string | undefined;
   /** Used instead of the live canonical dependencies (tests). */
   canonical?: CanonicalDeps;
+  /** The owner's library choices; default: read from the data folder (tests). */
+  libraryChoices?: LibraryChoicesRead;
 }
 
 /** The refusal for a resolution that is not ok. */
@@ -135,6 +140,66 @@ function riskRequest(engine: Pick<Engine, "summary" | "log">, asked: SkillReques
   return addReliability(engine, plain, risky, reg, opts);
 }
 
+interface LibrarySelect {
+  picked: CanonicalResolved;
+  /** The library record of the final round; empty without a choice. */
+  uses: LibraryUse[];
+  /** The ids asked for, with the library copies that stayed in. */
+  ids: string[];
+  choices: LibraryChoicesRead;
+}
+
+/**
+ * The selection of a request: plain or canonical, with the owner's library copies of built-in skills swapped in where they keep every
+ * slot the built-in selection had (#2179). Without a choice this is exactly the one selection it was before.
+ */
+function selectSkills(
+  engine: Pick<Engine, "config">,
+  reg: ReturnType<Discover>,
+  ids: readonly string[],
+  opts: ResolveOptions,
+  canon: CanonicalDeps | undefined,
+  deps: SkillLockDeps,
+): LibrarySelect {
+  const skills = engine.config.skills;
+  const choices = deps.libraryChoices ?? readLibraryChoices({ home: dataHome() });
+  const plan = planLibraryCopies(reg, ids, { choices, repository: skills.authoring.repository, tools: skills.tools, opts });
+  const round = (roundIds: string[], include: string[]): CanonicalResolved => {
+    const o = { ...opts, include };
+    if (canon) return canonicalResolve({ reg, ids: roundIds, opts: o, deps: canon });
+    const resolution = resolveSkills(reg, roundIds, o);
+    return resolution.ok ? { resolution, dropped: [], record: [] } : { notOk: resolution };
+  };
+  const copies = new Map([...plan.swaps].map(([copy, builtin]) => [copy, { review: findSkill(reg, builtin)?.pkg.review !== undefined, builtin }] as const));
+  const limits = payloadLimitsOf(skills);
+  const out = withLibraryCopies(reg, plan, {
+    round,
+    selectedOf: (r) => ("resolution" in r ? r.resolution.selected : undefined),
+    codeOf: (r, id) => {
+      if ("resolution" in r && r.dropped.includes(id)) return "not-canonical";
+      const res = "resolution" in r ? r.resolution : "notOk" in r ? r.notOk : undefined;
+      const code = res?.decisions.find((d) => d.id === id && d.outcome === "rejected")?.code;
+      return isLibraryFallbackCode(code) ? code : undefined;
+    },
+    payloadFailures: copies.size
+      ? (r, base) =>
+          "resolution" in r
+            ? libraryPayloadFailures(reg, r.resolution.selected, copies, limits, "resolution" in base ? base.resolution.selected : undefined)
+            : []
+      : undefined,
+  });
+  return { picked: out.result, uses: out.uses, ids: out.ids, choices };
+}
+
+/** The log lines of the library swap: the uses, and one line when the choices file cannot be read. */
+function libraryLines(sel: LibrarySelect, prefix: string): string[] {
+  const lines = libraryLogLines(sel.uses, prefix);
+  if (sel.choices.state === "unreadable") {
+    lines.unshift(`    ! ${prefix}: the choices file ${sel.choices.reason}; built-in skills are used [choices-unreadable]`);
+  }
+  return lines;
+}
+
 /** Undefined: go on. A string: the reason the agent session must not start. Synchronous; never throws. */
 export function ensureSkillLock(engine: LockEngine, deps: SkillLockDeps = {}): string | undefined {
   try {
@@ -167,7 +232,7 @@ function verifyLock(engine: Pick<Engine, "config" | "log">, lock: RunSkillLock, 
 }
 
 /** What the lock needs of the engine. `evidence`, `policy` and `container` only say what the setup event (`run.provenance`) records when the lock is written. */
-type LockEngine = Pick<Engine, "summary" | "config" | "log" | "save"> & Partial<Pick<Engine, "evidence" | "policy" | "container">>;
+type LockEngine = Pick<Engine, "summary" | "config" | "log" | "save"> & Partial<Pick<Engine, "evidence" | "policy" | "container" | "claudeBin" | "codexBin">>;
 
 function ensure(engine: LockEngine, deps: SkillLockDeps, out?: EnsureOut): string | undefined {
   const s = engine.summary;
@@ -197,8 +262,11 @@ function ensure(engine: LockEngine, deps: SkillLockDeps, out?: EnsureOut): strin
     if (kept && kept.planHash === planHash && kept.lockDigest !== read.lockDigest) return SKILL_LOCK_CHANGED;
     const want = runSkillLockSummary(read.lock, read.lockDigest);
     // A decision of an older plan is removed; it is never ranked again.
-    const stale = s.skillSelection !== undefined && s.skillSelection.planHash !== planHash;
-    if (stale) delete s.skillSelection;
+    const staleSelection = s.skillSelection !== undefined && s.skillSelection.planHash !== planHash;
+    if (staleSelection) delete s.skillSelection;
+    const staleLibrary = s.skillLibrary !== undefined && s.skillLibrary.planHash !== planHash;
+    if (staleLibrary) delete s.skillLibrary;
+    const stale = staleSelection || staleLibrary;
     if (JSON.stringify(kept) !== JSON.stringify(want)) {
       if (kept) engine.log("    · skill lock: the summary in run.json was of an older plan; it was made again from the lock file");
       s.skillLock = want;
@@ -228,21 +296,17 @@ function ensure(engine: LockEngine, deps: SkillLockDeps, out?: EnsureOut): strin
     const request = src.mode === "explicit" ? asked! : riskRequest(engine, asked, gate?.output ?? "", reg, opts);
     if (!asked && request.skills.length === 0) return undefined;
     const ids = request.skills.map((i) => i.id);
-    let resolution: SkillResolution;
-    let record: CanonicalSelectionRecord[] | undefined;
-    const canon = canonicalDepsOf(engine, deps);
-    if (canon) {
-      // Exclusive capabilities: only the canonical provider is locked. A tie or a bad owner choice refuses.
-      const r = canonicalResolve({ reg, ids, opts, deps: canon });
-      if ("blocked" in r) return blockedText(r.blocked);
-      if ("notOk" in r) return notOk(r.notOk);
-      for (const id of r.dropped) engine.log(`    · skill lock: ${id} left out: not-canonical`);
-      resolution = r.resolution;
-      if (r.record.length) record = r.record;
-    } else {
-      resolution = resolveSkills(reg, ids, opts);
-    }
-    if (!resolution.ok) return notOk(resolution);
+    // Exclusive capabilities: only the canonical provider is locked. A tie or a bad owner choice refuses.
+    const sel = selectSkills(engine, reg, ids, opts, canonicalDepsOf(engine, deps), deps);
+    const picked = sel.picked;
+    if ("blocked" in picked) return blockedText(picked.blocked);
+    if ("notOk" in picked) return notOk(picked.notOk);
+    for (const id of picked.dropped) engine.log(`    · skill lock: ${id} left out: not-canonical`);
+    const resolution = picked.resolution;
+    const record: CanonicalSelectionRecord[] | undefined = picked.record.length ? picked.record : undefined;
+    // The chosen library copies that stayed in: the lock item of a swapped id names the copy (reason and evidence carry over).
+    const copyOf = new Map(ids.map((id, n) => [id, sel.ids[n] ?? id] as const));
+    const lockRequest: SkillRequest = { ...request, skills: request.skills.map((i) => ({ ...i, id: copyOf.get(i.id) ?? i.id })) };
     // An explicit flow was checked at its start (and a carry at plan_check) under skills.unresolved; what the registry gives now must pass that policy again.
     if ((src.mode === "explicit" || !!carry) && resolution.decisions.some((d) => d.outcome === "rejected")) {
       const plan = assessSkills(resolution, reg, engine.config.skills.unresolved);
@@ -253,7 +317,7 @@ function ensure(engine: LockEngine, deps: SkillLockDeps, out?: EnsureOut): strin
     const built = buildRunSkillLock({
       runId: s.runId,
       resolution,
-      request,
+      request: lockRequest,
       sourceOf: (id, version) => {
         const k = reg.byKey.get(`${id}@${version}`)?.source;
         return k === "builtin" || k === "catalogue" ? k : "admin";
@@ -268,19 +332,24 @@ function ensure(engine: LockEngine, deps: SkillLockDeps, out?: EnsureOut): strin
     const hadSelection = s.skillSelection !== undefined;
     if (record) s.skillSelection = { planHash, canonical: record };
     else delete s.skillSelection;
-    if (record || hadSelection) engine.save();
+    // The library record follows the same rule: keyed by the plan, saved before the lock file, absent without a choice.
+    const hadLibrary = s.skillLibrary !== undefined;
+    if (sel.uses.length) s.skillLibrary = { planHash, uses: sel.uses };
+    else delete s.skillLibrary;
+    if (record || hadSelection || sel.uses.length || hadLibrary) engine.save();
     // the lock of the earlier plan is kept; when it cannot be, no new lock is written (the catch below refuses)
     if (read.ok) engine.log(`    · skill lock: the lock of the earlier plan is kept as ${archiveRunSkillLock(s.runDir)}`);
     const { lockDigest } = writeRunSkillLock(s.runDir, built);
     s.skillLock = runSkillLockSummary(built, lockDigest);
     engine.save();
     // the lock this run uses was made or replaced: the setup is recorded again with its hash (#2108); never throws
-    engine.evidence?.provenance(gatherProvenance(s, { inContainer: engine.container !== undefined, ...(engine.policy ? { policy: engine.policy } : {}) }));
+    engine.evidence?.provenance(gatherProvenance(s, { inContainer: engine.container !== undefined, claudeBin: engine.claudeBin, codexBin: engine.codexBin, cwd: s.workdir, ...(engine.policy ? { policy: engine.policy } : {}) }));
     engine.log(
       built.skills.length === 0
         ? "    · skill lock: no skills"
         : `    · skill lock: ${built.skills.map((k) => `${k.id}@${k.version}`).join(", ")} (about ${built.estimatedTokens} tokens)`,
     );
+    for (const line of libraryLines(sel, "skill library")) engine.log(line);
     for (const n of runSkillLockNotes(built, reg)) engine.log(`    ! ${n}`);
     if (out) {
       out.lock = built;
@@ -323,19 +392,14 @@ function draftList(engine: SessionEngine, reg: ReturnType<Discover>, deps: Skill
     const request = riskRequest(engine, asked, plan.output, reg, opts);
     if (request.skills.length === 0) return undefined;
     const ids = request.skills.map((i) => i.id);
-    let resolution: SkillResolution;
-    const canon = canonicalDepsOf(engine, deps);
-    if (canon) {
-      // The same canonical check as the lock: a tie or a bad owner choice refuses, a requested loser is left out.
-      const r = canonicalResolve({ reg, ids, opts, deps: canon });
-      if ("blocked" in r) return { refused: blockedText(r.blocked) };
-      if ("notOk" in r) return none("the draft skill request cannot be used");
-      for (const id of r.dropped) engine.log(`    · review context: ${id} left out: not-canonical`);
-      resolution = r.resolution;
-    } else {
-      resolution = resolveSkills(reg, ids, opts);
-    }
-    if (!resolution.ok) return none("the draft skill request cannot be used");
+    // The same canonical check as the lock: a tie or a bad owner choice refuses, a requested loser is left out.
+    const sel = selectSkills(engine, reg, ids, opts, canonicalDepsOf(engine, deps), deps);
+    const picked = sel.picked;
+    if ("blocked" in picked) return { refused: blockedText(picked.blocked) };
+    if ("notOk" in picked) return none("the draft skill request cannot be used");
+    for (const id of picked.dropped) engine.log(`    · review context: ${id} left out: not-canonical`);
+    const resolution = picked.resolution;
+    for (const line of libraryLines(sel, "review context")) engine.log(line);
     for (const d of resolution.decisions) if (d.outcome === "rejected") engine.log(`    · review context: ${d.id} left out: ${d.code}`);
     const list: PayloadSkill[] = [];
     for (const s of resolution.selected) {

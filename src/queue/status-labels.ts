@@ -3,6 +3,7 @@ import type { WatcherConfig } from "../config.js";
 import { isRestartStop } from "../errors.js";
 import { isOverruledStop, isStoppedCancel, type RunSummary } from "../engine/state.js";
 import { LABEL_WORDS, STATUS_LABEL_NAMES } from "../words.js";
+import { isRefusedCommandStop } from "./blocked-stop.js";
 import { isPaused } from "./waiting-issues.js";
 
 /** Status labels the watcher puts on issues. Remove one to have the issue picked up again. */
@@ -53,7 +54,7 @@ export function labelFor(s: RunSummary, L: LabelNames): string | undefined {
   switch (s.status) {
     case "succeeded": return L.done;
     case "waiting": return L.waiting;
-    case "stopped": return isPaused(s) || isOverruledStop(s) ? L.queued : L.needsInfo;
+    case "stopped": return isRefusedCommandStop(s) ? L.failed : isPaused(s) || isOverruledStop(s) ? L.queued : L.needsInfo;
     case "running": return L.working;
     default: return /interrupted/.test(s.reason ?? "") && !cancelledForGood(s) ? L.queued : L.failed;
   }

@@ -6,6 +6,7 @@ import { PLAN_CHECK_STEP, planGateRecord, planSkillRequest, SKILL_REQUEST_GATES,
 import { RESOLVE_REASONS, RESOLVE_REJECT_CODES, UNRESOLVED_ACTIONS, UNRESOLVED_KINDS } from "../skills/resolve-rules.js";
 import { planHashOf, readRunSkillLock, safeText, verifyRunSkillLock, type RunSkillLock, type RunSkillLockRead } from "../skills/run-lock.js";
 import { relativePathProblem, SkillIdSchema, SkillVersionSchema } from "../skills/schema.js";
+import { isLibraryFallbackCode, LIBRARY_FALLBACK_TEXT, type LibraryFallbackCode } from "../skills/library-versions.js";
 import { skillSelectionView, type SkillSelectionView } from "./skill-selection-view.js";
 import { hidePaths } from "./user-view.js";
 
@@ -39,6 +40,8 @@ export interface ResolvedSkill {
   reason?: string;
   evidence?: EvidenceView[];
   integrity: IntegrityState;
+  /** The built-in skill id this library copy stands in for (#2179). */
+  replaces?: string;
   context?: ContextState;
   contextStep?: string;
   /** Reviewer checks of this skill were given in a session. */
@@ -63,8 +66,22 @@ export interface RunSkillView {
   commit?: string;
   /** Why the skills were chosen; absent when there is nothing to explain. */
   selection?: SkillSelectionView;
+  /** For each built-in skill the owner chose a library copy for: which one this run uses (#2179). Absent without a choice. */
+  library?: LibraryUseView[];
   requested: RequestedSkill[];
   resolved: ResolvedSkill[];
+}
+
+export interface LibraryUseView {
+  builtin: string;
+  use: "library" | "built-in";
+  id: string;
+  version: string;
+  code?: LibraryFallbackCode;
+  /** The fixed sentence of `code`. */
+  text?: string;
+  /** Administrator only. */
+  digest?: string;
 }
 
 type RegistryLike = Pick<SkillRegistry, "skills" | "byKey" | "problems">;
@@ -190,6 +207,23 @@ function contextOf(history: unknown[], planHash: string | undefined, carryHash?:
     for (const k of omitted) out.set(k, { ...out.get(k), context: "omitted", step });
   }
   return out;
+}
+
+/** The library record of a run, checked by type; only for the plan the lock belongs to. */
+function readLibrary(v: unknown, planHash: string | undefined, admin: boolean): LibraryUseView[] {
+  const o = obj(v);
+  if (!o || !planHash || o.planHash !== planHash) return [];
+  return list(o.uses).slice(0, 60).flatMap((x): LibraryUseView[] => {
+    const u = obj(x);
+    const builtin = idOf(u?.builtin);
+    const use = oneOf(u?.use, ["library", "built-in"] as const);
+    const id = idOf(u?.id);
+    const version = versionOf(u?.version);
+    if (!u || !builtin || !use || !id || !version) return [];
+    const code = isLibraryFallbackCode(u.code) ? u.code : undefined;
+    const digest = digestOf(u.digest);
+    return [{ builtin, use, id, version, ...(code ? { code, text: LIBRARY_FALLBACK_TEXT[code] } : {}), ...(admin && digest ? { digest } : {}) }];
+  });
 }
 
 const INTEGRITY_OF: Record<string, IntegrityState> = { changed: "changed", missing: "missing", unpinned: "unpinned", unapproved: "unapproved", quarantined: "quarantined", revoked: "revoked" };
@@ -321,6 +355,12 @@ function build(s: RunSummary, opts: SkillViewOptions): RunSkillView | undefined 
     }
   }
 
+  const library = locked ? readLibrary(s.skillLibrary, locked.planHash, opts.admin) : [];
+  for (const u of library) {
+    const row = u.use === "library" ? rows.find((r) => r.id === u.id && r.version === u.version) : undefined;
+    if (row) row.replaces = u.builtin;
+  }
+
   const requested = requestedOf({ plan, planCurrent, request, rows, lock, planChanged, locked });
 
   const action = planCurrent ? plan?.action : undefined;
@@ -345,6 +385,7 @@ function build(s: RunSummary, opts: SkillViewOptions): RunSkillView | undefined 
     ...(checkedAt ? { checkedAt } : {}),
     ...(opts.admin && locked?.commit ? { commit: locked.commit } : {}),
     ...(selection ? { selection } : {}),
+    ...(library.length ? { library } : {}),
     requested,
     resolved: rows,
   };
@@ -383,7 +424,7 @@ function requestedOf(i: {
         ...(sentence(item.reason, 300) ? { reason: sentence(item.reason, 300) } : {}),
         ...(evidenceList(item.evidence) ? { evidence: evidenceList(item.evidence) } : {}),
       };
-      const chosen = i.planCurrent ? plan?.selected.find((x) => x.id === id) : lockRows.find((x) => x.id === id);
+      const chosen = i.planCurrent ? plan?.selected.find((x) => x.id === id) : lockRows.find((x) => x.id === id || x.replaces === id);
       if (chosen) add({ id, ...(chosen.version ? { version: chosen.version } : {}), by: "plan", state: "selected", ...extra });
       else if (i.planCurrent && unresolved(id)) add(fromUnresolved(unresolved(id)!, "plan", extra));
       else add({ id, by: "plan", state: "not-checked", ...extra });

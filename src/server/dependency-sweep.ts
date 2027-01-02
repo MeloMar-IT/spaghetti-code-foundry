@@ -63,7 +63,7 @@ export async function resumeDependencyFailed(deps: DependencySweepDeps): Promise
     const run = hidden.has(b.runId) ? undefined : candidate(deps, b);
     if (!run) continue;
     try {
-      deps.scheduler.submit({ kind: "resume", runId: b.runId, dependencyRetry: true }, { source: run.source, owner: run.owner });
+      deps.scheduler.submit({ kind: "resume", runId: b.runId, dependencyRetry: true, healer: "rule" }, { source: run.source, owner: run.owner });
       const n = tries.queued(b.runId, (deps.now ?? Date.now)());
       if (n > 1) deps.log(`run container service: run ${b.runId} did not start its retry: queued again (try ${n} of ${tries.max})`);
       queued.push(b.runId);

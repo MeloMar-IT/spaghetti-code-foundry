@@ -1,7 +1,9 @@
 import { limitText } from "../work-sources/contract.js";
 import { ContractFailure, type ContractCase } from "../work-sources/contract-suite.js";
-import { MAX_CHECKS, MAX_REVIEWS, codePlatformProblem } from "./contract.js";
+import { CODE_PLATFORM_LOOKUPS, MAX_CHECKS, MAX_REVIEWS, codePlatformProblem } from "./contract.js";
 import type { ChangeEdit, CodePlatform, MergeOptions } from "./contract.js";
+import { RELEASE_CASES } from "./releases-suite.js";
+import { validTag } from "./releases.js";
 
 /**
  * The code platform contract as a test suite (#1874, part 2 of #1776). `codePlatformContract()` returns cases ({ name, run });
@@ -22,6 +24,16 @@ export interface CodePlatformContractSubject {
   base: string;
   /** An id with no change in `repo`. */
   missing: number;
+  /**
+   * The commit id `head` is at (7 to 64 lower-case hex digits). Needed only when the platform gives the three lookups
+   * (`findChange`, `changeState`, `branchMerged`): a case asks `branchMerged` about the head by its commit id.
+   */
+  headCommit?: string;
+  /**
+   * A tag that is not in the repository yet (#2203). Needed only when the platform gives the `releases` group: the six release cases
+   * make releases and tags from it (a suffix is added to the name), so use a disposable repository. `headCommit` is needed too.
+   */
+  releaseTag?: string;
 }
 
 export interface CodePlatformContractOptions {
@@ -127,7 +139,7 @@ class Run {
     }
     return got;
   }
-  private async within(what: string, work: (signal: AbortSignal) => unknown): Promise<unknown> {
+  async within(what: string, work: (signal: AbortSignal) => unknown): Promise<unknown> {
     const got = await this.race(what, work);
     if ("threw" in got) throw this.fail(`${what} threw: ${got.threw}`);
     return got.v;
@@ -160,6 +172,10 @@ class Run {
     if (!this.platform) throw new ContractFailure("the subject is not made yet");
     return this.platform;
   }
+  /** The platform under test (for the release cases). */
+  current(): CodePlatform {
+    return this.plat();
+  }
   platformProblem(): string | undefined {
     return codePlatformProblem(this.plat());
   }
@@ -188,6 +204,32 @@ class Run {
     const p = this.plat();
     return this.within(`comment(${args(repo, id)})`, (sig) => p.comment(repo, id, body, sig));
   }
+  findChange(repo: string, head: string): Promise<unknown> {
+    const p = this.plat();
+    return this.within(`findChange(${args(repo, head)})`, (sig) => this.lookup(p, "findChange")(repo, head, sig));
+  }
+  changeState(repo: string, id: number): Promise<unknown> {
+    const p = this.plat();
+    return this.within(`changeState(${args(repo, id)})`, (sig) => this.lookup(p, "changeState")(repo, id, sig));
+  }
+  branchMerged(repo: string, base: string, head: string): Promise<unknown> {
+    const p = this.plat();
+    return this.within(`branchMerged(${args(repo, base, head)})`, (sig) => this.lookup(p, "branchMerged")(repo, base, head, sig));
+  }
+  /** The lookup, called with `this` set to the platform. Only used after `lookups()` said they are there. */
+  private lookup(p: CodePlatform, fn: (typeof CODE_PLATFORM_LOOKUPS)[number]): (...a: unknown[]) => unknown {
+    const f: unknown = p[fn];
+    if (typeof f !== "function") throw this.fail(`${fn}() is missing`);
+    return (...a: unknown[]): unknown => (f as (...x: unknown[]) => unknown).apply(p, a);
+  }
+  /** Whether the platform gives the three lookups: false when it gives none (the case passes), a failure when it gives only some. */
+  lookups(): boolean {
+    const p = this.plat();
+    if (!CODE_PLATFORM_LOOKUPS.some((fn) => p[fn] !== undefined)) return false;
+    const problem = codePlatformProblem(p);
+    if (problem) throw this.fail(problem);
+    return true;
+  }
   /** The calls on a change that is not there: each must throw or reject (a merge may also answer `merged: false`). */
   async missingChange(s: CodePlatformContractSubject): Promise<void> {
     const p = this.plat();
@@ -212,6 +254,13 @@ function subjectProblem(raw: unknown): string | undefined {
   if (!goodRef(s.base)) return "base must be a branch name";
   if (s.head === s.base) return "head and base must differ";
   if (!goodId(s.missing)) return "missing must be a positive whole number";
+  if (s.headCommit !== undefined && (typeof s.headCommit !== "string" || !SHA_RE.test(s.headCommit))) return "headCommit must be 7 to 64 lower-case hex digits";
+  const merged = (s.platform as Partial<Record<string, unknown>>).branchMerged;
+  if (s.headCommit === undefined && typeof merged === "function") return "headCommit is needed when the platform has branchMerged()";
+  if ((s.platform as Partial<Record<string, unknown>>).releases !== undefined) {
+    if (!validTag(s.releaseTag)) return "releaseTag must be a tag name (not empty, no whitespace or control character, no leading dash, no two dots) when the platform has releases";
+    if (s.headCommit === undefined) return "headCommit is needed when the platform has releases";
+  }
   return undefined;
 }
 
@@ -259,6 +308,22 @@ function checkReviews(r: Run, call: string, v: unknown): void {
     seen.add(x.id);
   }
 }
+const CHANGE_STATES: readonly unknown[] = ["open", "merged", "closed", "gone"];
+const BRANCH_MERGES: readonly unknown[] = ["merged", "not_merged", "gone"];
+/** The id of the change found, or null when the platform answered null. */
+function checkFound(r: Run, call: string, v: unknown): number | null {
+  if (v === null) return null;
+  if (!isObject(v)) throw r.fail(`${call} answered ${shown(v)}, not { id, url } or null`);
+  return checkOpened(r, call, v);
+}
+function checkChangeState(r: Run, call: string, v: unknown): string {
+  if (!CHANGE_STATES.includes(v)) throw r.fail(`${call} answered ${shown(v)}, not "open", "merged", "closed" or "gone"`);
+  return v as string;
+}
+function checkBranchMerge(r: Run, call: string, v: unknown): string {
+  if (!BRANCH_MERGES.includes(v)) throw r.fail(`${call} answered ${shown(v)}, not "merged", "not_merged" or "gone"`);
+  return v as string;
+}
 function checkPosted(r: Run, call: string, v: unknown): string {
   const id = isObject(v) ? v.id : undefined;
   if (!goodLabel(id)) throw r.fail(`${call} answered something that is not { id } with an id of 1 to 100 characters`);
@@ -274,7 +339,7 @@ interface Def {
   run: (r: Run, s: CodePlatformContractSubject) => Promise<void>;
 }
 
-const DEFS: readonly Def[] = [
+const CORE_DEFS: readonly Def[] = [
   {
     name: "has a valid name and all six functions",
     run: async (r) => {
@@ -352,7 +417,77 @@ const DEFS: readonly Def[] = [
       await r.missingChange(s);
     },
   },
+  {
+    name: "finds the change it opened by its head branch",
+    run: async (r, s) => {
+      if (!r.lookups()) return;
+      const id = await openOk(r, s);
+      const call = `findChange(${args(s.repo, s.head)})`;
+      const found = checkFound(r, call, await r.findChange(s.repo, s.head));
+      if (found !== id) throw r.fail(`${call} answered ${found === null ? "null" : `change ${found}`}, not the change ${id} that is open`);
+    },
+  },
+  {
+    name: "tells the state of a merged change, and no longer finds it",
+    run: async (r, s) => {
+      if (!r.lookups()) return;
+      const id = await openOk(r, s);
+      const state = `changeState(${args(s.repo, id)})`;
+      const open = checkChangeState(r, state, await r.changeState(s.repo, id));
+      if (open !== "open") throw r.fail(`${state} answered "${open}" for an open change`);
+      const merge = `mergeChange(${args(s.repo, id)})`;
+      if (!checkMerge(r, merge, await r.mergeChange(s.repo, id, { method: "merge" }))) throw r.fail(`${merge} answered merged: false for an open change`);
+      const merged = checkChangeState(r, state, await r.changeState(s.repo, id));
+      if (merged !== "merged") throw r.fail(`${state} answered "${merged}" for a merged change`);
+      const find = `findChange(${args(s.repo, s.head)})`;
+      if (checkFound(r, find, await r.findChange(s.repo, s.head)) !== null) throw r.fail(`${find} found a change after it was merged`);
+    },
+  },
+  {
+    name: "tells the state of a closed change, and no longer finds it",
+    run: async (r, s) => {
+      if (!r.lookups()) return;
+      const id = await openOk(r, s);
+      await r.updateChange(s.repo, id, { state: "closed" });
+      const state = `changeState(${args(s.repo, id)})`;
+      const closed = checkChangeState(r, state, await r.changeState(s.repo, id));
+      if (closed !== "closed") throw r.fail(`${state} answered "${closed}" for a closed change`);
+      const find = `findChange(${args(s.repo, s.head)})`;
+      if (checkFound(r, find, await r.findChange(s.repo, s.head)) !== null) throw r.fail(`${find} found a change after it was closed`);
+    },
+  },
+  {
+    name: "answers gone for a change that is not there",
+    run: async (r, s) => {
+      if (!r.lookups()) return;
+      const state = `changeState(${args(s.repo, s.missing)})`;
+      const got = checkChangeState(r, state, await r.changeState(s.repo, s.missing));
+      if (got !== "gone") throw r.fail(`${state} answered "${got}" for a change that is not there, not "gone"`);
+    },
+  },
+  {
+    name: "tells whether the head is merged, by branch and by commit id",
+    run: async (r, s) => {
+      if (!r.lookups()) return;
+      const commit = s.headCommit;
+      if (commit === undefined) throw r.fail("headCommit is needed when the platform has branchMerged()");
+      const id = await openOk(r, s);
+      const expectAll = async (want: string, when: string): Promise<void> => {
+        for (const h of [s.head, commit]) {
+          const call = `branchMerged(${args(s.repo, s.base, h)})`;
+          const got = checkBranchMerge(r, call, await r.branchMerged(s.repo, s.base, h));
+          if (got !== want) throw r.fail(`${call} answered "${got}" ${when}, not "${want}"`);
+        }
+      };
+      await expectAll("not_merged", "before the merge");
+      const merge = `mergeChange(${args(s.repo, id)})`;
+      if (!checkMerge(r, merge, await r.mergeChange(s.repo, id, { method: "merge" }))) throw r.fail(`${merge} answered merged: false for an open change`);
+      await expectAll("merged", "after the merge");
+    },
+  },
 ];
+/** The fifteen core cases and the six release cases (#2203). */
+const DEFS: readonly Def[] = [...CORE_DEFS, ...RELEASE_CASES];
 
 /**
  * The contract cases for a code platform. `make` builds a fresh subject for each case, when the case runs.

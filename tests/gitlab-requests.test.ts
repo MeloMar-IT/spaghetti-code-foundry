@@ -245,6 +245,63 @@ describe("code platform", () => {
   });
 });
 
+describe("work source writes", () => {
+  it("creates an issue with one POST and the labels", async () => {
+    const { fake, src } = setup();
+    const it = await src.create({ title: "New", body: "text", statuses: ["a", "b"] }, signal());
+    expect(it).toMatchObject({ id: 2, state: "open", title: "New", body: "text", statuses: ["a", "b"] });
+    const posts = fake.requests.filter((r) => r.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.pathname).toBe(`/api/v4/projects/${ENC}/issues`);
+    expect(posts[0]!.body).toEqual({ title: "New", description: "text", labels: "a,b" });
+    await src.create({ title: "Bare", body: "", statuses: [] }, signal());
+    expect(fake.requests.filter((r) => r.method === "POST").at(-1)!.body).not.toHaveProperty("labels");
+  });
+  it("refuses a status with a comma, the name None or a control character, without a request", async () => {
+    const { fake, src } = setup();
+    for (const st of ["a,b", "None", "x\u0001"]) await reasonOf(src.create({ title: "t", body: "", statuses: [st] }, signal()));
+    expect(fake.requests).toHaveLength(0);
+  });
+  it("edits the text, and the title only when it is given", async () => {
+    const { fake, src } = setup();
+    await src.edit(1, { title: "T2", body: "B2" }, signal());
+    expect(fake.requests.at(-1)).toMatchObject({ method: "PUT", pathname: `/api/v4/projects/${ENC}/issues/1`, body: { description: "B2", title: "T2" } });
+    await src.edit(1, { body: "B3" }, signal());
+    expect(fake.requests.at(-1)!.body).toEqual({ description: "B3" });
+    expect(fake.issues[0]).toMatchObject({ title: "T2", description: "B3" });
+  });
+  it("closes with either reason, reopens, and refuses another reason without a request", async () => {
+    const { fake, src } = setup();
+    for (const reason of ["completed", "not_planned"]) {
+      await src.close(1, reason, signal());
+      expect(fake.requests.at(-1)!.body).toEqual({ state_event: "close" });
+      expect(fake.issues[0]!.state).toBe("closed");
+      await src.reopen(1, signal());
+      expect(fake.requests.at(-1)!.body).toEqual({ state_event: "reopen" });
+      expect(fake.issues[0]!.state).toBe("opened");
+    }
+    const before = fake.requests.length;
+    await reasonOf(src.close(1, "x", signal()));
+    expect(fake.requests).toHaveLength(before);
+  });
+  it("sends a write once when its answer is lost", async () => {
+    const a = setup({ loseWriteResponse: true });
+    expect((await reasonOf(a.src.create({ title: "New", body: "", statuses: [] }, signal()))).message).toBe(UNKNOWN_OUTCOME);
+    expect(a.fake.requests.filter((r) => r.method === "POST")).toHaveLength(1);
+    expect(a.fake.issues.map((i) => i.title)).toContain("New");
+    const reader = setup({ issues: a.fake.issues }).src;
+    expect((await reader.read(2, signal())).item.title).toBe("New");
+    const b = setup({ loseWriteResponse: true });
+    expect((await reasonOf(b.src.close(1, "completed", signal()))).message).toBe(UNKNOWN_OUTCOME);
+    expect(b.fake.requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+    expect(b.fake.issues[0]!.state).toBe("closed");
+  });
+  it("says so when the issue is not there", async () => {
+    const { src } = setup();
+    expect((await reasonOf(src.close(999, "completed", signal()))).message).toBe("GitLab answered 404");
+  });
+});
+
 describe("failure rules", () => {
   it("sends a write once when its answer is lost, and the written result is there afterwards", async () => {
     const { fake, src } = setup({ loseWriteResponse: true });
@@ -325,6 +382,138 @@ describe("failure rules", () => {
   });
 });
 
+describe("code platform lookups (#2202)", () => {
+  const mr = (iid: number, over: Record<string, unknown> = {}) => ({ iid, state: "opened", source_branch: "feature/x", project_id: 1, source_project_id: 1, web_url: `${ORIGIN}/${PROJECT}/-/merge_requests/${iid}`, ...over });
+  const open = (s: ReturnType<typeof setup>) => s.plat.openChange({ repo: PROJECT, head: "feature/x", base: "main", title: "t", body: "b" }, signal());
+  const refuses = async (p: Promise<unknown>) => expect((await reasonOf(p)).message).toBe(NOT_VALID);
+
+  it("findChange asks for the open merge requests of the source branch, and answers id and url", async () => {
+    const s = setup();
+    expect(await s.plat.findChange(PROJECT, "feature/x", signal())).toBeNull();
+    const opened = await open(s);
+    expect(await s.plat.findChange(PROJECT, "feature/x", signal())).toEqual(opened);
+    const asked = s.fake.requests.filter((r) => r.pathname.endsWith("/merge_requests") && r.method === "GET");
+    expect(asked[0]!.url).toContain(`/projects/${ENC}/merge_requests?`);
+    expect(asked[0]!.url).toContain("source_branch=feature%2Fx");
+    expect(asked[0]!.url).toContain("state=opened");
+  });
+  it("findChange answers null after a close and after a merge", async () => {
+    const s = setup();
+    const opened = await open(s);
+    await s.plat.updateChange(PROJECT, opened.id, { state: "closed" }, signal());
+    expect(await s.plat.findChange(PROJECT, "feature/x", signal())).toBeNull();
+    const t = setup();
+    const second = await open(t);
+    await t.plat.mergeChange(PROJECT, second.id, { method: "merge" }, signal());
+    expect(await t.plat.findChange(PROJECT, "feature/x", signal())).toBeNull();
+  });
+  it("findChange skips a fork and an entry of another branch, and takes the newest match", async () => {
+    const s = setup({ mrs: [{ iid: 1, source_branch: "feature/x", target_branch: "main", title: "a", description: "", state: "opened", notes: [], approvals: [] }, { iid: 2, source_branch: "feature/x", target_branch: "main", title: "b", description: "", state: "opened", notes: [], approvals: [], source_project_id: 2 }] });
+    expect((await s.plat.findChange(PROJECT, "feature/x", signal()))?.id).toBe(1);
+    const other = withFetch(routed(s.fake, "/merge_requests?", [mr(5, { source_branch: "other" }), mr(4, { state: "closed" })]));
+    expect(await other.plat.findChange(PROJECT, "feature/x", signal())).toBeNull();
+    const newest = withFetch(routed(s.fake, "/merge_requests?", [mr(9), mr(8)]));
+    expect((await newest.plat.findChange(PROJECT, "feature/x", signal()))?.id).toBe(9);
+  });
+  it("findChange finds a match behind more than one page of other merge requests", async () => {
+    const forks = Array.from({ length: 120 }, (_, i) => ({ iid: i + 2, source_branch: "feature/x", target_branch: "main", title: "f", description: "", state: "opened" as const, notes: [], approvals: [], source_project_id: 2 }));
+    const own = { iid: 1, source_branch: "feature/x", target_branch: "main", title: "own", description: "", state: "opened" as const, notes: [], approvals: [] };
+    const s = setup({ mrs: [own, ...forks] });
+    expect((await s.plat.findChange(PROJECT, "feature/x", signal()))?.id).toBe(1);
+    const pages = s.fake.requests.filter((r) => r.url.includes("source_branch="));
+    expect(pages.length).toBe(2);
+    expect(pages[1]!.url).toContain("page=2");
+  });
+  it("findChange fails, not null, when the scan is cut short", async () => {
+    const forks = Array.from({ length: 520 }, (_, i) => ({ iid: i + 2, source_branch: "feature/x", target_branch: "main", title: "f", description: "", state: "opened" as const, notes: [], approvals: [], source_project_id: 2 }));
+    const s = setup({ mrs: forks });
+    expect((await reasonOf(s.plat.findChange(PROJECT, "feature/x", signal()))).message).toBe("GitLab has too many open merge requests to search");
+  });
+  it("findChange refuses malformed entries, also those that would be skipped", async () => {
+    const s = setup();
+    const via = (body: unknown) => withFetch(routed(s.fake, "/merge_requests?", body)).plat.findChange(PROJECT, "feature/x", signal());
+    await refuses(via({}));
+    await refuses(via([{}]));
+    await refuses(via([{ source_branch: "feature/x", state: "opened" }]));
+    await refuses(via([mr(1, { iid: undefined })]));
+    await refuses(via([mr(1, { source_branch: undefined })]));
+    await refuses(via([mr(1, { state: undefined })]));
+    await refuses(via([mr(1, { state: "weird" })]));
+    await refuses(via([mr(1, { project_id: undefined })]));
+    await refuses(via([mr(1, { source_project_id: "1" })]));
+    await refuses(via([mr(2, { source_branch: "other" }), {}]));
+    await refuses(via([mr(1, { web_url: "ftp://example.invalid/x" })]));
+  });
+  it("findChange refuses a bad head before any request", async () => {
+    const s = setup();
+    await reasonOf(s.plat.findChange(PROJECT, "", signal()));
+    await reasonOf(s.plat.findChange(PROJECT, "x".repeat(256), signal()));
+    expect(s.fake.requests).toHaveLength(0);
+  });
+  it("changeState maps the states of a merge request, and a 404 to gone", async () => {
+    const s = setup();
+    const opened = await open(s);
+    expect(await s.plat.changeState(PROJECT, opened.id, signal())).toBe("open");
+    s.fake.mrs[0]!.state = "locked";
+    expect(await s.plat.changeState(PROJECT, opened.id, signal())).toBe("open");
+    await s.plat.updateChange(PROJECT, opened.id, { state: "closed" }, signal());
+    expect(await s.plat.changeState(PROJECT, opened.id, signal())).toBe("closed");
+    s.fake.mrs[0]!.state = "merged";
+    expect(await s.plat.changeState(PROJECT, opened.id, signal())).toBe("merged");
+    expect(await s.plat.changeState(PROJECT, 999, signal())).toBe("gone");
+  });
+  it("changeState lets other failures through, and refuses an unknown state", async () => {
+    const s = setup();
+    const opened = await open(s);
+    s.fake.failNext(500);
+    expect((await reasonOf(s.plat.changeState(PROJECT, opened.id, signal()))).message).toBe("GitLab answered 500");
+    s.fake.failNext(403);
+    expect((await reasonOf(s.plat.changeState(PROJECT, opened.id, signal()))).message).toBe("GitLab answered 403");
+    await refuses(withFetch(routed(s.fake, `/merge_requests/${opened.id}`, { state: "weird" })).plat.changeState(PROJECT, opened.id, signal()));
+    await refuses(withFetch(routed(s.fake, `/merge_requests/${opened.id}`, [])).plat.changeState(PROJECT, opened.id, signal()));
+  });
+  it("branchMerged calls the compare route, and tells not_merged before and merged after a merge", async () => {
+    const s = setup();
+    expect(await s.plat.branchMerged(PROJECT, "main", "feature/x", signal())).toBe("not_merged");
+    const compare = s.fake.requests.find((r) => r.pathname.endsWith("/repository/compare"))!;
+    expect(compare.pathname).toBe(`/api/v4/projects/${ENC}/repository/compare`);
+    expect(new URL(compare.url).searchParams.get("from")).toBe("main");
+    expect(new URL(compare.url).searchParams.get("to")).toBe("feature/x");
+    expect(await s.plat.branchMerged(PROJECT, "main", sha(2), signal())).toBe("not_merged");
+    const opened = await open(s);
+    await s.plat.mergeChange(PROJECT, opened.id, { method: "merge" }, signal());
+    expect(await s.plat.branchMerged(PROJECT, "main", "feature/x", signal())).toBe("merged");
+    expect(await s.plat.branchMerged(PROJECT, "main", sha(2), signal())).toBe("merged");
+  });
+  it("branchMerged answers gone for a 404 and lets other failures through", async () => {
+    const s = setup();
+    expect(await s.plat.branchMerged(PROJECT, "main", "no/such", signal())).toBe("gone");
+    expect(await s.plat.branchMerged(PROJECT, "nobase", "feature/x", signal())).toBe("gone");
+    s.fake.failNext(500);
+    expect((await reasonOf(s.plat.branchMerged(PROJECT, "main", "feature/x", signal()))).message).toBe("GitLab answered 500");
+    s.fake.failNext(401);
+    expect((await reasonOf(s.plat.branchMerged(PROJECT, "main", "feature/x", signal()))).message).toBe("GitLab answered 401");
+    await refuses(withFetch(routed(s.fake, "/repository/compare", {})).plat.branchMerged(PROJECT, "main", "feature/x", signal()));
+    await refuses(withFetch(routed(s.fake, "/repository/compare", { commits: "none" })).plat.branchMerged(PROJECT, "main", "feature/x", signal()));
+  });
+  it("answers a 401 or 403 of a wrong token as a failure for each lookup, never as absence", async () => {
+    const s = setup({ token: "placeholder-other-0003" });
+    for (const p of [s.plat.findChange(PROJECT, "feature/x", signal()), s.plat.changeState(PROJECT, 1, signal()), s.plat.branchMerged(PROJECT, "main", "feature/x", signal())]) {
+      expect((await reasonOf(p)).message).toBe("GitLab answered 401");
+    }
+  });
+  it("sends no request for a bad id or repository, and for a missing token", async () => {
+    const s = setup();
+    await reasonOf(s.plat.changeState(PROJECT, 0, signal()));
+    await reasonOf(s.plat.changeState("nope", 1, signal()));
+    await reasonOf(s.plat.branchMerged(PROJECT, "", "feature/x", signal()));
+    expect(s.fake.requests).toHaveLength(0);
+    const none = setup({}, () => undefined);
+    await reasonOf(none.plat.findChange(PROJECT, "feature/x", signal()));
+    expect(none.fake.requests).toHaveLength(0);
+  });
+});
+
 describe("malformed successful answers are refused", () => {
   const refuses = async (p: Promise<unknown>) => expect((await reasonOf(p)).message).toBe(NOT_VALID);
   it("work source answers", async () => {
@@ -335,6 +524,14 @@ describe("malformed successful answers are refused", () => {
     const s = setup();
     await refuses(withFetch(routed(s.fake, "/notes", {})).src.read(1, signal()));
     await refuses(withFetch(routed(s.fake, "/notes", [{ id: 1, body: "x", author: {}, created_at: "2026-01-01T00:00:00.000Z" }])).src.read(1, signal()));
+  });
+  it("work source write answers", async () => {
+    const s = setup();
+    const made = { title: "t", body: "b", statuses: [] };
+    await expect(withFetch(routed(s.fake, "/issues", {})).src.create(made, signal())).rejects.toThrow(NOT_VALID);
+    await expect(withFetch(routed(s.fake, "/issues", { iid: 5, title: "t", labels: [], state: "closed" })).src.create(made, signal())).rejects.toThrow(NOT_VALID);
+    await expect(withFetch(routed(s.fake, "/issues/1", { iid: 1, title: "t", labels: [], state: "opened" })).src.close(1, "completed", signal())).rejects.toThrow(NOT_VALID);
+    await expect(withFetch(routed(s.fake, "/issues/1", { iid: 1, title: "t", labels: [], state: "closed" })).src.reopen(1, signal())).rejects.toThrow(NOT_VALID);
   });
   it("code platform answers", async () => {
     const s = setup({ pipelines: [{ id: 1, ref: "feature/x", sha: sha(2), jobs: [] }] });

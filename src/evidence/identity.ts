@@ -129,6 +129,22 @@ export function modelIdentityOf(target: unknown, effort?: string): ModelIdentity
   return res.success ? res.data : undefined;
 }
 
+/** Why a model was picked for a step (#2109): the flow says so, a routing rule, an analyst trial, or a fallback after another target. */
+export const MODEL_PICKS = ["flow", "routing-rule", "trial", "fallback"] as const;
+export type ModelPick = (typeof MODEL_PICKS)[number];
+
+/** The model id an agent reports about itself: one short label, no space, no control character (#2109). One character class, so it stays fast. */
+export const REPORTED_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]+-]{0,199}$/;
+/** The reported model id, or "unknown" when the agent reported none. */
+export const ReportedModelSchema = z.union([
+  z.string().regex(REPORTED_MODEL_RE, "must be a model id: letters, digits and . _ : / @ [ ] + -"),
+  z.literal("unknown"),
+]);
+/** The text when it is a model id an agent may report (see REPORTED_MODEL_RE), else undefined. */
+export function reportedModelOf(raw: unknown): string | undefined {
+  return typeof raw === "string" && REPORTED_MODEL_RE.test(raw) ? raw : undefined;
+}
+
 /** A tool by its name as the agent calls it, e.g. "Bash" or "mcp__server__tool". Never its arguments or its output. */
 export const ToolIdentitySchema = z.object({ name: z.string().regex(/^[A-Za-z0-9_.:-]{1,200}$/, "must be a tool name: letters, digits, _ . : or -") }).strict();
 export type ToolIdentity = z.infer<typeof ToolIdentitySchema>;

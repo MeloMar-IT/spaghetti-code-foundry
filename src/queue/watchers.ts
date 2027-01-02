@@ -7,6 +7,7 @@ import { ciWatchFile, mainReds } from "../ci-watch.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { selfBuild, selfContains, selfDir } from "../engine/guards.js";
 import { changedFiles } from "../monitor/attempts.js";
+import { watchDeploys } from "../environments/watch.js";
 import { flowDir, parseFlow } from "../flow/load.js";
 import { readRateLimit, withGhEnv, type RateReading } from "../github.js";
 import { dropIssueStates, storedIssueRepos } from "../issue-states.js";
@@ -184,7 +185,7 @@ export class WatcherManager {
     const at = b.readAt;
     const key = repo.toLowerCase();
     const kept = this.budgetReadings.get(key);
-    if (!kept || !(Date.parse(at) < Date.parse(kept.at))) this.budgetReadings.set(key, { repo, at, low: b.low ?? [], ...(b.burning?.length ? { burning: b.burning } : {}), ...(b.edge?.length ? { edge: b.edge } : {}), ...(b.pending?.length ? { pending: b.pending } : {}), ...(b.pendingUnsure ? { pendingUnsure: true } : {}),...(b.unknown ? { unknown: b.unknown } : {}) });
+    if (!kept || !(Date.parse(at) < Date.parse(kept.at))) this.budgetReadings.set(key, { repo, at, low: b.low ?? [], ...(b.burning?.length ? { burning: b.burning } : {}), ...(b.edge?.length ? { edge: b.edge } : {}), ...(b.shrink?.length ? { shrink: b.shrink } : {}),...(b.pending?.length ? { pending: b.pending } : {}), ...(b.pendingUnsure ? { pendingUnsure: true } : {}),...(b.unknown ? { unknown: b.unknown } : {}) });
     return b;
   }
   /** The GitHub sign-in of each stored repository that has a running watcher. */
@@ -353,6 +354,7 @@ export class WatcherManager {
     };
     const monitor = new Monitor(cfg, {
       scheduler: this.o.scheduler,
+      runsDir: this.o.runsDir,
       watchers: () => this.tracked().map(({ watcher, status, issues }) => ({ cfg: watcher, status, issues })),
       restart: this.o.restart,
       needsYou: this.o.needsYou,
@@ -374,6 +376,8 @@ export class WatcherManager {
       // Asked at every check, not only when an issue watcher reads its issues: the records are local, so a GitHub failure must not hide a spent budget.
       errorBudgets: async () => { await this.refreshBudgets(); return ofWatched([...this.budgetReadings.values()]); },
       budgetRepos: () => this.watchedRepos(), // from the config: a watcher that did not start is still watched
+      // The watch after deploys (#1793): the monitor's check is its only clock. It stops with the monitor (`signal`).
+      deployWatch: (now, signal) => watchDeploys(now, { log: (m) => this.o.log(`[${cfg.id}] ${m}`), signal }),
       botPrsResolved: () => botPrsResolved(ciWatchFile(this.o.runsDir)),
       thresholds: () => this.o.config().monitor,
       disk: this.o.disk,

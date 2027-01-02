@@ -188,6 +188,7 @@ export async function runApiStep(o: ApiStepInput): Promise<StepResult & { final?
     output: r.output,
     error: r.error,
     agent: target.label,
+    ...(r.reportedModel ? { reportedModel: r.reportedModel } : {}),
     tokens: { input: r.inputTokens, output: r.outputTokens, cached },
     ...(costUsd !== undefined ? { costUsd } : {}),
     ...(o.effort ? { effort: o.effort } : {}),

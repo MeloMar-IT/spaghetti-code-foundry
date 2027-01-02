@@ -7,7 +7,7 @@ import type { Incident } from "../monitor/incidents.js";
 import type { OutcomeFacts } from "../outcome-facts.js";
 import { endOfRun, firstDeliveries } from "../outcomes.js";
 import { weekIncidents, WEEK_MS, type StoryStateOf, type WeekIncidents } from "./week-incidents.js";
-import { computeReliability, type ReliabilityInput, type ReliabilitySettings, type TargetResult } from "./targets.js";
+import { computeReliability, STORIES_RULE_SINCE, type ReliabilityInput, type ReliabilitySettings, type TargetResult } from "./targets.js";
 
 export const REPORT_VERSION = 1;
 /** At most this many of each list (stories, slow tests, failing tests) are shown; the report says how many more there are. */
@@ -107,10 +107,12 @@ export function finishedStories(runs: readonly RunSummary[], facts: ReadonlyMap<
 
 const perStory = (list: readonly FinishedStory[]): number | null => (list.length ? round(list.reduce((n, s) => n + s.cost, 0) / list.length, 4) : null);
 
-function targetRows(now: Date, input: ReliabilityInput, settings: ReliabilitySettings): TargetRow[] {
+function targetRows(now: Date, input: ReliabilityInput, settings: ReliabilitySettings): { rows: TargetRow[]; storiesAssumed: { now: number; before: number } } {
   const before = computeReliability({ ...input, now: new Date(now.getTime() - WEEK_MS) }, settings);
   const prev = new Map(before.map((t) => [t.id, t.windows.find((w) => w.days === 7)?.value ?? null]));
-  return computeReliability(input, settings).map((t): TargetRow => {
+  const current = computeReliability(input, settings);
+  const assumedOf = (list: readonly TargetResult[]): number => list.find((t) => t.id === "stories_unaided")?.windows.find((w) => w.days === 7)?.assumed ?? 0;
+  const rows = current.map((t): TargetRow => {
     const w = t.windows.find((x) => x.days === 7);
     return {
       id: t.id, label: t.label, objective: t.objective, counts: t.counts,
@@ -118,6 +120,18 @@ function targetRows(now: Date, input: ReliabilityInput, settings: ReliabilitySet
       budgetLeft: w && w.counted ? w.budget.left : null, budgetAllowed: w && w.counted ? w.budget.allowed : null,
     };
   });
+  return { rows, storiesAssumed: { now: assumedOf(current), before: assumedOf(before) } };
+}
+
+/** The note of the stories line (#2169): the date the rule changed, when the two weeks span it, and the stories that count as helped only because a resume has no recorded maker. */
+export function storiesNote(from: number, to: number, assumed: { now: number; before: number }): string {
+  const since = Date.parse(STORIES_RULE_SINCE);
+  const spans = from - WEEK_MS < since && since <= to;
+  if (!spans && assumed.now === 0 && assumed.before === 0) return "";
+  const unknown = assumed.now > 0 || assumed.before > 0
+    ? `; ${assumed.now} this week and ${assumed.before} last week count as helped only because their runs do not record who resumed them`
+    : "";
+  return ` Counted by the rule of ${STORIES_RULE_SINCE}: a resume the Foundry made by itself is no help${unknown}.`;
 }
 
 /** "last week 98%, up 1.1 points", "…, the same", or "last week: no data" when one week has no data. */
@@ -136,7 +150,7 @@ function budgetText(t: TargetRow): string {
 export function weekReport(i: WeekReportInput): WeekReport {
   const to = i.now.getTime();
   const from = to - WEEK_MS;
-  const targets = targetRows(i.now, i.input, i.settings);
+  const { rows: targets, storiesAssumed } = targetRows(i.now, i.input, i.settings);
   const incidents = weekIncidents(i.incidents, i.now, i.stateOf);
   const done = finishedStories(i.input.runs, i.input.facts, from, to);
   const last = finishedStories(i.input.runs, i.input.facts, from - WEEK_MS, from);
@@ -149,7 +163,7 @@ export function weekReport(i: WeekReportInput): WeekReport {
   const lines: string[] = [];
   lines.push("Targets, the last 7 days against the 7 days before:");
   for (const t of targets) {
-    lines.push(`- ${t.label}: ${percent(t.value)} (objective ${percent(t.objective)}, ${t.met === null ? "no data" : t.met ? "met" : "missed"}), ${changeText(t.value, t.previous)}; ${budgetText(t)}.`);
+    lines.push(`- ${t.label}: ${percent(t.value)} (objective ${percent(t.objective)}, ${t.met === null ? "no data" : t.met ? "met" : "missed"}), ${changeText(t.value, t.previous)}; ${budgetText(t)}.${t.id === "stories_unaided" ? storiesNote(from, to, storiesAssumed) : ""}`);
   }
   lines.push("Incidents:", ...incidents.lines.map((l) => (l.startsWith("-") || l.startsWith(" ") ? l : `- ${l}`)));
   lines.push(

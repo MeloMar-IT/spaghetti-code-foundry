@@ -41,7 +41,7 @@ describe("the dependency sweep", () => {
     failed(ID);
     const { d, submitted } = deps();
     expect(await resumeDependencyFailed(d)).toEqual([ID]);
-    expect(submitted).toEqual([[{ kind: "resume", runId: ID, dependencyRetry: true }, { source: "ui", owner: "u1" }]]);
+    expect(submitted).toEqual([[{ kind: "resume", runId: ID, dependencyRetry: true, healer: "rule" }, { source: "ui", owner: "u1" }]]);
   });
 
   it("queues nothing while the service is down, also when the check fails", async () => {

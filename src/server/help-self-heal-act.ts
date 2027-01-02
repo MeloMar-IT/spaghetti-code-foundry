@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { MONITOR_ACTOR, writeAudit } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
-import type { Config } from "../config.js";
 import type { RunSummary } from "../engine/state.js";
 import { reserveAlone } from "../help/alone.js";
 import { ACTIONS, type About } from "../help/contract.js";
@@ -9,8 +8,9 @@ import { grantsOf } from "../help/grants.js";
 import type { Outcome } from "../help/outcome.js";
 import { FILED_BY_HEAL, healStoryDraft, hintComment, holdsPath, type CleanAnswer, type HealAction } from "../help/self-heal-answer.js";
 import { UNCONFIRMED_NOTE, dropAct, finishAct, intendAct } from "../help/self-heal-acts.js";
-import { helpPaused, type Asker } from "../help/turn.js";
-import { ActionRefused, type ActionDeps, type ProposalSource, type ProposedAction } from "./help-actions.js";
+import { healActOn, stillFailsAt } from "../help/self-heal-runs.js";
+import type { Asker } from "../help/turn.js";
+import { ActionRefused, stepsBefore, type ActionDeps, type ProposalSource, type ProposedAction } from "./help-actions.js";
 import { aloneKeys, countsFor, runMayGoAlone, watchersRunStoryFlows } from "./help-alone.js";
 import { currentAccount } from "./help-context.js";
 import { filedText } from "./help-file-story.js";
@@ -25,8 +25,8 @@ import { hidePaths } from "./user-view.js";
  * before the change; the outcome is never guessed.
  */
 
-export const healActOn = (config: Config): boolean =>
-  config.help.enabled && !helpPaused(config) && config.help.actions === true && config.help.act_alone === true && config.help.self_heal.enabled;
+// `healActOn` lives in `help/self-heal-runs.ts` (the record builder needs it); it is still exported from here.
+export { healActOn };
 
 /** The name a hint is signed with. */
 const SIGNER = "Self-healing";
@@ -44,6 +44,9 @@ export interface HealAttempt {
   run: RunSummary;
   /** The key of the failure in the record of self-healing. */
   key: string;
+  /** The failed step and the kind of the failure (`rule`: a fixed rule explains it); without them the key gives the step. */
+  step?: string;
+  kind?: "rule";
   answer: CleanAnswer;
   account: Asker;
 }
@@ -57,10 +60,17 @@ export interface HealActed {
 
 const PHRASE: Record<HealAction, string> = {
   "resume-run": "resume the run",
+  "resume-from-step": "resume the run from an earlier step",
   "retry-hint": "retry the story with a hint",
   "correct-label": "correct the status label of the story",
   "file-story": "file a story about the failure",
 };
+
+/** The words for an action; the step is one the server itself listed. */
+const phraseOf = (name: HealAction, step?: string): string => (name === "resume-from-step" && step ? `resume the run from step "${step}"` : PHRASE[name]);
+
+/** The step of the failure a key stands for. */
+const failedStepOf = (run: RunSummary, key: string): string => key.slice(run.runId.length + 1);
 
 /** What came of a change. */
 interface Done {
@@ -109,13 +119,14 @@ export async function actOnHeal(ctx: ApiContext, attempt: HealAttempt, deps: Hea
       cause: holdsPath(answer.cause) ? "" : answer.cause,
       confirmed: answer.confirmed,
       result: "started",
-      note: "",
-      repair: { what: `self-healing: ${PHRASE[name]}`, where: story ?? `run ${run.runId}`, subject: keys[0]! },
+      // a step stays in the record even if the server stops before the outcome
+      note: name === "resume-from-step" ? `It started to ${phraseOf(name, answer.step)}.` : "",
+      repair: { what: `self-healing: ${phraseOf(name, answer.step)}`, where: story ?? `run ${run.runId}`, subject: keys[0]! },
       logged: false,
     };
     // no change without a saved intent and a record that nobody pressed for it
     if (!intendAct(entry, now)) return REFUSED;
-    if (!audited(ctx, run, deps, "ok", `${name}; run ${run.runId}; alone, self-heal: started without a press; as ${account.id}`)) {
+    if (!audited(ctx, run, deps, "ok", `${name}${name === "resume-from-step" ? `; step ${answer.step}` : ""}; run ${run.runId}; alone, self-heal: started without a press; as ${account.id}`)) {
       return { result: "refused", settle: () => dropAct(key) };
     }
     let done: Done;
@@ -126,7 +137,7 @@ export async function actOnHeal(ctx: ApiContext, attempt: HealAttempt, deps: Hea
       ctx.diagLog?.("help: an action of self-healing did not end cleanly");
       done = { result: "unconfirmed", words: UNCONFIRMED_NOTE };
     }
-    const note = (SUCCESS.includes(done.result) ? done.words : `It tried to ${PHRASE[name]}. ${done.words}`).slice(0, 600);
+    const note = (SUCCESS.includes(done.result) ? done.words : `It tried to ${phraseOf(name, answer.step)}. ${done.words}`).slice(0, 600);
     return { result: done.result, settle: () => finishAct(key, { result: done.result, note }) };
   } catch (e) {
     // only the steps before the change can get here
@@ -160,15 +171,21 @@ async function prepare(ctx: ApiContext, attempt: HealAttempt, account: User, nam
     }
   };
 
+  const failed = attempt.step ?? failedStepOf(run, attempt.key);
+  /** Whether the step is still one before the failed step, and the run still failed at the step that was looked into. */
+  const stepHolds = (now: RunSummary | undefined): boolean =>
+    !!answer.step && !!now && stepsBefore(now, failed).includes(answer.step) && stillFailsAt(now, failed, attempt.kind);
+
   /** Whether the action may still be done: asked after every wait and before each write. Synchronous. */
   const may = (): boolean => {
     const config = ctx.config();
     if (!healActOn(config) || currentAccount(attempt.account)?.role !== "admin") return false;
-    if (name !== "resume-run" && name !== "retry-hint") return true;
+    if (name !== "resume-run" && name !== "resume-from-step" && name !== "retry-hint") return true;
     const now = current();
     if (!runMayGoAlone(now, config, deps.flows)) return false;
     const owner = ctx.scheduler.ownerOf(run.runId);
     if (owner && owner !== account.id) return false;
+    if (name === "resume-from-step" && !stepHolds(now)) return false;
     return name !== "retry-hint" || (!!repo && watchersRunStoryFlows(config.watchers, repo, ctx.opts.repo));
   };
 
@@ -178,13 +195,17 @@ async function prepare(ctx: ApiContext, attempt: HealAttempt, account: User, nam
   let about: About;
   let draft: { title: string; text: string } | undefined;
   if (name === "resume-run") about = { kind: "run", id: run.runId };
-  else if (name === "retry-hint") {
+  else if (name === "resume-from-step") {
+    // the failure the step rests on must still be the current one, before any preview
+    if (!stepHolds(current())) return undefined;
+    about = { kind: "run", id: run.runId };
+  } else if (name === "retry-hint") {
     if (!story || answer.hint === undefined) return undefined;
     about = story;
   } else {
     if (!repo || answer.redacted) return undefined;
     about = { kind: "repo", repo };
-    draft = healStoryDraft({ run: run.runId, ...(story ? { story: `${repo}#${issue}` } : {}), flow: run.flow, step: attempt.key.slice(run.runId.length + 1), cause: answer.cause, confirmed: answer.confirmed });
+    draft = healStoryDraft({ run: run.runId, ...(story ? { story: `${repo}#${issue}` } : {}), flow: run.flow, step: failed, cause: answer.cause, confirmed: answer.confirmed, ...(attempt.kind ? { rule: true } : {}) });
     // filed only as written: no path, and nothing for the check for secrets to take out
     const filed = filedText(draft, { patterns: ctx.config().help.sensitive_patterns ?? [] }, FILED_BY_HEAL);
     if (!filed || filed.title !== draft.title || filed.body !== `${draft.text}\n\n${FILED_BY_HEAL}`) return undefined;
@@ -209,6 +230,8 @@ async function prepare(ctx: ApiContext, attempt: HealAttempt, account: User, nam
     grants,
     proposals,
     signer: SIGNER,
+    // the resume is the Foundry's own, not the owner's: it does not count as help (#2173)
+    healer: "rule",
     // no question of a person is counted: only whether this may still be done
     allow: () => (may() ? undefined : "not-allowed"),
     beforeWrite: () => {
@@ -219,27 +242,28 @@ async function prepare(ctx: ApiContext, attempt: HealAttempt, account: User, nam
 
   const conversation = randomUUID();
   const message = randomUUID();
-  const text = name === "retry-hint" ? { text: hintComment(answer.hint!) } : {};
+  const text = name === "retry-hint" ? { text: hintComment(answer.hint!) } : name === "resume-from-step" ? { step: answer.step } : {};
   const { token } = await prepareAnyAction(ctx, account, conversation, { message, index: 0, ...text }, actionDeps);
   if (!token) return undefined;
 
   return {
     check: async () => {
       if (name === "file-story") return may();
-      const keys = await countsFor(ctx, account, name === "resume-run" ? "resume-run" : "restart-story", about, { ...actionDeps, ...(deps.flows ? { flows: deps.flows } : {}) });
+      const keys = await countsFor(ctx, account, name === "resume-run" || name === "resume-from-step" ? "resume-run" : "restart-story", about, { ...actionDeps, ...(deps.flows ? { flows: deps.flows } : {}) });
       // the story's restart must be the one of this very run
       return !!keys && keys.includes(`run:${run.runId}`) && may();
     },
     run: async () => {
       const { outcome } = await confirmAnyAction(ctx, account, conversation, async () => ({ token, message, index: 0, ...text }), actionDeps);
-      return { result: outcome.result, words: wordsOf(name, outcome) };
+      return { result: outcome.result, words: wordsOf(name, outcome, answer.step) };
     },
     drop: () => void grants.cancel(token, account.id, conversation),
   };
 }
 
-function wordsOf(name: HealAction, outcome: Outcome): string {
+function wordsOf(name: HealAction, outcome: Outcome, step?: string): string {
   if (!SUCCESS.includes(outcome.result)) return `${outcome.words} ${outcome.recovery}`;
+  if (name === "resume-from-step") return `It resumed the run from step "${step}".${outcome.result === "queued" ? " The run waits for a free slot." : ""}`;
   if (name === "resume-run") return outcome.result === "queued" ? "It resumed the run. The run waits for a free slot." : "It resumed the run.";
   if (name === "retry-hint") return "It posted a hint on the story and removed the failed label, so the story is tried again.";
   return outcome.about.kind === "story" ? `It filed the story ${outcome.about.repo}#${outcome.about.issue} about the failure.` : "It filed a story about the failure.";

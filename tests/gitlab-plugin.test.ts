@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
-import { readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { rootCertificates } from "node:tls";
@@ -260,6 +261,37 @@ describe("through the real loader and the real credential store", () => {
     const everything = logs.join("\n") + JSON.stringify(r.problems) + JSON.stringify(r.plugins);
     expect(everything).not.toContain(TOKEN);
   });
+  it("gives a working releases group: create, upload and publish, and a malformed answer's marker reaches no log or report", async () => {
+    const MARKER = "SECRET-MARKER";
+    const fake = fakeGitlab({ origin: ORIGIN, token: TOKEN, project: "group/app", branches: { main: sha(1), "feature/x": sha(2) } });
+    vi.stubGlobal("fetch", fake.fetch);
+    const r = await start();
+    const releases = suppliedCodePlatform("gitlab")!.releases!;
+    expect(releases).toBeDefined();
+    const dir = mkdtempSync(join(tmpdir(), "scf-gl-plugin-"));
+    try {
+      const file = join(dir, "notes.txt");
+      writeFileSync(file, "release bytes");
+      const made = await releases.createDraft("group/app", { tag: "v1.0.0", body: "notes", prerelease: false, commit: sha(2) });
+      expect(made).toMatchObject({ id: "v1.0.0", draft: true });
+      const asset = await releases.uploadAsset("group/app", made.id, { name: "notes.txt", file });
+      expect(Buffer.from(fake.bytesAt(asset.url!)!).toString()).toBe("release bytes");
+      expect((await releases.publish("group/app", made.id)).draft).toBe(false);
+      expect((await releases.latest("group/app"))?.assets.map((a) => a.name)).toEqual(["notes.txt"]);
+      fake.override("/releases/v1.0.0", { tag_name: "v1.0.0", description: 5, note: MARKER });
+      const e = await releases.get("group/app", "v1.0.0").then(
+        () => new Error("expected a failure"),
+        (x: unknown) => x as Error,
+      );
+      expect(e.message).toContain("releases.get() failed");
+      const everything = logs.join("\n") + JSON.stringify(r.problems) + JSON.stringify(r.plugins) + e.message + String(e.stack);
+      expect(everything).not.toContain(MARKER);
+      expect(everything).not.toContain(TOKEN);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("stops the start for an http address and for a relative ca_file, without the value", async () => {
     const e = await reasonOf(start({ ...OPTS, base_url: "http://gitlab.example.invalid" }));
     expect(e).toBeInstanceOf(PluginLoadError);

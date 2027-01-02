@@ -2,7 +2,8 @@
 // Splits a question comment into the questions the Foundry can decide itself (a technical question that has a
 // recommendation) and the ones it must ask. The library functions read no environment. The question functions are pure; the
 // record functions (decideRound, commitPending, abandonPending) read and write `decided.json` in a run folder.
-// `post-plan <run-dir>` (postPlan, main, at the end) is the only part that reads the environment or calls gh (through the story store).
+// `post-plan <run-dir>` (postPlan) and `post-investigation <run-dir>` (postInvestigation; main, at the end) are the only parts that read the
+// environment or call gh (through the story store). post-plan exits 5 when the questions came back and should be investigated once first.
 // Pass only the question text, not the whole comment: a recommendation runs to the next question or the end.
 // When the input is odd in any way, nothing is decided and every question is asked.
 // DECIDED_HEADING mirrors the one in src/next-step.ts and ui/run-tabs.js (tests keep them equal).
@@ -29,6 +30,13 @@ export const DECIDED_HEADING = "**Decided by the Foundry**";
 export const LIMITS = Object.freeze({ decided: 20, title: 300, text: 4000, decision: 1000, rounds: 500, bytes: 1048576 });
 export const RECORD_FILE = "decided.json";
 export const PENDING_FILE = "decided-pending.json";
+// The auto-defaults mark and limit mirror AUTO_DEFAULTS_MARK / AUTO_DEFAULTS_MAX in src/queue/watcher.ts (a test keeps them equal).
+export const AUTO_DEFAULTS_MARK = "<!-- spaghetti-code-foundry auto-defaults -->";
+export const AUTO_DEFAULTS_MAX = 2;
+export const INVESTIGATE_CODE = 5;
+export const INVESTIGATED_LINE = "_The technical questions were decided once after an investigation of the code._";
+// The only value of a round's optional `via`: the round was made after the one investigation of the code. Older readers ignore it.
+const VIA = "investigation";
 
 const HEAD = /^\*\*Q(\d+)\.(.*)$/;
 const KIND_MARK = /\*\*\s*kind\s*(?::\s*\*\*|\*\*\s*:?)/gi;
@@ -149,10 +157,14 @@ export function normaliseTitle(t) {
   return String(t ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
 
-/** The ID of a round: a hash of the issue, source, outcome and the questions as given. */
-export function roundId(issue, source, outcome, questions) {
-  const body = JSON.stringify([issue, source, outcome, questions.map((q) => [q.n, q.title, q.text, q.decision])]);
-  return createHash("sha256").update(body).digest("hex").slice(0, 16);
+/**
+ * The ID of a round: a hash of the issue, source, outcome and the questions as given. `via` is hashed only when it is set, so
+ * the ID of a round without it is the one older versions compute.
+ */
+export function roundId(issue, source, outcome, questions, via) {
+  const list = [issue, source, outcome, questions.map((q) => [q.n, q.title, q.text, q.decision])];
+  if (via !== undefined) list.push(via);
+  return createHash("sha256").update(JSON.stringify(list)).digest("hex").slice(0, 16);
 }
 
 function questionsProblem(qs, where) {
@@ -177,6 +189,8 @@ function roundProblem(r, where, stored) {
   if (!SOURCES.includes(r.source)) return `${where}: unknown source`;
   if (!OUTCOMES.includes(r.outcome)) return `${where}: unknown outcome`;
   if (r.input !== undefined && (typeof r.input !== "string" || !/^[0-9a-f]{64}$/.test(r.input))) return `${where}: input is not a SHA-256 digest`;
+  // A stored round may carry a `via` a newer version wrote; only the rounds this version writes are held to the known value.
+  if (!stored && r.via !== undefined && r.via !== VIA) return `${where}: unknown via`;
   const bad = questionsProblem(r.questions, where);
   if (bad) return bad;
   if (r.outcome === "went_on" && !r.questions.length) return `${where}: a round that went on has no questions`;
@@ -283,13 +297,13 @@ export function decideRound(runDir, round, now = new Date()) {
   const bad = roundProblem(round, "round", false);
   if (bad) throw new Error(`decided: ${bad}`);
   const { issue, source, outcome, questions } = round;
-  const id = roundId(issue, source, outcome, questions);
+  const id = roundId(issue, source, outcome, questions, round.via);
   const rec = readRecord(runDir);
   const done = rec.rounds.find((r) => r.id === id);
   const pending = readPending(runDir);
   const at = done?.at ?? (pending?.id === id ? pending.round.at : now.toISOString());
   const kept = outcome === "gave_up" ? [] : questions.map((q) => ({ n: q.n, title: q.title, text: q.text, decision: q.decision }));
-  const stored = { id, issue, at, source, outcome, questions: kept, ...(round.input !== undefined ? { input: round.input } : {}) };
+  const stored = { id, issue, at, source, outcome, questions: kept, ...(round.input !== undefined ? { input: round.input } : {}), ...(round.via !== undefined ? { via: round.via } : {}) };
   if (!done) checkRoom(rec, stored);
   writeAtomic(join(runDir, PENDING_FILE), JSON.stringify({ version: 1, id, issue, round: stored }));
   return id;
@@ -350,7 +364,7 @@ export function checkRound(record, issue, source, decided) {
 }
 
 const WANT_OTHER = "Want a different answer? Reply `/overrule Q<n> <your answer>` on this issue.";
-const GAVE_UP = "post-plan: the Foundry gave up deciding these questions itself (it decided the same question before, or went on twice in a row). The questions are in the plan step and on the issue; answer them on the issue.";
+const GAVE_UP = "post-plan: the Foundry gave up deciding these questions itself (it decided the same question before, or went on twice in a row, or an investigation of the code did not settle them). The questions are in the plan step and on the issue; answer them on the issue.";
 const CODES = { went_on: 3, asked: 0, gave_up: 4 };
 const GH_TIMEOUT_MS = 60_000;
 
@@ -359,40 +373,125 @@ function defaultGh(env) {
   return (args, input) => execFileSync(env.FACTORY_GH_BIN || "gh", args, { env, encoding: "utf8", input, timeout, maxBuffer: 64 * 1024 * 1024, stdio: [input !== undefined ? "pipe" : "ignore", "pipe", "pipe"] });
 }
 
-/** The comment text. `outcome` undefined is the plain NEEDS_INFO comment, byte for byte what send_back posts. */
-function planComment(env, outcome, shown, marker) {
+/** The comment text. `outcome` undefined is the plain NEEDS_INFO comment, byte for byte what send_back posts. `note` is one line between the head and the questions. */
+function planComment(env, outcome, shown, marker, note) {
   const all = outcome === "went_on";
   const first = all ? process.env.FACTORY_FIRST_DECIDED : process.env.FACTORY_FIRST_PLANNER_QUESTIONS;
   const head = all ? "decided these technical questions itself and plans the issue again:" : "needs more information before it can plan this issue:";
   const tail = all ? WANT_OTHER : (env.FACTORY_NEXT_PLANNER_QUESTIONS ?? "");
-  const comment = [...(first ? [first, ""] : ["", ""]), `🤖 **Spaghetti Code Foundry** ${head}`, "", shown, "", `_${tail}_`, "", marker].join("\n") + "\n";
+  const comment = [...(first ? [first, ""] : ["", ""]), `🤖 **Spaghetti Code Foundry** ${head}`, "", ...(note ? [note, ""] : []), shown, "", `_${tail}_`, "", marker].join("\n") + "\n";
   return comment;
+}
+
+/** True when an earlier round of this issue was made after the investigation (`via`): the investigation runs once per issue. */
+export function investigated(record, issue) {
+  return (record?.rounds ?? []).some((r) => r.issue === issue && r.via === VIA);
+}
+
+/** The comments of the issue that the Foundry's own account wrote as an auto-defaults answer. */
+export function autoDefaultsCount(comments) {
+  return (Array.isArray(comments) ? comments : []).filter((c) => c?.viewerDidAuthor === true && typeof c.body === "string" && c.body.includes(AUTO_DEFAULTS_MARK)).length;
+}
+
+/**
+ * True when the questions should be investigated in the code once instead of asked: a technical question would go to a person
+ * (`gave_up`: every technical question; `asked`: the ones not decided this round) and either the loop guard gave up, or the
+ * watcher already answered twice with /defaults. Never a second time for an issue, never for a text that is odd in any way.
+ */
+export function wantsInvestigation(record, issue, outcome, read, autoDefaults) {
+  if (investigated(record, issue) || read.ambiguous) return false;
+  if (!read.questions.some((q) => q.kind === "technical" && !q.dup)) return false;
+  // The two-defaults trigger does not depend on which questions this round decided (#2170).
+  return outcome === "gave_up" || autoDefaults >= AUTO_DEFAULTS_MAX;
+}
+
+const quoteAll = (t) => t.split("\n").map((l) => (l.trim() ? `> ${l}` : ">")).join("\n");
+
+/** What the investigation step reads: the planner's questions and what the Foundry decided for this issue before (the last LIMITS.decided). */
+function investigationInput(body, record, issue) {
+  const earlier = (record?.rounds ?? []).filter((r) => r.issue === issue).flatMap((r) => r.questions).slice(-LIMITS.decided);
+  const lines = earlier.length
+    ? earlier.map((q) => `${quoteAll(`**Q${q.n}. ${q.title}**`)}\n${quoteAll(`**Decision:** ${q.decision}`)}`).join("\n\n")
+    : "(none)";
+  return ["Questions of the planner:", "", body, "", "Earlier decisions of the Foundry on this issue:", "", lines].join("\n");
+}
+
+const ROUTE_LINE = /^(?:INVESTIGATION|DECIDED|PLAN_STATUS):/;
+
+/**
+ * The planner's text with the investigation's version of each technical question, or undefined when the investigation cannot
+ * be used: too long, not ended by `INVESTIGATION: DONE`, a text that is odd in any way, or a technical question of the planner
+ * that it did not answer with the same number and title, `**Kind:** technical` and a recommendation. Product, policy and
+ * owner_action questions always come from the planner's text, whatever the investigation wrote for them.
+ */
+export function combineInvestigation(plannerText, investigation) {
+  const inv = String(investigation ?? "");
+  if (Buffer.byteLength(inv) > LIMITS.bytes) return undefined;
+  const last = lastLine(inv.replace(/\r\n?/g, "\n"));
+  if (last !== "INVESTIGATION: DONE") return undefined;
+  const cleaned = inv.replace(/\r\n?/g, "\n").split("\n").filter((l) => !ROUTE_LINE.test(l.trimStart())).join("\n");
+  const P = readQuestions(plannerText);
+  const I = readQuestions(cleaned);
+  if (P.ambiguous || I.ambiguous || !P.questions.some((q) => q.kind === "technical")) return undefined;
+  const parts = [];
+  for (const q of P.questions) {
+    if (q.kind !== "technical") {
+      parts.push(q.text);
+      continue;
+    }
+    const t = normaliseTitle(q.title);
+    const m = I.questions.find((x) => x.n === q.n && normaliseTitle(x.title) === t && x.kind === "technical" && !x.dup && x.recommendation);
+    if (!m) return undefined;
+    parts.push(m.text);
+  }
+  return [P.preamble, ...parts, ...(P.rest ? [DECIDED_HEADING, P.rest] : [])].filter(Boolean).join("\n\n");
 }
 
 const lastLine = (body) => body.split("\n").map((l) => l.trim()).filter(Boolean).at(-1);
 /** A fingerprint of the whole input (asked questions included): a retry must match all of it. */
 const inputOf = (text) => createHash("sha256").update(text.replace(/\r\n?/g, "\n").trim()).digest("hex");
 
-/**
- * Decides the technical questions of a planner text, posts one comment on the issue and records the round.
- * Returns { code, out }: 3 all decided, 0 questions remain or nothing decided, 4 gave up, 1 error, 2 bad arguments.
- */
-export function postPlan(runDir, text, env = process.env, gh = defaultGh(env)) {
+/** The first problem of the environment and the run folder of post-plan and post-investigation, or undefined. */
+function envProblem(runDir, env) {
   const issue = env.FACTORY_VAR_ISSUE ?? "";
   const repo = env.FACTORY_VAR_GITHUB_REPO ?? "";
   const run = env.FACTORY_RUN_ID ?? "";
-  let problem;
-  if (!/^[1-9]\d*$/.test(issue)) problem = "FACTORY_VAR_ISSUE is not an issue number";
-  else if (!(isStoryRepoName ?? ((r) => /^[\w.-]+\/[\w.-]+$/.test(r)))(repo)) problem = "FACTORY_VAR_GITHUB_REPO is not owner/repo";
-  else if (!/^[\w-]+$/.test(run)) problem = "FACTORY_RUN_ID is not a run ID";
-  else {
-    try {
-      if (!statSync(runDir).isDirectory()) problem = "the run folder is not a folder";
-    } catch {
-      problem = "the run folder does not exist";
-    }
+  if (!/^[1-9]\d*$/.test(issue)) return "FACTORY_VAR_ISSUE is not an issue number";
+  if (!(isStoryRepoName ?? ((r) => /^[\w.-]+\/[\w.-]+$/.test(r)))(repo)) return "FACTORY_VAR_GITHUB_REPO is not owner/repo";
+  if (!/^[\w-]+$/.test(run)) return "FACTORY_RUN_ID is not a run ID";
+  try {
+    if (!statSync(runDir).isDirectory()) return "the run folder is not a folder";
+  } catch {
+    return "the run folder does not exist";
   }
+  return undefined;
+}
+
+/** The comments of the issue. Throws when gh answers something that is not the list. */
+function readComments(stories, n) {
+  let view;
+  try {
+    view = JSON.parse(stories.view(n, "comments,labels"));
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+  }
+  if (!Array.isArray(view?.comments)) throw new Error("the comments of the issue could not be read");
+  return view.comments;
+}
+
+const hasMarker = (comments, marker) => comments.some((x) => x?.viewerDidAuthor === true && typeof x.body === "string" && lastLine(x.body) === marker);
+
+/**
+ * Decides the technical questions of a planner text, posts one comment on the issue and records the round.
+ * Returns { code, out }: 3 all decided, 0 questions remain or nothing decided, 4 gave up, 1 error, 2 bad arguments,
+ * 5 the technical questions should be investigated in the code first (nothing is posted or recorded; only with FACTORY_INVESTIGATE=1).
+ */
+export function postPlan(runDir, text, env = process.env, gh = defaultGh(env)) {
+  const problem = envProblem(runDir, env);
   if (problem) return { code: 2, out: `post-plan: ${problem}\n` };
+  const issue = env.FACTORY_VAR_ISSUE ?? "";
+  const repo = env.FACTORY_VAR_GITHUB_REPO ?? "";
+  const run = env.FACTORY_RUN_ID ?? "";
 
   try {
     if (!storeForTool) throw new Error(`the story store could not be loaded: ${storeProblem}`);
@@ -400,21 +499,27 @@ export function postPlan(runDir, text, env = process.env, gh = defaultGh(env)) {
     const n = Number(issue);
     const body = text.replace(/(?<!\n)\n+$/, "");
     const post = (comment) => stories.comment(n, comment);
-    const d = decideQuestions(text);
-    if (env.FACTORY_DECIDE_TECHNICAL !== "1" || !d.decided.length) {
+    const plain = () => {
       abandonPending(runDir);
       post(planComment(env, undefined, body, `<!-- claude-factory run=${run} -->`));
       return { code: 0, out: text };
-    }
-    const rec = readRecord(runDir);
-    const pend = readPending(runDir);
-    let view;
+    };
+    const d = decideQuestions(text);
+    const read = readQuestions(text);
+    const mayInvestigate = env.FACTORY_INVESTIGATE === "1" && env.FACTORY_DECIDE_TECHNICAL === "1" && !read.ambiguous
+      && read.questions.some((q) => q.kind === "technical" && !q.dup);
+    if (env.FACTORY_DECIDE_TECHNICAL !== "1" || (!d.decided.length && !mayInvestigate)) return plain();
+    let rec;
+    let pend;
+    let comments;
     try {
-      view = JSON.parse(stories.view(n, "comments,labels"));
+      rec = readRecord(runDir);
+      pend = readPending(runDir);
+      comments = readComments(stories, n);
     } catch (e) {
-      if (!(e instanceof SyntaxError)) throw e;
+      if (!d.decided.length) return plain();
+      throw e;
     }
-    if (!Array.isArray(view?.comments)) throw new Error("the comments of the issue could not be read");
     const markerFor = (id) => `<!-- claude-factory run=${run} decided=${id} -->`;
     const result = (o) => (o === "gave_up" ? { code: 4, out: GAVE_UP + "\n\n" + body + "\n" } : { code: CODES[o], out: d.body + "\n" });
 
@@ -422,18 +527,24 @@ export function postPlan(runDir, text, env = process.env, gh = defaultGh(env)) {
     // ours carries its marker. Only the marker is compared, so edited comments and changed formatting do not post again.
     // A fresh planner round (FACTORY_NEW_ROUND=1, set by send_back when the plan ran after the last send_back) is never a
     // retry, even when the planner repeats the same questions: it goes through checkRound's title check.
+    // A round made after the investigation that gave up or asked (see postInvestigation) is found the same way: its ID covers the
+    // questions of this text and its `via`.
     const input = inputOf(text);
     const kept = env.FACTORY_NEW_ROUND === "1" ? [] : [rec.rounds.filter((r) => r.issue === n).at(-1), pend?.round?.issue === n ? pend.round : undefined];
     for (const r of kept) {
-      if (r?.input !== input || r.id !== roundId(n, "planner", r.outcome, d.decided)) continue;
-      const found = view.comments.some((x) => x?.viewerDidAuthor === true && typeof x.body === "string" && lastLine(x.body) === markerFor(r.id));
-      if (found) {
+      if (r?.input !== input || r.id !== roundId(n, "planner", r.outcome, d.decided, r.via === VIA ? VIA : undefined)) continue;
+      if (hasMarker(comments, markerFor(r.id))) {
         commitPending(runDir, r.id);
         return result(r.outcome);
       }
     }
 
     const outcome = checkRound(rec, n, "planner", d);
+    if (mayInvestigate && wantsInvestigation(rec, n, outcome, read, autoDefaultsCount(comments))) {
+      abandonPending(runDir);
+      return { code: INVESTIGATE_CODE, out: investigationInput(body, rec, n) + "\n" };
+    }
+    if (!d.decided.length) return plain();
     const id = decideRound(runDir, { issue: n, source: "planner", outcome, questions: d.decided, input });
     const comment = planComment(env, outcome, outcome === "gave_up" ? body : d.body, markerFor(id));
     post(comment);
@@ -442,6 +553,79 @@ export function postPlan(runDir, text, env = process.env, gh = defaultGh(env)) {
     return result(outcome);
   } catch (e) {
     return { code: 1, out: `post-plan: ${e?.message ?? e}\n` };
+  }
+}
+
+/**
+ * The step after the investigation of the questions that came back. `text` is the planner's text, FACTORY_INVESTIGATION the
+ * investigation's answer. The technical questions are decided once, in one comment, when the answer covers every one of them
+ * (combineInvestigation); otherwise the comment of today is posted (gave up, or asked) and the person is asked. Either way the
+ * round is recorded with `via` "investigation", so this issue is not investigated again, and a retry posts nothing twice.
+ * Returns { code, out } as postPlan does (3 went on, 0 asked, 4 gave up, 1 error, 2 bad arguments).
+ */
+export function postInvestigation(runDir, text, env = process.env, gh = defaultGh(env)) {
+  const problem = envProblem(runDir, env);
+  if (problem) return { code: 2, out: `post-investigation: ${problem}\n` };
+  if (env.FACTORY_DECIDE_TECHNICAL !== "1" || env.FACTORY_INVESTIGATE !== "1") return postPlan(runDir, text, { ...env, FACTORY_INVESTIGATE: "0" }, gh);
+  const repo = env.FACTORY_VAR_GITHUB_REPO ?? "";
+  const run = env.FACTORY_RUN_ID ?? "";
+
+  try {
+    if (!storeForTool) throw new Error(`the story store could not be loaded: ${storeProblem}`);
+    const stories = storeForTool(repo, env).sync(gh);
+    const n = Number(env.FACTORY_VAR_ISSUE);
+    const body = text.replace(/(?<!\n)\n+$/, "");
+    const input = inputOf(text);
+    const d = decideQuestions(text);
+    const technical = readQuestions(text).questions.filter((q) => q.kind === "technical" && !q.dup).map((q) => q.n);
+    // All or nothing: every technical question of the planner must come out decided, or the investigation is not used.
+    const combined = combineInvestigation(text, env.FACTORY_INVESTIGATION);
+    const d2 = combined === undefined ? undefined : decideQuestions(combined);
+    const good = d2 && technical.length > 0 && technical.every((k) => d2.decided.some((x) => x.n === k)) ? d2 : undefined;
+    const used = good ?? d;
+    const markerFor = (id) => `<!-- claude-factory run=${run} decided=${id} -->`;
+    const result = (o) => (o === "gave_up" ? { code: 4, out: GAVE_UP + "\n\n" + body + "\n" } : { code: CODES[o], out: used.body + "\n" });
+
+    const rec = readRecord(runDir);
+    // A retry after the commit: the round of this text is in the record, so nothing is decided or posted again.
+    const done = rec.rounds.find((r) => r.issue === n && r.via === VIA && r.input === input);
+    if (done) return result(done.outcome);
+    if (investigated(rec, n)) throw new Error("this issue was investigated before");
+    const comments = readComments(stories, n);
+    // A retry after a crash between the post and the commit: the pending round holds this text and a comment of ours carries its marker.
+    const pend = readPending(runDir);
+    if (pend?.round?.issue === n && pend.round.via === VIA && pend.round.input === input && hasMarker(comments, markerFor(pend.id))) {
+      commitPending(runDir, pend.id);
+      if (!readRecord(runDir).rounds.some((r) => r.id === pend.id)) throw new Error("the round was not recorded");
+      return result(pend.round.outcome);
+    }
+
+    let outcome;
+    let questions;
+    let shown;
+    let note;
+    if (good) {
+      outcome = good.left ? "asked" : "went_on";
+      questions = good.decided;
+      shown = good.body;
+      note = INVESTIGATED_LINE;
+    } else {
+      // Not used: the round the plain path would have made. The ID covers the decisions of the text (as decideRound hashes them), not the investigation.
+      outcome = checkRound(rec, n, "planner", d);
+      // The investigation did not settle the questions. After two /defaults answers the planner's own recommendations must not
+      // decide the technical questions (that is why the investigation was asked), so the owner gets every question.
+      if (outcome === "went_on" || (outcome === "asked" && autoDefaultsCount(comments) >= AUTO_DEFAULTS_MAX)) outcome = "gave_up";
+      questions = d.decided;
+      shown = outcome === "gave_up" || !d.decided.length ? body : d.body;
+    }
+    const id = decideRound(runDir, { issue: n, source: "planner", outcome, questions, input, via: VIA });
+    const comment = planComment(env, outcome, shown, markerFor(id), note);
+    stories.comment(n, comment);
+    commitPending(runDir, id);
+    if (!readRecord(runDir).rounds.some((r) => r.id === id)) throw new Error("the round was not recorded");
+    return result(outcome);
+  } catch (e) {
+    return { code: 1, out: `post-investigation: ${e?.message ?? e}\n` };
   }
 }
 
@@ -459,10 +643,11 @@ function writeAll(fd, s) {
 
 function main() {
   const args = process.argv.slice(2);
-  const r = args.length === 2 && args[0] === "post-plan"
-    ? postPlan(args[1], readFileSync(0, "utf8"))
-    : { code: 2, out: "usage: decide-questions.mjs post-plan <run-dir>\n" };
-  writeAll(r.code === 0 || r.code === 3 || r.code === 4 ? 1 : 2, r.out);
+  const command = args.length === 2 ? new Map([["post-plan", postPlan], ["post-investigation", postInvestigation]]).get(args[0]) : undefined;
+  const r = command
+    ? command(args[1], readFileSync(0, "utf8"))
+    : { code: 2, out: "usage: decide-questions.mjs post-plan <run-dir>\n       decide-questions.mjs post-investigation <run-dir>\n" };
+  writeAll([0, 3, 4, INVESTIGATE_CODE].includes(r.code) ? 1 : 2, r.out);
   process.exit(r.code);
 }
 

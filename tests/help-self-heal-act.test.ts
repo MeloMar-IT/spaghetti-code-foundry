@@ -17,7 +17,10 @@ import { claimHeal, healKey, healPath, readStore } from "../src/help/self-heal.j
 import type { ToolRunner } from "../src/help/tools.js";
 import { repairFile, repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
 import { repairStateFile } from "../src/monitor/repair-state.js";
+import { helpResumes } from "../src/reliability/targets.js";
 import { statusTargets, type StatusView } from "../src/queue/status-comment.js";
+import { asAsker, stepsBefore } from "../src/server/help-actions.js";
+import { actOnHeal } from "../src/server/help-self-heal-act.js";
 import { SelfHeal, type SelfHealDeps } from "../src/server/help-self-heal.js";
 import { LocalStore } from "../src/stories/local-store.js";
 import { storeFor } from "../src/stories/store.js";
@@ -162,12 +165,19 @@ describe("acting alone", () => {
     expect(lines[0]!.detail).toContain("alone, self-heal: started without a press");
     expect(lines[2]!.detail).toContain("acted alone; resume-run done");
     expect(repairs()).toEqual([expect.objectContaining({ repair: "self-heal-action", class: "auto", where: "run res-1", result: "done" })]);
+    // the resume is the Foundry's own: it does not use up the unaided-story budget (#2173)
+    const done = env.scheduler.get("res-1")!;
+    expect(done.resumeLog?.at(-1)?.by).toBe("rule");
+    expect(done.resumesByRule).toBe(1);
+    expect(done.resumesByOwner ?? 0).toBe(0);
+    expect(helpResumes(done, undefined)).toEqual({ help: 0, unknown: 0 });
   });
 
   it("shows what it did in the status comment and keeps the fields of the record", async () => {
     const n = await storyRun("show-1");
     await healer({ action: "resume-run" }).check();
     expect(act()).toMatchObject({ name: "resume-run", result: "queued" });
+    expect(env.scheduler.queuedJob("show-1")?.job).toMatchObject({ kind: "resume", healer: "rule" });
     const run = env.scheduler.get("show-1")!;
     const view = {
       id: "w", label: "go", failedLabel: FAILED, tracked: [{ issue: n, title: "t", runId: "show-1" }], holds: [], closed: [], complete: true,
@@ -309,6 +319,8 @@ describe("partial and unknown results", () => {
     expect(await commentsOf(n)).toHaveLength(1);
     expect(act()).toMatchObject({ result: "partly" });
     expect(act()!.note).toContain("It tried to retry the story with a hint.");
+    expect(act()!.note).toMatch(/^It tried to retry the story with a hint\. \S/);
+    expect(act()!.note).not.toMatch(/\.[A-Z]/);
     expect(act()!.note).not.toContain("Nothing was changed");
     expect(repairs()).toEqual([expect.objectContaining({ result: "failed" })]);
   });
@@ -373,8 +385,149 @@ describe("what the status comment shows", () => {
   });
 });
 
+const FLOW3 = parseFlow(`name: issue-gitflow
+workspace: empty
+steps:
+  - {id: a, type: shell, run: "true"}
+  - {id: b, type: shell, run: "true"}
+  - {id: c, type: shell, run: "true"}
+`);
+const visit = (id: string, ok: boolean, n = 1) => ({ id, type: "shell", visit: n, ok, ...(ok ? {} : { error: "zorp broke" }), output: "" });
+const SEQ = [visit("a", true), visit("b", true), visit("c", false)];
+/** A failed run of three steps; `extra` replaces parts of it. */
+function failedAt(id: string, history: unknown[] = SEQ, extra: Partial<RunSummary> = {}, status: RunSummary["status"] = "failed"): RunSummary {
+  return plantRun(env, id, { status, flowDef: FLOW3, extra: { flow: "issue-gitflow", vars: {}, finishedAt: new Date().toISOString(), history, ...extra } as Partial<RunSummary> });
+}
+
+describe("resuming from an earlier step", () => {
+  it("queues a resume from the step and names it in every record", async () => {
+    const n = await storyRun("step-1");
+    failedAt("step-1", SEQ, { vars: { github_repo: local, issue: String(n) } });
+    await healer({ action: "resume-from-step", step: "a" }).check();
+    expect(env.scheduler.queue().pending).toHaveLength(1);
+    expect(env.scheduler.queuedJob("step-1")?.job).toMatchObject({ kind: "resume", from: "a" });
+    expect(act()).toMatchObject({ name: "resume-from-step", result: "queued" });
+    expect(act()!.note).toContain('from step "a"');
+    expect(repairs()[0]!.what).toContain('step "a"');
+    const lines = audit().filter((l) => l.action === "help-action");
+    expect(lines[0]!.detail).toContain("alone, self-heal: started without a press");
+    expect(lines[0]!.detail).toContain("step a");
+  });
+
+  it("resumes a failure a rule explains from the step, and refuses it when a person-only rule stopped the run", async () => {
+    const n = await storyRun("step-rule");
+    const fail = (error: string, n2 = 1) => ({ ...visit("c", false, n2), error });
+    const history = [visit("a", true), visit("b", true), fail("exit code 1"), fail("exit code 1", 2)];
+    const run = failedAt("step-rule", history, { vars: { github_repo: local, issue: String(n) } });
+    const attempt = { run, key: healKey(run.runId, "c", "rule"), step: "c", kind: "rule" as const, answer: { cause: "x", confirmed: true, action: "resume-from-step" as const, step: "a" }, account: asAsker(users.admin) };
+    const deps = { flows: () => true, actions: { gate: async () => ({ ok: true as const }), grants: env.grants } };
+    const stopped = failedAt("step-rule-stop", history, { vars: { github_repo: local, issue: String(n) }, reason: "run budget of $5 reached" });
+    const refused = await actOnHeal(env.ctx, { ...attempt, run: stopped, key: healKey(stopped.runId, "c", "rule") }, deps);
+    expect(refused?.result).toBe("refused");
+    expect(env.scheduler.queue().pending).toEqual([]);
+    const got = await actOnHeal(env.ctx, attempt, deps);
+    expect(got?.result).not.toBe("refused");
+    expect(env.scheduler.queuedJob("step-rule")?.job).toMatchObject({ kind: "resume", from: "a" });
+  });
+
+  it.each([
+    ["a step the run does not have", { action: "resume-from-step", step: "zzz" }, SEQ],
+    ["the failed step itself", { action: "resume-from-step", step: "c" }, SEQ],
+    ["no step", { action: "resume-from-step" }, SEQ],
+    ["a step after the failed one", { action: "resume-from-step", step: "c" }, [visit("a", true), visit("b", true), visit("c", true), visit("b", false, 2)]],
+  ])("only asks for %s", async (_name, proposal, history) => {
+    failedAt("step-2", history);
+    await healer(proposal).check();
+    expect(entry().result, "asked").toBe("asked");
+    expect(env.scheduler.queue().pending, "no job").toEqual([]);
+    expect(readActStore(), "no intent").toEqual([]);
+    expectOnlyAsked();
+  });
+
+  it("drops the action when the run fails at another step while the model works", async () => {
+    failedAt("step-3");
+    const heal = healer({}, {
+      run: async () => {
+        failedAt("step-3", [visit("a", true), visit("b", false)]);
+        return { ok: true, output: JSON.stringify(answer({ action: "resume-from-step", step: "a" })), costUsd: 0.5 } as ClaudeRunResult;
+      },
+    });
+    await heal.check();
+    expect(entry().result, "asked").toBe("asked");
+    expect(env.scheduler.queue().pending, "no job").toEqual([]);
+    expect(readActStore(), "no intent").toEqual([]);
+    expectOnlyAsked();
+  });
+
+  it("does nothing for a waiting run, a refinement run or with Hotfixes on", async () => {
+    const cases: [string, Partial<RunSummary>, Record<string, unknown>][] = [
+      ["waiting", { waiting: { stepId: "b" } } as Partial<RunSummary>, { concurrency: 0 }],
+      ["refinement", { source: "refinement x" } as Partial<RunSummary>, { concurrency: 0 }],
+      ["hotfix", {}, { concurrency: 0, hotfix_to_main: true }],
+    ];
+    for (const [name, extra, top] of cases) {
+      env.close();
+      env = server(ON, top);
+      const run = failedAt(`never-${name}`, SEQ, extra, name === "waiting" ? "waiting" : "failed");
+      const key = healKey(run.runId, "c");
+      const got = await actOnHeal(env.ctx, { run, key, answer: { cause: "x", confirmed: true, action: "resume-from-step", step: "a" }, account: asAsker(users.admin) }, { flows: () => true, actions: { gate: async () => ({ ok: true }), grants: env.grants } });
+      expect(got?.result, name).toBe("refused");
+      expect(env.scheduler.queue().pending, name).toEqual([]);
+      expect(readActStore(), name).toEqual([]);
+    }
+  });
+
+  it("stops when acting alone goes off while the checks run", async () => {
+    failedAt("step-4");
+    const gate = async () => {
+      env.setConfig({ self_heal: { enabled: true } }, { concurrency: 0 });
+      return { ok: true as const };
+    };
+    await healer({ action: "resume-from-step", step: "a" }, { actions: { gate, grants: env.grants } }).check();
+    expect(env.scheduler.queue().pending).toEqual([]);
+    expect(readActStore()).toEqual([]);
+    expect(entry().result).toBe("asked");
+    expect(audit().some((l) => l.detail?.includes("refused: not-allowed"))).toBe(true);
+  });
+
+  it("keeps the step in the note after a restart and does not repeat the action", async () => {
+    failedAt("step-5");
+    claimHeal({ run: "step-5", step: "c", fingerprint: "f" }, { perRunUsd: 2, perDayUsd: 10 }, new Date());
+    const repair = { what: 'self-healing: resume the run from step "a"', where: "run step-5", subject: "run:step-5" };
+    intendAct({ key: healKey("step-5", "c"), run: "step-5", name: "resume-from-step", at: new Date().toISOString(), cause: "c", confirmed: true, result: "started", note: 'It started to resume the run from step "a".', repair, logged: false }, new Date());
+    await healer({ action: "resume-from-step", step: "a" }).check();
+    expect(act()).toMatchObject({ result: "unconfirmed" });
+    expect(act()!.note).toContain('step "a"');
+    expect(act()!.note).toContain("could not confirm");
+    expect(env.scheduler.queue().pending).toEqual([]);
+  });
+
+  it("shows the step in the status comment", () => {
+    const note = actedFor([{ key: "r1|c", run: "r1", name: "resume-from-step", at: "2026-03-01T10:00:00.000Z", cause: "c", confirmed: true, result: "done", note: 'It resumed the run from step "a".', repair: { what: "w", where: "run r1", subject: "run:r1" }, logged: true }], { runId: "r1", vars: {}, finishedAt: undefined } as unknown as RunSummary);
+    expect(note?.lead).toContain('It resumed the run from step "a".');
+  });
+});
+
 describe("the answer", () => {
   const clean = (more: Record<string, unknown>) => cleanAnswer(answer(more), {}, (t) => t)!;
+
+  it("keeps a step only from the list and lists the steps in the prompt", () => {
+    const one = (more: Record<string, unknown>, steps: string[] = ["a", "b"]) => cleanAnswer(answer({ action: "resume-from-step", ...more }), {}, (t) => t, steps)!;
+    expect(one({ step: "a" })).toMatchObject({ action: "resume-from-step", step: "a" });
+    expect(healQuestion("c", one({ step: "a" }))?.lead).toContain('to resume the run from step "a"');
+    for (const bad of [one({ step: "c" }), one({}), one({ step: 3 }), one({ step: "a" }, [])]) expect(bad.rejected).toBe(true);
+    const prompt = (acts: boolean, steps: string[]) => healPrompt({ run: "r" }, { offered: [], excerpts: [] }, { list: 1, log: [] }, acts, steps);
+    expect(prompt(true, ["a", "b"])).toContain('"resume-from-step"');
+    expect(prompt(true, ["a", "b"])).toContain('"steps":["a","b"]');
+    expect(prompt(false, ["a"])).not.toContain("resume-from-step");
+    expect(prompt(true, [])).not.toContain("resume-from-step");
+  });
+
+  it("finds the steps before the failed one", () => {
+    expect(stepsBefore(failedAt("sb-1"), "c")).toEqual(["a", "b"]);
+    expect(stepsBefore(failedAt("sb-2", [...SEQ, visit("b", false, 2)]), "b")).toEqual(["a"]);
+    expect(stepsBefore(failedAt("sb-3"), "nope")).toEqual([]);
+  });
 
   it("finds machine paths and leaves addresses and relative paths", () => {
     for (const text of ["/srv/a", "see `/etc/x`", "~/x", "~bob/x", "C:\\x", "d:/x", "\\\\host\\share", "$HOME/x", "${TMP}/x", "%APPDATA%", "file:///x", "/defaults"]) expect(holdsPath(text), text).toBe(true);

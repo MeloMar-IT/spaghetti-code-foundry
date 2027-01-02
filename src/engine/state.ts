@@ -3,7 +3,7 @@ import type { DependencyFolder } from "../containers/deps-volume.js";
 import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
 import { isHeldRunDir, writeHeldRun } from "./held-run.js";
-import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, lstatSync,mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync,mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { appendFile, lstat, open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
@@ -13,15 +13,17 @@ import type { Flow, Step } from "../flow/schema.js";
 import type { Leftovers, TestRuns } from "../steps/slot-waits.js";
 import type { RunAutonomy } from "../governance/autonomy.js";
 import type { StepReliability } from "../evidence/schema.js";
+import type { ModelPick } from "../evidence/identity.js";
 import type { PromotionRecord } from "../promotion/gate.js";
 import type { AppliedChoice } from "../skills/choices.js";
 import type { CanonicalSelectionRecord } from "../skills/run-canonical.js";
+import type { LibraryUse } from "../skills/library-versions.js";
 import type { RunSkillLockSummary } from "../skills/run-lock.js";
 import type { RunSkillPlan } from "../skills/run-plan.js";
 import type { SessionToolGrant } from "../skills/tool-policy.js";
 import type { PlanPoint } from "./plan-points.js";
 import type { DecidedRound } from "./questions.js";
-import type { RunHealing } from "../monitor/healing.js";
+import type { ResumesBy, RunHealing } from "../monitor/healing.js";
 import type { OutputLabel } from "./untrusted.js";
 
 export type RunStatus = "running" | "succeeded" | "failed" | "cancelled" | "stopped" | "waiting";
@@ -44,6 +46,10 @@ export interface StepRecord {
   agent?: string;
   /** The effort the agent step ran with, when one was set (by the flow or by the analyst). Absent on older runs. */
   effort?: string;
+  /** The model id the agent reported (#2109). Absent: none reported, a shell step, or an older run. */
+  reportedModel?: string;
+  /** Why the model of the last try was picked (#2109). Absent on older runs and steps that are not agent steps. */
+  modelPick?: ModelPick;
   /** `outputMissing`: the agent reported input usage but no output count, so `output` is a stand-in 0 and not a measurement. */
   tokens?: { input: number; output: number; cached?: number; outputMissing?: true };
   /** The cost (USD) of earlier tries of this step (paid retries and fallbacks); it is already in the run's total. Absent when there were none. */
@@ -132,6 +138,9 @@ export interface TimeLimitEvent { at: string; step: string; attempt: number; of:
 
 /** The history entry of a workspace fix a person approved in Ask Foundry (#951). Not a step of any flow. */
 export const OWNER_FIX_STEP = "owner_fix";
+
+/** The step where a story's chain tests found no free test slot: the run stops there and goes on later (#2133). */
+export const TEST_SLOT_WAIT_STEP = "wait_for_test_slot";
 
 /** The folder in a run folder with the read-only reference copies (#878): the server alone writes it. */
 export const REFERENCE_DIR = "reference";
@@ -245,6 +254,8 @@ export interface RunSummary {
   failureNote?: FailureNote;
   /** How many times the run was resumed. */
   resumes?: number;
+  /** Who made the resumes (#2163), counted from this version on: whole only when rule + owner equals resumes. Absent on older runs. */
+  resumesBy?: ResumesBy;
   /** How many times a watcher restarted the run by itself after a failure of the environment (a cut network). At most 3 (see queue/env-restart.ts). */
   envRestarts?: number;
   /** The run ended because its workspace could not be made: nothing ran, so a watcher may replace it with a new run. Absent on older runs. */
@@ -261,7 +272,10 @@ export interface RunSummary {
    */
   pausedForUpdate?: { at: string; step: string };
   /** The last 50 resumes (when, and the step each restarted at); the monitor reads it to find restart loops. */
-  resumeLog?: { at: string; from: string }[];
+  resumeLog?: { at: string; from: string; /** Who made the resume (#2169). Absent on older runs: the maker is not known. */ by?: "owner" | "rule" }[];
+  /** #2169: how many resumes the Foundry made itself (`by: "rule"`) and how many a person made, over the whole run (the log keeps only 50). Absent on older runs. */
+  resumesByRule?: number;
+  resumesByOwner?: number;
   /** When each run container was started and how long it took in ms, the last 50 (#1451). */
   containerStarts?: { at: string; ms: number }[];
   /** #1462: the image of the first run container (name and Docker's image id). Later containers of the run use it while Docker has it. Absent on older runs. */
@@ -315,6 +329,8 @@ export interface RunSummary {
   skillLock?: RunSkillLockSummary;
   /** The canonical choice made when the lock was made (skills.selection.exclusive), keyed by the plan. Not in skill-lock.json. Absent on older runs and without exclusive capabilities. */
   skillSelection?: { planHash: string; canonical: CanonicalSelectionRecord[] };
+  /** Which skills of the owner's library this run uses instead of built-in ones (#2179), keyed by the plan. Not in skill-lock.json. Absent on older runs and without a choice. */
+  skillLibrary?: { planHash: string; uses: LibraryUse[] };
   /** The skill resolution of the plan and what was decided about skills that could not be used. Absent on older runs and when no skill was asked for. */
   skillPlan?: RunSkillPlan;
   /** Skill-gap issues opened for the unknown skills this run stopped for (#776). While set, a stop for those skills waits and resumes by itself. */
@@ -369,6 +385,18 @@ export const TASK_MAX_BYTES = 100_000;
 export const ANSWERS_HEADING = "## Answers to the questions of this run (oldest first)";
 
 /** The task as the steps read it: the typed task, then all answers under one fixed heading. */
+/**
+ * The resume record of a run after one more resume (#2169): the log's last 50 entries, each with who made the resume, and the
+ * counts of the rule's and the person's resumes over the whole run. Pure: the caller saves the result.
+ */
+export function withResume(prev: Pick<RunSummary, "resumeLog" | "resumesByRule" | "resumesByOwner">, entry: { at: string; from: string; by: "owner" | "rule" }): Pick<RunSummary, "resumeLog" | "resumesByRule" | "resumesByOwner"> {
+  return {
+    resumeLog: [...(prev.resumeLog ?? []), entry].slice(-50),
+    resumesByRule: (prev.resumesByRule ?? 0) + (entry.by === "rule" ? 1 : 0),
+    resumesByOwner: (prev.resumesByOwner ?? 0) + (entry.by === "owner" ? 1 : 0),
+  };
+}
+
 export function taskWithAnswers(s: { task: string; answers?: RunAnswer[] }): string {
   const answers = Array.isArray(s.answers) ? s.answers : [];
   if (!answers.length) return s.task;
@@ -974,6 +1002,41 @@ export async function loadRunAsync(runsDir: string, runId: string): Promise<RunS
     }
   }
   return undefined;
+}
+
+/** What a run by id was, as far as trusted storage can say (see readRunForLock). */
+export type LockRun = { run: RunSummary } | { missing: true } | { unreadable: true };
+
+/**
+ * A run by id from trusted storage, for a lock's owner: without blocking, and with the two answers kept apart. `missing` only when
+ * every runs folder could be listed and none holds the run; a folder that cannot be listed, a run.json that cannot be opened
+ * or parsed, or a run.json that is not a regular file (a pipe cannot stall the read: it is opened without waiting) is `unreadable`.
+ * Never rejects.
+ */
+export async function readRunForLock(runsDir: string, runId: string): Promise<LockRun> {
+  if (!RUN_ID_RE.test(runId)) return { missing: true };
+  const listing = await listRunsDirsAsync(runsDir);
+  const archive = await runsArchiveInAsync(runsDir);
+  for (const dir of [...listing.dirs, ...(archive ? [archive] : [])]) {
+    const file = runFile(join(dir, runId));
+    let fh: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      fh = await open(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+      if (!(await fh.stat()).isFile()) return { unreadable: true };
+      const s = fromStoredRun(parseRunText(await fh.readFile({ encoding: "utf8" })) as RunSummary);
+      return { run: dir === archive ? fromArchive(s, join(dir, runId)) : s };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+      return { unreadable: true };
+    } finally {
+      try {
+        await fh?.close();
+      } catch {
+        // a handle that fails to close is dropped
+      }
+    }
+  }
+  return listing.complete ? { missing: true } : { unreadable: true };
 }
 
 /** Reads one run from one runs folder; undefined when it is not there. */

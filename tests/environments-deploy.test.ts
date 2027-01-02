@@ -645,3 +645,62 @@ describe("list", () => {
     expect(make().list(REPO)).toEqual([]);
   });
 });
+
+describe("the note of a request and the latest-deploy guard (#1793)", () => {
+  const NOTE = `rollback from commit ${MAIN}, proposal ${randomUUID()}`;
+
+  it("writes the note into the one audit line and keeps it out of the saved record", async () => {
+    const v = await make().start(ask("develop", { note: NOTE }));
+    expect(v.reason).toBeUndefined();
+    expect(record().reason).toBeUndefined();
+    const lines = audit();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.detail).toContain(NOTE);
+    expect(lines[0]!.detail).toContain(`commit ${DEV}`);
+  });
+
+  it("puts the note into the audit line of a refused request", async () => {
+    const e = await refused(make().start(ask("feature/x", { note: NOTE })));
+    expect(e.message).toBe(BAD_REF);
+    const lines = audit();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ result: "failed" });
+    expect(lines[0]!.detail).toContain(NOTE);
+  });
+
+  it("keeps the note of a start that a restart cut off: the interrupted line holds both", () => {
+    const id = randomUUID();
+    const r = {
+      id, environment: "staging", githubEnvironment: "Staging", workflow: "deploy.yml", workflowRef: "main", ref: OLD, commit: OLD, by: USER,
+      startedAt: new Date(now).toISOString(), state: "starting", reason: NOTE,
+    };
+    withAuthLock(() => writeFileSync(deploysPath(), JSON.stringify({ version: 1, repos: { [REPO]: { staging: r } } })));
+    make().resume();
+    make().resume();
+    const lines = audit().filter((l) => l.detail.includes(`deploy ${id}`));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.detail).toContain("interrupted");
+    expect(lines[0]!.detail).toContain("rollback from commit");
+    expect(record()).toMatchObject({ state: "unknown", id });
+  });
+
+  it("refuses the reservation when the environment's latest deploy is not the one named, and sends nothing", async () => {
+    const s = make();
+    await s.start(ask("develop"));
+    const first = record().id as string;
+    gh.dispatches.length = 0;
+    // the deploy is over: the environment is free again, and its latest record is not the one the request names
+    withAuthLock(() => {
+      const file = JSON.parse(stored()) as { version: number; repos: Record<string, Record<string, Record<string, unknown>>> };
+      file.repos[REPO]!.staging = { ...file.repos[REPO]!.staging!, state: "succeeded" };
+      writeFileSync(deploysPath(), JSON.stringify(file));
+    });
+    const e = await refused(s.start(ask("develop", { latestId: randomUUID(), note: NOTE })));
+    expect(e.status).toBe(409);
+    expect(e.message).toContain("newer deploy");
+    expect(gh.dispatches).toEqual([]);
+    expect(record().id).toBe(first);
+    expect((await s.start(ask("develop", { latestId: first, note: NOTE }))).state).toBe("queued");
+    expect(gh.dispatches).toHaveLength(1);
+  });
+});

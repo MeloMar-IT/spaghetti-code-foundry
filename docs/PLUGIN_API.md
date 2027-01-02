@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.17`):
+The public names are (plugin API `0.18`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.17"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.18"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -85,7 +85,10 @@ plugin supplies (see [Connectors](#connectors)). Version `0.14` added `api.audit
 [Audit sinks](#audit-sinks)). Version `0.15` added the optional `finish()` of an identity provider (see
 [Posted sign-in answer](#posted-sign-in-answer-finish)). Version `0.16` added `api.faultSource(source)`, a
 source of product faults (#1801; the built-in `plugins/sentry` uses it). Version `0.17` added the optional
-`poll(request, signal)` of such a source (#2038; see [Fault sources](#fault-sources)).
+`poll(request, signal)` of such a source (#2038; see [Fault sources](#fault-sources)). Version `0.18` added
+the optional lookups of a code platform, `findChange`, `changeState` and `branchMerged` (#2202; see
+[Code platforms](#code-platforms)), and the optional `create`, `edit`, `close` and `reopen` of a work
+source (#2201; see [Work sources](#work-sources)). The optional `releases` group of a code platform (#2203) is part of `0.18` as well (see [Releases group](#releases-group-2203)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -629,7 +632,8 @@ export function register(api) {
 }
 ```
 
-The source has seven functions. Each may return a value or a promise.
+The source has seven functions, and may also have four write functions (plugin API 0.18, #2201). Each may
+return a value or a promise.
 
 | Function | Arguments | Answer |
 |---|---|---|
@@ -640,6 +644,19 @@ The source has seven functions. Each may return a value or a promise.
 | `addStatus` | `id`, `status`, `signal` | anything; the answer is not read |
 | `removeStatus` | `id`, `status`, `signal` | anything; the answer is not read |
 | `isClosed` | `id`, `signal` | `true` or `false` |
+| `create` | `item` (`{ title, body, statuses }`), `signal` | the new item as a valid item with `state` `"open"`; the Foundry returns it |
+| `edit` | `id`, `change` (`{ body }`, or `{ title, body }`), `signal` | anything; the answer is not read |
+| `close` | `id`, `reason` (`"completed"` or `"not_planned"`), `signal` | anything; the answer is not read |
+| `reopen` | `id`, `signal` | anything; the answer is not read |
+
+- **Writes (#2201).** `create`, `edit`, `close` and `reopen` come as a set: give all four or none. A source
+  with one to three of them stops the start with a `PluginLoadError` ("come as a set"). A source without
+  them works as before; each write on its handle then rejects with `work source "<name>": <fn>() is not
+  supported`, with no call to the plugin and nothing in the problem list. `create` checks the title (1 to
+  1000 characters, no control characters), the body, and the statuses (at most 100, each a name, none
+  repeated); `edit` needs a body and may give a title; `close` takes only the two reasons above. A bad
+  argument is a `TypeError` before the plugin is called. The plugin gets frozen copies. Writes are sent once
+  and never repeated: a lost answer is not retried.
 
 - **Cursor.** `after` is `{ createdAt, ids }`: the creation time of the last item the Foundry took, and the ids
   (up to 1000 positive whole numbers) of the items already taken at exactly that time. An item is after the
@@ -661,16 +678,15 @@ The source has seven functions. Each may return a value or a promise.
   call fail with a message in fixed words, such as `work source "tracker": read() failed`. The text of
   your error is not passed on. Each problem is listed once in the problem list (`scf plugins`, `GET /api/plugins`).
 - **Wrong use stops the start.** A second `workSource` call (in this plugin or another), a call after
-  `register(api)` has ended, or a source without all seven functions gives a `PluginLoadError` that names
-  the plugin.
+  `register(api)` has ended, a source without all seven functions, or a source with only some of the four
+  writes gives a `PluginLoadError` that names the plugin.
 - **Names.** The name `github` is reserved for the built-in source. A second plugin with a name that is
   already supplied is not used; the problem list says which plugin holds the name, and the first one stays.
 - **Removal.** When the plugin is disposed, or the start fails after this plugin, its source is removed,
   and any handle kept from before refuses every call.
-- **Not in this part.** A source cannot create, close or reopen items, search for items, or tidy closed
-  items. A watcher that uses a plugin source will not run flows that read the item with the story tool,
-  and comments from a plugin source cannot approve or overrule a run. Branches, pull requests, merges and
-  CI stay with the repository.
+- **Not in this part.** A source cannot search for items or tidy closed items. A watcher that uses a plugin
+  source will not run flows that read the item with the story tool, and comments from a plugin source cannot
+  approve or overrule a run. Branches, pull requests, merges and CI stay with the repository.
 
 ### Contract tests
 
@@ -723,9 +739,17 @@ describe("tracker work source", () => {
   10. tells that a closed item is closed
   11. shows a posted and edited comment on the next read
   12. shows an added status, and not after removing it
+  13. creates an item and reads it back
+  14. edits the title and text of an item it created
+  15. closes an item it created, and tells that it is closed
+  16. reopens an item it closed
 
+- **Write cases (13 to 16).** They run only when the source has all four write functions. A source without
+  them passes these cases at once, with no call. A source with only some of them fails them, and case 1
+  fails too, with the "come as a set" text.
 - **The fixture changes.** Cases 7 to 9 and 11 to 12 post comments and add and remove a status on the
-  open item. Point them at a disposable fixture only.
+  open item. Cases 13 to 16 create up to five items per run, and some are left closed. Point all of them
+  at a disposable fixture only.
 - **Failures.** A broken rule rejects with `ContractFailure`. Its message names the source, the call and
   the rule, for example `work source "tracker": read(1) answered an item that is not valid: title: ...`.
   Text from your source is cut to 300 characters, and control characters are shown as spaces. A call
@@ -734,7 +758,7 @@ describe("tracker work source", () => {
   `open` and `closed` states, `null` for a missing item, `true` or `false` from `isClosed`, and
   that a comment or status you change is shown by the next `read` or `listOpen`.
 
-The Foundry's own tests run the same twelve cases against the built-in GitHub work source and against a
+The Foundry's own tests run the same sixteen cases against the built-in GitHub work source and against a
 test fake, so a source that passes them meets the same rules as the built-in one. Later contract parts add suites for other
 plugin kinds in the same style.
 
@@ -765,6 +789,18 @@ export function register(api) {
 ```
 
 The platform has six functions. Each takes an `AbortSignal` last and may return a value or a promise.
+Three more lookups are optional (#2202, plugin API `0.18`): a platform gives all three or none. A platform
+that gives only one or two is refused at load, and the problem list names the missing ones.
+
+| Function (optional) | Arguments | Answer |
+|---|---|---|
+| `findChange` | `repo`, `head` (a branch); `signal` | `{ id, url }` of the open change whose head is `head`, or `null` when there is none |
+| `changeState` | `repo`, `id`; `signal` | `"open"`, `"merged"`, `"closed"` or `"gone"` (the change does not exist) |
+| `branchMerged` | `repo`, `base`, `head` (a branch or a commit id); `signal` | `"merged"` when `head` has no commit that `base` lacks, `"not_merged"` otherwise, or `"gone"` when `base` or `head` does not exist |
+
+- **Use.** These answer what a store needs (`findChange` after a run opened a change, `changeState` after a
+  merge or close, `branchMerged` to tell whether a branch has landed). The Foundry calls them only on a
+  platform that gives all three; a handle without them has no such methods.
 
 | Function | Arguments | Answer |
 |---|---|---|
@@ -801,11 +837,46 @@ The platform has six functions. Each takes an `AbortSignal` last and may return 
   itself keeps its own `ca_file` option, as in [The GitLab plugin](#the-gitlab-plugin). Runs on such a
   repository are not supported yet (#1969).
 
+### Releases group (#2203)
+
+A platform may give an optional `releases` group: eleven functions that list, make, publish and remove
+releases, attach and remove files, and read and make tags. It is all or none: a group with a function
+missing, or a function that is not a function, is refused at load, and the problem list names it. A
+platform without the group loads as before. Nothing in the Foundry calls the group yet.
+
+| Function | Arguments | Answer |
+|---|---|---|
+| `list` | `repo`; `signal` | an array of releases (at most 1000) |
+| `get` | `repo`, `id` | the release, or `null` when there is none |
+| `latest` | `repo` | the newest published release, or `null`; a draft is never answered |
+| `createDraft` | `repo`, `release`: `tag`, `body`, `prerelease`, optional `commit` (7 to 64 lower-case hex digits) | a draft release with that tag |
+| `updateNotes` | `repo`, `id`, `body` | nothing |
+| `publish` | `repo`, `id` | the release, no longer a draft |
+| `remove` | `repo`, `id` | nothing; a release that is not there counts as removed |
+| `uploadAsset` | `repo`, `id`, `file`: `name`, `file` (an absolute path) | `{ id, name, url?, size? }` of the asset |
+| `removeAsset` | `repo`, `id`, `assetId` | nothing; an asset that is not there counts as removed |
+| `tagRef` | `repo`, `name` | `{ name, commit }`, or `null` when there is no such tag |
+| `createTag` | `repo`, `tag`: `name`, `commit`, `message` | `{ name, commit }` of the new tag |
+
+- **Inputs.** Arguments are checked before any call. A tag is not empty, has no whitespace, control
+  character or `..` and does not start with `-`; it has no length limit. An asset name is a word character
+  followed by up to 254 letters, digits, `_`, `.` or `-`. A file path is absolute, at most 4096
+  characters, with no control character. Release notes are at most 1,000,000 characters; a tag message is
+  1 to 100,000 characters. A refused argument fails in fixed words, and your function is not called.
+- **Answers.** Each answer is checked in shape. A release has a valid id, tag and `draft` and `prerelease`
+  flags, and at most 1000 assets with unique ids. `createDraft` must answer a draft with the tag asked for,
+  `publish` a release that is no longer a draft, and `uploadAsset` an asset with the name asked for.
+  `createTag` must answer the tag name asked for, at a commit that one of the two commit ids starts with
+  (an abbreviation is accepted). A bad answer fails in fixed words; its text never reaches a log.
+- **Limits.** Each call has the 30 seconds of the contract, except `uploadAsset`, which has 10 minutes.
+
 ### Code platform contract tests
 
 `codePlatformContract(make, options?)` turns the rules above into test cases. It is exported from
-`@melomar-it/scf-core` and imports no test framework. It returns ten cases `{ name, run() }`; give each
-one to your runner. The cases open, edit, comment on, close and merge changes, so run them only against
+`@melomar-it/scf-core` and imports no test framework. It returns twenty-one cases `{ name, run() }`; give each
+one to your runner. Eleven of them test the optional parts: five for the lookups and six for the releases
+group. Each of these passes without a call when the platform does not give that part. The cases open, edit,
+comment on, close and merge changes, and make releases and tags, so run them only against
 a disposable repository, never a real one.
 
 ```js
@@ -821,6 +892,7 @@ describe("gitlab code platform", () => {
       repo: project.repo,                       // owner/name of the disposable repository
       head: project.head,                       // a branch with a commit that base does not have
       base: project.base,                       // the branch the changes go into; not head
+      headCommit: project.headCommit,           // optional; a commit id of head. Required when the platform has branchMerged
       missing: 999999,                          // an id with no change in repo
     };
   })) {
@@ -830,12 +902,22 @@ describe("gitlab code platform", () => {
 ```
 
 - **Subject.** `make()` runs once for each case and must answer a fresh object with `platform`, `repo`,
-  `head`, `base` and `missing`. Each case opens at most one change from `head`.
+  `head`, `base` and `missing`. `headCommit` (a commit id of `head`, 7 to 64 lower-case hex digits) is
+  optional, but required when the platform has `branchMerged`. Each case opens at most one change from `head`.
+  `releaseTag` is a tag name for the release cases (the same rules as a tag above); it is required when the
+  platform has `releases`, and then `headCommit` is required too. The release cases make a tag at `headCommit`.
 - **Cases.** The platform has a valid name and six functions; a change opens and its id and address
   are checked; it is updated; the checks of `head` and the reviews of the change are read in their shape;
   two comments get two ids; a change merges once, and the second merge answers `merged: false`; a merge
   is refused when `expectedHead` does not match; a closed change does not merge; and a missing change is
   refused by `updateChange`, `reviews`, `comment` and `mergeChange` (the last answers `merged: false`).
+  When the platform has the optional lookups, five more cases run: a change is found by its head after it
+  opens; it is not found after a merge or a close; the state after a merge and after a close is `merged` and
+  `closed`; a missing id answers `gone`; and `branchMerged` answers by branch and by commit id.
+  When the platform has the `releases` group, six more cases run: a draft is made, read, listed and given new
+  notes; a draft is published, and `latest` answers it; a file is uploaded to a draft and removed again; a
+  release is removed and is then neither found nor listed; a tag is made and its commit is read; and a
+  missing release and a missing tag each answer `null`.
 - **Options.** `timeoutMs` is the deadline of a whole case, the making of the subject included: a whole
   number from 1 to 30000, default 4000. A bad option throws a `TypeError` at once.
 - **Failures.** A broken rule rejects with `ContractFailure`. Its message starts with the platform's name
@@ -846,7 +928,7 @@ describe("gitlab code platform", () => {
 - **Passing answers.** The checks are the rules of this section: the answer shapes, the states, `merged`
   as true or false, and the `sha` of a merge when one is given.
 
-The Foundry's own tests run the same ten cases against a test fake. The built-in `github` code platform
+The Foundry's own tests run the same cases against a test fake. The built-in `github` code platform
 is not built on this contract yet.
 
 ### The GitLab plugin
@@ -863,10 +945,30 @@ contract suites (`workSourceContract` and `codePlatformContract`) against its ow
 | `checks` | jobs of the newest pipeline of the ref |
 | `reviews` | approvals (`approved_by`), with state `approved` |
 | `comment` | merge request note |
+| `findChange` | open merge request whose `source_branch` is the head, from this project (forks are skipped) |
+| `changeState` | merge request `state`: `opened` and `locked` are `open`; 404 is `gone` |
+| `branchMerged` | repository compare call: no commits between base and head is `merged`; 404 is `gone` |
+| `create`, `edit`, `close`, `reopen` | issue `POST` (with `labels` as a comma list), issue `PUT` with `description` and `title`, and `PUT` with `state_event` `close` or `reopen` |
+| `releases` group | GitLab release (id = the tag name); release links for the files; generic package `scf-release-files` for the bytes; tags through the repository tags API |
+
+- **Issue writes (#2201).** GitLab keeps no close reason for an issue, so both `completed` and `not_planned`
+  send `state_event: "close"`; any other reason is refused before a request. The GitLab plugin keeps
+  `apiVersion "0.9"`, so older Foundries still load it and ignore the four writes.
+- **Releases (#2203).** A draft is a release with a `released_at` far in the future, which GitLab shows as
+  "upcoming"; publishing sets it to now. Each uploaded file is stored once as a generic package, at a path
+  built from a hash of its name and bytes, and linked from the release, so a rerun writes the same path. A
+  link name already on the release is refused before the upload. `createDraft` with `prerelease: true` is
+  refused before any request, since GitLab has no pre-releases. A 404 on `remove` or `removeAsset` counts as
+  done. A file must be a regular file (not a symlink, FIFO or folder) of at most 100 MiB; the read stops when
+  the call is cancelled. These are not yet checked against a live GitLab.
 
 - **Merges.** `mergeChange` reads the merge request first and merges only when it is open and its head is
   valid. It sends the head it read as `sha`, so a head that moved answers `merged: false`. A `rebase` merge is
   refused before any request, since GitLab does the rebase in the background.
+- **Lookups.** `findChange` pages through the open merge requests of the source branch, at most 500; when the
+  scan is cut short before a match, the call fails rather than answering `null`. A malformed entry fails the
+  call. `changeState` fails for 401, 403 and 5xx, and never answers `gone` for them. A squash merge is
+  `not_merged` in `branchMerged`, since its commits are not in the target branch.
 - **Job states.** A failed job that is allowed to fail is `neutral`; a blocking `manual` job is `pending`; a
   non-blocking `manual` job is `skipped`. An unknown job state is `pending`.
 - **Transport.** Requests use `node:https` only when the plugin has a `ca_file`, with that PEM added to the
@@ -1254,7 +1356,11 @@ export function register(api) {
 - **Never blocking.** The audit write does not wait for a sink, and a sink cannot fail a write. Only the
   running server sends; a command that only loads the plugins sends nothing.
 - **At least once.** A line can arrive twice, for example after a restart or a crash before the place was
-  saved. Make the receiving side tolerate a repeat, for example with the line's `time` and `action`.
+  saved. When the admin has turned audit ids on (`scf audit ids on --older-versions-read-ids`), a line carries
+  an `id` (a UUID) that is the same on each send, so the receiver drops a repeat by `id`. Without an `id` (ids
+  off, or a line written before they were turned on), the receiver has no reliable key: keep the line, and do
+  not drop it by its body or `time` (two different events can look alike). A line written again by the role or
+  SCIM replay after a crash gets a new `id`.
 - **Lines removed first.** When the audit clean-up (`audit.retention_days`) removes lines before the sink
   sent them, they are not delivered. They are counted, and the problem list shows the count.
 - **Place.** Each sink keeps its place in `audit-sink-<name>.json` in the data folder. The file holds a

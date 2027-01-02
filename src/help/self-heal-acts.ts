@@ -89,7 +89,14 @@ export function dropAct(key: string): void {
 /** Intents a stopped server left open: what happened is not known, and the action is never repeated. */
 export function recoverActs(): void {
   if (!readActStore().some((a) => a.result === "started")) return;
-  mutate((acts) => acts.map((a) => (a.result === "started" ? { ...a, result: "unconfirmed", note: `It started an action by itself. ${UNCONFIRMED_NOTE}` } : a)));
+  // a resume from a step keeps its own note: it names the step
+  mutate((acts) =>
+    acts.map((a) => {
+      if (a.result !== "started") return a;
+      const note = a.name === "resume-from-step" && a.note ? `${a.note} ${UNCONFIRMED_NOTE}` : `It started an action by itself. ${UNCONFIRMED_NOTE}`;
+      return { ...a, result: "unconfirmed", note: note.slice(0, 600) };
+    }),
+  );
 }
 
 export const owedRepairs = (): ActEntry[] => readActStore().filter((a) => a.result !== "started" && !a.logged);

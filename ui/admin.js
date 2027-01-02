@@ -92,6 +92,21 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   const hint = (key, extra) => hintFor(described, key, extra);
   const section = (title, ...children) => h("div", { class: "card mb-14" }, h("h3", {}, title), ...children);
   const skills = skillsSection(described, c.skills, { disabled: readOnly });
+  // The skills no run can use: a read-only list; it is loaded again after a save, since approvals change it.
+  const loadUnused = () => api.skillLibrary(AbortSignal.timeout(15000)).then((a) => skills.showUnused(a)).catch((e) => skills.showUnused(undefined, e));
+  void loadUnused();
+  // The library versions of built-in skills: a choice is one bounded call; the group is read again after it, and a failed call is a toast.
+  const loadLibrary = () => api.skillLibraryVersions(AbortSignal.timeout(15000)).then((a) => skills.showLibrary(a, undefined, { onChoose: chooseLibrary })).catch((e) => skills.showLibrary(undefined, e));
+  // A failed or timed-out save may still have been written: the group is read again either way, and the failure is a toast.
+  const chooseLibrary = (id, use) =>
+    api.setSkillLibraryVersion(id, use).then(
+      () => loadLibrary(),
+      (e) => {
+        toast(explainError(e, { what: "The library version could not be changed." }).what, "error");
+        return loadLibrary();
+      },
+    );
+  void loadLibrary();
   let version = configVersion(c);
   const budget = input(c.daily_budget_usd ?? "", { type: "number", step: "0.5", placeholder: "no limit" });
   const projectBudget = input(c.simple_project_daily_budget_usd ? String(c.simple_project_daily_budget_usd) : "", { type: "number", step: "0.5", min: 0, placeholder: "no default" });
@@ -294,6 +309,8 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       skills.showIssues([]);
       version = configVersion(saved) ?? version;
       skills.saved(next.skills);
+      void loadUnused();
+      void loadLibrary();
       hookSet = saved?.notify?.slack_webhook_set === true;
       mount(slackState, hookSet ? "set" : "not set");
       slack.value = "";

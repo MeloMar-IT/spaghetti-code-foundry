@@ -108,14 +108,26 @@ describe("api.workSource", () => {
     expect(err).toBeInstanceOf(PluginLoadError);
     expect(suppliedWorkSource("fake")).toBeUndefined();
   });
-  it("reports the api version 0.17", async () => {
+  it("reports the api version 0.18", async () => {
     let version = "";
     await load([
       (api) => {
         version = api.version;
       },
     ]);
-    expect(version).toBe("0.17");
+    expect(version).toBe("0.18");
+  });
+  it("refuses a source that gives only some of create, edit, close and reopen", async () => {
+    const { reopen: _gone, ...rest } = fakeWorkSource({ writes: true }).source;
+    const err = await failure(load([(api) => api.workSource(invalid(rest))]));
+    expect(err).toBeInstanceOf(PluginLoadError);
+    expect(err.message).toContain("come as a set");
+  });
+  it("accepts a source with all four", async () => {
+    const reg = await load([(api) => api.workSource(fakeWorkSource({ writes: true }).source)]);
+    expect(reg.plugins[0]!.registered).toEqual([{ point: "work-source", name: "fake" }]);
+    const made = await suppliedWorkSource("fake")!.create({ title: "New", body: "b", statuses: [] });
+    expect(made).toMatchObject({ id: 1, state: "open", title: "New" });
   });
   it("leaves the full allowance of usage handlers, in either order", async () => {
     for (const sourceFirst of [true, false]) {

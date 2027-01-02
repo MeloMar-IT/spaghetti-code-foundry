@@ -52,6 +52,37 @@ describe("needsUser", () => {
   });
 });
 
+describe("a failed run that self-healing holds", () => {
+  const healing = (id: string, over: any = {}) => ({ ...run(id, "failed", { status: "failed", ...over }), next: { ...rec("failed", id, { healing: true }) } });
+
+  it("is the Foundry's turn: not in Needs your check, counted as building", () => {
+    const r = healing("h1");
+    expect(r.next).toMatchObject({ kind: "failed", who: "Foundry", healing: true });
+    expect(ui.needsUser(r.next)).toBe(false);
+    const m = today.todayModel([r, failed("plain")], [], { now: NOON });
+    expect(m.attention.map((c: any) => c.id)).toEqual(["plain"]);
+    expect(m.counts.check).toBe(1);
+    expect(m.lists.check.map((i: any) => i.id)).toEqual(["plain"]);
+    expect(m.counts.building).toBe(1);
+    expect(m.building.map((b: any) => b.id)).toEqual(["h1"]);
+    expect([...today.droppedRuns([r, failed("plain")])]).toEqual(["h1"]);
+    expect(today.inGroup("check", { run: r })).toBe(false);
+    expect(today.inGroup("building", { run: r })).toBe(true);
+  });
+
+  it("counts as building also without history, and reads as the Foundry's work in Simple", async () => {
+    const model = await import("../ui/simple-model.js" as string);
+    const words = await import("../ui/simple-words.js" as string);
+    const r = healing("h2", { history: [] });
+    expect(model.groupOf({ run: r })).toBe("building");
+    expect(model.groupOf({ run: { ...r, history: [{ id: "a" }] } })).toBe("building");
+    expect(model.groupOf({ run: failed("plain") })).toBe("check");
+    expect(words.kindWords("failed", "Foundry")).toEqual({ line: "The Foundry looks into it by itself." });
+    expect(words.kindWords("failed", "Something is wrong").todo).toBe("See why it got stuck");
+    expect(model.cardOf({ run: r }).line).toBe("The Foundry looks into it by itself.");
+  });
+});
+
 describe("recordLink", () => {
   const n = (url: string, label = "Open it") => ({ ...rec("approval"), where: { label, url } });
   it("keeps an external https address and a run address", () => {
@@ -106,6 +137,12 @@ describe("todayModel", () => {
     expect(m.finished.map((f: any) => f.id)).toEqual(["done", "old"]);
     expect(m.counts["finished-today"]).toBe(1);
     expect(m.total).toBe(9); // the legacy run has no record
+  });
+
+  it("shows no card for a failed run that is superseded by its queued job, and counts the job as waiting (#2181)", () => {
+    const m = today.todayModel([run("old", "superseded", { status: "failed" })], [job("q1")], { now: NOON });
+    expect(m.attention.length).toBe(0);
+    expect(m.counts.waiting).toBe(1);
   });
 
   it("drops a failed run whose change is closed or put aside, and counts a split that made all its parts as finished", () => {

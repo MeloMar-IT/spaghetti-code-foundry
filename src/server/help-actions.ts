@@ -13,6 +13,7 @@ import { REFUSAL_WORDS, type Asker, type RefusalCode } from "../help/turn.js";
 import type { Scheduler } from "../queue/scheduler.js";
 import { gateRun } from "../run-gate.js";
 import { cancelRun, checkResume, readRun, startResume } from "./api-runs.js";
+import type { HealedBy } from "../monitor/healing.js";
 import { currentAccount } from "./help-context.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
@@ -70,6 +71,8 @@ export interface ActionDeps {
   proposals?: ProposalSource;
   /** The name a hint is signed with, instead of the account's. */
   signer?: string;
+  /** Who makes a resume this confirms, when it is not the account's person: self-healing passes "rule" (#2173). Set by server code only, never from a request. */
+  healer?: HealedBy;
   /** Asked right before each write of a hint to the story; it throws an `ActionRefused` to write nothing more. */
   beforeWrite?: () => void;
   /** Whether the account may use Ask Foundry now (`helpAllowed`); passed in, so this file does not import the routes. */
@@ -118,6 +121,13 @@ const STEP_ID = /^[\w.-]{1,64}$/;
 export function stepsOf(run: RunSummary): string[] {
   const inFlow = new Set((run.flowDef?.steps ?? []).map((s) => s.id));
   return [...new Set((run.history ?? []).map((h) => h.id))].filter((id) => STEP_ID.test(id) && inFlow.has(id));
+}
+
+/** The steps of `stepsOf(run)` that come before the failed step; none when the failed step is not among them. */
+export function stepsBefore(run: RunSummary, failed: string): string[] {
+  const all = stepsOf(run);
+  const i = all.indexOf(failed);
+  return i < 0 ? [] : all.slice(0, i);
 }
 
 /** Whether the action would still make sense for the run now. */
@@ -547,7 +557,7 @@ export async function confirmAction(ctx: ApiContext, user: User, conversation: s
       const w = watchRun(s, runId, ms, (r) => (r.resumes ?? 0) > facts.before);
       try {
         const run = s.get(runId)!;
-        startResume(ctx, fresh, runId, run, "resume", { from: grant.step, source: "ui help resume" });
+        startResume(ctx, fresh, runId, run, "resume", { from: grant.step, source: "ui help resume", ...(deps.healer ? { healer: deps.healer } : {}) });
         if (!s.isQueued(runId) && (readRun(s, runId)?.resumes ?? 0) <= facts.before) facts.waited = (await w.until(true)).waited;
       } finally {
         w.close();

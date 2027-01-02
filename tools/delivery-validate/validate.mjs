@@ -32,7 +32,7 @@ const execFileAsync = promisify(execFile);
 const NAMESPACE = "scf-delivery-contract";
 // Raise this when a verdict, an option or the output changes. The release files are named after it
 // (scf-delivery-validate-<version>.mjs). It is not the `version` of the --json output.
-const VALIDATOR_VERSION = "1.7.0";
+const VALIDATOR_VERSION = "1.8.0";
 const STOP_CONDITIONS = ["commit-changed", "lock-changed", "workflow-changed", "required-check-failed", "evidence-unverified", "signature-unverified", "superseded"];
 const WORKFLOWS_DIR = ".github/workflows/";
 const EVIDENCE_EVENTS_FILE = "evidence.jsonl";
@@ -368,8 +368,10 @@ function checkContract(text, sigText, key) {
 // same commit. tests/delivery-validate-events.test.ts builds a valid event for every type and enum value and fails if not.
 
 /** The newest event version this script reads. A higher version is refused, so a validator that falls behind stops delivery. */
-const EVIDENCE_EVENT_VERSION = 16;
+const EVIDENCE_EVENT_VERSION = 17;
 const EVENTS_MAX = 256 * 1024 * 1024;
+const MODEL_PICKS = ["flow", "routing-rule", "trial", "fallback"];
+const REPORTED_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]+-]{0,199}$/;
 const ARTIFACT_KINDS = ["log", "transcript", "diff", "flow", "skill-lock", "test-report", "other"];
 const STEP_TYPES = ["claude", "shell", "approval", "parallel", "flow"];
 const AGENTS = ["claude", "codex", "copilot"];
@@ -523,7 +525,7 @@ const reliability = obj({
   areas: arr(obj({ name: riskyName, paths: arr(riskyPath, 150) }), 30),
   tests: arr(obj({ file: riskyPath, areas: arr(riskyName, 30), result: oneOf(RELIABILITY_RESULTS) }), 600),
 });
-const stepEnd = { step, model: opt(model), exitCode: opt(int()), durationMs: int(0), artifacts: arr(artifactRef), test: opt(testResult), leftovers: opt(leftovers), reliability: opt(reliability) };
+const stepEnd = { step, model: opt(model), reportedModel: opt((v) => v === "unknown" || re(REPORTED_MODEL_RE)(v)), pick: opt(oneOf(MODEL_PICKS)), containerImage: opt(isSha256), exitCode: opt(int()), durationMs: int(0), artifacts: arr(artifactRef), test: opt(testResult), leftovers: opt(leftovers), reliability: opt(reliability) };
 const EVENT_TYPES = {
   "run.created": event({ flow: flowIdentity, by: actor, localTest: opt((v) => v === true) }),
   "run.autonomy": event({ level: oneOf(AUTONOMY_LEVELS), repository: opt(oneOf(AUTONOMY_LEVELS)), flow: oneOf(AUTONOMY_LEVELS), resumed: opt((v) => v === true) }),
@@ -536,7 +538,7 @@ const EVENT_TYPES = {
   "run.failed": event({ step: opt(step), base: opt(gitIdentity) }),
   "run.completed": event({ final: opt(gitIdentity), pullRequest: opt(pullRequest), base: opt(gitIdentity) }),
   "step.started": event({ step }),
-  "step.routed": event({ step, model, fallbackFrom: opt(model) }),
+  "step.routed": event({ step, model, fallbackFrom: opt(model), pick: opt(oneOf(MODEL_PICKS)) }),
   "step.profiled": event({
     step,
     agent: opt(oneOf(AGENTS)),
@@ -598,6 +600,8 @@ function eventRules(e) {
   if ((e.hash === undefined) !== (e.prevHash === undefined)) return false;
   if (e.hash !== undefined && (e.prevHash === null) !== (e.seq === 0)) return false;
   if ((e.type === "step.failed" || e.type === "step.completed") && new Set(e.artifacts.map((a) => a.path)).size !== e.artifacts.length) return false;
+  // #2109: the model facts of a step end belong to an agent step
+  if ((e.type === "step.failed" || e.type === "step.completed") && !e.model && (e.reportedModel !== undefined || e.pick !== undefined || e.containerImage !== undefined)) return false;
   if (e.type === "policy.decided") {
     const runWide = e.decision.boundary === "run.start" || e.decision.boundary === "run.complete" || e.decision.boundary === "context.select";
     if (runWide && e.step) return false;
@@ -635,7 +639,7 @@ function eventRules(e) {
 }
 const isEvent = both(union("type", EVENT_TYPES), eventRules);
 
-/** parseEvidenceEvent: the version is read and upgraded (EVENT_MIGRATIONS 1→2→…→16 only set the version), then the schema holds. */
+/** parseEvidenceEvent: the version is read and upgraded (EVENT_MIGRATIONS 1→2→…→17 only set the version), then the schema holds. */
 function readEvent(raw) {
   const v = raw.version;
   if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > EVIDENCE_EVENT_VERSION) return false;

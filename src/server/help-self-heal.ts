@@ -6,18 +6,18 @@ import type { Config } from "../config.js";
 import type { RunBrief, RunSummary } from "../engine/state.js";
 import { guardedLine, type GuardOptions } from "../help/guard.js";
 import { investigate } from "../help/investigate.js";
-import { cleanAnswer, healPrompt, healQuestion, type CleanAnswer } from "../help/self-heal-answer.js";
+import { cleanAnswer, healPrompt, healQuestion, type CleanAnswer, type HealRuleNote } from "../help/self-heal-answer.js";
+import { ALONE_FLOWS, healActOn, healFingerprint, healTarget, previousStoryRun, selfHealOn, shouldLookInto, type HealFailure, type RuleFailure } from "../help/self-heal-runs.js";
 import { markLogged, owedRepairs, readActs, recoverActs } from "../help/self-heal-acts.js";
 import { HEAL_WORDS, claimHeal, finishHeal, healAttemptId, healKey, healSpentToday, isKnown, markAuditedLocked, noteHealSpend, readStore, setSince, settleRunning, type DayCost, type HealEntry, type HealOutcome } from "../help/self-heal.js";
 import { dayOf, spentToday } from "../help/store.js";
 import type { ToolResult, ToolRunner } from "../help/tools.js";
-import { FLOOR_USD, SPEND_NOT_STORED, callCap, classifyFailure, helpModelCall, helpPaused, helpTarget, jsonOf, prepareTurn, questionCostInFlight, retryQuestionUsage, type Asker } from "../help/turn.js";
-import { unexplainedFailure, unexplainedFingerprint, type Unexplained } from "../monitor/detectors.js";
+import { FLOOR_USD, SPEND_NOT_STORED, callCap, classifyFailure, helpModelCall, jsonOf, prepareTurn, questionCostInFlight, retryQuestionUsage, type Asker } from "../help/turn.js";
 import { recordRepair, repairRecorded, type RepairInput } from "../monitor/repair-log.js";
 import type { ClaudeRunOptions, ClaudeRunResult } from "../steps/claude.js";
 import { ownAccessScope } from "./access-scope.js";
-import { ALONE_FLOWS, runMayGoAlone } from "./help-alone.js";
-import { actOnHeal, healActOn, type HealActDeps, type HealActed } from "./help-self-heal-act.js";
+import { stepsBefore } from "./help-actions.js";
+import { actOnHeal, type HealActDeps, type HealActed } from "./help-self-heal-act.js";
 import { helpTools } from "./help-tools.js";
 import type { ApiContext } from "./server.js";
 import { hidePaths } from "./user-view.js";
@@ -35,15 +35,8 @@ export const HEAL_EVERY_MS = 60_000;
 const LOADS_PER_TICK = 20;
 const NOT_HERE = "This look-up is not available here.";
 
-export const selfHealOn = (config: Config): boolean => config.help.self_heal.enabled && config.help.enabled && !helpPaused(config);
-
-/** The model of an investigation: `help.self_heal.model`, else the one of Ask Foundry. */
-const healTarget = (config: Config) => helpTarget({ ...config, help: { ...config.help, model: config.help.self_heal.model ?? config.help.model } });
-
-/** The failure of a run that may be looked into: a failed story run that no fixed rule explains. */
-export function shouldLookInto(run: RunSummary, flows?: (run: RunSummary) => boolean): Unexplained | undefined {
-  return runMayGoAlone(run, {}, flows) ? unexplainedFailure(run) : undefined;
-}
+// the pure checks moved to help/self-heal-runs.ts (the record builder needs them); the old names stay
+export { selfHealOn, shouldLookInto };
 
 const RUN_LOOKUPS: readonly string[] = ["show_run", "step_log", "failing_tests", "workspace_status", "workspace_diff", "workspace_log", "read_file"];
 
@@ -64,6 +57,13 @@ export function scopedTools(run: Pick<RunSummary, "runId" | "vars">, tools: Tool
     else own = call.tool === "github_status";
     return own ? tools(asker, call) : { note: NOT_HERE, sources: [] };
   };
+}
+
+/** What the rule said and what was already tried, as guarded lines for the prompt (the previous run is only named). */
+function ruleNote(f: RuleFailure, guard: GuardOptions): HealRuleNote {
+  const { what, why, todo } = f.rule;
+  const tried = f.tried.where === "run" ? "The same step failed with the same error earlier in this run, and the run was gone on with." : `The same step failed with the same error in the story's previous run ${f.tried.run}.`;
+  return { rule: guardedLine(`${what}, because ${why}. The rule's repair: ${todo}`, guard, 300), tried: guardedLine(tried, guard, 200) };
 }
 
 /** The promise, or a rejection as soon as the signal is aborted. */
@@ -243,7 +243,9 @@ export class SelfHeal {
     const found = healTarget(config);
     if ("problem" in found) return this.log("self-healing has no model that can investigate");
 
-    const keyOf = (b: RunBrief) => `${b.runId}|${b.finishedAt}`;
+    const actOn = healActOn(config);
+    // acting alone is part of the key: a run examined with it off is examined again when it is switched on
+    const keyOf = (b: RunBrief) => `${b.runId}|${b.finishedAt}|${actOn}`;
     const waiting = this.ctx.scheduler
       .briefs()
       .filter((b) => b.status === "failed" && !b.archived && ALONE_FLOWS.includes(b.flow) && (b.finishedAt ?? "") >= from && !this.seen.has(keyOf(b)))
@@ -262,8 +264,8 @@ export class SelfHeal {
         this.later.add(seen);
         continue;
       }
-      const failure = shouldLookInto(run, this.deps.flows);
-      if (!failure || isKnown(readStore(), healKey(run.runId, failure.step))) {
+      const failure = shouldLookInto(run, this.deps.flows, { actOn, previous: actOn ? previousStoryRun(this.ctx.scheduler, run) : undefined });
+      if (!failure || isKnown(readStore(), healKey(run.runId, failure.step, failure.kind))) {
         this.seen.add(seen);
         continue;
       }
@@ -275,7 +277,7 @@ export class SelfHeal {
       const held = questionCostInFlight(this.now);
       if (daily !== undefined && held > 0 && daily - spentToday({ now: () => this.now }) - healSpentToday(readStore().entries, this.now) - held < FLOOR_USD) return;
       const claim = claimHeal(
-        { run: run.runId, step: failure.step, fingerprint: unexplainedFingerprint(run.flow, failure) },
+        { run: run.runId, step: failure.step, fingerprint: healFingerprint(run.flow, failure), ...(failure.kind ? { kind: failure.kind } : {}) },
         { perRunUsd, perDayUsd, ...(daily !== undefined ? { helpLeftUsd: daily - spentToday({ now: () => this.now }) } : {}) },
         this.now,
       );
@@ -290,8 +292,9 @@ export class SelfHeal {
   }
 
   /** Investigates a claimed failure and stores the result. */
-  private async investigateOne(run: RunSummary, failure: Unexplained, asker: Asker, target: Target, config: Config): Promise<void> {
-    const key = healKey(run.runId, failure.step);
+  private async investigateOne(run: RunSummary, failure: HealFailure, asker: Asker, target: Target, config: Config): Promise<void> {
+    const key = healKey(run.runId, failure.step, failure.kind);
+    const steps = stepsBefore(run, failure.step);
     const limits = config.help.self_heal;
     const abort = (this.abort = new AbortController());
     const timer = setTimeout(() => abort.abort(), limits.max_seconds * 1000);
@@ -316,6 +319,7 @@ export class SelfHeal {
         ...(run.vars?.github_repo ? { repository: guardedLine(run.vars.github_repo, guard, 200) } : {}),
         ...(run.vars?.issue ? { issue: guardedLine(run.vars.issue, guard, 20) } : {}),
       };
+      const note = failure.kind === "rule" ? ruleNote(failure, guard) : undefined;
       // the loop keeps a third of the time, at most, for its last call
       const perCall = Math.min(config.help.timeout_seconds, Math.floor(limits.max_seconds / 3));
       const loop: Config = {
@@ -330,7 +334,7 @@ export class SelfHeal {
         guard,
         floorUsd: FLOOR_USD,
         prepare: (sources) => prepareTurn({ owner: asker.id, role: "admin", question: "Why did this run fail?", history: [] }, sources, guard, null),
-        prompt: (ready, lookups) => healPrompt(data, ready, lookups, healActOn(this.ctx.config())),
+        prompt: (ready, lookups) => healPrompt(data, ready, lookups, healActOn(this.ctx.config()), steps, note),
         call: async (prompt, caps) => {
           // what the call may cost is stored before it is made: questions see it, and no call is made unrecorded
           if (!target.free) {
@@ -378,7 +382,7 @@ export class SelfHeal {
         paused: () => !selfHealOn(this.ctx.config()),
         log: (m) => this.ctx.diagLog?.(m),
       });
-      answer = end.kind === "reply" ? cleanAnswer(end.raw, guard, (t) => hidePaths(t, run)) : undefined;
+      answer = end.kind === "reply" ? cleanAnswer(end.raw, guard, (t) => hidePaths(t, run), steps) : undefined;
     } catch {
       this.log("an investigation of a failed run could not be done");
     } finally {
@@ -391,7 +395,7 @@ export class SelfHeal {
     if (extra > 1e-9) addDay(dayOf(this.now), extra);
     if (answer) {
       const { now, flows, audit, actions } = this.deps;
-      const acted = this.stopped ? undefined : await actOnHeal(this.ctx, { run, key, answer, account: asker }, { now, flows, audit, actions });
+      const acted = this.stopped ? undefined : await actOnHeal(this.ctx, { run, key, step: failure.step, kind: failure.kind, answer, account: asker }, { now, flows, audit, actions });
       if (acted) this.unsettled.add(acted);
       // an action that may have changed something is told by its own record; otherwise the owner is asked
       const question = !acted || acted.result === "refused" ? healQuestion(failure.step, answer) : undefined;

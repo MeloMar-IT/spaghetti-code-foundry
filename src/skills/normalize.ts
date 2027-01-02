@@ -12,7 +12,7 @@ import { providerAssumptions, type ProviderAssumption } from "./provider-assumpt
 import { skillDigest, splitFrontmatter } from "./package.js";
 import { skillContextTokens } from "./resolve.js";
 import {
-  SKILL_FOLDERS, SKILL_ID_RE, SKILL_PROVIDER_LIMITS, SKILL_RISKS, SKILL_VERSION_RE, SkillToolProfileSchema,
+  SKILL_FOLDERS, SKILL_ID_RE, SKILL_LIMITS, SKILL_PROVIDER_LIMITS, SKILL_RISKS, SKILL_VERSION_RE, SkillToolProfileSchema,
   type SkillFile, type SkillFolder, type SkillPackage, type SkillProvider, type SkillRisk, type SkillToolProfile,
 } from "./schema.js";
 import type { ScanDisposition } from "./scan-exceptions.js";
@@ -618,12 +618,18 @@ export function normalizeSkill(origin: NormalizeOrigin, skill: ExternalSkill): N
   // 7. Files
   const folders = Object.fromEntries(SKILL_FOLDERS.map((f) => [f, [] as SkillFile[]])) as Record<SkillFolder, SkillFile[]>;
   const extraFiles: SkillFile[] = [];
+  let reviewText: string | undefined;
   for (const f of files) {
     if (f.path === SKILL_MD) continue;
     const file: SkillFile = { path: f.path, size: f.content.byteLength, content: f.content };
     const top = f.path.split("/")[0]!;
     if (f.path.includes("/") && (SKILL_FOLDERS as readonly string[]).includes(top)) folders[top as SkillFolder].push(file);
-    else extraFiles.push(file);
+    else if (f.path === "REVIEW.md") {
+      // The reviewer checks of a skill: kept as pkg.review (the package reader's checks), so packaging and reviewer sessions see them.
+      const text = f.content.byteLength <= SKILL_LIMITS.reviewMdBytes ? decodeUtf8(f.content)?.trim() : undefined;
+      if (text) reviewText = text;
+      else extraFiles.push(file);
+    } else extraFiles.push(file);
   }
   const scripts = files.filter((f) => f.path.startsWith("scripts/")).map((f) => f.path);
   const documents = files.filter((f) => f.path !== SKILL_MD && f.path.endsWith(".md")).map((f) => f.path);
@@ -656,6 +662,7 @@ export function normalizeSkill(origin: NormalizeOrigin, skill: ExternalSkill): N
   if (metadata.length) pkg.metadata = Object.fromEntries(metadata.sort((a, b) => byteCmp(a[0], b[0])));
   if (allowedTools !== undefined) pkg.allowedTools = allowedTools;
   if (provider !== undefined) pkg.provider = provider;
+  if (reviewText !== undefined) pkg.review = reviewText;
 
   const identity = buildSkillIdentity({
     id: pkg.id,

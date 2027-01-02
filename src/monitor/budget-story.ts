@@ -16,7 +16,7 @@ const WHERE: Record<TargetId, string> = {
  * The rest of the fingerprint names a repository, so only the exact id of a defined target is ever printed.
  */
 export function budgetTargetOf(f: Pick<Finding, "detector" | "fingerprint">): { id: TargetId; evidence: string; where: string } | undefined {
-  if ((f.detector !== "error-budget-low" && f.detector !== "error-budget-burn" && f.detector !== "error-budget-edge" && f.detector !== "error-budget-pending") || typeof f.fingerprint !== "string") return undefined;
+  if ((f.detector !== "error-budget-low" && f.detector !== "error-budget-burn" && f.detector !== "error-budget-edge" && f.detector !== "error-budget-pending" && f.detector !== "error-budget-shrink") || typeof f.fingerprint !== "string") return undefined;
   const last = f.fingerprint.slice(f.fingerprint.lastIndexOf("|") + 1);
   const target = TARGET_DEFINITIONS.find((d) => d.id === last);
   if (!target) return undefined;

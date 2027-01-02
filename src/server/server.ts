@@ -112,6 +112,7 @@ import { ACCOUNT_SWEEP_MS, accountActive, accountSweeper } from "./account-work.
 import { adoptRuns } from "../auth/run-owner.js";
 import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin, replayJiraAccountAudit, type User } from "../auth/users.js";
+import { auditIdsKeeperLocked, replayAuditIdsChange } from "../auth/audit-ids-cli.js";
 import { repoRoutes } from "./api-repos.js";
 import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
@@ -164,6 +165,8 @@ import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.
 import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.js";
 import { watchServiceConfig } from "../services/watch.js";
 import { auditClosedEarly, auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
+import type { LockGaps } from "../monitor/detectors.js";
+import { lockReadComplete } from "../monitor/lock-scan.js";
 import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
 import { diskIsLow, diskWatch, readFreeSpace, type FreeSpace } from "../disk.js";
 import { runContainersOn, socketClient } from "../containers/run-steps.js";
@@ -620,7 +623,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
         candidates: (match) => scheduler.newestWhere(match, Number.MAX_SAFE_INTEGER),
         isBusy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
         isScheduled: (id) => scheduler.isActive(id) || scheduler.isQueued(id),
-        holders: () => new Set(readAllAreaLocks().flatMap((l) => [l.runId, resolve(l.runDir)])),
+        holders: () => {
+          const gaps: LockGaps = { all: 0, folders: [] };
+          const locks = readAllAreaLocks(gaps);
+          return { ids: new Set(locks.flatMap((l) => [l.runId, resolve(l.runDir)])), complete: lockReadComplete(locks, gaps) };
+        },
         ready: () => runIndex.whenReady(),
         now: opts.cleanupNow,
         log: (m) => log(`[clean-up] ${m}`),
@@ -843,7 +850,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       const copilot = copilotPurgeKeeperLocked();
       const deploy = deployPurgeKeeperLocked();
       const environments = environmentsPurgeKeeperLocked();
-      return (r: AuditRecord) => copilot(r) || deploy(r) || environments(r);
+      const auditIds = auditIdsKeeperLocked();
+      return (r: AuditRecord) => copilot(r) || deploy(r) || environments(r) || auditIds(r);
     }));
     // before the clean-up, so it sees the lines a removal that stopped partway left behind
     resolvePendingAiAudit(ctx.diagLog);
@@ -857,6 +865,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (!retired()) smokeServiceOf(ctx, retired).start();
     // Audit sinks of plugins (#1713) go on where they stopped; before the clean-up, so it knows which lines are not sent yet.
     startAuditDelivery({ off: queueWaits });
+    // a pending switch change is settled without blocking the start (#2187): the keeper keeps its lines through the clean-up,
+    // and a log replaced by the clean-up leads to a new look
+    replayAuditIdsChange(ctx.diagLog).catch(() => undefined);
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     replayRoleAudits(ctx.diagLog);

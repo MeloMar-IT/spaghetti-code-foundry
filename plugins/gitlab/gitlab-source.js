@@ -9,7 +9,7 @@ const MAX_RAW_NOTES = 10_000;
 const AUTHOR_ID = /^[A-Za-z0-9:_-]{1,128}$/;
 const safeId = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
 
-/** `opts`: { project }. `client`: from createGitlabClient. Returns the seven functions of the work source contract, named "gitlab". */
+/** `opts`: { project }. `client`: from createGitlabClient. Returns the eleven functions of the work source contract (seven, and the four writes), named "gitlab". */
 export function createGitlabSource(opts, client) {
   const base = projectPath(opts.project);
   const issuePath = (id) => `${base}/issues/${safeId(id) ? id : 0}`;
@@ -116,5 +116,38 @@ export function createGitlabSource(opts, client) {
     throw badAnswer();
   }
 
-  return { name: "gitlab", listOpen, read, postComment, editComment, addStatus, removeStatus, isClosed };
+  // the four writes (plugin API 0.18): each is sent once and never repeated
+  async function create(item, signal) {
+    for (const st of item.statuses) checkStatusName(st);
+    const body = { title: item.title, description: item.body, ...(item.statuses.length > 0 ? { labels: item.statuses.join(",") } : {}) };
+    const r = await client.begin(signal).write("POST", `${base}/issues`, body);
+    const it = itemOf(r);
+    if (!it || it.state !== "open") throw badAnswer();
+    return it;
+  }
+
+  async function edit(id, change, signal) {
+    const body = { description: change.body, ...(typeof change.title === "string" ? { title: change.title } : {}) };
+    await client.begin(signal).write("PUT", issuePath(id), body);
+    return true;
+  }
+
+  /** Sends the state change and checks that the issue in the answer has the new state. */
+  async function setState(id, event, state, signal) {
+    const r = await client.begin(signal).write("PUT", issuePath(id), { state_event: event });
+    if (itemOf(r)?.state !== state) throw badAnswer();
+    return true;
+  }
+
+  // GitLab keeps no close reason for an issue: both reasons just close it
+  async function close(id, reason, signal) {
+    if (reason !== "completed" && reason !== "not_planned") throw new Error("the close reason is not completed or not_planned");
+    return setState(id, "close", "closed", signal);
+  }
+
+  async function reopen(id, signal) {
+    return setState(id, "reopen", "open", signal);
+  }
+
+  return { name: "gitlab", listOpen, read, postComment, editComment, addStatus, removeStatus, isClosed, create, edit, close, reopen };
 }

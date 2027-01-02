@@ -101,6 +101,12 @@ describe("the fixed lists", () => {
     expect([...SHIPPED_STEPS].sort()).toEqual([...steps].filter((s) => !UNSHIPPED_STEPS.includes(s)).sort());
   });
 
+  it("a step that receivers do not know yet is shared as custom (an older collector rejects an unknown key)", () => {
+    expect(stepKeyOf("wait_for_test_slot", "issue-gitflow")).toBe(CUSTOM);
+    expect(SHIPPED_STEPS as readonly string[]).not.toContain("wait_for_test_slot");
+    expect(ShareReportSchema.safeParse(JSON.parse(JSON.stringify({ ...empty(), speed: { ...empty().speed, stepTime: { wait_for_test_slot: H() } } }))).success).toBe(false);
+  });
+
   it("KNOWN_MODELS has every model of the price table; SHARE_SOURCES every watcher source", () => {
     for (const m of Object.keys(DEFAULT_PRICES)) expect(KNOWN_MODELS as readonly string[]).toContain(m);
     // "work-source" and "linear" are shared as "unknown": a new value would make the report invalid for older receivers
