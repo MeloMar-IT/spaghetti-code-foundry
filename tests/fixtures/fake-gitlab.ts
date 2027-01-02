@@ -42,6 +42,8 @@ export interface FakeMr {
   notes: FakeNote[];
   approvals: { id: number; username: string }[];
   merge_commit_sha?: string;
+  /** The project the source branch lives in; another id than the project's own (1) is a fork. Default 1. */
+  source_project_id?: number;
 }
 export interface FakeRequest {
   method: string;
@@ -105,9 +107,28 @@ export function fakeGitlab(o: FakeGitlabOptions) {
     source_branch: m.source_branch,
     target_branch: m.target_branch,
     sha: branches[m.source_branch],
+    project_id: 1,
+    source_project_id: m.source_project_id ?? 1,
     web_url: `${o.origin}/${o.project}/-/merge_requests/${m.iid}`,
     ...(m.merge_commit_sha ? { merge_commit_sha: m.merge_commit_sha } : {}),
   });
+  // the commit graph: a commit and its parents; a commit that is not listed has none
+  const parents = new Map<string, string[]>();
+  const reach = (from: string): Set<string> => {
+    const seen = new Set<string>();
+    const todo = [from];
+    for (let c = todo.pop(); c !== undefined; c = todo.pop()) {
+      if (seen.has(c)) continue;
+      seen.add(c);
+      todo.push(...(parents.get(c) ?? []));
+    }
+    return seen;
+  };
+  const resolveRef = (ref: string): string | undefined => {
+    if (ref in branches) return branches[ref];
+    const known = new Set([...Object.values(branches), ...parents.keys(), ...[...parents.values()].flat()]);
+    return known.has(ref) ? ref : undefined;
+  };
   const page = <T>(list: T[], url: URL): T[] => {
     const per = Number.parseInt(url.searchParams.get("per_page") ?? "20", 10);
     const p = Number.parseInt(url.searchParams.get("page") ?? "1", 10);
@@ -190,6 +211,20 @@ export function fakeGitlab(o: FakeGitlabOptions) {
       mrs.push(m);
       return done(json(mrShape(m), 201));
     }
+    if (sub === "/merge_requests" && method === "GET") {
+      const state = url.searchParams.get("state");
+      const source = url.searchParams.get("source_branch");
+      const hits = mrs.filter((m) => (state === null || m.state === state) && (source === null || m.source_branch === source)).sort((a, b) => b.iid - a.iid);
+      return json(page(hits, url).map(mrShape));
+    }
+    if (sub === "/repository/compare" && method === "GET") {
+      const from = resolveRef(url.searchParams.get("from") ?? "");
+      const to = resolveRef(url.searchParams.get("to") ?? "");
+      if (from === undefined || to === undefined) return json({ message: "404 Ref Not Found" }, 404);
+      const have = reach(from);
+      const commits = [...reach(to)].filter((c) => !have.has(c)).map((id) => ({ id }));
+      return json({ commit: { id: to }, commits, diffs: [], compare_timeout: false, compare_same_ref: from === to });
+    }
     const mm = /^\/merge_requests\/(\d+)(\/(?:merge|notes|approvals))?$/.exec(sub);
     if (mm) {
       const mr = mrs.find((x) => x.iid === Number.parseInt(mm[1]!, 10));
@@ -208,6 +243,11 @@ export function fakeGitlab(o: FakeGitlabOptions) {
         if (body.sha !== branches[mr.source_branch]) return json({ message: "SHA does not match HEAD" }, 409);
         mr.state = "merged";
         mr.merge_commit_sha = sha(nextMerge++);
+        const target = branches[mr.target_branch];
+        if (target !== undefined) {
+          parents.set(mr.merge_commit_sha, [target, branches[mr.source_branch]!]);
+          branches[mr.target_branch] = mr.merge_commit_sha;
+        }
         return done(json(o.malformedMergeAnswer ? { message: "merged" } : mrShape(mr)));
       }
       if (mm[2] === "/notes" && method === "POST") {
@@ -244,7 +284,12 @@ export function fakeGitlab(o: FakeGitlabOptions) {
     /** The next GET fails like a lost connection. */
     failReadOnce: () => void (failRead = true),
     /** Moves the head of a branch to a new commit. */
-    moveHead: (branch: string) => void (branches[branch] = sha(Object.keys(branches).length * 100 + nextMerge++)),
+    moveHead: (branch: string) => {
+      const next = sha(Object.keys(branches).length * 100 + nextMerge++);
+      const old = branches[branch];
+      if (old !== undefined) parents.set(next, [old]);
+      branches[branch] = next;
+    },
     /** A request whose path and query hold `match` answers `body` (200) instead. */
     override: (match: string, body: unknown) => void overrides.push({ match, body }),
     options: o,
