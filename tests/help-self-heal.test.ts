@@ -9,16 +9,19 @@ import { loadRun, type RunSummary } from "../src/engine/state.js";
 import "../src/help/store.js"; // loads before the guard: the store, the guard and the credentials import each other
 import { parseFlow } from "../src/flow/load.js";
 import { cleanAnswer, healPrompt, healQuestion } from "../src/help/self-heal-answer.js";
-import { ENTRIES_MAX, askedFor, claimHeal, finishHeal, healKey, healPath, healSpendPath, healSpentToday, noteHealSpend, readHeal, readStore, settleRunning, type HealEntry, type HealLimits } from "../src/help/self-heal.js";
+import { ENTRIES_MAX, askedFor, claimHeal, finishHeal, healKey, healPath, healSpendPath, healSpentToday, noteHealSpend, readHeal, readStore, setSince, settleRunning, type HealEntry, type HealLimits } from "../src/help/self-heal.js";
+import { actsPath, finishAct, intendAct } from "../src/help/self-heal-acts.js";
+import { nextStep, type NextStep } from "../src/next-step.js";
+import { needsUser } from "../src/your-turn.js";
 import { addUsage } from "../src/help/store.js";
 import type { ToolRunner } from "../src/help/tools.js";
 import { DETECTORS, unexplainedFailure, unexplainedFingerprint } from "../src/monitor/detectors.js";
 import { statusBody, statusTargets, type StatusView } from "../src/queue/status-comment.js";
 import { SelfHeal, scopedTools, selfHealOn, shouldLookInto, type SelfHealDeps } from "../src/server/help-self-heal.js";
-import { nextFor } from "../src/server/next.js";
+import { collectNext, nextFor } from "../src/server/next.js";
 import { describeSettings } from "../src/settings/describe.js";
 import type { ClaudeRunOptions, ClaudeRunResult } from "../src/steps/claude.js";
-import { makeEnv, makeUsers, plantRun, type Env, type Users } from "./helpers/help-actions.js";
+import { QUICK, makeEnv, makeUsers, plantRun, type Env, type Users } from "./helpers/help-actions.js";
 
 const FLOW = parseFlow(`name: issue-gitflow
 workspace: empty
@@ -52,7 +55,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
-  for (const file of [healPath(), healSpendPath(), join(home, "help.json"), join(home, "help-holds.json")]) rmSync(file, { recursive: true, force: true });
+  for (const file of [healPath(), healSpendPath(), actsPath(), join(home, "help.json"), join(home, "help-holds.json")]) rmSync(file, { recursive: true, force: true });
   env.close();
 });
 
@@ -468,5 +471,189 @@ describe("the answer and its display", () => {
     expect(body).toContain(`- **Note:** ${question.lead} Another note.`);
     expect(body).toContain(`\`\`\`\`\n${question.block}\n\`\`\`\``);
     expect(statusBody(next, "https://github.com/acme/app/issues/7")).not.toContain("example.invalid");
+  });
+});
+
+describe("who is next while self-healing works", () => {
+  const SHIPPED = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
+  const STORY = { github_repo: "acme/app", issue: "7" };
+  const HOUR = 3_600_000;
+  const switchedOn = () => setSince(new Date(NOW.getTime() - HOUR).toISOString());
+  /** A failed run of the unchanged built-in story flow, with an error no rule explains. */
+  const story = (id: string, vars: Record<string, string> = STORY): RunSummary => failed(id, { flowDef: SHIPPED, vars });
+  const recordOf = (id: string): NextStep => nextFor(env.ctx)(env.scheduler.get(id)!);
+  const claim = (id: string, fingerprint = `f-${id}`) => claimHeal({ run: id, step: "a", fingerprint }, LIMITS, NOW);
+  const actFor = (id: string, result: string) => {
+    const repair = { what: "self-healing: resume the run", where: `run ${id}`, subject: `run:${id}` };
+    intendAct({ key: healKey(id, "a"), run: id, name: "resume-run", at: NOW.toISOString(), cause: "c", confirmed: true, result: "started", note: "", repair, logged: false }, NOW);
+    finishAct(healKey(id, "a"), { result, note: "n" });
+  };
+
+  it("holds back a failure self-healing will look into, as the Foundry's turn", () => {
+    switchedOn();
+    story("h1");
+    const rec = recordOf("h1");
+    expect(rec).toMatchObject({ kind: "failed", who: "Foundry", healing: true });
+    expect(rec.failure).toBeDefined();
+    expect(needsUser(rec)).toBe(false);
+  });
+
+  it("holds it while the investigation runs and gives it back with the question", () => {
+    switchedOn();
+    story("h2");
+    expect(claim("h2")).toBe("go");
+    expect(recordOf("h2")).toMatchObject({ who: "Foundry", healing: true });
+    const question = { lead: "Which setting?", block: "retries" };
+    finishHeal(healKey("h2", "a"), { result: "asked", costUsd: 0, question });
+    const back = recordOf("h2");
+    expect(back).toMatchObject({ who: "Something is wrong", asked: question });
+    expect(back).not.toHaveProperty("healing");
+    expect(needsUser(back)).toBe(true);
+  });
+
+  it("gives it back for every finished result that is not a question", () => {
+    switchedOn();
+    const results = ["nothing-found", "daily-limit", "looked-into-before", "failed"] as const;
+    results.forEach((result, i) => {
+      story(`res-${i}`, { github_repo: "acme/app", issue: String(20 + i) });
+      claim(`res-${i}`);
+      finishHeal(healKey(`res-${i}`, "a"), { result, costUsd: 0 });
+      expect(recordOf(`res-${i}`).who, result).toBe("Something is wrong");
+    });
+  });
+
+  it("holds it after an action that was done, and gives it back after one that was refused", () => {
+    switchedOn();
+    story("a1");
+    claim("a1");
+    finishHeal(healKey("a1", "a"), { result: "nothing-found", costUsd: 0 });
+    expect(recordOf("a1").who).toBe("Something is wrong");
+    actFor("a1", "done");
+    expect(recordOf("a1")).toMatchObject({ who: "Foundry", healing: true });
+    rmSync(actsPath(), { force: true });
+    actFor("a1", "refused");
+    expect(recordOf("a1").who).toBe("Something is wrong");
+  });
+
+  it("changes nothing with self-healing off, Ask Foundry off or paused", () => {
+    switchedOn();
+    story("off-1");
+    env.setConfig({ self_heal: { enabled: true } });
+    expect(recordOf("off-1").who).toBe("Foundry");
+    for (const help of [{ self_heal: { enabled: false } }, { paused: true, self_heal: { enabled: true } }, { enabled: false, self_heal: { enabled: true } }]) {
+      env.setConfig(help);
+      const rec = recordOf("off-1");
+      expect(rec, JSON.stringify(help)).toMatchObject({ who: "Something is wrong" });
+      expect(rec).not.toHaveProperty("healing");
+    }
+  });
+
+  it("does not hold a run self-healing would not look into", () => {
+    switchedOn();
+    failed("plain-1"); // a flow that is not the unchanged built-in one
+    story("old-1", { github_repo: "acme/app", issue: "31" });
+    expect(recordOf("plain-1").who).toBe("Something is wrong");
+    expect(recordOf("old-1").who).toBe("Foundry");
+    // it ended before self-healing was switched on
+    setSince(new Date(NOW.getTime() + HOUR).toISOString());
+    expect(recordOf("old-1").who).toBe("Something is wrong");
+  });
+
+  it("keeps the failure the person's when the spending of Ask Foundry cannot be read", () => {
+    switchedOn();
+    story("m1");
+    env.setConfig({ self_heal: { enabled: true }, daily_budget_usd: 10 }, { cost_limits: true });
+    expect(recordOf("m1").who).toBe("Foundry");
+    writeFileSync(join(home, "help.json"), "{broken");
+    // the list of runs must still answer: no exception, and the failure is shown
+    expect(() => recordOf("m1")).not.toThrow();
+    expect(recordOf("m1")).toMatchObject({ who: "Something is wrong" });
+    expect(recordOf("m1")).not.toHaveProperty("healing");
+  });
+
+  it("stops holding it when the daily budget of Ask Foundry cannot pay for a look", () => {
+    switchedOn();
+    story("b1");
+    expect(recordOf("b1").who).toBe("Foundry");
+    env.setConfig({ self_heal: { enabled: true }, daily_budget_usd: 1 }, { cost_limits: true });
+    expect(recordOf("b1").who).toBe("Something is wrong");
+  });
+
+  it("decides each run once and the same way for many runs, also more than a look reads", () => {
+    switchedOn();
+    const ids = Array.from({ length: 25 }, (_, i) => `many-${i}`);
+    ids.forEach((id, i) => story(id, { github_repo: "acme/app", issue: String(100 + i) }));
+    const get = vi.spyOn(env.scheduler, "get");
+    const next = nextFor(env.ctx);
+    const runs = ids.map((id) => env.scheduler.get(id)!);
+    get.mockClear();
+    const first = runs.map((r) => next(r).who);
+    const second = runs.map((r) => next(r).who);
+    expect(first).toEqual(ids.map(() => "Foundry"));
+    expect(second).toEqual(first);
+    for (const id of ids) expect(get.mock.calls.filter((c) => c[0] === id).length, id).toBeLessThanOrEqual(1);
+  });
+
+  describe("newer work on the same story", () => {
+    const queueJob = () => env.scheduler.submit({ kind: "run", flow: QUICK, task: "t", repo: env.home, vars: { ...STORY } });
+    const later = (over: Partial<RunSummary>) => ({ startedAt: new Date(NOW.getTime() + 5 * 60_000).toISOString(), vars: { ...STORY }, ...over });
+
+    it("is never stuck when a job of the story waits in the queue", () => {
+      switchedOn();
+      story("s1");
+      expect(recordOf("s1").who).toBe("Foundry");
+      queueJob();
+      expect(recordOf("s1").kind).toBe("superseded");
+      env.setConfig({ self_heal: { enabled: false } });
+      expect(recordOf("s1").kind).toBe("superseded");
+    });
+
+    it("is never stuck when a newer run of the story runs or succeeded", () => {
+      story("s2");
+      expect(recordOf("s2").who).toBe("Something is wrong");
+      plantRun(env, "s2-new", { status: "running", extra: later({}) });
+      expect(recordOf("s2").kind).toBe("superseded");
+      story("s3", { github_repo: "acme/app", issue: "8" });
+      plantRun(env, "s3-new", { status: "succeeded", extra: later({ vars: { github_repo: "acme/app", issue: "8" } }) });
+      expect(recordOf("s3").kind).toBe("superseded");
+    });
+
+    /** The watcher of a tracked story holds a failure of the old run: what the issue's entry shows. */
+    const entryOf = (runId: string, run: RunSummary, list: RunSummary[] = [run]) => {
+      const hold = { issue: 7, reason: "failed", next: nextStep("failed", { repo: "acme/app", issue: 7, runId }, {}) };
+      const tracked = { watcher: { id: "w", github_repo: "acme/app", enabled: false }, status: { holds: [hold] }, issues: [{ issue: 7, title: "t", runId }] };
+      const ctx = { ...env.ctx, watchers: { tracked: () => [tracked] } };
+      return collectNext(ctx as never, list).issues[0]!;
+    };
+
+    it("replaces a stale failed hold once newer work of the story has succeeded", () => {
+      const run = story("t3");
+      plantRun(env, "t3-new", { status: "succeeded", extra: later({}) });
+      const entry = entryOf("t3", run, [run, env.scheduler.get("t3-new")!]);
+      expect(entry.next.kind).toBe("superseded");
+      expect(needsUser(entry.next)).toBe(false);
+    });
+
+    it("keeps the person's failed hold when no newer work of the story exists", () => {
+      const run = story("t4");
+      // the hold says "failed" and the run's own record is the person's turn: the hold stays
+      env.setConfig({ self_heal: { enabled: false } });
+      expect(needsUser(entryOf("t4", run).next)).toBe(true);
+    });
+
+    it("replaces a stale failed hold of a tracked story: by the healing record, or by the newer work", () => {
+      switchedOn();
+      const run = story("t1");
+      expect(entryOf("t1", run).next).toMatchObject({ who: "Foundry", healing: true });
+      // the same hold once the investigation gave the run back
+      claim("t1");
+      finishHeal(healKey("t1", "a"), { result: "asked", costUsd: 0, question: { lead: "l", block: "b" } });
+      expect(needsUser(entryOf("t1", run).next)).toBe(true);
+      // a job of the story is queued: the old failure is no longer stuck, so its hold is dropped too
+      queueJob();
+      const entry = entryOf("t1", run);
+      expect(entry.next.kind).toBe("superseded");
+      expect(needsUser(entry.next)).toBe(false);
+    });
   });
 });

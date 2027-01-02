@@ -154,6 +154,23 @@ describe("stories still running that already needed help (#2036)", () => {
     expect(pendingBadStories([r], new Map())).toEqual({ count: 1, issues: [12] });
   });
 
+  it("does not count resumes the Foundry made itself on a running run (#2163)", () => {
+    const own = openRun(50, "running", { resumes: 2, resumesBy: { rule: 2, owner: 0 } });
+    expect(pendingBadStories([own], new Map())).toEqual({ count: 0, issues: [] });
+    expect(pendingBadStories([openRun(51, "waiting", { resumes: 2, resumesBy: { rule: 1, owner: 1 } })], new Map())).toEqual({ count: 1, issues: [51] });
+  });
+
+  it("keeps the cautious count when the record is not whole or malformed (#2163)", () => {
+    for (const [n, over] of [[52, { resumes: 2, resumesBy: { rule: 1, owner: 0 } }], [53, { resumes: 2, resumesBy: { rule: "2", owner: 0 } }], [54, { resumes: 1 }], [55, { resumes: 1, resumesBy: "x" }]] as const) {
+      expect(pendingBadStories([openRun(n, "running", over as Partial<RunSummary>)], new Map()).count).toBe(1);
+    }
+  });
+
+  it("counts more observed resumes than the record holds as help (#2163)", () => {
+    const r = openRun(56, "running", { resumes: 1, resumesBy: { rule: 1, owner: 0 } });
+    expect(pendingBadStories([r], new Map([[r.runId, { runId: r.runId, resumes: 2, evidence: { read: false } } as unknown as OutcomeFacts]])).count).toBe(1);
+  });
+
   it("counts only the resumes a person made on an ended run (#2139)", () => {
     const own = [story(40), openRun(40)];
     expect(pendingOf(own, { [own[0]!.runId]: { delivered: false, resumes: 1, personResumes: 0 } }).count).toBe(0);

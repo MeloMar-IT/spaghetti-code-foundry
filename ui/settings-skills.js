@@ -1,6 +1,7 @@
 // The Skills card of the Settings page: one generated control for each described skills key.
 import { h, mount } from "./dom.js";
 import { settingControl } from "./kit/forms.js";
+import { explainError, loadingState } from "./states.js";
 
 /** The longest key that is `path` or a dotted prefix of it; undefined when none is. */
 export function issueKey(path, keys) {
@@ -124,19 +125,58 @@ export function riskyChanges(saved, draft) {
 
 const clone = (v) => structuredClone(v ?? {});
 
+export const UNUSED_TITLE = "Skills not used by runs";
+export const UNUSED_WORDS = {
+  published: "Published, not in a release",
+  blocked: "Blocked by a gate",
+  staged: "Imported, not released",
+  unapproved: "Waiting for approval",
+  missing: "Not in the release store",
+  unpinned: "Not pinned",
+  ineligible: "Not eligible",
+};
+const UNUSED_EMPTY = "Every published or imported skill can be used by runs.";
+
+const isRow = (r) => r !== null && typeof r === "object" && typeof r.name === "string" && typeof r.source === "string" && typeof r.next === "string" && Object.hasOwn(UNUSED_WORDS, r.state);
+
+/** The read-only group of skills no run can use. Text only: it has no button; the next step is a command or a place to look. */
+export function unusedSkillsGroup(answer, error) {
+  const head = h("h4", {}, UNUSED_TITLE);
+  if (error !== undefined) {
+    return h("div", { class: "stack mt-10" }, head, h("p", { class: "status bad", role: "alert" }, explainError(error, { what: "The skills not used by runs could not be loaded." }).what));
+  }
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.skills) || !Array.isArray(answer.problems)) {
+    return h("div", { class: "stack mt-10" }, head, h("p", { class: "muted flush" }, "The server gave no list of skills."));
+  }
+  const rows = answer.skills.filter(isRow);
+  const problems = answer.problems.filter((p) => typeof p === "string");
+  return h(
+    "div",
+    { class: "stack mt-10" },
+    head,
+    rows.length ? h("ul", { class: "flush" }, rows.map((r) => h("li", {}, h("span", { class: "mono" }, r.name), ` — ${UNUSED_WORDS[r.state]}. From ${r.source}. Next: ${r.next}`))) : null,
+    problems.map((p) => h("p", { class: "muted flush" }, p)),
+    rows.length === 0 && problems.length === 0 ? h("p", { class: "muted flush" }, UNUSED_EMPTY) : null,
+  );
+}
+
 /** The card. `value()` is the `skills` to save, `risks()` the risky changes since the last save, `saved(skills)` moves the baseline. */
 export function skillsSection(descriptions, skills, { disabled = false } = {}) {
   let baseline = clone(skills);
   let draft = clone(skills);
   const shown = (Array.isArray(descriptions) ? descriptions : []).filter((d) => groupOf(d?.key) !== undefined);
+  // The group of skills no run can use loads on its own; `showUnused(answer, error)` fills it.
+  const unusedSlot = h("div", {}, loadingState("Loading the skills not used by runs…"));
+  const showUnused = (answer, error) => mount(unusedSlot, unusedSkillsGroup(answer, error));
   if (shown.length === 0) {
     return {
-      el: h("div", { class: "card mb-14" }, h("h3", {}, "Skills"), h("p", { class: "muted flush" }, "The skills settings could not be described by the server.")),
+      el: h("div", { class: "card mb-14" }, h("h3", {}, "Skills"), h("p", { class: "muted flush" }, "The skills settings could not be described by the server."), unusedSlot),
       value: () => skills,
       risks: () => [],
       saved: () => {},
       busy: () => {},
       showIssues: (issues) => (Array.isArray(issues) ? issues : []),
+      showUnused,
     };
   }
   const slots = {};
@@ -166,7 +206,8 @@ export function skillsSection(descriptions, skills, { disabled = false } = {}) {
   });
   const shownKeys = Object.keys(slots);
   return {
-    el: h("div", { class: "card mb-14" }, h("h3", {}, "Skills"), ...groups),
+    el: h("div", { class: "card mb-14" }, h("h3", {}, "Skills"), ...groups, unusedSlot),
+    showUnused,
     value: () => draft,
     risks: () => riskyChanges(baseline, draft),
     saved: (s) => { baseline = clone(s); },

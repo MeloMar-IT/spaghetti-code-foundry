@@ -144,6 +144,215 @@ describe("the probes", () => {
     expect(gatherProvenance(run(), { inContainer: false }).foundry.version).toBe("unknown");
   });
 
+  /** A `run` that answers per program and counts calls; the chosen bins have their own answers. */
+  const chosenDeps = (never: string[] = [], fail: string[] = []) => {
+    const { deps, calls } = fakeDeps();
+    const base = deps.run!;
+    deps.run = async (bin, args, cwd) => {
+      if (never.includes(bin)) {
+        calls.push(bin);
+        return new Promise<string>(() => undefined);
+      }
+      if (fail.includes(bin)) {
+        calls.push(bin);
+        throw new Error("no such program");
+      }
+      if (bin.startsWith("/chosen/claude")) {
+        calls.push(bin);
+        return "4.4.4 (Claude Code)";
+      }
+      if (bin.startsWith("/chosen/codex")) {
+        calls.push(bin);
+        return "codex-cli 0.50.0";
+      }
+      if (bin.startsWith("/c/")) {
+        calls.push(bin);
+        return "codex-cli 0.51.0";
+      }
+      return base(bin, args, cwd);
+    };
+    return { deps, calls };
+  };
+  const CHOSEN = { claudeBin: "/chosen/claude", codexBin: "/chosen/codex" };
+
+  it("asks a chosen claude and a chosen codex once each and records them after they answered", async () => {
+    const { deps, calls } = chosenDeps();
+    startProvenanceProbes(deps);
+    await provenanceProbesSettled();
+    expect(gatherProvenance(run(), { inContainer: false, ...CHOSEN }).agents).toEqual({ claude: "unknown", codex: "unknown" });
+    expect(gatherProvenance(run(), { inContainer: false, ...CHOSEN }).agents).toEqual({ claude: "unknown", codex: "unknown" });
+    await provenanceProbesSettled();
+    expect(gatherProvenance(run(), { inContainer: false, ...CHOSEN }).agents).toEqual({ claude: "4.4.4", codex: "0.50.0" });
+    expect(calls.filter((c) => c.startsWith("/chosen/")).sort((a, b) => (a < b ? -1 : 1))).toEqual(["/chosen/claude", "/chosen/codex"]);
+  });
+
+  it("gives unknown, not the default version, for a chosen program that has not answered", async () => {
+    const { deps } = chosenDeps(["/chosen/claude"]);
+    startProvenanceProbes(deps);
+    await provenanceProbesSettled();
+    expect(gatherProvenance(run(), { inContainer: false, claudeBin: "/chosen/claude" }).agents.claude).toBe("unknown");
+    expect(gatherProvenance(run(), { inContainer: false, claudeBin: "/chosen/claude" }).agents.claude).toBe("unknown");
+    expect(gatherProvenance(run(), { inContainer: false }).agents.claude).toBe("2.1.0");
+  });
+
+  it("probes the default program and a chosen one separately", async () => {
+    const { deps, calls } = chosenDeps();
+    startProvenanceProbes(deps);
+    await provenanceProbesSettled();
+    gatherProvenance(run(), { inContainer: false, codexBin: "/chosen/codex" });
+    await provenanceProbesSettled();
+    expect(gatherProvenance(run(), { inContainer: false, codexBin: "/chosen/codex" }).agents.codex).toBe("0.50.0");
+    expect(gatherProvenance(run(), { inContainer: false }).agents.codex).toBe("0.46.0");
+    expect(calls.filter((c) => c === "codex")).toHaveLength(1);
+    expect(calls.filter((c) => c === "/chosen/codex")).toHaveLength(1);
+  });
+
+  it("starts no chosen program in a container", async () => {
+    const { deps, calls } = chosenDeps();
+    startProvenanceProbes(deps);
+    await provenanceProbesSettled();
+    expect(gatherProvenance(run(), { inContainer: true, ...CHOSEN }).agents).toEqual({ claude: "unknown", codex: "unknown" });
+    await provenanceProbesSettled();
+    expect(calls.filter((c) => c.startsWith("/chosen/"))).toEqual([]);
+  });
+
+  it("starts no chosen program under FACTORY_NO_VERSION_PROBE without its own run", async () => {
+    let started = 0;
+    const count = async () => {
+      started++;
+      return "1.2.3";
+    };
+    startProvenanceProbes({ codexBin: () => (started++, "codex"), claudeBin: count, claudePath: count });
+    expect(gatherProvenance(run(), { inContainer: false, ...CHOSEN }).agents).toEqual({ claude: "unknown", codex: "unknown" });
+    expect(gatherProvenance(run(), { inContainer: false, claudeBin: "claude" }).agents.claude).toBe("unknown");
+    await provenanceProbesSettled();
+    expect(started).toBe(0);
+  });
+
+  it("asks at most 16 chosen programs; a 17th is unknown and not started", async () => {
+    const { deps, calls } = chosenDeps();
+    startProvenanceProbes(deps);
+    await provenanceProbesSettled();
+    for (let i = 0; i <= 16; i++) gatherProvenance(run(), { inContainer: false, codexBin: `/c/${i}` });
+    await provenanceProbesSettled();
+    expect(calls.filter((c) => c.startsWith("/c/"))).toHaveLength(16);
+    expect(calls).not.toContain("/c/16");
+    expect(gatherProvenance(run(), { inContainer: false, codexBin: "/c/16" }).agents.codex).toBe("unknown");
+    expect(gatherProvenance(run(), { inContainer: false, codexBin: "/c/0" }).agents.codex).toBe("0.51.0");
+    await provenanceProbesSettled();
+    expect(calls).not.toContain("/c/16");
+  });
+
+  it("keeps unknown for a chosen program that fails, and does not ask again", async () => {
+    const { deps, calls } = chosenDeps([], ["/chosen/claude"]);
+    startProvenanceProbes(deps);
+    await provenanceProbesSettled();
+    expect(() => gatherProvenance(run(), { inContainer: false, claudeBin: "/chosen/claude" })).not.toThrow();
+    await provenanceProbesSettled();
+    expect(gatherProvenance(run(), { inContainer: false, claudeBin: "/chosen/claude" }).agents.claude).toBe("unknown");
+    await provenanceProbesSettled();
+    expect(calls.filter((c) => c === "/chosen/claude")).toHaveLength(1);
+  });
+
+  it("treats an empty chosen program as unknown and starts nothing", async () => {
+    const { deps, calls } = chosenDeps();
+    startProvenanceProbes(deps);
+    await provenanceProbesSettled();
+    const before = calls.length;
+    expect(gatherProvenance(run(), { inContainer: false, claudeBin: "", codexBin: "" }).agents).toEqual({ claude: "unknown", codex: "unknown" });
+    await provenanceProbesSettled();
+    expect(calls).toHaveLength(before);
+  });
+
+  describe("with a real program", () => {
+    let bins: string;
+    const script = (name: string, body: string) => {
+      const path = join(bins, name);
+      writeFileSync(path, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      return path;
+    };
+    beforeEach(() => {
+      bins = mkdtempSync(join(tmpdir(), "provenance-bin-"));
+    });
+    afterEach(() => {
+      rmSync(bins, { recursive: true, force: true });
+    });
+    /** Starts the probes with the real `run` (the variable that turns them off is taken away while they start). */
+    const startReal = () => {
+      const saved = process.env.FACTORY_NO_VERSION_PROBE;
+      delete process.env.FACTORY_NO_VERSION_PROBE;
+      try {
+        startProvenanceProbes({ codexBin: () => join(bins, "missing-codex"), claudeBin: async () => join(bins, "missing-claude"), foundryDir: bins, readPackageVersion: () => "9.9.9" });
+      } finally {
+        if (saved === undefined) delete process.env.FACTORY_NO_VERSION_PROBE;
+        else process.env.FACTORY_NO_VERSION_PROBE = saved;
+      }
+    };
+
+    it("records the version a program prints, and stays unknown when it fails", async () => {
+      const good = script("good", 'echo "codex-cli 7.8.9"');
+      const bad = script("bad", "echo boom >&2; exit 1");
+      startReal();
+      await provenanceProbesSettled();
+      gatherProvenance(run(), { inContainer: false, codexBin: good, claudeBin: bad });
+      await provenanceProbesSettled();
+      expect(gatherProvenance(run(), { inContainer: false, codexBin: good, claudeBin: bad }).agents).toEqual({ claude: "unknown", codex: "7.8.9" });
+    });
+
+    it("does not pass a credential variable to the probed program", async () => {
+      const probe = script("probe", 'if [ -z "${CREDENTIALS_DIRECTORY+x}" ]; then echo "codex-cli 1.2.3"; else echo "codex-cli 9.9.9"; fi');
+      const saved = process.env.CREDENTIALS_DIRECTORY;
+      process.env.CREDENTIALS_DIRECTORY = "/example/invalid";
+      try {
+        startReal();
+        await provenanceProbesSettled();
+        gatherProvenance(run(), { inContainer: false, codexBin: probe });
+        await provenanceProbesSettled();
+        expect(gatherProvenance(run(), { inContainer: false, codexBin: probe }).agents.codex).toBe("1.2.3");
+      } finally {
+        if (saved === undefined) delete process.env.CREDENTIALS_DIRECTORY;
+        else process.env.CREDENTIALS_DIRECTORY = saved;
+      }
+    });
+  });
+
+  it("asks a relative chosen program from the run's workspace: two workspaces with the same path are two programs", async () => {
+    const wsA = join(tmp, "ws-a");
+    const wsB = join(tmp, "ws-b");
+    const asked: string[] = [];
+    const { deps } = fakeDeps();
+    const base = deps.run!;
+    deps.run = async (bin, args, cwd) => {
+      if (bin.startsWith(wsA)) {
+        asked.push(bin);
+        return "codex-cli 1.0.0";
+      }
+      if (bin.startsWith(wsB)) {
+        asked.push(bin);
+        return "codex-cli 2.0.0";
+      }
+      return base(bin, args, cwd);
+    };
+    startProvenanceProbes(deps);
+    await provenanceProbesSettled();
+    gatherProvenance(run(), { inContainer: false, codexBin: "./bin/codex", cwd: wsA });
+    gatherProvenance(run(), { inContainer: false, codexBin: "./bin/codex", cwd: wsB });
+    await provenanceProbesSettled();
+    expect(gatherProvenance(run(), { inContainer: false, codexBin: "./bin/codex", cwd: wsA }).agents.codex).toBe("1.0.0");
+    expect(gatherProvenance(run(), { inContainer: false, codexBin: "./bin/codex", cwd: wsB }).agents.codex).toBe("2.0.0");
+    expect(asked.sort()).toEqual([join(wsA, "bin", "codex"), join(wsB, "bin", "codex")].sort());
+  });
+
+  it("gives unknown, and asks nothing, for a relative chosen program when the run's workspace is not known", async () => {
+    const { deps, calls } = fakeDeps();
+    startProvenanceProbes(deps);
+    await provenanceProbesSettled();
+    const before = calls.length;
+    expect(gatherProvenance(run(), { inContainer: false, codexBin: "./bin/codex" }).agents.codex).toBe("unknown");
+    await provenanceProbesSettled();
+    expect(calls).toHaveLength(before);
+  });
+
   it("reads the package version once", () => {
     expect(foundryVersion()).toMatch(/^\d+\.\d+\.\d+/);
     expect(foundryVersion()).toBe(foundryVersion());

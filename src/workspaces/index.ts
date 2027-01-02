@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { findLocalRepo, getRepo, listAllRepos } from "../auth/repos.js";
-import { githubNameOf } from "../auth/repo-url.js";
+import { githubNameOf, githubRepoOf } from "../auth/repo-url.js";
 import { loadConfig } from "../config.js";
 import { loadRun } from "../engine/state.js";
 import { factoryHome } from "../flow/load.js";
@@ -96,7 +96,7 @@ export function knownWorkspace(id: string): boolean {
  * of that account is used; when the account does not own it, the value all records of that name agree on, else "default".
  * The flow's own `workspace` setting plays no part: "empty" only means "no checkout".
  */
-export function workspaceForJob(input: { githubRepo?: string; owner?: string }): string {
+export function workspaceForJob(input: { githubRepo?: string; owner?: string; host?: string }): string {
   try {
     const name = input.githubRepo?.trim();
     if (!name) return DEFAULT_WORKSPACE;
@@ -104,7 +104,12 @@ export function workspaceForJob(input: { githubRepo?: string; owner?: string }):
     if (name.startsWith("local:")) return valueOf(findLocalRepo(name));
     const want = githubNameOf(`https://github.com/${name}`);
     if (want === undefined) return DEFAULT_WORKSPACE;
-    const mine = listAllRepos().filter((r) => githubNameOf(r.url) === want);
+    const host = input.host?.toLowerCase();
+    const mine = listAllRepos().filter((r) => {
+      if (host === undefined) return githubNameOf(r.url) === want;
+      const p = githubRepoOf(r.url, [host]);
+      return p !== undefined && p.host === host && p.name === want;
+    });
     const own = input.owner ? mine.find((r) => r.owner === input.owner) : undefined;
     if (own) return valueOf(own);
     const values = new Set(mine.map(valueOf));

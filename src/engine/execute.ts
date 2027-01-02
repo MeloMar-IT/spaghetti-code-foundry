@@ -62,6 +62,7 @@ import { emitLiveTelemetry, telemetryEnabled } from "../telemetry/telemetry.js";
 import { stepIdentity, type RunRecorder } from "../evidence/record.js";
 import { drainPushLog, pushLogFile, repositoryFact, type PolicyAnswer, type PolicyDenied, type RunPolicy } from "./policy-hooks.js";
 import { agentName } from "../agents/targets.js";
+import { evidenceTarget } from "../agents/api-step.js";
 import { unknownConnectorsText, unknownFlowConnectors } from "../tool-profile/resolve.js";
 import { agentEnvName, failedEnvName, outputEnvName, ranEnvName, varEnvName, withScfAliases, type TemplateContext } from "./template.js";
 import { boundEnv, capEnvValue, labelOutput, renderTrusted, stepTypesOf, trustOf, type OutputClassifier } from "./untrusted.js";
@@ -199,7 +200,7 @@ export interface ApprovalDecision {
   wait?: string;
 }
 
-export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "continuesSwitch" |"tools" | "contextTokens" | "agentTime" | "skills" | "connectors" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
+export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "continuesSwitch" |"tools" | "contextTokens" | "agentTime" | "skills" | "connectors" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount" | "reportedModel" | "modelPick"> & {
   /** The agent's execution failed (a Codex turn or a Copilot session error): a crash, set by the adapter. Not stored. */
   crashed?: true;
   /** Why a `flow` step's sub-flow failed or stopped, for the run's healing record (#1653). Not stored. */
@@ -431,7 +432,11 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     engine.save();
   }
   if (!rec.ok) dropOldRefusal(engine.summary, identity);
-  engine.evidence?.stepEnded(rec);
+  // #2109: the image of the run container (agent steps only; the recorder leaves it out of other steps); an API-backed step is named as the evidence format reads it
+  engine.evidence?.stepEnded(rec, {
+    ...(engine.container && engine.summary.containerImage ? { containerImage: engine.summary.containerImage.id } : {}),
+    ...(rec.agent?.startsWith("api:") ? { target: evidenceTarget(rec.agent, engine.config) } : {}),
+  });
   if (risky) finishRiskyStep(engine); // the note goes only once the end event is written
   if (!scope.prefix) deliveryAfterStep(engine);
   const pushed = logged.filter((p) => !p.refused); // nothing was pushed for a refused line
@@ -535,11 +540,11 @@ export function refuseByPolicy(engine: Engine, step: StepIdentity, denied: Polic
  * fixed sentence and the denial goes into the evidence. Undefined when the action is allowed. Unlike `refuseByPolicy` it does not
  * stop the run: the flow's own `on_failure` path runs.
  */
-export function autonomyStop(engine: Pick<Engine, "summary" | "log" | "evidence">, step: StepIdentity, action: AutonomyAction): StepResult | undefined {
+export function autonomyStop(engine: Pick<Engine, "summary" | "log" | "evidence"> & Partial<Pick<Engine, "config">>, step: StepIdentity, action: AutonomyAction): StepResult | undefined {
   const level = autonomyOfRun(engine.summary);
   if (!autonomyRefuses(level, action)) return undefined;
   const sentence = autonomyRefusal(level, action);
-  const cmd = action === "push" || action === "pull-request" ? raiseCommand(engine.summary ?? {}) : undefined;
+  const cmd = action === "push" || action === "pull-request" ? raiseCommand(engine.summary ?? {}, engine.config ? platformHostOf(engine.config, engine.summary?.vars?.github_repo)?.host : undefined) : undefined;
   const reason = cmd ? `${sentence}: ${cmd}, then approve it and resume this run` : sentence;
   engine.evidence?.stepDenied(step, { kind: "policy", policy: AUTONOMY_POLICY, reasonCode: AUTONOMY_DENIED });
   if (engine.summary) noteRefusal(engine.summary, autonomyRecord(engine.summary, action, stepAt(step)));

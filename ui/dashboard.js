@@ -78,7 +78,7 @@ export function durationText(ms, up = false) {
   return `${days} ${days === 1 ? "day" : "days"}`;
 }
 
-/** "Your turn in numbers": how long items waited for the owner, and what Your turn missed. `c` is the answer of GET /api/clarity. */
+/** "Your turn in numbers": how long items waited for the owner, and what is missing from Your turn now and in the last 30 days. `c` is the answer of GET /api/clarity. */
 export function clarityCard(c) {
   const title = h("h3", {}, "Your turn in numbers");
   if (!c || !c.sampled) return h("div", { class: "card" }, title, h("p", { class: "muted" }, "No sample yet. The first one is taken within a minute."));
@@ -91,10 +91,12 @@ export function clarityCard(c) {
   }
   if (c.dismissed > 0) lines.push(`${c.dismissed} dismissed ${c.dismissed === 1 ? "item is" : "items are"} not counted.`);
   lines.push(`Waiting for you now: ${c.waitingNow ?? 0}.`);
-  lines.push(c.missed === 0 ? "Waiting for you without being on Your turn: 0." : `Waiting for you without being on Your turn: ${c.missed} (should be 0)${c.missedNow > 0 ? " — still missing" : ""}.`);
+  const now = c.missedNow ?? 0;
+  lines.push(`Missing from Your turn now: ${now}${now > 0 ? " (should be 0)" : ""}.`);
+  lines.push(`Times something was missing from Your turn, ${c.countSince ? `since ${String(c.countSince).slice(0, 10)}` : "last 30 days"}: ${c.missedRecent ?? 0}.`);
   return h("div", { class: "card" }, title,
     lines.map((l) => h("p", {}, l)),
-    c.misses?.length ? h("ul", { class: "muted" }, c.misses.map((m) => h("li", {}, `${m.id} — ${m.status}`))) : null);
+    c.misses?.length ? h("ul", { class: "muted" }, c.misses.map((m) => h("li", {}, `${m.id} — ${m.status}${m.until ? "" : " (still missing)"}`))) : null);
 }
 
 const LIMIT_WORDS = { maxConcurrent: "Runs at the same time", maxRunsPerDay: "Runs per day", dailyBudgetUsd: "Daily budget" };

@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.17`):
+The public names are (plugin API `0.18`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.17"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.18"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -85,7 +85,9 @@ plugin supplies (see [Connectors](#connectors)). Version `0.14` added `api.audit
 [Audit sinks](#audit-sinks)). Version `0.15` added the optional `finish()` of an identity provider (see
 [Posted sign-in answer](#posted-sign-in-answer-finish)). Version `0.16` added `api.faultSource(source)`, a
 source of product faults (#1801; the built-in `plugins/sentry` uses it). Version `0.17` added the optional
-`poll(request, signal)` of such a source (#2038; see [Fault sources](#fault-sources)).
+`poll(request, signal)` of such a source (#2038; see [Fault sources](#fault-sources)). Version `0.18` added
+the optional lookups of a code platform, `findChange`, `changeState` and `branchMerged` (#2202; see
+[Code platforms](#code-platforms)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -765,6 +767,18 @@ export function register(api) {
 ```
 
 The platform has six functions. Each takes an `AbortSignal` last and may return a value or a promise.
+Three more lookups are optional (#2202, plugin API `0.18`): a platform gives all three or none. A platform
+that gives only one or two is refused at load, and the problem list names the missing ones.
+
+| Function (optional) | Arguments | Answer |
+|---|---|---|
+| `findChange` | `repo`, `head` (a branch); `signal` | `{ id, url }` of the open change whose head is `head`, or `null` when there is none |
+| `changeState` | `repo`, `id`; `signal` | `"open"`, `"merged"`, `"closed"` or `"gone"` (the change does not exist) |
+| `branchMerged` | `repo`, `base`, `head` (a branch or a commit id); `signal` | `"merged"` when `head` has no commit that `base` lacks, `"not_merged"` otherwise, or `"gone"` when `base` or `head` does not exist |
+
+- **Use.** These answer what a store needs (`findChange` after a run opened a change, `changeState` after a
+  merge or close, `branchMerged` to tell whether a branch has landed). The Foundry calls them only on a
+  platform that gives all three; a handle without them has no such methods.
 
 | Function | Arguments | Answer |
 |---|---|---|
@@ -804,8 +818,9 @@ The platform has six functions. Each takes an `AbortSignal` last and may return 
 ### Code platform contract tests
 
 `codePlatformContract(make, options?)` turns the rules above into test cases. It is exported from
-`@melomar-it/scf-core` and imports no test framework. It returns ten cases `{ name, run() }`; give each
-one to your runner. The cases open, edit, comment on, close and merge changes, so run them only against
+`@melomar-it/scf-core` and imports no test framework. It returns fifteen cases `{ name, run() }`; give each
+one to your runner. The last five test the optional lookups: they pass without a call when the platform
+does not give them. The cases open, edit, comment on, close and merge changes, so run them only against
 a disposable repository, never a real one.
 
 ```js
@@ -821,6 +836,7 @@ describe("gitlab code platform", () => {
       repo: project.repo,                       // owner/name of the disposable repository
       head: project.head,                       // a branch with a commit that base does not have
       base: project.base,                       // the branch the changes go into; not head
+      headCommit: project.headCommit,           // optional; a commit id of head. Required when the platform has branchMerged
       missing: 999999,                          // an id with no change in repo
     };
   })) {
@@ -830,12 +846,16 @@ describe("gitlab code platform", () => {
 ```
 
 - **Subject.** `make()` runs once for each case and must answer a fresh object with `platform`, `repo`,
-  `head`, `base` and `missing`. Each case opens at most one change from `head`.
+  `head`, `base` and `missing`. `headCommit` (a commit id of `head`, 7 to 64 lower-case hex digits) is
+  optional, but required when the platform has `branchMerged`. Each case opens at most one change from `head`.
 - **Cases.** The platform has a valid name and six functions; a change opens and its id and address
   are checked; it is updated; the checks of `head` and the reviews of the change are read in their shape;
   two comments get two ids; a change merges once, and the second merge answers `merged: false`; a merge
   is refused when `expectedHead` does not match; a closed change does not merge; and a missing change is
   refused by `updateChange`, `reviews`, `comment` and `mergeChange` (the last answers `merged: false`).
+  When the platform has the optional lookups, five more cases run: a change is found by its head after it
+  opens; it is not found after a merge or a close; the state after a merge and after a close is `merged` and
+  `closed`; a missing id answers `gone`; and `branchMerged` answers by branch and by commit id.
 - **Options.** `timeoutMs` is the deadline of a whole case, the making of the subject included: a whole
   number from 1 to 30000, default 4000. A bad option throws a `TypeError` at once.
 - **Failures.** A broken rule rejects with `ContractFailure`. Its message starts with the platform's name
@@ -863,10 +883,17 @@ contract suites (`workSourceContract` and `codePlatformContract`) against its ow
 | `checks` | jobs of the newest pipeline of the ref |
 | `reviews` | approvals (`approved_by`), with state `approved` |
 | `comment` | merge request note |
+| `findChange` | open merge request whose `source_branch` is the head, from this project (forks are skipped) |
+| `changeState` | merge request `state`: `opened` and `locked` are `open`; 404 is `gone` |
+| `branchMerged` | repository compare call: no commits between base and head is `merged`; 404 is `gone` |
 
 - **Merges.** `mergeChange` reads the merge request first and merges only when it is open and its head is
   valid. It sends the head it read as `sha`, so a head that moved answers `merged: false`. A `rebase` merge is
   refused before any request, since GitLab does the rebase in the background.
+- **Lookups.** `findChange` pages through the open merge requests of the source branch, at most 500; when the
+  scan is cut short before a match, the call fails rather than answering `null`. A malformed entry fails the
+  call. `changeState` fails for 401, 403 and 5xx, and never answers `gone` for them. A squash merge is
+  `not_merged` in `branchMerged`, since its commits are not in the target branch.
 - **Job states.** A failed job that is allowed to fail is `neutral`; a blocking `manual` job is `pending`; a
   non-blocking `manual` job is `skipped`. An unknown job state is `pending`.
 - **Transport.** Requests use `node:https` only when the plugin has a `ca_file`, with that PEM added to the

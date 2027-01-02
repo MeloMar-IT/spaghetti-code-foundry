@@ -16,7 +16,9 @@ import { CLOSED_MESSAGE, gateRun } from "../run-gate.js";
 import { commentDigest, composeComment, findComment, parseProposal, parseQuestions, visibleText, type ComposeAction, type Proposal, type Question } from "../turn-actions.js";
 import type { TurnAct, TurnItem } from "../your-turn.js";
 import { approvalRefusal, itemStarter, refuseOwnApproval } from "./four-eyes.js";
+import { checkResume, startResume } from "./api-runs.js";
 import { HttpError, readJson, send, str } from "./http.js";
+import { requireAtRun } from "./role-check.js";
 import { getRepo } from "../auth/repos.js";
 import { NO_ACCESS, platformRefusal, type Need } from "./platform-access.js";
 import { mayPush } from "./repo-change.js";
@@ -30,7 +32,7 @@ import { markActed, turnFor, wasActed, yourTurn } from "./your-turn.js";
 const GH_TIMEOUT_MS = 15_000;
 /** The watcher checks this soon after an action. */
 const KICK_MS = 1000;
-const ACTIONS: readonly TurnAct[] = ["defaults", "answer", "approve", "reject", "retry", "retry_hint"];
+const ACTIONS: readonly TurnAct[] = ["defaults", "answer", "approve", "reject", "retry", "retry_hint", "resume"];
 const AUDIT_ACTION: Record<TurnAct, EventAction> = {
   defaults: "turn-answer",
   answer: "turn-answer",
@@ -38,6 +40,7 @@ const AUDIT_ACTION: Record<TurnAct, EventAction> = {
   reject: "turn-reject",
   retry: "turn-retry",
   retry_hint: "turn-retry",
+  resume: "turn-retry",
 };
 
 export interface TurnDetail {
@@ -132,6 +135,15 @@ export function findItem(ctx: ApiContext, key: string, user: Pick<User, "id">, a
 }
 
 const whoOf = (user: Pick<User, "id"> & { kind?: User["kind"] }, admin: boolean): Pick<User, "id" | "role"> & { kind?: User["kind"] } => ({ id: user.id, role: admin ? "admin" : "user", ...(user.kind ? { kind: user.kind } : {}) });
+
+/** Asks the access decider for start-work where the item's run works, before a resume is checked (#1710); 403 when it does not allow it. */
+export const settleResume = (ctx: ApiContext, key: string, user: Pick<User, "id" | "role"> & { kind?: User["kind"] }): Promise<void> =>
+  settleOrRefuse(() => {
+    const admin = user.role === "admin";
+    const item = findItem(ctx, key, user, admin, new Date());
+    const runId = item.next.runId;
+    if (!runId || !mayAtWork(ctx, whoOf(user, admin), "start-work", { repo: item.next.repo, runId })) throw new HttpError(403, ACCESS_DENIED);
+  });
 
 /** Asks what `findItem` needs from the access decider (#1710) before a route reads or acts on the item of `key`. */
 export const settleItem = (ctx: ApiContext, key: string, user: User, need: Need = "write"): Promise<void> =>
@@ -244,7 +256,7 @@ export async function turnDetail(ctx: ApiContext, user: Pick<User, "id" | "kind"
     const why = on ? approvalRefusal(ctx.config(), user, itemStarter(ctx, item)) : undefined;
     return why === undefined ? {} : { approveRefused: why };
   };
-  if (item.next.kind === "failed") return { ...base, text: item.next.text };
+  if (item.next.kind === "failed" || item.next.kind === "stopped") return { ...base, text: item.next.text };
   const { repo, issue } = target(item);
   const { c } = await asRepo(ctx, item.watcher, () => foundryComment(repo, issue, item.next.kind, item.next.runId));
   if (item.next.kind === "questions" || item.next.kind === "planner_questions" || item.next.kind === "owner_action") {
@@ -268,7 +280,7 @@ export function readAct(body: Record<string, unknown>): ActRequest {
   if (!ACTIONS.includes(action)) throw new HttpError(400, `"action" must be one of ${ACTIONS.join(", ")}`);
   if (body.stamp !== undefined && typeof body.stamp !== "string") throw new HttpError(400, `"stamp" must be a string`);
   const stamp = body.stamp as string | undefined;
-  if (stamp === undefined && action !== "retry") throw new HttpError(400, `"stamp" is required: ask for the item first`);
+  if (stamp === undefined && action !== "retry" && action !== "resume") throw new HttpError(400, `"stamp" is required: ask for the item first`);
   const text = str(body, "text", false);
   let answers: ActRequest["answers"] = [];
   if (body.answers !== undefined) {
@@ -285,12 +297,39 @@ export function readAct(body: Record<string, unknown>): ActRequest {
   if (action === "answer" && !answers.length) throw new HttpError(400, "write at least one answer");
   if (body.digest !== undefined && typeof body.digest !== "string") throw new HttpError(400, `"digest" must be a string`);
   const digest = body.digest as string | undefined;
-  if (digest === undefined && action !== "retry" && action !== "retry_hint") throw new HttpError(400, `"digest" is required: ask for the item first`);
+  if (digest === undefined && action !== "retry" && action !== "retry_hint" && action !== "resume") throw new HttpError(400, `"digest" is required: ask for the item first`);
   return { key, action, stamp, digest, text, answers };
 }
 
+/**
+ * "Retry from the failing step" of a run a refused command stopped: what the run page's Resume does, with its checks and its
+ * source. The run route's permission (start-work) applies too. Nothing is posted on the issue.
+ */
+async function resumeAct(ctx: ApiContext, user: Pick<User, "id" | "kind"> & Partial<Pick<User, "grants">>, admin: boolean, item: TurnItem, at: { repo: string; issue: number; local: boolean }, gate?: typeof gateRun): Promise<void> {
+  const runId = item.next.runId;
+  if (item.next.kind !== "stopped" || !item.next.refusedStep || !runId) throw new HttpError(409, "that is not possible for this item");
+  const actor = { id: user.id, role: admin ? "admin" : "user", ...(user.kind ? { kind: user.kind } : {}), ...(user.grants ? { grants: user.grants } : {}) } as const;
+  requireAtRun(ctx, actor, ["start-work"], runId);
+  // The access decider (#1710) answers for start-work as well, where the run works: as the run route's resume does.
+  if (!mayAtWork(ctx, whoOf(actor, admin), "start-work", { repo: at.repo, runId })) throw new HttpError(403, ACCESS_DENIED);
+  const found = ctx.scheduler.get(runId);
+  if (!found) throw new HttpError(404, "run not found");
+  if (!admin && (found.owner ?? ctx.scheduler.ownerOf(runId)) !== user.id) throw new HttpError(404, "no such item");
+  if (at.local) {
+    let st;
+    try {
+      st = await storeFor(at.repo).state(at.issue, { timeoutMs: GH_TIMEOUT_MS });
+    } catch (e) {
+      throw unreachable("could not read the story", e);
+    }
+    if (st === "closed") throw new HttpError(409, CLOSED_MESSAGE);
+  }
+  const { run } = await checkResume(ctx, actor, runId, "resume", {}, gate);
+  startResume(ctx, actor, runId, run, "resume");
+}
+
 /** Posts what the user decided as a normal comment on the issue (or removes the failed label); returns nothing: the page reloads. */
-export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name" | "kind">, admin: boolean, req: ActRequest, now = new Date()): Promise<void> {
+export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name" | "kind"> & Partial<Pick<User, "grants">>, admin: boolean, req: ActRequest, now = new Date(), deps?: { gate?: typeof gateRun }): Promise<void> {
   const item = findItem(ctx, req.key, user, admin, now);
   if (!item.acts.includes(req.action)) throw new HttpError(409, "that is not possible for this item");
   // Four-eyes (#1703): before anything is read from GitHub or posted.
@@ -306,7 +345,7 @@ export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name" | 
   if (!tracked || !hold) throw new HttpError(409, "the watcher no longer waits for this — look again in a moment");
 
   // The whole comment must fit GitHub's limit (65 536); checked before anything is sent.
-  const body = req.action === "retry" ? "" : composeComment(req.action as ComposeAction, { name, text: req.text, answers: req.answers });
+  const body = req.action === "retry" || req.action === "resume" ? "" : composeComment(req.action as ComposeAction, { name, text: req.text, answers: req.answers });
   if (body.length > MAX_TEXT) throw new HttpError(400, "the text is too long for one comment");
 
   const g = guardsOf(ctx);
@@ -342,6 +381,11 @@ export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name" | 
       }
       const gate = await gateRun(run, ctx.config(), { timeoutMs: GH_TIMEOUT_MS });
       if (!gate.ok) throw new HttpError(409, gate.message);
+    }
+    if (req.action === "resume") {
+      await resumeAct(ctx, user, admin, item, { repo, issue, local }, deps?.gate);
+      finish();
+      return;
     }
     // Everything that talks to GitHub runs as the watcher's repository (its token or app), like the watcher's own check.
     await asRepo(ctx, item.watcher, async () => {
@@ -444,7 +488,8 @@ export const turnActionRoutes: Route = async (ctx, req, res, seg, method, user) 
   }
   if (seg[1] === "act" && !seg[2] && method === "POST") {
     const act = readAct(await readJson(req));
-    await settleItem(ctx, act.key, user);
+    if (act.action === "resume") await settleResume(ctx, act.key, user);
+    else await settleItem(ctx, act.key, user);
     await turnAct(ctx, user, admin, act);
     return send(res, 200, admin ? yourTurn(ctx, user) : turnMine(ctx, user, false)), true;
   }

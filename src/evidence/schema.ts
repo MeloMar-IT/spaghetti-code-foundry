@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
   ActorSchema, ApprovalSchema, ArtifactRefSchema, CommitSchema, GitIdentitySchema, ModelIdentitySchema, PolicyIdentitySchema, PullRequestIdentitySchema,
-  ReasonCodeSchema, RepositorySchema, RunIdSchema, Sha256Schema, StepIdentitySchema, StepIdSchema, TestResultSchema, TimeSchema, ToolIdentitySchema,
+  MODEL_PICKS, ReasonCodeSchema, ReportedModelSchema, RepositorySchema, RunIdSchema, Sha256Schema, StepIdentitySchema, StepIdSchema, TestResultSchema, TimeSchema, ToolIdentitySchema,
 } from "./identity.js";
 import { CREDENTIALS, OUTCOMES, PolicyDecisionSchema } from "../policy/schema.js";
 import { REPO_EVIDENCE_OPERATIONS, REPO_OUTCOMES, REPO_REFUSALS } from "../engine/repo-request.js";
@@ -122,6 +122,12 @@ const stepEnd = {
   step,
   /** The model that did the work; absent for a step that is not an agent step. */
   model: ModelIdentitySchema.optional(),
+  /** The model id the agent reported, or "unknown" (#2109). Only with `model`; absent in events of older versions. */
+  reportedModel: ReportedModelSchema.optional(),
+  /** Why that model was picked (#2109). Only with `model`. */
+  pick: z.enum(MODEL_PICKS).optional(),
+  /** Docker's image id (no `sha256:`) of the run container the step ran in (#2109). Only with `model`; absent for a step on the host. */
+  containerImage: Sha256Schema.optional(),
   /** The exit code of the program of the step, when it had one. */
   exitCode: z.number().int().optional(),
   durationMs: z.number().int().min(0),
@@ -173,7 +179,7 @@ const EventUnion = z.discriminatedUnion("type", [
   /** A visit of a step begins. */
   event("step.started", { step }),
   /** The step was given to a model. `fallbackFrom` is the model that was tried first, when this one took over after a limit. */
-  event("step.routed", { step, model: ModelIdentitySchema, fallbackFrom: ModelIdentitySchema.optional() }),
+  event("step.routed", { step, model: ModelIdentitySchema, fallbackFrom: ModelIdentitySchema.optional(), pick: z.enum(MODEL_PICKS).optional() }),
   /**
    * The tool profile of the session of one try, and how well the agent holds it. `agent` is absent when the profile was
    * refused before a model was picked; `profile` is absent when a declared profile could not be read (`unreadable`).
@@ -277,7 +283,12 @@ export const EvidenceEventSchema = EventUnion.superRefine((e, ctx) => {
   } else if (e.hash !== undefined && (e.prevHash === null) !== (e.seq === 0)) {
     ctx.addIssue({ code: "custom", path: ["prevHash"], message: "prevHash is null for the first event (seq 0) and only then" });
   }
-  if (e.type === "step.failed" || e.type === "step.completed") uniquePaths(e.artifacts, ctx, ["artifacts"]);
+  if (e.type === "step.failed" || e.type === "step.completed") {
+    uniquePaths(e.artifacts, ctx, ["artifacts"]);
+    for (const name of ["reportedModel", "pick", "containerImage"] as const) {
+      if (e[name] !== undefined && !e.model) ctx.addIssue({ code: "custom", path: [name], message: "is only allowed with model" });
+    }
+  }
   if (e.type === "policy.decided") {
     const runWide = e.decision.boundary === "run.start" || e.decision.boundary === "run.complete" || e.decision.boundary === "context.select";
     if (runWide && e.step) ctx.addIssue({ code: "custom", path: ["step"], message: `is not allowed for the boundary ${e.decision.boundary}` });

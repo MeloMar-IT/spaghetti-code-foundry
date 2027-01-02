@@ -461,3 +461,164 @@ describe("bad arguments", () => {
     expect(Object.keys(seen!)).not.toContain("extra");
   });
 });
+
+describe("the change lookups (#2202)", () => {
+  const url = "https://code.example/o/r/changes/1";
+  const full = fakeCodePlatform().platform;
+  const seeded = () => {
+    const f = fakeCodePlatform();
+    f.branch("o/r", "main", "c".repeat(40));
+    f.branch("o/r", "feature/x", fakeHeadSha(1));
+    return f;
+  };
+  it("codePlatformProblem accepts none or all three, and refuses one or two", () => {
+    expect(codePlatformProblem({ ...full, findChange: undefined, changeState: undefined, branchMerged: undefined })).toBeUndefined();
+    expect(codePlatformProblem(full)).toBeUndefined();
+    const two = codePlatformProblem({ ...full, changeState: undefined, branchMerged: undefined });
+    expect(two).toContain("come together");
+    expect(two).toContain("changeState()");
+    expect(two).toContain("branchMerged()");
+    expect(codePlatformProblem({ ...full, branchMerged: undefined })).toContain("branchMerged() is missing");
+    expect(codePlatformProblem({ ...full, findChange: "x" })).toBe("findChange must be a function");
+    expect(codePlatformProblem({ ...full, changeState: 5 })).toBe("changeState must be a function");
+  });
+  it("readCodePlatform reads the lookups once, refuses a getter that throws and gives them this", async () => {
+    let reads = 0;
+    const p = { ...full };
+    Object.defineProperty(p, "findChange", { get: () => (reads++, full.findChange) });
+    const read = readCodePlatform(p);
+    expect("platform" in read).toBe(true);
+    expect(reads).toBe(1);
+    const bad = { ...full };
+    Object.defineProperty(bad, "changeState", {
+      get: () => {
+        throw new Error("no");
+      },
+    });
+    expect(readCodePlatform(bad)).toEqual({ problem: "the platform could not be read" });
+    class Counting {
+      readonly name = "counting";
+      n = 0;
+      openChange = full.openChange;
+      updateChange = full.updateChange;
+      mergeChange = full.mergeChange;
+      checks = full.checks;
+      reviews = full.reviews;
+      comment = full.comment;
+      findChange() {
+        this.n++;
+        return null;
+      }
+      changeState() {
+        return "gone" as const;
+      }
+      branchMerged() {
+        return "gone" as const;
+      }
+    }
+    const inst = new Counting();
+    supply(inst);
+    expect(await suppliedCodePlatform("counting")!.findChange!("o/r", "feature/x")).toBeNull();
+    expect(inst.n).toBe(1);
+  });
+  it("finds, tells the state and tells the merge through the handle", async () => {
+    const f = seeded();
+    supply(f.platform);
+    const h = suppliedCodePlatform("fake")!;
+    expect(await h.findChange!("o/r", "feature/x")).toBeNull();
+    expect(await h.branchMerged!("o/r", "main", "feature/x")).toBe("not_merged");
+    const opened = await h.openChange(change());
+    expect(await h.findChange!("o/r", "feature/x")).toEqual({ id: 1, url });
+    expect(opened.id).toBe(1);
+    expect(await h.changeState!("o/r", 1)).toBe("open");
+    await h.mergeChange("o/r", 1, { method: "merge" });
+    expect(await h.findChange!("o/r", "feature/x")).toBeNull();
+    expect(await h.changeState!("o/r", 1)).toBe("merged");
+    expect(await h.branchMerged!("o/r", "main", "feature/x")).toBe("merged");
+    expect(await h.branchMerged!("o/r", "main", fakeHeadSha(1))).toBe("merged");
+    expect(await h.branchMerged!("o/r", "main", "no/such")).toBe("gone");
+    expect(await h.branchMerged!("o/r", "nobase", "feature/x")).toBe("gone");
+  });
+  it("tells a closed change, gone for an unknown id and for another repository", async () => {
+    const f = seeded();
+    supply(f.platform);
+    const h = suppliedCodePlatform("fake")!;
+    await h.openChange(change());
+    await h.updateChange("o/r", 1, { state: "closed" });
+    expect(await h.changeState!("o/r", 1)).toBe("closed");
+    expect(await h.findChange!("o/r", "feature/x")).toBeNull();
+    expect(await h.changeState!("o/r", 99)).toBe("gone");
+    expect(await h.changeState!("o/other", 1)).toBe("gone");
+  });
+  it("gives no lookups on the handle of a platform without them, next to one with them", () => {
+    supply({ ...full, findChange: undefined, changeState: undefined, branchMerged: undefined, name: "plain" }, "p1");
+    supply(full, "p2");
+    const plain = suppliedCodePlatform("plain")!;
+    expect([plain.findChange, plain.changeState, plain.branchMerged]).toEqual([undefined, undefined, undefined]);
+    expect(typeof suppliedCodePlatform("fake")!.findChange).toBe("function");
+  });
+  it("refuses bad answers in fixed words, and reports each once", async () => {
+    const table: [string, Partial<CodePlatform>, (h: CodePlatformHandle) => Promise<unknown>][] = [
+      ["findChange", { findChange: () => undefined as never }, (h) => h.findChange!("o/r", "f")],
+      ["findChange", { findChange: () => ({ id: 0, url }) }, (h) => h.findChange!("o/r", "f")],
+      ["findChange", { findChange: () => ({ id: 1, url: "ftp://example.invalid/x" }) }, (h) => h.findChange!("o/r", "f")],
+      ["changeState", { changeState: () => "opened" as never }, (h) => h.changeState!("o/r", 1)],
+      ["changeState", { changeState: () => 5 as never }, (h) => h.changeState!("o/r", 1)],
+      ["branchMerged", { branchMerged: () => "yes" as never }, (h) => h.branchMerged!("o/r", "main", "f")],
+      ["branchMerged", { branchMerged: () => null as never }, (h) => h.branchMerged!("o/r", "main", "f")],
+    ];
+    for (const [fn, patch, run] of table) {
+      const { reports } = supply({ ...full, ...patch });
+      const h = suppliedCodePlatform("fake")!;
+      const message = `code platform "fake": ${fn}() gave an answer that is not valid`;
+      expect((await rejection(run(h))).message).toBe(message);
+      expect((await rejection(run(h))).message).toBe(message);
+      expect(reports).toEqual([message]);
+      disposeCodePlatforms("test");
+    }
+  });
+  it("refuses bad arguments before the plugin is called", async () => {
+    const f = fakeCodePlatform();
+    supply(f.platform);
+    const h = suppliedCodePlatform("fake")!;
+    const refused = [
+      h.findChange!("o/r", "-x"),
+      h.findChange!("noslash", "f"),
+      h.changeState!("o/r", 0),
+      h.branchMerged!("o/r", "a..b", "f"),
+      h.branchMerged!("o/r", "main", "/x"),
+    ];
+    for (const p of refused) expect((await rejection(p)).message).toContain("that is not valid");
+    expect(f.calls).toEqual([]);
+  });
+  it("guards the deadline and the cancel, and never shows the text of a failure", async () => {
+    const f = fakeCodePlatform();
+    let called = 0;
+    supply({ ...f.platform, changeState: () => (called++, "open" as const) });
+    const aborted = AbortSignal.abort();
+    expect((await rejection(suppliedCodePlatform("fake")!.changeState!("o/r", 1, { signal: aborted }))).message).toContain("was not called");
+    expect(called).toBe(0);
+    disposeCodePlatforms("test");
+    const ctl = new AbortController();
+    supply({ ...f.platform, findChange: () => new Promise<never>(() => {}) });
+    const pending = rejection(suppliedCodePlatform("fake")!.findChange!("o/r", "f", { signal: ctl.signal }));
+    ctl.abort();
+    expect((await pending).message).toContain("was cancelled");
+    disposeCodePlatforms("test");
+    fakeClock();
+    supply({ ...f.platform, branchMerged: () => new Promise<never>(() => {}) });
+    const slow = rejection(suppliedCodePlatform("fake")!.branchMerged!("o/r", "main", "f", { timeoutMs: 20 }));
+    await vi.advanceTimersByTimeAsync(20);
+    expect((await slow).message).toContain("did not answer");
+    disposeCodePlatforms("test");
+    supply({
+      ...f.platform,
+      findChange: () => {
+        throw new Error("secret-xyz");
+      },
+    });
+    const e = await rejection(suppliedCodePlatform("fake")!.findChange!("o/r", "f"));
+    expect(e.message).toBe('code platform "fake": findChange() failed');
+    expect(e).toBeInstanceOf(CodePlatformError);
+  });
+});

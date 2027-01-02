@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  ArtifactRefSchema, artifactRef, isPlainHttpsUrl, isSafeRelativePath, ModelIdentitySchema, modelIdentityOf, PullRequestIdentitySchema, sha256Hex,
+  ArtifactRefSchema, artifactRef, isPlainHttpsUrl, isSafeRelativePath, MODEL_PICKS, ModelIdentitySchema, modelIdentityOf, PullRequestIdentitySchema, reportedModelOf, sha256Hex,
   STEP_TYPES, ToolIdentitySchema,
 } from "../src/evidence/identity.js";
 import { parseEvidenceEvent, parseEvidenceEventLine, parseRunEvidence, readRunEvidence } from "../src/evidence/parse.js";
@@ -66,7 +66,7 @@ const EVENTS: Record<EvidenceEventType, Record<string, unknown>> = {
   "run.failed": { ...base, type: "run.failed", step: shell, base: { commit: C1 } },
   "run.completed": { ...base, type: "run.completed", final: { commit: C2 }, pullRequest: pr, base: { commit: C1 } },
   "step.started": { ...base, type: "step.started", step: agent },
-  "step.routed": { ...base, type: "step.routed", step: agent, model, fallbackFrom: { agent: "claude", provider: "anthropic", model: "opus", effort: "high" } },
+  "step.routed": { ...base, type: "step.routed", step: agent, model, fallbackFrom: { agent: "claude", provider: "anthropic", model: "opus", effort: "high" }, pick: "fallback" },
   "step.profiled": {
     ...base,
     type: "step.profiled",
@@ -84,7 +84,7 @@ const EVENTS: Record<EvidenceEventType, Record<string, unknown>> = {
   "step.denied": { ...base, type: "step.denied", step: agent, denial: { kind: "policy", policy: { id: "baseline", version: "2026.1" }, reasonCode: "network.blocked", tool: { name: "Bash" } } },
   "step.approved": { ...base, type: "step.approved", step: gate, by: user },
   "step.failed": { ...base, type: "step.failed", step: shell, exitCode: 1, durationMs: 900, artifacts: [log], test: { suite: "test", outcome: "failed", passed: 10, failed: 2, skipped: 0 } },
-  "step.completed": { ...base, type: "step.completed", step: agent, model, durationMs: 5000, artifacts: [log, { ...log, kind: "transcript", path: "steps/code-2.transcript.md", required: false }], commit: { commit: C2 }, pullRequest: pr },
+  "step.completed": { ...base, type: "step.completed", step: agent, model, reportedModel: "gpt-5-codex", pick: "flow", containerImage: H2, durationMs: 5000, artifacts: [log, { ...log, kind: "transcript", path: "steps/code-2.transcript.md", required: false }], commit: { commit: C2 }, pullRequest: pr },
   "policy.decided": { ...base, type: "policy.decided", decision: DECISION, step: shell },
   "repo.operation": { ...base, type: "repo.operation", step: shell, operation: "push", repository: "own/repo", branch: "feat/x", credential: "repository", policy: "allow", outcome: "done" },
   "context.bundled": { ...base, type: "context.bundled", ...WRITTEN },
@@ -226,8 +226,41 @@ describe("evidence events", () => {
   it("names the events that end a run, and the file names", () => {
     expect(TERMINAL_EVENT_TYPES).toEqual(["run.cancelled", "run.failed", "run.completed"]);
     expect([EVIDENCE_EVENTS_FILE, EVIDENCE_MANIFEST_FILE]).toEqual(["evidence.jsonl", "evidence.json"]);
-    expect([EVIDENCE_EVENT_VERSION, RUN_EVIDENCE_VERSION]).toEqual([16, 1]);
+    expect([EVIDENCE_EVENT_VERSION, RUN_EVIDENCE_VERSION]).toEqual([17, 1]);
     expect(STEP_TYPES).toEqual(["claude", "shell", "approval", "parallel", "flow"]);
+  });
+
+  it("takes the reported model, the pick and the image on an agent step's end, and refuses them elsewhere (#2109)", () => {
+    const done = EVENTS["step.completed"] as Record<string, unknown>;
+    const ok = (raw: Record<string, unknown>) => EvidenceEventSchema.safeParse(raw).success;
+    const { model: _model, ...noModel } = done;
+    expect(ok(done)).toBe(true);
+    expect(ok({ ...done, reportedModel: "unknown" })).toBe(true);
+    for (const pick of MODEL_PICKS) {
+      expect(ok({ ...done, pick }), pick).toBe(true);
+      expect(ok({ ...EVENTS["step.routed"], pick }), pick).toBe(true);
+    }
+    expect(ok({ ...done, pick: "router" })).toBe(false);
+    expect(ok({ ...EVENTS["step.routed"], pick: "router" })).toBe(false);
+    expect(ok({ ...done, reportedModel: "gpt 5" })).toBe(false);
+    expect(ok({ ...done, containerImage: `sha256:${H1}` })).toBe(false);
+    expect(ok({ ...done, containerImage: "A".repeat(64) })).toBe(false);
+    // the three facts belong to a step end that has a model
+    for (const extra of [{ reportedModel: "unknown" }, { pick: "flow" }, { containerImage: H1 }]) {
+      expect(ok({ ...noModel, ...extra }), JSON.stringify(extra)).toBe(false);
+      expect(ok({ ...EVENTS["step.failed"], ...extra }), JSON.stringify(extra)).toBe(false);
+    }
+    // a version 16 line with a model and none of the new fields reads as version 17
+    const old = { ...done, version: 16, reportedModel: undefined, pick: undefined, containerImage: undefined };
+    const read = parseEvidenceEvent(JSON.parse(JSON.stringify(old)));
+    expect(read.version).toBe(17);
+    expect(read).not.toHaveProperty("reportedModel");
+  });
+
+  it("reads a model id an agent reports only when it is one short label (#2109)", () => {
+    for (const id of ["claude-opus-4-5-20251101", "gpt-5-codex", "claude-opus-4-5[1m]", "qwen2.5-coder:32b", "us.anthropic.claude-x:0"]) expect(reportedModelOf(id), id).toBe(id);
+    for (const bad of ["", " gpt", "a b", "x\u0000", "m".repeat(201), "-x", 5, null, undefined]) expect(reportedModelOf(bad), String(bad)).toBeUndefined();
+    expect(reportedModelOf("m".repeat(200))).toBe("m".repeat(200));
   });
 
   it("takes a run.provenance of known or unknown values, and refuses anything else (#2108)", () => {
@@ -442,9 +475,9 @@ describe("the run manifest", () => {
 
 describe("versions and migration", () => {
   it("refuses a version it does not support, in one clear sentence", () => {
-    const e = problems(() => parseEvidenceEvent({ ...EVENTS["run.queued"], version: 17 }));
+    const e = problems(() => parseEvidenceEvent({ ...EVENTS["run.queued"], version: 18 }));
     expect([e.kind, e.code]).toEqual(["event", "unsupported-version"]);
-    expect(e.message).toBe("evidence event: version 17 is not supported; this Foundry reads versions 1 to 16. It was written by a newer Foundry: update to read it");
+    expect(e.message).toBe("evidence event: version 18 is not supported; this Foundry reads versions 1 to 17. It was written by a newer Foundry: update to read it");
     expect(problems(() => upgradeEvidence({ version: 9 }, "manifest", 3, {})).message).toContain("this Foundry reads versions 1 to 3");
   });
 
@@ -477,9 +510,11 @@ describe("versions and migration", () => {
   });
 
   it("checks a migrated record against the current schema", () => {
-    // A version 16 record is current, so the step table is only used for lower versions.
+    // A version 17 record is current, so the step table is only used for lower versions.
     const typed: EvidenceEvent = parseEvidenceEvent(EVENTS["run.queued"], { 1: () => ({ version: 2 }) });
-    expect(typed.version).toBe(16);
+    expect(typed.version).toBe(17);
+    // a version 16 line of an older Foundry reads as 17 (#2109): only the version changes
+    expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 16 })).toEqual(EVENTS["run.queued"]);
     // a version 15 line of an older Foundry reads as 16 (#2108): only the version changes
     expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 15 })).toEqual(EVENTS["run.queued"]);
     expect(parseEvidenceEvent({ ...EVENTS["run.completed"], version: 15 })).toEqual(EVENTS["run.completed"]);

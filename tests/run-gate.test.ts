@@ -7,7 +7,8 @@ import { createUser } from "../src/auth/users.js";
 import { type Config, ConfigSchema } from "../src/config.js";
 import { clearTokenCache } from "../src/github-app.js";
 import { issueStatesDir, knownIssueState, markIssueCheckFailed, saveIssueStates } from "../src/issue-states.js";
-import { CLOSED_MESSAGE, type GateRun, flowExists, flowRetired, gateRun, issuesWatched, resumeGate, retiredMessage, runIssue } from "../src/run-gate.js";
+import { CLOSED_MESSAGE, PLATFORM_UNCHECKED_MESSAGE, type GateRun, flowExists, flowRetired, gateRun, issuesWatched, resumeGate, retiredMessage, runIssue } from "../src/run-gate.js";
+import { PLATFORM_HOST_MISMATCH } from "../src/engine/repo-access.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 import { fakeGithubApp, type FakeGithubApp } from "./helpers/github-app.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -226,50 +227,52 @@ describe("gateRun", { timeout: 60_000 }, () => {
     expect(await gateRun(run({ owner: user.id }), config())).toEqual({ ok: true, unchecked: true });
   });
 
-  describe("on a code platform host (#2007)", () => {
+  describe("on a code platform host (#2007, #2008)", () => {
     // the github.com namesake: an https-token record with a fake token, never used on the host
     const NAMESAKE = "fake-namesake-token-1";
     const hosted =() => config({ code_platform: { repositories: { "acme/app": "gitlab" } }, code_platform_hosts: [{ platform: "gitlab", host: "gitlab.example.com" }] });
 
-    it("checks a git-only token offline: no gh call, no settings folder, whatever a github.com namesake holds", async () => {
+    const refused = { ok: false, reason: "platform_unchecked", message: PLATFORM_UNCHECKED_MESSAGE };
+
+    it.each(["CLOSED", "OPEN"])("refuses with a GitHub issue %s, reads nothing and makes no GitHub call", async (state) => {
       await addRepo(user.id, { url: "https://github.com/acme/app", method: "https-token", username: "ann", token: NAMESAKE });
       await addRepo(user.id, { url: "https://gitlab.example.com/acme/app", method: "https-token", username: "ann", token: "platform-token-1" });
       process.env.TMPDIR = mkdtempSync(join(tmpdir(), "gate-tmp-"));
-      expect(await gateRun(run({ owner: user.id }), hosted())).toEqual({ ok: true, unchecked: true });
-      expect(graphql()).toBe(0);
+      setIssue(state);
+      saveIssueStates("acme/app", new Map([[7, state === "CLOSED" ? "closed" : "open"]]));
+      const before = graphql();
+      let reads = 0;
+      const read = async () => (reads++, "open" as const);
+      expect(await gateRun(run({ owner: user.id }), hosted(), { read })).toEqual(refused);
+      expect(await gateRun(run(), hosted(), { read })).toEqual(refused);
+      expect(graphql()).toBe(before);
+      expect(reads).toBe(0);
       expect(scfDirs()).toEqual([]);
-    });
-
-    it("asks nothing of GitHub for a run with no owner, with a bot token and an App configured", async () => {
-      fake = fakeGithubApp();
-      fake.installs.set("acme/app", 77);
-      clearTokenCache();
-      await addRepo(user.id, { url: "https://github.com/acme/app", method: "https-token", username: "ann", token: NAMESAKE });
-      const cfg = config({ github_app: fake.config(), code_platform: { repositories: { "acme/app": "gitlab" } }, code_platform_hosts: [{ platform: "gitlab", host: "gitlab.example.com" }], bot: { gh_token_env: "SCF_TEST_BOT_TOKEN" } });
-      expect(await gateRun(run(), cfg)).toEqual({ ok: true, unchecked: true });
-      expect(graphql()).toBe(0);
-      expect(fake.tokens).toHaveLength(0);
-      // a closed GitHub state in the store is not this platform's issue state (#2007, F2)
-      saveIssueStates("acme/app", new Map([[7, "closed"]]));
-      expect(await gateRun(run(), cfg)).toEqual({ ok: true, unchecked: true });
-      expect(graphql()).toBe(0);
-      saveIssueStates("acme/app", new Map([[7, "open"]]));
-    });
-
-    it("does not use a github.com record when the owner has no record on the host", async () => {
-      await addRepo(user.id, { url: "https://github.com/acme/app", method: "https-token", username: "ann", token: NAMESAKE });
-      expect(await gateRun(run({ owner: user.id }), hosted())).toEqual({ ok: true, unchecked: true });
-      expect(graphql()).toBe(0);
-    });
-
-    it("does not refuse a platform issue because a GitHub issue of the same number is stored as closed", async () => {
-      // the store keys states by the repository name only, so a closed GitHub namesake must not stand in for the platform issue
-      saveIssueStates("acme/app", new Map([[7, "closed"]]));
-      expect(await gateRun(run(), hosted())).toEqual({ ok: true, unchecked: true });
-      await addRepo(user.id, { url: "https://gitlab.example.com/acme/app", method: "https-token", username: "ann", token: "fake-platform-token-2" });
-      expect(await gateRun(run({ owner: user.id }), hosted())).toEqual({ ok: true, unchecked: true });
-      expect(graphql()).toBe(0);
       saveIssueStates("acme/app", new Map([[7, "open"]])); // the store is shared by the tests of this file
+    });
+
+    it("answers a github_host naming another host with the mismatch text first, for resume and approve alike, and reads nothing", async () => {
+      await addRepo(user.id, { url: "https://gitlab.example.com/acme/app", method: "https-token", username: "ann", token: "fake-platform-token-2" });
+      setIssue("OPEN");
+      const before = graphql();
+      let reads = 0;
+      const read = async () => (reads++, "open" as const);
+      const mismatch = { ok: false, reason: "platform_unchecked", message: PLATFORM_HOST_MISMATCH };
+      expect(await gateRun(run({ owner: user.id, vars: { github_repo: "acme/app", issue: "7", github_host: "other.example.com" } }), hosted(), { read })).toEqual(mismatch);
+      expect(await gateRun(run({ owner: user.id, vars: { github_repo: "acme/app", issue: "7", github_host: "gitlab.example.com" } }), hosted(), { read })).toEqual(refused);
+      expect(graphql()).toBe(before);
+      expect(reads).toBe(0);
+    });
+
+    it("refuses an owner with no record on the host the same way; a GitHub config still gives the closed message", async () => {
+      await addRepo(user.id, { url: "https://github.com/acme/app", method: "https-token", username: "ann", token: NAMESAKE });
+      setIssue("CLOSED");
+      const before = graphql();
+      expect(await gateRun(run({ owner: user.id }), hosted())).toEqual(refused);
+      expect(graphql()).toBe(before);
+      saveIssueStates("acme/app", new Map([[7, "closed"]]));
+      expect(await gateRun(run({ owner: user.id }), config())).toEqual(CLOSED);
+      saveIssueStates("acme/app", new Map([[7, "open"]]));
     });
   });
 

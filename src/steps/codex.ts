@@ -5,6 +5,7 @@ import { AGENT_STDERR_KEEP } from "./output-tail.js";
 import type { StepContainer } from "../containers/run-steps.js";
 import { inheritedEnv, runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { DOCKER_SHARING_STOPPED } from "../containers/heartbeats.js";
+import { reportedModelOf } from "../evidence/identity.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
 /** Codex CLIs that ship inside apps (the ChatGPT desktop app bundles one). */
@@ -174,6 +175,8 @@ export interface CodexRunResult {
   slotWaitMs?: number;
   /** Pushes or pull requests the run's autonomy level refused in the session's own commands. Absent when none. */
   refusals?: ("push" | "pull-request")[];
+  /** The model id the session reported about itself (#2109); absent when it reported none. */
+  reportedModel?: string;
 }
 
 interface CodexItem {
@@ -196,6 +199,15 @@ interface CodexEvent {
   usage?: { input_tokens?: number; cached_input_tokens?: number; output_tokens?: number };
   error?: { message?: string };
   message?: string;
+  /** On `thread.started`, when the CLI reports it: the model of the session. */
+  model?: unknown;
+}
+
+/** The model id a `thread.started` line reports (#2109), when it is a short model label (see REPORTED_MODEL_RE). */
+export function codexReportedModel(ev: unknown): string | undefined {
+  if (typeof ev !== "object" || ev === null) return undefined;
+  const e = ev as CodexEvent;
+  return e.type === "thread.started" ? reportedModelOf(e.model) : undefined;
 }
 
 const toml = (s: string) => JSON.stringify(s); // a JSON string is a valid TOML basic string
@@ -248,6 +260,8 @@ export async function runCodex(o: CodexRunOptions): Promise<CodexRunResult> {
   const instructions = [o.agentNote ? CODEX_AGENT_NOTE : "", o.systemPrompt ?? ""].filter(Boolean).join("\n\n");
   const prompt = instructions ? `<instructions>\n${instructions}\n</instructions>\n\n${o.prompt}` : o.prompt;
   let sessionId: string | undefined;
+  // The model id the session reported about itself (#2109); absent when the CLI reports none.
+  let reportedModel: string | undefined;
   let last = "";
   let failure: string | undefined;
   let inputTokens = 0;
@@ -302,6 +316,7 @@ export async function runCodex(o: CodexRunOptions): Promise<CodexRunResult> {
         } catch {
           // a broken observer does not stop the session
         }
+        reportedModel ??= codexReportedModel(ev);
         if (ev.type === "thread.started") sessionId = ev.thread_id;
         else if (ev.type === "turn.completed") {
           inputTokens += ev.usage?.input_tokens ?? 0;
@@ -325,7 +340,7 @@ export async function runCodex(o: CodexRunOptions): Promise<CodexRunResult> {
     return { ok: false, output: "", inputTokens, outputTokens, cachedInputTokens, error: msg };
   }
 
-  const base = { output: last, sessionId, inputTokens, outputTokens, cachedInputTokens, ...(res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {}), ...(refusals.length ? { refusals } : {}) };
+  const base = { output: last, sessionId, inputTokens, outputTokens, cachedInputTokens, ...(reportedModel ? { reportedModel } : {}), ...(res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {}), ...(refusals.length ? { refusals } : {}) };
   if (res.aborted) return { ...base, ok: false, error: "cancelled" };
   if (res.timedOut) return { ...base, ok: false, error: timedOutError(res.slotWait) };
   if (res.dockerSharing && res.exitCode !== 0) return { ...base, ok: false, error: DOCKER_SHARING_STOPPED };

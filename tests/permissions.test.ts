@@ -309,6 +309,7 @@ const EXAMPLES: Record<string, Example> = {
   "PUT service-accounts/:id": no(`service-accounts/${UNKNOWN}`, 404, {}),
   "POST service-accounts/:id/rotate": no(`service-accounts/${UNKNOWN}/rotate`, 404, {}),
   "POST service-accounts/:id/revoke": no(`service-accounts/${UNKNOWN}/revoke`, 404, {}),
+  "GET skills/library": no("skills/library", 200),
   "GET skills/lifecycle": no("skills/lifecycle", 200),
   "POST skills/lifecycle": no("skills/lifecycle", 400, {}),
   "POST skills/lifecycle/allow-run": no("skills/lifecycle/allow-run", 400, {}),

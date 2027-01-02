@@ -2,8 +2,9 @@ import { isLocalRepoName } from "./auth/local-name.js";
 import { validGithubName } from "./auth/repo-url.js";
 import type { WatcherConfig } from "./config.js";
 import { explainError, isRestartStop, isSignInStop, matchesRule, NO_AI_SIGN_IN, RESTART_STOP_WHAT, SIGN_IN_STEPS } from "./errors.js";
-import { isIssueLimitStop, isPausedForUpdate, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, type RunSummary } from "./engine/state.js";
+import { isIssueLimitStop, isPausedForUpdate, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, TEST_SLOT_WAIT_STEP, type RunSummary } from "./engine/state.js";
 import { classifyFailure, failureSummary, isEnvironmentFailure, type FailureCause, type FailureSummary } from "./failure.js";
+import { refusedStop } from "./queue/blocked-stop.js";
 import { parseWaitsFor } from "./queue/waits-for.js";
 import { CAUSE_REASON, isSonarCause, type SonarCause } from "./sonar-unscanned.js";
 import { statusHelp, statusName } from "./words.js";
@@ -76,8 +77,12 @@ export interface NextStep {
   monitor?: MonitorAct;
   /** `failed`: the question self-healing asks the owner. `block` holds model text: shown literally, never in `text`. */
   asked?: { lead: string; block: string };
+  /** `failed`: self-healing looks into the failure, or repaired it (`who` is "Foundry"): not in "Needs your check" until it gives the run back. */
+  healing?: true;
   /** The last check of the issue on GitHub failed and nothing is stored. */
   issueUnchecked?: true;
+  /** `stopped`: the step a refused command blocks; the card offers to retry from it. */
+  refusedStep?: string;
   /** The flow of the run is gone: it cannot be resumed. */
   retired?: true;
   /** `failed`: the issue is closed, but the run closed it itself earlier (the failure is still real). */
@@ -212,6 +217,8 @@ export interface NextData {
   maxPerTick?: number;
   /** Area lock: the run that holds the areas. */
   areaWait?: AreaWait;
+  /** `queued`: the run stepped aside because no test slot came free for its chain tests (#2133). */
+  testSlot?: boolean;
   /** Label of the schedule watcher's release, e.g. "17:00". */
   releaseAt?: string;
   /** When a usage limit is tried again. */
@@ -271,6 +278,8 @@ export interface NextData {
   fault?: { id: string; person?: true };
   /** `failed`: see NextStep.asked. */
   asked?: { lead: string; block: string };
+  /** `failed`: self-healing still looks into the run, is looking into it now, or has repaired it: the Foundry's turn. */
+  healing?: boolean;
   /** `monitor_needs_you` with act `person`: what the investigation says the person should do (cleaned). */
   todo?: string;
   /** `home_changed`: one bounded sentence that names the repository and what changed, and the last run with changes. */
@@ -453,6 +462,12 @@ const sentence = (why: string, say: string) => `${why} — ${say}.`;
 /** A `cancelled` run that the Foundry itself stopped for an update or a restart, and that goes on. */
 const PAUSED_WHY = "The run is paused for an update";
 const PAUSED_SAY = "nothing to do, it goes on with its next step by itself";
+
+/** The step a refused command blocks when the story did not ask for the command; only then a retry helps. */
+function stopRefusal(reason: string | undefined): string | undefined {
+  const r = refusedStop(reason);
+  return r && !r.storyAsks ? r.step : undefined;
+}
 
 const restartStopped = (kind: NextKind, d: NextData): boolean => kind === "cancelled" && !d.ended && !d.retired && isRestartStop(d.reason);
 
@@ -775,6 +790,14 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
     }
     case "failed": {
+      // Self-healing has the failure: the Foundry's turn. The failure facts stay on the record (the run page shows them).
+      if (d.healing) {
+        why = "The Foundry looks into the failure by itself";
+        say = "nothing to do, it asks you if it needs you";
+        action = "Nothing — the Foundry looks into it by itself";
+        w = runWhere ?? w;
+        break;
+      }
       who = "Something is wrong";
       const e = explainError(d.reason, "run", d.forUser);
       const factory = d.cause === "factory";
@@ -1033,7 +1056,8 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       w = RUNS;
       break;
     case "queued":
-      why = "It is in the queue"; say = "nothing to do, it starts when a slot is free";
+      why = d.testSlot ? "It waits for a free test slot for its chain tests" : "It is in the queue";
+      say = d.testSlot ? "nothing to do, the chain tests run again by themselves" : "nothing to do, it starts when a slot is free";
       break;
     case "checking":
       why = d.baseCheck ? `The tests of ${d.baseCheck.branch} run once before stories start` : "It is being checked for open questions";
@@ -1071,6 +1095,14 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
         w = runWhere ?? where;
         break;
       }
+      const refused = d.retired ? undefined : refusedStop(d.reason);
+      if (refused) {
+        why = `Step "${refused.step}" is blocked by a refused command`;
+        action = refused.storyAsks ? "Change the story, then start it again" : "Allow the command, then retry from the failing step";
+        say = refused.storyAsks ? "change the story so it does not ask for the command, then start it again" : "allow the command in the flow or install the tool, then press Retry from the failing step on the run page";
+        w = runWhere ?? where;
+        break;
+      }
       action = d.retired ? "Look at the run and start a new run" : "Look at the run and resume it";
       say = d.retired ? "look at the run and start a new run" : "look at the run and resume it";
       w = runWhere ?? where;
@@ -1100,11 +1132,12 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { hotfix: kind === "monitor_needs_you" && !!d.fault && !d.fault.person, faultPerson: kind === "monitor_needs_you" && !!d.fault?.person, ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
+  const facts = { hotfix: kind === "monitor_needs_you" && !!d.fault && !d.fault.person, faultPerson: kind === "monitor_needs_you" && !!d.fault?.person, ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", healing: kind === "failed" && !!d.healing, user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", testSlot: kind === "queued" && !!d.testSlot, restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
     text: sentence(why.replace(/(?<![.!?])[.!?]+$/, ""), say.replace(/(?<![.!?])[.!?]+$/, "")),
+    ...(kind === "stopped" && !d.retired && stopRefusal(d.reason) ? { refusedStep: stopRefusal(d.reason) } : {}),
     ...(kind === "one_at_a_time" && d.blockingRun ? { afterRun: d.blockingRun } : {}),
     ...(kind === "area_lock" && d.areaWait?.runId ? { afterRun: d.areaWait.runId } : {}),
     ...(kind === "dependency" ? { blockers: (d.blockers ?? []).map(withBlockerUrl) } : {}),
@@ -1117,6 +1150,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     ...(kind === "approval" && d.final ? { final: true as const } : {}),
     ...(kind === "failed" && d.failure ? { failure: d.failure } : {}),
     ...(kind === "failed" && d.asked ? { asked: d.asked } : {}),
+    ...(kind === "failed" && d.healing ? { healing: true as const } : {}),
     ...((kind === "monitor_needs_you" || kind === "home_changed") && d.evidence?.length ? { evidence: d.evidence } : {}),
     ...(kind === "monitor_needs_you" && d.stories?.length ? { stories: d.stories } : {}),
     ...(kind === "monitor_needs_you" && d.change ? { change: d.change } : {}),
@@ -1286,6 +1320,8 @@ export function runNextStep(run: RunSummary, o: RunNextOptions = {}): NextStep {
       if (asksQuestions(run) && run.parkedAt) return make("parked");
       // A retired run is not continued by a limit, a answer or a release: only an interruption keeps its own record.
       if (d.retired && !/interrupted/.test(reason)) return make("stopped");
+      // A refused command: its text is agent output, so no word in it may pick another kind.
+      if (refusedStop(reason)) return make("stopped");
       // a step ran out of time and the Foundry tries again by itself
       if (isTimeLimitStop(reason)) return !o.watched ? make("stopped") : o.pr ? make("release") : make("queued");
       if (isProjectBudgetStop(reason)) return make("project_limit");
@@ -1297,6 +1333,8 @@ export function runNextStep(run: RunSummary, o: RunNextOptions = {}): NextStep {
       const step = stoppedStep(reason);
       if (step === "wait_for_story") return make("dependency", { blockers: storyBlockers(run) });
       if (step === "wait_for_area") return make("area_lock");
+      // The chain tests found no free test slot (#2133): the run waits in the queue, for the watcher to go on with it.
+      if (step === TEST_SLOT_WAIT_STEP) return o.watched ? make("queued", { testSlot: true }) : make("stopped");
       if (step?.startsWith("wait_")) return make("release");
       return make("stopped");
     }

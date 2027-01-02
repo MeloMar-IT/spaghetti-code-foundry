@@ -3,7 +3,7 @@ import { limitText } from "../work-sources/contract.js";
 
 /**
  * The code platform contract (#1873, part 1 of #1776): a named code platform (pull requests, checks, reviews, comments) with six
- * functions, the strict check of what a plugin answers, and the guard every call goes through (checked arguments, a deadline, a cap
+ * functions (and three optional lookups, #2202), the strict check of what a plugin answers, and the guard every call goes through (checked arguments, a deadline, a cap
  * of waiting calls). It imports only zod and `limitText`, so plugins/load.ts can use it without an import cycle. Nothing a plugin
  * says (an error text) is passed on: only the fixed reasons below. The deadline is cooperative: the signal is aborted, but a plugin
  * that blocks the thread cannot be interrupted; its overrun is caught when it returns.
@@ -16,7 +16,13 @@ export const MAX_REVIEWS = 1000;
 export const GITHUB_PLATFORM_NAME = "github";
 export const CODE_PLATFORM_NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
 export const CODE_PLATFORM_FUNCTIONS = ["openChange", "updateChange", "mergeChange", "checks", "reviews", "comment"] as const;
-export type CodePlatformFunction = (typeof CODE_PLATFORM_FUNCTIONS)[number];
+/** The three optional lookups (#2202): a platform gives all three or none. */
+export const CODE_PLATFORM_LOOKUPS = ["findChange", "changeState", "branchMerged"] as const;
+export type CodePlatformFunction = (typeof CODE_PLATFORM_FUNCTIONS)[number] | (typeof CODE_PLATFORM_LOOKUPS)[number];
+/** The state of a change request; `gone` when the platform has no such change. */
+export type PlatformChangeState = "open" | "merged" | "closed" | "gone";
+/** Whether a head is merged into a base; `gone` when the base or the head is not there. */
+export type PlatformBranchMerge = "merged" | "not_merged" | "gone";
 type Answer<T> = T | PromiseLike<T>;
 
 /** A change request (pull request) to open. */
@@ -79,6 +85,12 @@ export interface CodePlatform {
   checks(repo: string, ref: string, signal: AbortSignal): Answer<ChangeCheck[]>;
   reviews(repo: string, id: number, signal: AbortSignal): Answer<PlatformReview[]>;
   comment(repo: string, id: number, body: string, signal: AbortSignal): Answer<{ id: string }>;
+  /** Optional, with `changeState` and `branchMerged` (all three or none): the open change of `head`, or null. */
+  findChange?(repo: string, head: string, signal: AbortSignal): Answer<OpenedChange | null>;
+  /** Optional, see `findChange`. */
+  changeState?(repo: string, id: number, signal: AbortSignal): Answer<PlatformChangeState>;
+  /** Optional, see `findChange`. `head` is a branch or a commit id. */
+  branchMerged?(repo: string, base: string, head: string, signal: AbortSignal): Answer<PlatformBranchMerge>;
 }
 
 /** What a caller may add to a call: its own cancel signal and a deadline; the deadline never exceeds the contract's. */
@@ -102,6 +114,10 @@ export interface CodePlatformHandle {
   reviews(repo: string, id: number, call?: CallOptions): Promise<PlatformReview[]>;
   /** Answers the id of the new comment. */
   comment(repo: string, id: number, body: string, call?: CallOptions): Promise<string>;
+  /** Only when the platform gives the three lookups. Answers the open change of `head`, or null. */
+  findChange?(repo: string, head: string, call?: CallOptions): Promise<OpenedChange | null>;
+  changeState?(repo: string, id: number, call?: CallOptions): Promise<PlatformChangeState>;
+  branchMerged?(repo: string, base: string, head: string, call?: CallOptions): Promise<PlatformBranchMerge>;
 }
 
 export class CodePlatformError extends Error {
@@ -129,6 +145,14 @@ export function codePlatformProblem(platform: unknown): string | undefined {
     if (s[fn] === undefined) return `${fn}() is missing`;
     if (typeof s[fn] !== "function") return `${fn} must be a function`;
   }
+  const given = CODE_PLATFORM_LOOKUPS.filter((fn) => s[fn] !== undefined);
+  for (const fn of given) {
+    if (typeof s[fn] !== "function") return `${fn} must be a function`;
+  }
+  if (given.length > 0 && given.length < CODE_PLATFORM_LOOKUPS.length) {
+    const missing = CODE_PLATFORM_LOOKUPS.filter((fn) => s[fn] === undefined);
+    return `findChange(), changeState() and branchMerged() come together: ${missing.join("(), ")}() is missing`;
+  }
   return undefined;
 }
 
@@ -149,6 +173,9 @@ export function readCodePlatform(platform: unknown): { platform: CodePlatform } 
       checks: s.checks,
       reviews: s.reviews,
       comment: s.comment,
+      findChange: s.findChange,
+      changeState: s.changeState,
+      branchMerged: s.branchMerged,
     };
   } catch {
     return { problem: "the platform could not be read" };
@@ -158,6 +185,11 @@ export function readCodePlatform(platform: unknown): { platform: CodePlatform } 
   if (copy.name === GITHUB_PLATFORM_NAME) return { problem: `the name "${GITHUB_PLATFORM_NAME}" is the built-in platform` };
   const bound: Record<string, unknown> = { name: copy.name };
   for (const fn of CODE_PLATFORM_FUNCTIONS) {
+    const f = copy[fn] as (...a: unknown[]) => unknown; // codePlatformProblem has just checked it is a function
+    bound[fn] = (...a: unknown[]): unknown => f.apply(s, a);
+  }
+  for (const fn of CODE_PLATFORM_LOOKUPS) {
+    if (copy[fn] === undefined) continue;
     const f = copy[fn] as (...a: unknown[]) => unknown; // codePlatformProblem has just checked it is a function
     bound[fn] = (...a: unknown[]): unknown => f.apply(s, a);
   }
@@ -195,6 +227,8 @@ const ReviewSchema = z.object({
 });
 const ChecksSchema = z.array(CheckSchema).max(MAX_CHECKS);
 const ReviewsSchema = z.array(ReviewSchema).max(MAX_REVIEWS);
+const ChangeStateSchema = z.enum(["open", "merged", "closed", "gone"]);
+const BranchMergeSchema = z.enum(["merged", "not_merged", "gone"]);
 const PostedSchema = z.object({ id: label(100) });
 
 // ---- argument checks (a CodePlatformError in fixed words, before the plugin is called) ----
@@ -241,7 +275,14 @@ export function supplyCodePlatform(s: { owner: string; plugin: string; platform:
   if (held) return { taken: held.plugin };
   // the functions are bound now: a plugin that changes its object later has no effect
   const p = s.platform;
+  const lookups: Partial<Pick<CodePlatform, "findChange" | "changeState" | "branchMerged">> = {};
+  if (p.findChange && p.changeState && p.branchMerged) {
+    lookups.findChange = p.findChange.bind(p);
+    lookups.changeState = p.changeState.bind(p);
+    lookups.branchMerged = p.branchMerged.bind(p);
+  }
   const fns = Object.freeze({
+    ...lookups,
     name,
     openChange: p.openChange.bind(p),
     updateChange: p.updateChange.bind(p),
@@ -432,7 +473,7 @@ export function suppliedCodePlatform(name: string, o?: { timeoutMs?: number }): 
   if (!reg) return undefined;
   const t = o?.timeoutMs ?? CODE_PLATFORM_TIMEOUT_MS;
   const f = reg.fns;
-  return Object.freeze({
+  const handle: CodePlatformHandle = {
     name: reg.name,
     plugin: reg.plugin,
     async openChange(change: NewChange, options?: CallOptions): Promise<OpenedChange> {
@@ -491,5 +532,38 @@ export function suppliedCodePlatform(name: string, o?: { timeoutMs?: number }): 
       }, opts?.signal);
       return p.id;
     },
-  });
+  };
+  const { findChange, changeState, branchMerged } = f;
+  if (findChange && changeState && branchMerged) {
+    handle.findChange = async (repo: string, head: string, opts?: CallOptions): Promise<OpenedChange | null> => {
+      if (!validRepo(repo)) throw reject(reg, "findChange", "a repository");
+      if (!validRef(head)) throw reject(reg, "findChange", "a head branch");
+      // null is a valid answer, but `call` treats undefined as "not valid": the answer travels in a wrapper
+      const r = await call(reg, "findChange", shorter(opts, t), (sig) => findChange(repo, head, sig), (v) => {
+        if (v === null) return { found: null };
+        const p = OpenedSchema.safeParse(v);
+        return p.success ? { found: { id: p.data.id, url: p.data.url } } : undefined;
+      }, opts?.signal);
+      return r.found;
+    };
+    handle.changeState = async (repo: string, id: number, opts?: CallOptions): Promise<PlatformChangeState> => {
+      const a = checkRepoId(reg, "changeState", repo, id);
+      const r = await call(reg, "changeState", shorter(opts, t), (sig) => changeState(a.repo, a.id, sig), (v) => {
+        const p = ChangeStateSchema.safeParse(v);
+        return p.success ? { state: p.data } : undefined;
+      }, opts?.signal);
+      return r.state;
+    };
+    handle.branchMerged = async (repo: string, base: string, head: string, opts?: CallOptions): Promise<PlatformBranchMerge> => {
+      if (!validRepo(repo)) throw reject(reg, "branchMerged", "a repository");
+      if (!validRef(base)) throw reject(reg, "branchMerged", "a base branch");
+      if (!validRef(head)) throw reject(reg, "branchMerged", "a head");
+      const r = await call(reg, "branchMerged", shorter(opts, t), (sig) => branchMerged(repo, base, head, sig), (v) => {
+        const p = BranchMergeSchema.safeParse(v);
+        return p.success ? { state: p.data } : undefined;
+      }, opts?.signal);
+      return r.state;
+    };
+  }
+  return Object.freeze(handle);
 }

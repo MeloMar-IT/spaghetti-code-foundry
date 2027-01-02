@@ -3,7 +3,11 @@ import type { ServerResponse } from "node:http";
 import { join } from "node:path";
 import { stepLogFile } from "../engine/execute.js";
 import { isCantReachGitHub } from "../errors.js";
-import { askedFor, readHeal, type HealEntry } from "../help/self-heal.js";
+import { askedFor, healPending, readHealView, type HealCandidateStep, type HealPendingFacts, type HealView } from "../help/self-heal.js";
+import { readActs, type ActEntry } from "../help/self-heal-acts.js";
+import { ALONE_FLOWS, healActOn, healCandidate, healTarget, previousStoryRun, selfHealOn } from "../help/self-heal-runs.js";
+import { spentToday } from "../help/store.js";
+import type { Config } from "../config.js";
 import { buildHistory, runProgress, runTiming, withWaitLeft, type DurationHistory } from "../estimate.js";
 import { answerRoom, isUserBudgetStop, type RunSummary } from "../engine/state.js";
 import { issueRank, issueRecord } from "../issue-record.js";
@@ -174,6 +178,27 @@ function retiredCheck(): (run: RunSummary) => boolean {
   return (run) => flowRetired(run, exists);
 }
 
+/**
+ * What `healPending` needs besides the run: whether self-healing is on with a model, and the limits a claim would check,
+ * as the poller (`server/help-self-heal.ts`) builds them. Reads the spending of Ask Foundry only when self-healing is on.
+ */
+function healFacts(cfg: Config, view: HealView, now: Date): Omit<HealPendingFacts, "lookInto"> {
+  const found = healTarget(cfg);
+  const target = "target" in found ? found.target : undefined;
+  const on = selfHealOn(cfg) && !!target;
+  const { per_run_usd: perRunUsd, per_day_usd: perDayUsd } = cfg.help.self_heal;
+  const base = { on, since: view.since, done: view.done, now };
+  // the shared daily budget of Ask Foundry applies with cost limits on and a target that is not free
+  const daily = on && target && cfg.cost_limits && !target.free ? cfg.help.daily_budget_usd : undefined;
+  if (daily === undefined) return { ...base, limits: { perRunUsd, perDayUsd } };
+  try {
+    return { ...base, limits: { perRunUsd, perDayUsd, helpLeftUsd: daily - spentToday({ now: () => now }) } };
+  } catch {
+    // the spending cannot be read: whether a look may claim is not known, so the failure stays the person's
+    return { ...base, on: false, limits: { perRunUsd, perDayUsd } };
+  }
+}
+
 /** Kinds whose watcher hold says "resume" and so must be replaced by the run's own record when the flow is retired. */
 const RETIRED_REPLACES = new Set<NextStep["kind"]>(["failed", "interrupted", "cancelled", "stopped"]);
 
@@ -218,8 +243,36 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
   const waitLeft = waitLeftFor(ctx);
   const isRetired = retiredCheck();
   const budgetOf = (id?: string) => (id ? ctx.scheduler.userDailyBudget(id) : undefined);
-  /** The record of self-healing, read once, and only when a failed run asks for it. */
-  let healed: HealEntry[] | undefined;
+  /** The record of self-healing and of its actions, read once each, and only when a failed run asks for them. */
+  let view: HealView | undefined;
+  let acts: ActEntry[] | undefined;
+  let base: Omit<HealPendingFacts, "lookInto"> | undefined;
+  /** Whether a run would be looked into, per run: a slim run has a cut flow, so the full run is read once. */
+  const candidates = new Map<string, HealCandidateStep | undefined>();
+  const candidateOf = (run: RunSummary): HealCandidateStep | undefined => {
+    if (candidates.has(run.runId)) return candidates.get(run.runId);
+    let found: HealCandidateStep | undefined;
+    if (ALONE_FLOWS.includes(run.flow)) {
+      let full: RunSummary | undefined;
+      try {
+        full = ctx.scheduler.get(run.runId);
+      } catch {
+        full = undefined;
+      }
+      // the previous run of the story is looked for only when acting alone is on
+      const actOn = healActOn(cfg);
+      found = full ? healCandidate(full, undefined, { actOn, previous: actOn ? previousStoryRun(ctx.scheduler, full) : undefined }) : undefined;
+    }
+    candidates.set(run.runId, found);
+    return found;
+  };
+  /** Self-healing looks into this failed run, is looking into it, or repaired it: the Foundry's turn. */
+  const healing = (run: RunSummary): boolean => {
+    view ??= readHealView();
+    acts ??= readActs();
+    base ??= healFacts(cfg, view, new Date());
+    return healPending(view.entries, acts, run, { ...base, lookInto: () => candidateOf(run) });
+  };
   return (run) => {
     const v = run.vars ?? {};
     const queued = pending.find((p) => p.runId === run.runId);
@@ -233,6 +286,10 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
       superseded = (!!q && q.runId !== run.runId && q.enqueuedAt >= run.startedAt) || (!!n && n.runId !== run.runId && n.startedAt >= run.startedAt);
     } else if (run.status === "failed" && !queued) {
       superseded = (repeats ??= replacedRepeats(repeatRuns(ctx, runs))).has(run.runId);
+    }
+    // A job of the same story that waits in the queue has no run file yet: the newest run above cannot know it.
+    if (!superseded && run.status === "failed" && !queued && v.github_repo && v.issue) {
+      superseded = pending.some((p) => p.runId !== run.runId && p.kind === "run" && p.githubRepo === v.github_repo && p.issue === v.issue);
     }
     const title = tracked.flatMap((t) => t.issues.filter(() => t.watcher.github_repo === v.github_repo)).find((i) => String(i.issue) === v.issue)?.title;
     // The same test as `canAnswer` (api-runs.ts): the answer box is on the user's run page only.
@@ -256,7 +313,8 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
       areaWait: areaWait(run) ?? developWait(run),
       forUser,
       retired: isRetired(run),
-      asked: run.status === "failed" ? askedFor((healed ??= readHeal()), run) : undefined,
+      asked: run.status === "failed" ? askedFor((view ??= readHealView()).entries, run) : undefined,
+      healing: run.status === "failed" && !queued && !(superseded && !answerHere) && healing(run) ? true : undefined,
     });
     // A closed issue whose run is still busy: the watcher's record says so.
     if (queued || run.status === "running" || run.status === "waiting") {
@@ -271,7 +329,8 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
     }
     // The watcher's hold for the same run and reason knows more (pull request, question count).
     // A hold of a limit or a failure carries the administrator's wording: a user keeps the record of the run; so does a run that is answered on its page.
-    const found = rec.kind === "user_limit" || forUser && (rec.kind === "daily_budget" || rec.kind === "usage_limit" || rec.kind === "failed" || (rec.kind === "planner_questions" && answerHere))
+    // A healing run keeps its own record: a watcher's hold of a failure would give it back to the person.
+    const found = rec.healing || rec.kind === "user_limit" || forUser && (rec.kind === "daily_budget" || rec.kind === "usage_limit" || rec.kind === "failed" || (rec.kind === "planner_questions" && answerHere))
       ? undefined
       : tracked.flatMap((t) => t.status.holds ?? []).find((h) => h.next.runId === run.runId && (h.next.kind === rec.kind || (h.next.kind === "owner_action" && rec.kind === "planner_questions") ||
         // "A bug story goes first" holds a stopped run that the watcher would resume: only while the run still is stopped.
@@ -547,6 +606,17 @@ export function collectNext(ctx: ApiContext, list: RunSummary[], forUser = false
         if (forUser && USER_REPLACES.has(hold!.next.kind)) e = { ...e, next: userWords(e.next) };
       }
       else e = { next: rec.next };
+      // A watcher's hold of a failure is stale when the run is healing, or a job of its story waits in the queue (the
+      // watcher has not reconciled yet): the run's own record replaces it. Another watcher's newer run does not: that
+      // decision stays for the person (see next-dedupe.test.ts).
+      if (rec.source === "hold" && e.next.kind === "failed" && e.next.runId) {
+        const failedRun = byRun.get(e.next.runId);
+        const own = failedRun && !live.has(failedRun.runId) ? next(failedRun) : undefined;
+        const story = (r: { runId: string; vars?: Record<string, string> }) => r.runId !== failedRun?.runId && !!failedRun?.vars?.issue && r.vars?.github_repo === failedRun?.vars?.github_repo && r.vars?.issue === failedRun?.vars?.issue;
+        const jobWaits = q.pending.some((p) => p.kind === "run" && story({ runId: p.runId, vars: { github_repo: p.githubRepo ?? "", issue: p.issue ?? "" } }));
+        const newerDone = list.some((r) => r.status === "succeeded" && story(r) && r.startedAt >= (failedRun?.startedAt ?? ""));
+        if (own && (own.healing || (own.kind === "superseded" && (jobWaits || newerDone)))) e = { ...e, next: own };
+      }
       if (run && !isLive && e.next.runId === run.runId) e = { ...e, next: unchecked(e.next, run) };
       // A hold chosen over the run's record knows nothing of a retired flow: the run's own record replaces it.
       if (run && !isLive && e.next.runId === run.runId && !e.next.retired && e.next.kind !== "issue_closed" && e.next.kind !== "closed_elsewhere" && isRetired(run)) {

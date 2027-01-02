@@ -146,12 +146,22 @@ steps:
       const s = await start(TWO);
       expect(after(s, "run.started")).toEqual(["run.provenance"]);
       const [p] = provenance(s);
-      expect(p).toMatchObject({ foundry: { version: "1.0.0" }, node: process.versions.node, agents: { claude: "2.1.0", codex: "0.46.0" }, flow: { name: "two" }, blocks: [], policyPacks: [{ id: "foundry.baseline" }] });
+      expect(p).toMatchObject({ foundry: { version: "1.0.0" }, node: process.versions.node, agents: { claude: "unknown", codex: "0.46.0" }, flow: { name: "two" }, blocks: [], policyPacks: [{ id: "foundry.baseline" }] });
       // the flow hash is the one of the manifest, and the pack hash the one the decisions of that pack carry
       expect(p!.flow.sha256).toBe(JSON.parse(readFileSync(join(s.runDir, "evidence.json"), "utf8")).flow.sha256);
       const decision = events(s).flatMap((e) => (e.type === "policy.decided" && e.decision.policy.id === "foundry.baseline" ? [e.decision] : []))[0];
       expect(p!.policyPacks).toEqual([{ id: "foundry.baseline", sha256: decision!.packSha256 }]);
       expect(text(s)).not.toContain(tmp);
+    });
+
+    it("records the version of the chosen program once it has answered, also on a resume", async () => {
+      probes("1.0.0");
+      const s = await start(FLOW);
+      // the run's own claude has not answered when its first event is written; its probe was started then
+      expect(provenance(s).map((p) => p.agents.claude)).toEqual(["unknown"]);
+      await provenanceProbesSettled();
+      const r = await resumeRun({ runId: s.runId, runsDir, claudeBin, config: cfg(), decision: { approved: true, by: "someone" }, actor: { kind: "cli" } });
+      expect(provenance(r).map((p) => p.agents.claude)).toEqual(["unknown", "0.46.0"]);
     });
 
     it("is written after every resume, and a resume after an update shows both versions", async () => {
@@ -278,6 +288,10 @@ steps:
     expect(all[5]).toMatchObject({ cause: "limit" });
     expect(all[6]).toMatchObject({ model: { agent: "codex", provider: "openai", model: "default" }, fallbackFrom: { agent: "claude", provider: "anthropic" } });
     expect(all[8]).toMatchObject({ model: { agent: "codex", provider: "openai", model: "default" } });
+    // why each model was picked (#2109): the first by the flow, the fallback by the limit, and the step end by the fallback
+    expect(all[3]).toMatchObject({ pick: "flow" });
+    expect(all[6]).toMatchObject({ pick: "fallback" });
+    expect(all[8]).toMatchObject({ pick: "fallback", reportedModel: "unknown" });
 
     const out = await start("name: un\nworkspace: inplace\nsteps:\n  - {id: a, type: claude, prompt: CLAUDE_UNREACHABLE}\n");
     expect(out.status).toBe("stopped");
@@ -289,6 +303,27 @@ steps:
     expect(types(d)).toContain("step.denied:a");
     expect(events(d).find((e) => e.type === "step.denied")).toMatchObject({ denial: { kind: "tool", tool: { name: "Bash" } } });
     expect(text(d)).not.toContain("secret-folder");
+  });
+
+  describe("the model of a step (#2109)", () => {
+    const ends = (s: Pick<RunSummary, "runDir">) => steps(s).filter((e) => e.type === "step.completed" || e.type === "step.failed") as Extract<EvidenceEvent, { type: "step.completed" | "step.failed" }>[];
+    const routed = (s: Pick<RunSummary, "runDir">) => steps(s).filter((e) => e.type === "step.routed") as Extract<EvidenceEvent, { type: "step.routed" }>[];
+
+    it("records the id a Claude step reported and why the model was picked, and nothing for a shell step", async () => {
+      const s = await start(TWO.replace("WRITE out.txt hello", "REPORT_MODEL claude-opus-4-5-20251101\\nWRITE out.txt hello"));
+      expect(s.status).toBe("succeeded");
+      const [agentEnd, shellEnd] = ends(s);
+      expect(agentEnd).toMatchObject({ model: { agent: "claude", provider: "anthropic" }, reportedModel: "claude-opus-4-5-20251101", pick: "flow" });
+      expect(agentEnd).not.toHaveProperty("containerImage");
+      expect(routed(s)[0]).toMatchObject({ pick: "flow" });
+      for (const k of ["model", "reportedModel", "pick", "containerImage"]) expect(shellEnd, k).not.toHaveProperty(k);
+    });
+
+    it("records the id a Codex step reported", async () => {
+      const s = await start("name: cx\nworkspace: inplace\nsteps:\n  - {id: a, type: claude, agent: codex, model: gpt-5, prompt: \"REPORT_MODEL gpt-5-codex\\nSAY hi\"}\n");
+      expect(s.status).toBe("succeeded");
+      expect(ends(s)[0]).toMatchObject({ model: { agent: "codex" }, reportedModel: "gpt-5-codex", pick: "flow" });
+    });
   });
 
   it("records the queue: when a run was queued, who asked, and who cancelled", async () => {
