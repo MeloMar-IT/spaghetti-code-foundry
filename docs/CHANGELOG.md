@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tests (#2190, follow-up of the reliability review of #2174): a chain test for a story whose failed run was replaced by a new run, by a rule or by a person, also while the failed run's record cannot be read for a while: through the scheduler, the engine, the read-back and the error budget (`tests/error-budget-replacement-chain.test.ts`).
 - Tests (#2192, follow-up of the reliability review of #2178): a real risky-check → test-slot test pauses a chain test through the load governor's pause file and checks that the pause counts for no budget, that test-slot moves the start forward, and that the next test keeps its working time.
 - Fixed (#2170, follow-up of the reliability review of #2116): two automatic `/defaults` answers followed by a planner question now request the investigation of the technical questions even when the planner recommended every one of them.
   - **Trigger.** `wantsInvestigation` in `tools/decide-questions.mjs` no longer depends on which questions the round decided. It fires when the text has a technical question that is not a duplicate, and either the loop guard gave up or the watcher answered twice with `/defaults`. The once-per-issue, ambiguous-text and no-technical-question guards are unchanged.
