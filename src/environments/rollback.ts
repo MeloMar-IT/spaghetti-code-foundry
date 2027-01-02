@@ -95,6 +95,7 @@ export async function startRollback(
       rec: a.rec, entry: a.entry, env, by: a.by, body: { ref: claimed.to.commit },
       note: `rollback from commit ${claimed.from.commit}, proposal ${claimed.id}`,
       latestId: claimed.from.deployId,
+      rollbackOf: { deployId: claimed.from.deployId },
     });
   } catch (e) {
     release(githubRepo, env, claimed.id, e instanceof DeployRefused && e.message === NEWER_DEPLOY ? "newer-deploy" : undefined, log);

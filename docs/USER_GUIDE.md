@@ -8935,6 +8935,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/runs` | yes | yes | summary | list runs that are not archived (a user sees their own); `?archived=1` lists the archived ones; `q`, `repo`, `flow`, `status` and `since` narrow the list before the 200-run cap |
 | `GET /api/run-owners` | yes | no | summary | the accounts that have runs, for the owner filter |
 | `GET /api/run-filters` | yes | yes | summary | the repositories and flows of the runs you can see, for the filter menus |
+| `GET /api/delivery-measures` | yes | yes | summary | the four delivery measures (lead time, deploys per day, change failure rate, time to restore) of the production environment over `days` (7 or 30, default 30) for the repositories you can see (an admin: all); optional `repo` (owner/name); with counts and what is left out; no call to GitHub; read-only |
 | `GET /api/outcomes` | yes | yes | summary | the outcome measures of the runs you can see over the last `days` (1 to 90, default 30), with optional `repo` and `flow`, and for an admin `model` (`agent:provider:model`) and `policy` (`id@version`); a user sees no cost, no returning users and no model or policy values |
 | `GET /api/reliability` | yes | no | admin | the reliability targets over 7 and 30 days: for each of stories done without help, release installed in time, develop and main not red, fault found in time and the server answering, its objective, its value, the good and bad events (or minutes), the error budget (allowed, used, left) and whether it is met, with the definition and what is left out; read-only |
 | `GET /api/reliability/rounds` | yes | no | admin | the send-back rounds per story run at the start and over the last 14 days, with Rework after delivery, and the weekly proposals for the top cause with their rounds before and after; read-only |
@@ -12708,6 +12709,28 @@ the steps where runs fail most, and eval results. If one part cannot be loaded, 
 
 A server that waits to restart shows in the
 [health line](#the-health-line), not on the Dashboard.
+
+**Delivery measures (7 and 30 days).** The card sits after **Outcomes** and before **Send-back rounds**. For each
+repository's environment marked `production: true` it has one row for the last 7 days and one for the last 30 days:
+
+- **Lead time (median · 90th percentile)** — from the first commit of a story to the first successful deploy to that
+  environment that contains its change. The number in brackets is the number of stories counted.
+- **Deploys per day** — successful deploys per day of the window, with their count.
+- **Change failure rate** — deploys followed by a failed check or a rollback, divided by all deploys of the window.
+- **Time to restore** — the median time from a failed check to the next passing check or successful rollback, with the
+  count. A failure that is not restored yet is left out.
+
+With fewer than 3 deploys in the window, the row says "not enough data (N of 3 deploys)" and shows no values. Under the
+table the card says what is left out, for example that deploys before a date are not counted because the Foundry did not
+record them, or that a story could not be matched to a deploy. The card does not call GitHub. It reads the delivery
+history (`delivery-history.json` in the data folder) and the records the Foundry already keeps. Lead times are worked out
+with git on this computer, within one 20-second limit; the answer names the repositories the limit did not reach.
+
+The history is written before each deploy, check, watch round and rollback record. If the history cannot be written, that
+record is not saved either, so a deploy, check or watch update can fail when the disk is full. Users see their own
+repositories; an admin sees all of them. The answer is `GET /api/delivery-measures?days=7|30&repo=owner/name`. If the card
+cannot load, it says "Could not load the 7-day delivery measures." (or the 30-day one) with **Retry**, and the rest of
+the Dashboard is shown.
 
 ### Outcomes
 

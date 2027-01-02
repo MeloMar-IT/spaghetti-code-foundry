@@ -65,7 +65,7 @@ const FAMILIES: Readonly<Record<string, Permission | readonly [Permission, Permi
   refinement: ["see-work", "start-work"],
   repos: ["see-work", "manage-repos"],
   "your-turn": ["see-work", "approve"],
-  queue: "see-work", "run-owners": "see-work", "run-filters": "see-work", outcomes: "see-work", "test-times": "see-work", next: "see-work", board: "see-work",
+  queue: "see-work", "run-owners": "see-work", "run-filters": "see-work", outcomes: "see-work", "delivery-measures": "see-work", "test-times": "see-work", next: "see-work", board: "see-work",
   since: "see-work", feed: "see-work", notices: "see-work", clarity: "see-work", search: "see-work",
   help: "ask-foundry",
   watchers: "manage-watchers", "admin/repos/:id/watchers": "manage-watchers", "admin/setting-backups": "manage-watchers", "admin/webhooks": "manage-watchers",

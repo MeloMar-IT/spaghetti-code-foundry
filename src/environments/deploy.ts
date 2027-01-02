@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { appendAuditLocked } from "../auth/audit.js";
+import { recordRollbackLocked } from "./delivery-history.js";
 import { readDeployToken, type DeployTokenRead } from "../auth/deploy-token.js";
 import type { RepoRecord } from "../auth/repos.js";
 import { githubNameOf } from "../auth/repo-url.js";
@@ -57,6 +58,8 @@ export interface DeployAsk {
   note?: string;
   /** The deploy that must still be the environment's latest record when the environment is reserved (a rollback, #1793); otherwise 409. */
   latestId?: string;
+  /** A rollback (#1794): the deploy it goes back from. Its link is written to the delivery history with the reservation. */
+  rollbackOf?: { deployId: string };
 }
 
 export interface DeployPlan {
@@ -221,7 +224,7 @@ export class DeployService {
       ...(a.note ? { reason: a.note.slice(0, 400) } : {}),
     };
     try {
-      this.reserve(p.githubRepo, rec, key, a.latestId);
+      this.reserve(p.githubRepo, rec, key, a.latestId, a.rollbackOf);
     } catch (e) {
       if (e instanceof DeployRefused) this.auditRefusal(a, ref, target, [e.message, a.note].filter(Boolean).join(", "));
       throw e;
@@ -259,7 +262,7 @@ export class DeployService {
   }
 
   /** Under the lock: the environment is free, and the `starting` record is saved. */
-  private reserve(githubRepo: string, rec: DeployRecord, key: string, latestId?: string): void {
+  private reserve(githubRepo: string, rec: DeployRecord, key: string, latestId?: string, rollbackOf?: { deployId: string }): void {
     try {
       this.locked(() => {
         replayPendingLocked();
@@ -269,6 +272,8 @@ export class DeployService {
         // a rollback only replaces the deploy it was proposed for: a newer deploy in between is refused under this same lock
         if (latestId !== undefined && cur?.id !== latestId) throw new DeployRefused(409, NEWER_DEPLOY);
         if (cur?.runId !== undefined) this.priorRuns.set(key, new Set([...(this.priorRuns.get(key) ?? []), cur.runId]));
+        // the rollback link is written with the reservation, before the record (#1794): a failed write refuses the rollback
+        if (rollbackOf) recordRollbackLocked(githubRepo, rec.environment, { deployId: rollbackOf.deployId, rollbackDeployId: rec.id, at: rec.startedAt });
         saveRecord(repos, githubRepo, rec);
         this.busy.add(key);
       });

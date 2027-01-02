@@ -308,3 +308,46 @@ describe("roundsCard", () => {
     expect(card.all("a").find((a) => a.textContent === "Check change #4")!.attrs.href).toBe("https://example.invalid/4");
   });
 });
+
+describe("deliveryCard", () => {
+  const measures = (over: Record<string, unknown> = {}) => ({
+    days: 7, deploys: 4, enough: true,
+    leadTime: { medianMs: 2 * 3_600_000, p90Ms: 5 * 3_600_000, count: 3, notMatched: 0, noStart: 0 },
+    deployFrequency: { perDay: 0.57, count: 4 },
+    changeFailureRate: { value: 0.25, failed: 1, count: 4 },
+    timeToRestore: { medianMs: 1_800_000, count: 1, open: 0 },
+    since: null, partial: false, unreadable: false, ...over,
+  });
+  const answer = (m: unknown, leftOut = "Nothing is left out.") => ({ window: { days: 7 }, repos: [{ repo: "acme/app", environment: "production", measures: m, leftOut }], leftOut: "Nothing is left out." });
+  const rows = (card: FakeElement) => card.all("tr").slice(1).map((r) => r.all("td").map((x) => x.textContent));
+
+  it("shows the four values with their counts from 3 deploys on", () => {
+    const card = ui.deliveryCard(answer(measures()), answer(measures({ days: 30 }))) as FakeElement;
+    expect(card.all("h3")[0]!.textContent).toBe("Delivery measures");
+    expect(card.all("th").map((x) => x.textContent)).toEqual(["Repository", "Window", "Lead time (median · 90th)", "Deploys per day", "Change failure rate", "Time to restore"]);
+    expect(rows(card)[0]).toEqual(["acme/app", "7 days", "2 h · 5 h (3)", "0.57 (4)", "25% (1 of 4)", "30 min (1)"]);
+    expect(rows(card)).toHaveLength(2);
+    expect(card.textContent).toContain("Nothing is left out.");
+  });
+
+  it("says not enough data below 3 final deploys, and shows the sentence of what is left out", () => {
+    const few = measures({ deploys: 2, enough: false });
+    const card = ui.deliveryCard(answer(few, "1 story has no known first-commit time."), answer(few, "1 story has no known first-commit time.")) as FakeElement;
+    expect(rows(card)[0]).toEqual(["acme/app", "7 days", "not enough data (2 of 3 deploys)"]);
+    expect(card.textContent).toContain("1 story has no known first-commit time.");
+    expect(card.textContent).not.toContain("25%");
+  });
+
+  it("shows the empty state when no repository has a production environment", () => {
+    const empty = { window: { days: 7 }, repos: [], leftOut: "Nothing is left out." };
+    expect((ui.deliveryCard(empty, empty) as FakeElement).textContent).toContain("No repository has an environment marked production: true yet.");
+  });
+
+  it("keeps the 7-day row and its omission note when the 30-day answer is missing", () => {
+    const week = answer(measures(), "1 story has no known first-commit time.");
+    const card = ui.deliveryCard(week, undefined) as FakeElement;
+    expect(rows(card)).toEqual([["acme/app", "7 days", "2 h · 5 h (3)", "0.57 (4)", "25% (1 of 4)", "30 min (1)"]]);
+    expect(card.textContent).toContain("7 days, acme/app: 1 story has no known first-commit time.");
+    expect(card.textContent).not.toContain("No repository has an environment marked production");
+  });
+});

@@ -61,6 +61,7 @@ import { mailRoutes } from "./api-mail.js";
 import { copilotTokenRoutes } from "./api-copilot-token.js";
 import { deployTokenRoutes } from "./api-deploy-token.js";
 import { autonomyRoutes } from "./api-autonomy.js";
+import { deliveryMeasureRoutes } from "./api-delivery-measures.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
 import { suppliedAlertSources } from "../alert-sources/contract.js";
@@ -355,7 +356,7 @@ async function platformStillAllowed(ctx: ApiContext, req: IncomingMessage, as: s
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [webhookAdminRoutes, settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, deployRoutes, repoRoutes, epicRoutes, campaignRoutes, campaignControlRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, platformRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, accessReportRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, securityGateRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [webhookAdminRoutes, settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, deployRoutes, repoRoutes, epicRoutes, campaignRoutes, campaignControlRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, platformRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, accessReportRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, deliveryMeasureRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, securityGateRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {

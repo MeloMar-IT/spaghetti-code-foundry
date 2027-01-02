@@ -185,7 +185,7 @@ export function checkAccessVerdict(required: boolean, verdict: AccessVerdict | u
 
 /** The first part of the calls that answer with, or act on, a choice of runs, repositories, sessions, campaigns or items. */
 const LISTS: ReadonlySet<string> = new Set([
-  "runs", "queue", "run-owners", "run-filters", "outcomes", "test-times", "search", "repos", "refinement", "changes", "campaigns", "next", "board", "since", "feed", "notices", "clarity",
+  "runs", "queue", "run-owners", "run-filters", "outcomes", "delivery-measures", "test-times", "search", "repos", "refinement", "changes", "campaigns", "next", "board", "since", "feed", "notices", "clarity",
   "your-turn", "watchers", "admin/repos", "starters",
 ]);
 

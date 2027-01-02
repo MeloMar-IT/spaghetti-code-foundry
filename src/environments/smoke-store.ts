@@ -5,6 +5,7 @@ import { repoIdsOf } from "../auth/repos.js";
 import { RepoError } from "../auth/repo-url.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
 import { environmentsOf } from "./config.js";
+import { recordVerdictLocked } from "./delivery-history.js";
 import { readRepos, recordOf, type DeployRecord } from "./deploy-store.js";
 import { MAX_PATHS } from "./smoke.js";
 
@@ -329,6 +330,8 @@ export function saveCheckLocked(githubRepo: string, env: string, rec: CheckRecor
     ? { op: rec.id, by: rec.by, target: githubRepo.slice(0, 255), detail: smokeAuditDetail(rec, audit.result), result: audit.result }
     : undefined;
   if (owed) next.pendingAudit = owed;
+  // the delivery history first (#1794): a failed write throws here, so the check record is not saved without it
+  if (rec.source === "deploy") recordVerdictLocked(githubRepo, env, { id: rec.id, deployId: rec.sourceId, at: rec.checkedAt, state: rec.state });
   withEntry(repos, key, env, next);
   write(repos);
   if (owed) settle(repos, key, env, next, owed);

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { appendAuditLocked, scanAuditLocked } from "../auth/audit.js";
 import { dataHome, readJsonFile, writeJsonFile } from "../auth/store.js";
+import { recordDeployLocked } from "./delivery-history.js";
 
 /**
  * The stored deploys (#1790): `deploys.json` (the newest deploy of each environment, by GitHub repository) and the journal
@@ -112,6 +113,9 @@ export function siblingOverlaps(
 
 /** Inside withAuthLock: saves one record of the file. */
 export function saveRecord(repos: Repos, githubRepo: string, rec: DeployRecord): void {
+  // every final state passes here (a follower's write, an unknown after a restart, a journal replay): the delivery history is written
+  // first, so a failed history write leaves the record as it was and the journal, if any, is replayed later (#1794)
+  recordDeployLocked(githubRepo, rec);
   repos[githubRepo] = { ...(repos[githubRepo] ?? {}), [rec.environment]: rec };
   writeJsonFile(deploysPath(), { version: 1, repos });
 }

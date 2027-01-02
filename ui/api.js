@@ -599,6 +599,8 @@ export const api = {
       .map((k) => `${k}=${enc(String(p[k]))}`).join("&");
     return req("GET", text ? `/api/outcomes?${text}` : "/api/outcomes");
   },
+  /** The delivery measures over 7 or 30 days (#1794). */
+  deliveryMeasures: (days) => req("GET", `/api/delivery-measures?days=${enc(String(days))}`),
   preview: (id) => req("GET", `/api/repos/${enc(id)}/preview`),
   startPreview: (id, version, runId) => req("POST", `/api/repos/${enc(id)}/preview`, runId ? { version, runId } : { version }),
   stopPreview: (id) => req("DELETE", `/api/repos/${enc(id)}/preview`),

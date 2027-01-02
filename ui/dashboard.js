@@ -217,6 +217,45 @@ export function roundsCard(data) {
       : h("p", { class: "muted" }, "No proposal yet. Each week the top cause of send-back rounds gets one."));
 }
 
+const NOTHING_LEFT_OUT = "Nothing is left out.";
+const timeText = (ms) => (ms === null || ms === undefined ? "—" : durationText(ms));
+const shareText = (v) => (v === null || v === undefined ? "—" : `${Math.round(v * 100)}%`);
+
+/** One row of the delivery card: a repository over one window. Below 3 final deploys only "not enough data" is shown. */
+function deliveryRow(repo, m, label) {
+  const head = [h("td", { class: "mono" }, repo.repo), h("td", {}, label)];
+  if (!m.enough) return h("tr", {}, head, h("td", { colspan: "4", class: "muted" }, `not enough data (${m.deploys} of 3 deploys)`));
+  return h("tr", {}, head,
+    h("td", { class: "mono" }, `${timeText(m.leadTime.medianMs)} · ${timeText(m.leadTime.p90Ms)} (${m.leadTime.count})`),
+    h("td", { class: "mono" }, `${m.deployFrequency.perDay} (${m.deployFrequency.count})`),
+    h("td", { class: "mono" }, `${shareText(m.changeFailureRate.value)} (${m.changeFailureRate.failed} of ${m.changeFailureRate.count})`),
+    h("td", { class: "mono" }, `${timeText(m.timeToRestore.medianMs)} (${m.timeToRestore.count})`));
+}
+
+/**
+ * The delivery measures (#1794) of each repository's production environment over 7 and 30 days. `week` and `month` are the answers of
+ * GET /api/delivery-measures for days=7 and days=30.
+ */
+export function deliveryCard(week, month) {
+  // the repositories of both windows: a window that timed out is not taken as "no repository"
+  const windows = [["7 days", week], ["30 days", month]];
+  const names = [...new Set(windows.flatMap(([, d]) => (d?.repos ?? []).map((r) => r.repo)))].sort((a, b) => a.localeCompare(b));
+  const rows = names.flatMap((name) => windows.map(([label, d]) => {
+    const r = d?.repos?.find((x) => x.repo === name);
+    return r ? deliveryRow({ repo: name }, r.measures, label) : null;
+  })).filter(Boolean);
+  // each window keeps its own omissions, named with the window they belong to
+  const notes = windows.flatMap(([label, d]) => [
+    ...(d?.repos ?? []).filter((r) => r.leftOut && r.leftOut !== NOTHING_LEFT_OUT).map((r) => `${label}, ${r.repo}: ${r.leftOut}`),
+    d?.leftOut && d.leftOut !== NOTHING_LEFT_OUT ? `${label}: ${d.leftOut}` : null,
+  ]).filter(Boolean);
+  return h("div", { class: "card span-all" }, h("h3", {}, "Delivery measures"),
+    names.length
+      ? table(["Repository", "Window", "Lead time (median · 90th)", "Deploys per day", "Change failure rate", "Time to restore"], rows, { caption: "Delivery measures", class: "compact" })
+      : h("p", { class: "muted" }, "No repository has an environment marked production: true yet."),
+    h("p", { class: "muted" }, notes.length ? notes.join(" ") : NOTHING_LEFT_OUT));
+}
+
 const part = (p) => p.then((value) => ({ value }), (error) => ({ error }));
 
 /** The note in place of a part of the dashboard that could not be loaded. `what` is e.g. "evals". */
@@ -226,8 +265,8 @@ export const partNote = (what, error, onRetry) =>
 export async function renderDashboard(main) {
   mount(main, overviewPage({ title: "Dashboard", sections: loadingState("Loading the dashboard…", { rows: 6, shape: "cards" }) }));
   const outcomes = outcomesSection({ load: api.outcomes, note: partNote });
-  const parts = await Promise.all([api.stats(), api.info(), api.evals(), api.watchers(), api.runs(), api.clarity(), api.testTimes(), api.reliabilityRounds()].map(part));
-  const [ps, pinfo, pevals, pwatchers, pruns, pclarity, ptimes, prounds] = parts;
+  const parts = await Promise.all([api.stats(), api.info(), api.evals(), api.watchers(), api.runs(), api.clarity(), api.testTimes(), api.reliabilityRounds(), api.deliveryMeasures(7), api.deliveryMeasures(30)].map(part));
+  const [ps, pinfo, pevals, pwatchers, pruns, pclarity, ptimes, prounds, pweek, pmonth] = parts;
   const retry = () => renderDashboard(main);
   const note = (p, what) => (p.error ? partNote(what, p.error, retry) : null);
   const s = ps.value;
@@ -261,6 +300,9 @@ export async function renderDashboard(main) {
     s ? unreportedNote(s.unreported) : null,
     s ? h("div", { class: "card" }, h("h3", {}, "Cost per day"), costChart(s.byDay), costTable(s.byDay)) : statsNote,
     outcomes.el,
+    pweek.error ? partNote("the 7-day delivery measures", pweek.error, retry) : null,
+    pmonth.error ? partNote("the 30-day delivery measures", pmonth.error, retry) : null,
+    deliveryCard(pweek.value, pmonth.value),
     // only an admin may see it: for anybody else the call answers 403 and the card is left out
     prounds.error ? (prounds.error.status === 403 ? null : partNote("the send-back rounds", prounds.error, retry)) : roundsCard(prounds.value),
     h("div", { class: "dash-grid" },

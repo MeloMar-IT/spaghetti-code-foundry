@@ -203,6 +203,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET run-owners": { path: "run-owners", user: 403, admin: 200 },
   "GET run-filters": { path: "run-filters", user: 200, admin: 200 },
   "GET outcomes": { path: "outcomes", user: 200, admin: 200 },
+  "GET delivery-measures": { path: "delivery-measures", user: 200, admin: 200 },
   "GET reliability": no("reliability", 200),
   "GET reliability/week": no("reliability/week", 200),
   "GET reliability/rounds": no("reliability/rounds", 200),
@@ -2076,6 +2077,11 @@ describe("workspaces", () => {
     expect(sessions.repos).not.toContain("acme/moved");
     const outcomes = await call(ann, "GET", "/api/outcomes?days=90&repo=acme/moved");
     expect(outcomes.text).not.toContain(ids.annB);
+    // the delivery measures (#1794): a repository outside the caller's workspaces is "no such repository", and a wrong window is a 400
+    const delivery = await call(ann, "GET", "/api/delivery-measures?repo=acme/moved");
+    expect([delivery.status, delivery.error()]).toEqual([404, "no such repository"]);
+    expect((await call(ann, "GET", "/api/delivery-measures?days=14")).status).toBe(400);
+    expect((await call(admin, "GET", "/api/delivery-measures?days=7")).status).toBe(200);
     expect(await runIds(bob)).toEqual([ids.bobB]);
   });
 

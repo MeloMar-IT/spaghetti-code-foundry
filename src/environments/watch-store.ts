@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { RepoError } from "../auth/repo-url.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
+import { recordWatchLocked } from "./delivery-history.js";
 
 /**
  * The watch after a deploy (#1793): `deploy-watch.json`, by GitHub repository (lower case) and environment. An entry holds `goods` (the
@@ -145,7 +146,10 @@ export function updateEntryLocked(githubRepo: string, env: string, fn: (e: Entry
   else {
     if (!Object.hasOwn(envs, env) && Object.keys(envs).length >= MAX_ENVS) throw new RepoError("limit", "too many environments have a watch");
     if (!repos[key] && Object.keys(repos).length >= MAX_REPOS) throw new RepoError("limit", "too many repositories have a watch");
-    envs[env] = EntrySchema.parse(next);
+    const parsed = EntrySchema.parse(next);
+    // the delivery history first (#1794): a failed write throws here, so the rounds are not saved without it
+    recordWatchLocked(githubRepo, env, cur, parsed, new Date().toISOString());
+    envs[env] = parsed;
   }
   const all: WatchRepos = { ...repos, [key]: envs };
   if (Object.keys(envs).length === 0) delete all[key];

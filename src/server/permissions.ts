@@ -49,7 +49,7 @@ export interface Rule {
 export type RuleScope = "admin" | "run" | "repo" | "repo-name" | "session" | "list" | "none" | "fault";
 
 /** The scope of every `yes` rule that is not a `repo`, `session` or `none` rule by its path (see scopeOfYes). */
-const LIST_PATHS = new Set(["feed", "changes", "queue", "runs", "run-filters", "outcomes", "test-times", "search", "repos", "refinement", "refinement/backlog", "help/context", "help/conversations/:id/actions", "help/conversations/:id/actions/confirm", "help/conversations/:id/handoffs"]);
+const LIST_PATHS = new Set(["feed", "changes", "queue", "runs", "run-filters", "outcomes", "delivery-measures", "test-times", "search", "repos", "refinement", "refinement/backlog", "help/context", "help/conversations/:id/actions", "help/conversations/:id/actions/confirm", "help/conversations/:id/handoffs"]);
 const NONE_PATHS = new Set(["plugins/ui","flows", "password", "me/view", "account/metrics-sharing", "account/metrics-sharing/preview", "account/mail-notifications", "account/second-factor", "account/second-factor/confirm", "account/second-factor/off", "account/second-factor/recovery-codes", "credentials", "credentials/:id", "identity/start", "identity/callback", "identity/finish", "repos/methods", "onboarding/progress"]);
 
 function scopeOfYes(path: string): RuleScope | undefined {
@@ -132,6 +132,7 @@ export const RULES: Rule[] = [
   r("GET", "runs", "yes", "list runs that are not archived (a user sees their own); `?archived=1` lists the archived ones; `q`, `repo`, `flow`, `status` and `since` narrow the list before the 200-run cap"),
   r("GET", "run-owners", "no", "the accounts that have runs, for the owner filter"),
   r("GET", "run-filters", "yes", "the repositories and flows of the runs you can see, for the filter menus"),
+  r("GET", "delivery-measures", "yes", "the four delivery measures (lead time, deploys per day, change failure rate, time to restore) of the production environment over `days` (7 or 30, default 30) for the repositories you can see (an admin: all); optional `repo` (owner/name); with counts and what is left out; no call to GitHub; read-only"),
   r("GET", "outcomes", "yes", "the outcome measures of the runs you can see over the last `days` (1 to 90, default 30), with optional `repo` and `flow`, and for an admin `model` (`agent:provider:model`) and `policy` (`id@version`); a user sees no cost, no returning users and no model or policy values"),
   r("GET", "reliability", "no", "the reliability targets over 7 and 30 days: for each of stories done without help, release installed in time, develop and main not red, fault found in time and the server answering, its objective, its value, the good and bad events (or minutes), the error budget (allowed, used, left) and whether it is met, with the definition and what is left out; read-only"),
   r("GET", "reliability/rounds", "no", "the send-back rounds per story run at the start and over the last 14 days, with Rework after delivery, and the weekly proposals for the top cause with their rounds before and after; read-only"),

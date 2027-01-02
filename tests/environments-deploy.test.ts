@@ -11,7 +11,10 @@ import {
   BAD_REF, deployBody, DeployRefused, DeployService, deploysPath, deploysPendingPath, DISPATCH_FAILED, DISPATCH_UNKNOWN, NO_TOKEN, NOT_ON_BRANCH,
   type DeployAsk, type DeployServiceOptions,
 } from "../src/environments/deploy.js";
+import { STORE_FAILED } from "../src/environments/deploy-text.js";
 import { GitHubFailed, type DeployGitHub, type DispatchBody } from "../src/environments/deploy-github.js";
+import { deliveryHistoryPath, readDeliveryHistory } from "../src/environments/delivery-history.js";
+import { recordOf, readRepos } from "../src/environments/deploy-store.js";
 
 // The auth lock, with two faults a test can switch on: `down` (the lock cannot be had) and `noUnlock` (the work is done, the release fails).
 const lock = { down: false, noUnlock: false, stuck: false };
@@ -702,5 +705,55 @@ describe("the note of a request and the latest-deploy guard (#1793)", () => {
     expect(record().id).toBe(first);
     expect((await s.start(ask("develop", { latestId: first, note: NOTE }))).state).toBe("queued");
     expect(gh.dispatches).toHaveLength(1);
+  });
+});
+
+// The delivery history (#1794) on the real DeployService: a dispatch that fails is a final deploy in the history, and a rollback's link is
+// written with its reservation, so a failed write refuses the rollback.
+describe("the delivery history of deploys", () => {
+  it("keeps a failed dispatch in the history after a newer deploy replaces the record", async () => {
+    gh.dispatchImpl = async () => {
+      throw new GitHubFailed("failed");
+    };
+    const s = make();
+    await s.start(ask(DEV)).catch(() => undefined);
+    const failedId = recordOf(readRepos(), REPO, "staging")?.id;
+    expect(failedId).toBeDefined();
+    gh.dispatchImpl = async () => ({ runId: 78, url: `https://github.com/${REPO}/actions/runs/78` });
+    await s.start(ask(DEV)).catch(() => undefined);
+    expect(recordOf(readRepos(), REPO, "staging")?.id).not.toBe(failedId);
+    const deploys = (readDeliveryHistory(REPO, "staging")?.events ?? []).filter((e) => e.kind === "deploy");
+    expect(deploys).toContainEqual(expect.objectContaining({ id: failedId, state: "failed" }));
+  });
+
+  it("links a rollback to the deploy it goes back from, with its reservation", async () => {
+    gh.dispatchImpl = async () => {
+      throw new GitHubFailed("failed");
+    };
+    const s = make();
+    await s.start(ask(DEV)).catch(() => undefined);
+    const from = recordOf(readRepos(), REPO, "staging")!.id;
+    gh.onMain.add(MAIN);
+    gh.dispatchImpl = async () => ({ runId: 79 });
+    await s.start(ask(MAIN, { latestId: from, rollbackOf: { deployId: from } })).catch(() => undefined);
+    const rollbackDeployId = recordOf(readRepos(), REPO, "staging")!.id;
+    const rollbacks = (readDeliveryHistory(REPO, "staging")?.events ?? []).filter((e) => e.kind === "rollback");
+    expect(rollbacks).toEqual([expect.objectContaining({ kind: "rollback", id: rollbackDeployId, deployId: from, rollbackDeployId })]);
+  });
+
+  it("refuses a rollback when the history cannot be written, and keeps the deploy record as it was", async () => {
+    gh.dispatchImpl = async () => {
+      throw new GitHubFailed("failed");
+    };
+    const s = make();
+    await s.start(ask(DEV)).catch(() => undefined);
+    const from = recordOf(readRepos(), REPO, "staging")!.id;
+    gh.onMain.add(MAIN);
+    const before = stored();
+    writeFileSync(deliveryHistoryPath(), "{ not json");
+    const e = await refused(s.start(ask(MAIN, { latestId: from, rollbackOf: { deployId: from } })));
+    expect([e.status, e.message]).toEqual([503, STORE_FAILED]);
+    expect(stored()).toBe(before);
+    expect(readFileSync(deliveryHistoryPath(), "utf8")).toBe("{ not json");
   });
 });
