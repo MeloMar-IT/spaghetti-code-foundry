@@ -62,6 +62,8 @@ export interface StepRecord {
   slotWaitMs?: number;
   /** Time (ms) the step waited in tools/area-lock for a lock another run held, over all its tries; its time limit still counts it. Absent on older runs and steps that did not wait. */
   lockWaitMs?: number;
+  /** Time (ms) the step waited for its tests on GitHub (the github_tests helper step), over all its tries; not the step's own work. Absent on older runs and steps that did not ask GitHub. */
+  githubWaitMs?: number;
   /** Time (ms) an AI step lost to the network: tries that failed because the service could not be reached, and the waits before the next try. Absent on older runs, shell steps and steps without an outage. */
   netLostMs?: number;
   /** Time (ms) test runs of the step were paused while the machine was overloaded (shell steps); the time limit does not count it. Absent on older runs, agent steps and steps that were not paused. */

@@ -220,6 +220,13 @@ describe("slow visits leave out the wait for a test slot", () => {
     for (const bad of [-MIN, NaN, null, "x"]) expect(judged(60, { slotWaitMs: bad })[0]!.durationMs).toBe(60 * MIN);
   });
 
+  it("takes the wait for the tests on GitHub off the working time (#2177)", () => {
+    expect(workMs({ durationMs: 100 * MIN, slotWaitMs: 10 * MIN, lockWaitMs: 10 * MIN, githubWaitMs: 30 * MIN })).toBe(50 * MIN);
+    expect(workMs({ durationMs: 10 * MIN, githubWaitMs: 30 * MIN })).toBe(0);
+    for (const bad of [-MIN, NaN, null, "x"]) expect(workMs({ durationMs: 60 * MIN, githubWaitMs: bad as never })).toBe(60 * MIN);
+    expect(judged(60, { githubWaitMs: 50 * MIN })).toEqual([]);
+  });
+
   it("takes the wait for a lock of another run off the judged visit (#1499)", () => {
     expect(workMs({ durationMs: 60 * MIN, lockWaitMs: 50 * MIN })).toBe(10 * MIN);
     expect(workMs({ durationMs: 60 * MIN, slotWaitMs: 30 * MIN, pausedMs: 20 * MIN, lockWaitMs: 30 * MIN })).toBe(0);

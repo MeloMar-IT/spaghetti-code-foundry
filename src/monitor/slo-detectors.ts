@@ -125,7 +125,7 @@ export function stoppedAtOwnLimit(v: StepVisit, limitMinutes: number): boolean {
 const stepLatencyP95: Detector = {
   name: "step-latency-p95",
   repair: "auto",
-  description: "At least 2 visits of a step and its p95 are above the limit, without slot waits and pauses. A visit stopped at its step's own time limit does not count, unless that limit is above this one or the run went over it by 5 minutes.",
+  description: "At least 2 visits of a step and its p95 are above the limit, without slot, GitHub-test waits and pauses. A visit stopped at its step's own time limit does not count, unless that limit is above this one or the run went over it by 5 minutes.",
   slo: {
     owner: "admin",
     threshold: (c) => `p95 above ${c.step_latency_p95.minutes} minutes of working time per full test run, from at least ${plural(c.step_latency_p95.min_visits, "visit")}, with at least ${Math.min(MIN_SLOW_VISITS, c.step_latency_p95.min_visits)} above it (a visit stopped at its step's own time limit of at most ${c.step_latency_p95.minutes} minutes does not count)`,

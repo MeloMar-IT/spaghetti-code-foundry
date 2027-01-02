@@ -861,6 +861,19 @@ describe("files", () => {
       expect(find("step-latency-p95", { measures })).toEqual([]);
     });
 
+    it("measures a visit without its wait for the tests on GitHub (#2177)", async () => {
+      expect((await measure({ durationMs: 110 * MIN, githubWaitMs: 50 * MIN })).durationMs).toBe(60 * MIN);
+      expect((await measure({ durationMs: 5 * MIN, githubWaitMs: -5 })).durationMs).toBe(5 * MIN);
+      expect((await measure({ durationMs: 5 * MIN, githubWaitMs: "x" })).durationMs).toBe(5 * MIN);
+      const mk = (extra: object) => [1, 2, 3, 4, 5].map((n) => rec({ id: "baseline_tests", visit: n, startedAt: iso(at(150 * MIN)), durationMs: 110 * MIN, ...extra }));
+      const withWait = makeRun({ history: mk({ githubWaitMs: 50 * MIN }) as never }, []);
+      const m1 = (await new SloInputCache().build([withWait], stamps([withWait]), NOW, config)).measures;
+      expect(find("step-latency-p95", { measures: m1 })).toEqual([]);
+      const without = makeRun({ history: mk({}) as never }, []);
+      const m2 = (await new SloInputCache().build([without], stamps([without]), NOW, config)).measures;
+      expect(find("step-latency-p95", { measures: m2 }).length).toBe(1);
+    });
+
     it("ignores unusable waits and never goes below 0", async () => {
       expect((await measure({ durationMs: 5 * MIN, slotWaitMs: -5 })).durationMs).toBe(5 * MIN);
       expect((await measure({ durationMs: 5 * MIN, slotWaitMs: "x" })).durationMs).toBe(5 * MIN);
