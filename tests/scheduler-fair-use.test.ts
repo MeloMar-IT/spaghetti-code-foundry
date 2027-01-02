@@ -13,6 +13,10 @@ import { setCap } from "../src/ops/caps.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
 import { waitForFile } from "./helpers/gate-wait.js";
 
+// A started run begins a background scan of the block files (its deadline timer is unref'd and lives until the scan ends). These tests
+// count the scheduler's own timers under fake timers, so that unrelated scan is left out here; tests/evidence-provenance.test.ts covers it.
+vi.mock("../src/evidence/provenance-blocks.js", async (original) => ({ ...(await original<typeof import("../src/evidence/provenance-blocks.js")>()), startBlockProvenance: () => {} }));
+
 const PLAIN = parseFlow(`name: plain
 workspace: empty
 steps:
