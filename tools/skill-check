@@ -19,20 +19,27 @@ const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["
 const lines = (s) => s.split("\n").filter(Boolean);
 
 try {
-  const { checkSkillFolder, fillSuiteDefaults, CHANGELOG_PATHS } = await import(new URL("../dist/skill-eval/write-check.js", import.meta.url).href);
+  const { checkSkillFolder, fillSuiteDefaults, LINE_FILE_PATHS } = await import(new URL("../dist/skill-eval/write-check.js", import.meta.url).href);
   // the sections every suite of a skill library has the same are filled in first, so the writer need not write them
   const filled = fillSuiteDefaults(join(process.cwd(), "skills", name, "evals", "suite.yaml"));
   // `--no-renames`: a rename is a delete and an add, so the old path outside the folder counts too
   const changed = new Set(git("diff", "--name-only", "--no-renames", base).split("\n").filter(Boolean));
   for (const p of lines(git("ls-files", "--others", "--exclude-standard"))) changed.add(p);
   const ignored = lines(git("ls-files", "--others", "--ignored", "--exclude-standard", "--", `skills/${name}`));
-  const changelogs = CHANGELOG_PATHS.filter((p) => {
+  // the line files (changelogs, the README index) the repository has at the base commit: the writer may add lines to them, and only add
+  const changelogs = LINE_FILE_PATHS.filter((p) => {
     try {
       git("cat-file", "-e", `${base}:${p}`);
       return true;
     } catch {
       return false;
     }
+  });
+  const lineFileRemovals = changelogs.map((path) => {
+    // numstat: "<added>\t<removed>\t<path>"; a binary file shows "-" and counts as changed
+    const [, removed] = git("diff", "--numstat", base, "--", path).split("\t");
+    const n = removed === undefined ? 0 : removed === "-" ? 1 : Number.parseInt(removed, 10);
+    return { path, removed: Number.isNaN(n) ? 1 : n };
   });
   // a change: the version at the base commit, so the new version must be higher (the old folder is unpacked outside the clone)
   let baseVersion;
@@ -50,7 +57,7 @@ try {
   } catch {
     baseVersion = undefined; // a new skill: no version rule
   }
-  const { problems, notes } = checkSkillFolder(join(process.cwd(), "skills", name), name, { changed: [...changed].sort(), changelogs, ignored, ...(baseVersion ? { baseVersion } : {}) });
+  const { problems, notes } = checkSkillFolder(join(process.cwd(), "skills", name), name, { changed: [...changed].sort(), changelogs, lineFileRemovals, ignored, ...(baseVersion ? { baseVersion } : {}) });
   for (const p of problems) console.log(`PROBLEM ${p.replace(/\s+/g, " ")}`);
   for (const k of filled) console.log(`NOTE evals/suite.yaml: added the default ${k}: section`);
   for (const n of notes) console.log(`NOTE ${n.replace(/\s+/g, " ")}`);

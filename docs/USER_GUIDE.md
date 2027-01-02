@@ -9958,11 +9958,18 @@ The `skill-write` flow turns an issue of a skill library into a skill on `main`:
 4. **Screen.** Each sample task runs once without the skill. A task that passes is too easy and goes back to the writer, at most twice.
 5. **Measure.** The sample tasks run with and without the skill (see [Measure the effect of a skill](#measure-the-effect-of-a-skill)). The first result without effect sends the tasks back to the writer once; the second asks the owner on the issue. The screen and measure steps start agents, so they get the sign-in an agent step gets: the owner's AI account, else the token stored with `scf auth set-token`. No other shell step gets it.
 6. **Review.** A reviewer sorts its points under **Blocking**, **Worth fixing later** and **For a person**. It approves when nothing blocks. The first review with blocking points goes back to the writer; the second asks the owner.
-7. **Publish.** The measured folder is committed to `main`, and the issue gets the scores and the review notes that did not block, then is closed.
+7. **Publish.** The measured folder is committed to `main`, and the issue gets the scores and the review notes that did not block, then is closed. The commit also adds one line for the skill to the index `README.md` and one line to the changelog, when the repository has them. Nothing else of those files changes.
 
 A published skill reaches runs only through its skill library's release: the library is checked, the release waits, and the owner approves it under **Approved releases** (see [Skill library sources](#skill-library-sources)). The library path never approves, promotes or signs by itself.
 
 A reply on the issue resumes the run at the start, and the run keeps the draft it wrote: the writer builds on it with the answer instead of starting over. The agent runs of the screen and the measurement count toward the run's cost; the flow's budget is $40.
+
+**Runs of one library at the same time.** Skill runs of one skill library work in parallel, within the normal `concurrency` limit of the Foundry: three issues for three different skills plan, write, screen, measure and review at the same time. Only two steps take turns:
+
+- **Publishing.** One run at a time fetches the newest `main`, adds its skill folder and its index lines, checks the result and pushes. When the index or a changelog changed on `main` in between, both sets of added lines are kept (the files are merged by union, and a line is never changed or removed). The publish turn is given back on every exit, also when the publish fails. A run waits up to 30 minutes for the turn; a run that cannot get it stops and can be resumed.
+- **Two runs for the same skill.** Runs that name the same skill folder take turns from the start of the wait. When another run published that skill while this run worked, the draft is dropped and the run starts again from the newest `main`: it goes back to `clone`, plans and writes the skill again. A kept draft is never put over a newer `main` for the same skill.
+
+A run that finds the skill changed on `main` when it publishes stops with "start a new run" and does not overwrite the other run. Runs started before this change keep their saved settings and still take one turn at a time for the whole library.
 
 A skill that fails a gate in an automatic update of a library source (#775) gets one issue, `Skill <id> failed the <gate> gate`, in the source's repository. The issue has the label `skills.authoring.label`, so the `skill-write` flow picks it up. See [Skill library sources](#skill-library-sources).
 

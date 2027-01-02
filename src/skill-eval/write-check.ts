@@ -15,6 +15,11 @@ export const SKILL_WRITE_LIMITS = { descriptionChars: 1024, skillMdBytes: 65536,
 export const SKILL_TOP_LEVEL: readonly string[] = ["SKILL.md", "references", "scripts", "assets", "evals", "LICENSE", "LICENSE.md", "LICENSE.txt"];
 /** A changelog the repository already has may get a line from the writer. */
 export const CHANGELOG_PATHS: readonly string[] = ["CHANGELOG.md", "docs/CHANGELOG.md"];
+/**
+ * Files that only ever get added lines from the writer: the changelogs and the index of the library (README.md). Runs that meet at
+ * publish keep both lines (a union merge), so a changed or removed line would be lost or would conflict.
+ */
+export const LINE_FILE_PATHS: readonly string[] = [...CHANGELOG_PATHS, "README.md"];
 
 const NAME_RE = SKILL_ID_RE;
 // Local hosts and the reserved example names (RFC 2606): example.com/.org/.net and the example, test, invalid and localhost suffixes.
@@ -45,16 +50,23 @@ export function localOrExampleHost(host: string): boolean {
     || [...EXAMPLE_HOSTS].some((h) => host.endsWith(`.${h}`)) || INTERNAL_SUFFIXES.some((s) => host.endsWith(s));
 }
 
-/** Every path changed against the base commit must be inside `skills/<name>/` or a changelog the repository already has. */
+/** Every path changed against the base commit must be inside `skills/<name>/` or a line file (changelog, README.md) the repository already has. */
 export function changeProblems(name: string, changed: readonly string[], changelogs: readonly string[] = []): string[] {
   const out: string[] = [];
   const prefix = `skills/${name}/`;
   for (const p of changed) {
     if (p.startsWith(prefix) && !p.slice(prefix.length).split("/").includes("..")) continue;
-    if (CHANGELOG_PATHS.includes(p) && changelogs.includes(p)) continue;
+    if (LINE_FILE_PATHS.includes(p) && changelogs.includes(p)) continue;
     out.push(`changed outside skills/${name}/: ${p.slice(0, 120)}`);
   }
   return out;
+}
+
+/** A line file (changelog, README.md) may only get added lines: one that lost or changed a line fails. `removed` is the count of `git diff --numstat`. */
+export function lineFileProblems(stats: readonly { path: string; removed: number }[]): string[] {
+  return stats
+    .filter((s) => s.removed > 0)
+    .map((s) => `${s.path.slice(0, 120)}: only add lines (one for this skill); ${s.removed} lines were changed or removed`);
 }
 
 /** Name, description and size of SKILL.md, and the top-level entries of the folder. */
@@ -157,8 +169,10 @@ export function fillSuiteDefaults(file: string): string[] {
 export interface SkillCheckInput {
   /** Paths changed against the base commit (committed, staged, unstaged, untracked; renames as two paths). */
   changed?: readonly string[];
-  /** Changelogs that exist at the base commit. */
+  /** Line files (changelogs, README.md) that exist at the base commit. */
   changelogs?: readonly string[];
+  /** Per line file: the lines removed or changed against the base commit. */
+  lineFileRemovals?: readonly { path: string; removed: number }[];
   /** Files in the folder that git ignores. */
   ignored?: readonly string[];
   /** The version of the skill at the base commit; set for a change. The new version must be higher. */
@@ -168,7 +182,7 @@ export interface SkillCheckInput {
 /** All checks for the folder `dir` (the skill folder on disk). Problems fail the check, notes do not. */
 export function checkSkillFolder(dir: string, name: string, input: SkillCheckInput = {}): { problems: string[]; notes: string[] } {
   if (!NAME_RE.test(name)) return { problems: formatProblems(name, []), notes: [] };
-  const problems = [...changeProblems(name, input.changed ?? [], input.changelogs ?? [])];
+  const problems = [...changeProblems(name, input.changed ?? [], input.changelogs ?? []), ...lineFileProblems(input.lineFileRemovals ?? [])];
   for (const p of input.ignored ?? []) problems.push(`${p.slice(0, 120)} is ignored by git and would not be published`);
   const loaded = loadLocalSkill(dir);
   problems.push(...loaded.problems.filter((p) => !p.startsWith("normalize: ")));

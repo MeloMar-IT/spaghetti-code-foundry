@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadLocalSkill, readSkillFolder } from "../src/skill-eval/package.js";
-import { changeProblems, checkSkillFolder, credentialProblems, endpointProblems, fillSuiteDefaults, formatProblems, SKILL_WRITE_LIMITS, SUITE_DEFAULT_SECTIONS } from "../src/skill-eval/write-check.js";
+import { changeProblems, checkSkillFolder, credentialProblems, endpointProblems, fillSuiteDefaults, formatProblems, LINE_FILE_PATHS, lineFileProblems, SKILL_WRITE_LIMITS, SUITE_DEFAULT_SECTIONS } from "../src/skill-eval/write-check.js";
 import { describedInDocs } from "../src/skill-eval/package.js";
 import { SKILL_LIMITS } from "../src/skills/schema.js";
 
@@ -93,6 +93,21 @@ describe("changed files", () => {
     expect(changeProblems("demo-skill", ["CHANGELOG.md"], ["CHANGELOG.md"])).toEqual([]);
     expect(changeProblems("demo-skill", ["docs/CHANGELOG.md"], ["CHANGELOG.md"])).toHaveLength(1);
     expect(changeProblems("demo-skill", ["skills/other-skill/SKILL.md", "skills/demo-skill-2/SKILL.md"])).toHaveLength(2);
+  });
+
+  it("allows the README index only when the repository has one at the base", () => {
+    expect(changeProblems("demo-skill", ["README.md"], ["README.md"])).toEqual([]);
+    expect(changeProblems("demo-skill", ["README.md"], [])).toHaveLength(1);
+    expect(changeProblems("demo-skill", ["docs/README.md"], ["README.md"])).toHaveLength(1);
+    expect(LINE_FILE_PATHS).toEqual(["CHANGELOG.md", "docs/CHANGELOG.md", "README.md"]);
+  });
+
+  it("flags a line file with a changed or removed line, and only that", () => {
+    expect(lineFileProblems([{ path: "README.md", removed: 0 }, { path: "CHANGELOG.md", removed: 0 }])).toEqual([]);
+    const out = lineFileProblems([{ path: "README.md", removed: 1 }, { path: "CHANGELOG.md", removed: 0 }]);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatch(/^README\.md: only add lines/);
+    expect(check({ lineFileRemovals: [{ path: "docs/CHANGELOG.md", removed: 2 }] }).problems.join("\n")).toMatch(/docs\/CHANGELOG\.md: only add lines.*2 lines/);
   });
 
   it("counts a rename out of the folder and an ignored file inside it", () => {
