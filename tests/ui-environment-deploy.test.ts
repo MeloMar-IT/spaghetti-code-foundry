@@ -10,6 +10,8 @@ interface Call {
 }
 interface Opts {
   deploy?: unknown;
+  rollback?: unknown;
+  onChange?: () => void;
   readOnly?: boolean;
   a: unknown;
   ask: (o: { title: string; text: string; confirm: string }) => Promise<boolean>;
@@ -18,6 +20,7 @@ interface Opts {
 interface Module {
   deployControls: (repoId: string, env: string, o: Opts) => FakeElement;
   deployText: (d: unknown) => string;
+  rollbackText: (r: unknown) => string;
 }
 
 const COMMIT = "abcdef1234567890abcdef1234567890abcdef12";
@@ -143,6 +146,83 @@ describe("the Deploy control", () => {
     expect(bad.all("a")).toHaveLength(0);
     const odd = build({ deploy: { state: "unknown", ref: "main", commit: COMMIT, reason: "check the Actions page" } });
     expect(odd.textContent).toContain("Deploy: unknown: check the Actions page");
+  });
+});
+
+describe("the rollback proposal (#1793)", () => {
+  const DEPLOY_ID = "11111111-1111-4111-8111-111111111111";
+  const proposal = { id: "p1", environment: "staging", deploymentId: DEPLOY_ID, from: COMMIT, to: "1234567890abcdef1234567890abcdef12345678", failing: "/health", at: "2030-01-01T00:00:00Z" };
+  let sent: string[];
+  let failWith: Error | undefined;
+  const a = {
+    ...api,
+    rollbackEnvironment: async (id: string, env: string, deploymentId: string) => {
+      sent.push(`rollback ${id} ${env} ${deploymentId}`);
+      if (failWith) throw failWith;
+      return { deploy: { environment: env, state: "queued", ref: "1234567", commit: proposal.to } };
+    },
+    dismissRollback: async (id: string, env: string, deploymentId: string) => {
+      sent.push(`dismiss ${id} ${env} ${deploymentId}`);
+      if (failWith) throw failWith;
+      return { rollbacks: [] };
+    },
+  };
+  const named = (el: FakeElement, text: string) => el.all("button").find((b) => b.textContent === text);
+  beforeEach(() => {
+    sent = [];
+    failWith = undefined;
+  });
+
+  it("says the failing check and the two short commits", () => {
+    expect(mod.rollbackText(proposal)).toBe("Rollback proposed: /health failed twice in a row after the deploy of abcdef1. Roll back to 1234567?");
+    expect(mod.rollbackText({ from: COMMIT, to: COMMIT })).toContain("the app failed twice");
+  });
+
+  it("asks first: without a yes nothing is sent, with a yes the rollback goes out and the page is told", async () => {
+    let changed = 0;
+    const el = build({ a, rollback: proposal, onChange: () => { changed++; } });
+    expect(el.textContent).toContain("Rollback proposed: /health failed twice");
+    answer = false;
+    named(el, "Roll back…")!.click();
+    await settled();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.text).toContain("1234567");
+    expect(sent).toEqual([]);
+    expect(changed).toBe(0);
+    answer = true;
+    named(el, "Roll back…")!.click();
+    await settled();
+    expect(sent).toEqual([`rollback r1 staging ${DEPLOY_ID}`]);
+    expect(changed).toBe(1);
+    expect(el.textContent).toContain("Deploy: queued");
+  });
+
+  it("dismisses without a question, and tells the page", async () => {
+    let changed = 0;
+    const el = build({ a, rollback: proposal, onChange: () => { changed++; } });
+    named(el, "Dismiss")!.click();
+    await settled();
+    expect(asked).toEqual([]);
+    expect(sent).toEqual([`dismiss r1 staging ${DEPLOY_ID}`]);
+    expect(changed).toBe(1);
+  });
+
+  it("shows only the line when read-only", () => {
+    const el = build({ a, rollback: proposal, readOnly: true });
+    expect(el.textContent).toContain("Rollback proposed");
+    expect(named(el, "Roll back…")).toBeUndefined();
+    expect(named(el, "Dismiss")).toBeUndefined();
+  });
+
+  it("says plainly when the rollback or the dismissal is refused", async () => {
+    failWith = new Error("a newer deploy exists");
+    const el = build({ a, rollback: proposal });
+    named(el, "Roll back…")!.click();
+    await settled();
+    expect(el.textContent).toContain("Could not roll back.");
+    named(el, "Dismiss")!.click();
+    await settled();
+    expect(el.textContent).toContain("Could not dismiss the proposal.");
   });
 });
 

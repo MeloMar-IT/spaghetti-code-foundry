@@ -317,6 +317,9 @@ export const api = {
   repoEnvironments: (id, issues) => req("GET", `/api/repos/${enc(id)}/environments${Array.isArray(issues) && issues.length ? `?issues=${issues.map((n) => enc(String(n))).join(",")}` : ""}`),
   deployEnvironment: (id, env, ref, dryRun) => req("POST", `/api/repos/${enc(id)}/environments/${enc(env)}/deploy`, dryRun ? { ref, dryRun: true } : { ref }),
   repoDeploys: (id) => req("GET", `/api/repos/${enc(id)}/deploys`),
+  // the rollback proposal after a deploy (#1793): `deploymentId` is the earlier deploy the proposal names
+  rollbackEnvironment: (id, env, deploymentId) => req("POST", `/api/repos/${enc(id)}/environments/${enc(env)}/rollback`, { deploymentId }),
+  dismissRollback: (id, env, deploymentId) => req("POST", `/api/repos/${enc(id)}/environments/${enc(env)}/rollback/dismiss`, { deploymentId }),
   // `preview` (#1791): the name of the preview environment, "" or null to clear it; left out (undefined) it is not sent, so it stays
   setRepoEnvironments:(id, environments, preview) => req("PUT", `/api/admin/repos/${enc(id)}/environments`, preview === undefined ? { environments } : { environments, preview_environment: preview === "" ? null : preview }),
   repoRunImage: (id) => req("GET", `/api/repos/${enc(id)}/run-image`),

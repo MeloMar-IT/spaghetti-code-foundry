@@ -1,5 +1,10 @@
 import { findOwnedProject, findOwnedRepo, getRepo, type RepoRecord } from "../auth/repos.js";
 import { getUser, type Grant, type User } from "../auth/users.js";
+import { platformHostOf } from "../code-platforms/project.js";
+import { hostOfRepoName } from "../code-platforms/stored-host.js";
+import { ownedRunRecord } from "./run-record.js";
+import { GITHUB_HOST } from "../auth/repo-url.js";
+import type { Config } from "../config.js";
 import type { RunBrief } from "../engine/state.js";
 import type { Session } from "../refinement/store.js";
 import { getSession } from "../refinement/store.js";
@@ -109,7 +114,8 @@ function runReaches(grants: readonly Grant[] | undefined, userId: string, find: 
   let rec: RepoRecord | undefined;
   try {
     const { name, id } = find();
-    rec = id !== undefined ? getRepo(id) : name !== undefined ? findOwnedRepo(userId, name) : undefined;
+    // a name on a plugin platform host (#2008) is looked up on that host only
+    rec = id !== undefined ? getRepo(id) : name !== undefined ? findOwnedRepo(userId, name, hostOfRepoName(name) ?? GITHUB_HOST) : undefined;
   } catch {
     return false;
   }
@@ -181,8 +187,18 @@ const withPlatform = (user: Who, rec: RepoRecord | undefined, need: Need | "unch
   rec && (need === "unchecked" || platformAllows(user, { rec }, need)) ? rec : undefined;
 
 /** findOwnedRepo, but only when the record is in the caller's workspaces and the GitHub login may `need` it (default: write). */
-export function findScopedRepo(user: Who, name: string, need: Need | "unchecked" = "write"): RepoRecord | undefined {
-  return withPlatform(user, repoInScope(user, findOwnedRepo(user.id, name)), need);
+export function findScopedRepo(user: Who, name: string, need: Need | "unchecked" = "write", host?: string): RepoRecord | undefined {
+  return withPlatform(user, repoInScope(user, host === undefined ? findOwnedRepo(user.id, name) : findOwnedRepo(user.id, name, host)), need);
+}
+
+/** findScopedRepo for a run's repository: on a plugin platform host (#2008) only the caller's record on that host counts. */
+export function findScopedRunRepo(
+  user: Who,
+  name: string,
+  config: Partial<Pick<Config, "code_platform" | "code_platform_hosts">>,
+  need: Need | "unchecked" = "write",
+): RepoRecord | undefined {
+  return findScopedRepo(user, name, need, platformHostOf(config, name)?.host);
 }
 
 /** findOwnedProject, but only when the record is in the caller's workspaces and the GitHub login may `need` it (default: write). */
@@ -266,7 +282,8 @@ const UNKNOWN: PlatformTarget = { name: "unknown/unknown" };
 /** The record of a repository given by id or by name (of one owner), or its name when there is no record. */
 function targetOfRepo(owner: string | undefined, name: string | undefined, id?: string): PlatformTarget | undefined {
   try {
-    const rec = id !== undefined ? getRepo(id) : name !== undefined && owner !== undefined ? findOwnedProject(owner, name) : undefined;
+    // a name on a plugin platform host (#2008): the owner's record on that host, never a github.com namesake's
+    const rec = id !== undefined ? getRepo(id) : name !== undefined && owner !== undefined ? ownedRunRecord(owner, name) : undefined;
     if (rec) return { rec };
     return name !== undefined ? { name } : undefined;
   } catch {

@@ -522,12 +522,13 @@ describe("monitor", () => {
       };
       beforeEach(() => {
         lockDir = join(gh.tmp, "locks");
-        ownerDir = join(gh.tmp, "owner");
+        // the owner's record is read from the runs folder by the lock's run id (never from the lock's own runDir)
+        ownerDir = join(runsDir, "20261001-120000-aaaa");
         mkdirSync(ownerDir, { recursive: true });
         process.env.FACTORY_LOCK_DIR = lockDir;
         now = T0;
       });
-      const mon = () => monitor({ now: () => new Date(now) });
+      const mon = () => monitor({ now: () => new Date(now), runsDir });
       const fp = "orphan-lock|area|acme_app";
 
       it("stores nothing at the first check and the finding 11 minutes later", async () => {
@@ -590,6 +591,41 @@ describe("monitor", () => {
         await checkAt(m, 7);
         expect(await checkAt(m, 11)).not.toContain(fp);
         expect(await checkAt(m, 18)).toContain(fp);
+      });
+
+      it("reads the owner from the runs folder by the run id, and never from the lock's own runDir", async () => {
+        owner(); // in the runs folder: running, a pid that does not exist
+        const elsewhere = join(gh.tmp, "elsewhere");
+        mkdirSync(join(elsewhere, "run.json"), { recursive: true }); // what a step could plant: not a regular file
+        lock({ runDir: elsewhere });
+        const m = mon();
+        await checkAt(m, 0);
+        expect(await checkAt(m, 11)).toContain(fp);
+      });
+
+      it("does not read a lock's owner when the runs folder has no record of it, and the tool ignores such a lock", async () => {
+        const elsewhere = join(gh.tmp, "elsewhere");
+        mkdirSync(elsewhere, { recursive: true });
+        writeFileSync(join(elsewhere, "run.json"), JSON.stringify({ status: "running", pid: 2_000_000_000 }));
+        rmSync(join(ownerDir, "run.json"), { force: true });
+        lock({ runDir: elsewhere });
+        const m = mon();
+        await checkAt(m, 0);
+        expect(await checkAt(m, 30)).not.toContain(fp);
+      });
+
+      it("keeps the clock of a lock that a read did not see (unreadable for a check), and starts none anew", async () => {
+        owner();
+        lock();
+        const m = mon();
+        await checkAt(m, 0);
+        // the lock file is replaced by a folder of the same name: the read has a gap and does not see the lock
+        rmSync(join(lockDir, "acme_app", "r1.json"));
+        mkdirSync(join(lockDir, "acme_app", "r1.json"));
+        await checkAt(m, 5);
+        rmSync(join(lockDir, "acme_app", "r1.json"), { recursive: true });
+        lock();
+        expect(await checkAt(m, 11)).toContain(fp); // counted from minute 0, not from minute 11
       });
 
       it("reads the lock files with readAreaLocks, skipping bad entries", () => {

@@ -2,6 +2,7 @@ import type { MonitorConfig } from "../config.js";
 import { errorLine } from "../errors.js";
 import { ghLogin, type RateReading, type RestIssue } from "../github.js";
 import { safeTestFile } from "../self-update-tests.js";
+import { ROLLBACK_DETECTOR } from "../environments/watch-store.js";
 import { storeFor } from "../stories/store.js";
 import { LABEL_WORDS } from "../words.js";
 import { attemptsOf } from "./attempts.js";
@@ -277,7 +278,8 @@ export class Reporter {
   private async makeOne(input: Finding[], fingerprint: string, now: Date, by: string, save: (f: Finding) => void): Promise<StoryNowResult> {
     const no = (code: StoryNowCode): StoryNowResult => ({ ok: false, code });
     const found = input.find((x) => x.fingerprint === fingerprint);
-    if (!found) return no("unknown");
+    // a rollback proposal is decided on the repository page: it never gets a bug story (#1793)
+    if (!found || found.detector === ROLLBACK_DETECTOR) return no("unknown");
     const target = this.d.config().report_to;
     if (!target) return no("no_target");
     if (found.gone) return no("gone");

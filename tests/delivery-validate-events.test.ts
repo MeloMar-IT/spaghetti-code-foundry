@@ -10,7 +10,7 @@ import { buildDeliveryContract, deliveryContractText, signDeliveryContract, veri
 import { publicKeyLine } from "../src/delivery/sshsig.js";
 import { canonicalJson, eventHash } from "../src/evidence/canonical.js";
 import { readEvidenceChain } from "../src/evidence/chain.js";
-import { ARTIFACT_KINDS, STEP_TYPES, TestResultSchema } from "../src/evidence/identity.js";
+import { ARTIFACT_KINDS, MODEL_PICKS, REPORTED_MODEL_RE, STEP_TYPES, TestResultSchema } from "../src/evidence/identity.js";
 import { EVENT_MIGRATIONS } from "../src/evidence/parse.js";
 import { BLOCK_ID_RE, DenialSchema, EVIDENCE_EVENT_TYPES, EvidenceEventSchema, PROVENANCE_SKILL_LOCK_FILES } from "../src/evidence/schema.js";
 import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
@@ -167,13 +167,13 @@ const BASE: Record<string, Rec> = {
   "run.failed": { type: "run.failed", step: shell, base: { commit: C1, branch: "feature/7-shop" } },
   "run.completed": { type: "run.completed", final: { commit: C1 }, pullRequest: pr, base: { commit: C1 } },
   "step.started": { type: "step.started", step: agent },
-  "step.routed": { type: "step.routed", step: agent, model, fallbackFrom: { agent: "claude", provider: "anthropic", model: "opus", effort: "high" } },
+  "step.routed": { type: "step.routed", step: agent, model, fallbackFrom: { agent: "claude", provider: "anthropic", model: "opus", effort: "high" }, pick: "fallback" },
   "step.profiled": { ...PROFILED, gaps: [{ kind: "files", restriction: "data-class" }, { kind: "shell", restriction: "sandbox-network", heldBy: "codex-sandbox" }], excess: [{ kind: "shell", operation: "run", field: "targets" }] },
   "step.retried": { type: "step.retried", step: agent, cause: "limit" },
   "step.denied": { type: "step.denied", step: agent, denial: { kind: "policy", policy: { id: "baseline", version: "2026.1" }, reasonCode: "network.blocked", tool: { name: "Bash" } } },
   "step.approved": { type: "step.approved", step: gate, by: user },
   "step.failed": { type: "step.failed", step: shell, exitCode: 1, durationMs: 900, artifacts: [log], test: { suite: "test", outcome: "failed", passed: 10, failed: 2, skipped: 0 }, leftovers: { stopped: 2, programs: ["sleep"] }, reliability: { verdict: "missing", report: true, areas: [{ name: "core", paths: ["src/"] }], tests: [{ file: "a.test.js", areas: ["core"], result: "failed" }] } },
-  "step.completed": { type: "step.completed", step: agent, model, durationMs: 5000, artifacts: [log, { ...log, kind: "transcript", path: "steps/code-2.transcript.md", required: false }], commit: { commit: C1 }, pullRequest: pr },
+  "step.completed": { type: "step.completed", step: agent, model, reportedModel: "gpt-5-codex", pick: "flow", containerImage: "a".repeat(64), durationMs: 5000, artifacts: [log, { ...log, kind: "transcript", path: "steps/code-2.transcript.md", required: false }], commit: { commit: C1 }, pullRequest: pr },
   "policy.decided": { type: "policy.decided", decision: DECISION, step: shell },
   "repo.operation": { ...REPO_OP, repository: "own/repo", branch: "feat/x", policy: "allow" },
   "context.bundled": CTX_WRITTEN,
@@ -202,6 +202,10 @@ const GEN: Rec[] = [
   ...STEP_TYPES.map((type) => ({ type: "step.started", step: { id: "s", visit: 1, type } })),
   ...AGENTS.map((a) => ({ type: "step.routed", step: shell, model: { agent: a, provider: "p", model: "m" } })),
   { type: "step.completed", step: shell, durationMs: 0, artifacts: ARTIFACT_KINDS.map((kind) => ({ ...log, kind, path: `steps/${kind}.log` })) },
+  ...MODEL_PICKS.map((pick) => ({ type: "step.routed", step: agent, model, pick })),
+  ...MODEL_PICKS.map((pick) => ({ type: "step.failed", step: agent, model, pick, durationMs: 1, artifacts: [] })),
+  { type: "step.completed", step: agent, model, reportedModel: "unknown", durationMs: 1, artifacts: [] },
+  { type: "step.completed", step: agent, model, reportedModel: "claude-opus-4-5[1m]", durationMs: 1, artifacts: [] },
   { type: "step.failed", step: shell, exitCode: -1, durationMs: 1, artifacts: [], test: { suite: "t", outcome: "passed", report: log } },
   ...RELIABILITY_VERDICTS.map((verdict) => ({ type: "step.completed", step: shell, durationMs: 1, artifacts: [], reliability: { verdict, report: false, areas: [], tests: [] } })),
   { type: "step.failed", step: shell, durationMs: 1, artifacts: [], reliability: { verdict: "incomplete", report: true, areas: [], tests: RELIABILITY_RESULTS.map((result) => ({ file: "t", areas: [], result })) } },
@@ -328,7 +332,7 @@ describe("drift guard: the copied lists and the event schema", () => {
   it("copies every list of the library, value for value", () => {
     const lists: Record<string, unknown> = {
       ARTIFACT_KINDS, STEP_TYPES, AGENTS, OUTCOMES, MODES, BOUNDARIES, CREDENTIALS, REASON_CODES, NO_RULE_REASONS, NO_PACK_REASONS, DENY_ONLY_REASONS,
-      TOOL_KINDS, OPERATIONS, PROFILE_SOURCES, FIT_OUTCOMES, FIT_RESTRICTIONS, HELD_BY, UNREADABLE, EXCESS_FIELDS, REPO_EVIDENCE_OPERATIONS, REPO_OUTCOMES, REPO_REFUSALS,
+      MODEL_PICKS, REPORTED_MODEL_RE, TOOL_KINDS, OPERATIONS, PROFILE_SOURCES, FIT_OUTCOMES, FIT_RESTRICTIONS, HELD_BY, UNREADABLE, EXCESS_FIELDS, REPO_EVIDENCE_OPERATIONS, REPO_OUTCOMES, REPO_REFUSALS,
       CONTEXT_OUTCOMES, CONTEXT_OMISSION_REASONS, RUN_CONTEXT_CODES, RELIABILITY_VERDICTS, RELIABILITY_RESULTS,
       COMPONENT_KINDS, GOVERNANCE_STATUSES, GOVERNANCE_OUTCOMES, GOVERNANCE_FAILURES, MAX_GOVERNED_COMPONENTS,
       CONNECTOR_CALL_SOURCES, CONNECTOR_CALL_OUTCOMES, CONNECTOR_CALL_ACCESS, PROVENANCE_SKILL_LOCK_FILES, BLOCK_ID_RE,
@@ -337,8 +341,8 @@ describe("drift guard: the copied lists and the event schema", () => {
     for (const [name, list] of Object.entries(lists)) expect(fromScript(name), name).toEqual(list);
     expect(inline().denial).toEqual(["approval", "tool", "policy"]);
     expect(source).toContain(`const EVIDENCE_EVENT_VERSION = ${EVIDENCE_EVENT_VERSION};`);
-    // the schema changed in evidence version 16 (#2108), so the validator moved to 1.7.0
-    expect(source).toContain('const VALIDATOR_VERSION = "1.7.0";');
+    // the schema changed in evidence version 17 (#2109), so the validator moved to 1.8.0
+    expect(source).toContain('const VALIDATOR_VERSION = "1.8.0";');
   });
   it("has a body for every event type, and the migrations only set the version", () => {
     expect(Object.keys(BASE).sort()).toEqual([...EVIDENCE_EVENT_TYPES].sort());
@@ -487,6 +491,15 @@ describe("parity: events that are hashed and anchored but break the schema", () 
       one("a 41-character operation", (e) => (e.excess[0].operation = "x".repeat(41)), "step.profiled"),
       one("a 33-character effort", (e) => (e.fallbackFrom.effort = "e".repeat(33)), "step.routed"),
       one("a model name with a leading space", (e) => (e.model.model = " gpt"), "step.routed"),
+      one("a routed pick that is not one", (e) => (e.pick = "router"), "step.routed"),
+      one("a pick that is not one", (e) => (e.pick = "router"), "step.completed"),
+      one("a pick without a model", (e) => ((e.pick = "flow"), delete e.model), "step.completed"),
+      one("a reported model without a model", (e) => delete e.model, "step.completed"),
+      one("a container image without a model", (e) => ((e.containerImage = "a".repeat(64)), delete e.model, delete e.reportedModel), "step.failed"),
+      one("a reported model with a space", (e) => (e.reportedModel = "gpt 5"), "step.completed"),
+      one("a reported model of 201 characters", (e) => (e.reportedModel = "m".repeat(201)), "step.completed"),
+      one("an image with the sha256 prefix", (e) => (e.containerImage = `sha256:${"a".repeat(64)}`), "step.completed"),
+      one("an image in upper case", (e) => (e.containerImage = "A".repeat(64)), "step.completed"),
       one("a flow name with a control character", (e) => (e.flow.name = "a\nb"), "run.created"),
       one("an unknown autonomy level", (e) => (e.level = "full"), "run.autonomy"),
       one("resumed false", (e) => (e.resumed = false), "run.autonomy"),

@@ -15,9 +15,10 @@ import type { Flow } from "../flow/schema.js";
 import { emitLiveTelemetry } from "../telemetry/telemetry.js";
 import { loadFlow } from "../flow/load.js";
 import { isSkillGapStop } from "../skills/gap-issues.js";
-import { commentReads, extraWaitingIssues, EXTRA_READS_PER_CHECK, EXTRA_READ_MEMO_MS, isPaused, openQuestion, steppedAsideFor, waitingLabelOf, waitsAs, type CommentReads } from "./waiting-issues.js";
+import { commentReads, extraWaitingIssues, EXTRA_READS_PER_CHECK, EXTRA_READ_MEMO_MS, isPaused, openQuestion, questionedDuringRun, steppedAsideFor, waitingLabelOf, waitsAs, type CommentReads } from "./waiting-issues.js";
 import { localWatcherProblem } from "../repos/watchers.js";
 import { localWatcherConfig, watcherRepoAccess, type WatcherRepoAccess } from "./watcher-local.js";
+import { defaultsToNote, isNothingToAnswerNote, isRefusedCommandStop, nothingToAnswerComment, nothingToAnswerMarker, postsFailureComment } from "./blocked-stop.js";
 import { commentsAfter, ghActsAsApp, ghJson, isBot, isOpenRestIssue, isOverruleReply, isStatusComment, withGhEnv, type Comment, type Issue, type RestIssue } from "../github.js";
 import { storeFor, type BranchMergeState, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
@@ -260,6 +261,9 @@ export function toHold(next: NextStep): Hold {
   return { issue: next.issue, title: next.title || undefined, reason: next.text, url: next.where.url, next };
 }
 
+/** Hold kinds that keep a bug story from going: it cannot take a code area while one of them holds (#2176). */
+const CANNOT_GO_KINDS: ReadonlySet<string> = new Set(["dependency", "usage_limit", "daily_budget", "user_limit", "project_limit", "sign_in", "capped", "parked"]);
+
 /** Every non-excluded issue a tick saw. */
 export interface TrackedIssue {
   issue: number; title: string; runId?: string; done?: boolean;
@@ -291,8 +295,8 @@ const firstMeta = (first?: { storyAt?: string; outsideShare?: boolean }) =>
   first ? { priority: true, ...(first.storyAt ? { storyAt: first.storyAt } : {}), ...(first.outsideShare ? { outsideShare: true } : {}) } : {};
 
 /** The hidden mark of a `/defaults` comment the watcher wrote itself (auto_defaults), and how many it writes per issue. */
-const AUTO_DEFAULTS_MARK = "<!-- spaghetti-code-foundry auto-defaults -->";
-const AUTO_DEFAULTS_MAX = 2;
+export const AUTO_DEFAULTS_MARK = "<!-- spaghetti-code-foundry auto-defaults -->";
+export const AUTO_DEFAULTS_MAX = 2;
 
 /** owner_action questions that wait for a file: how often a found file resumes one issue, and the limits of the file checks per check. */
 const OWNER_FILE_MAX = 2;
@@ -401,6 +405,9 @@ export class Watcher {
   private limitNoted = new Set<string>();
   /** Runs whose used-up usage limit comment is being written: a later check does not write it a second time. */
   private limitPosting = new Set<string>();
+  /** Runs whose "nothing to answer" note the issue shows, and those being written. In memory only: the issue's comments are the record. */
+  private nothingNoted = new Set<string>();
+  private nothingPosting = new Set<string>();
   /** Time all comment reads of one check share. */
   commentBudgetMs = 120_000;
   /** Issues whose comment read used its whole time limit, and until when they are not read again. */
@@ -1408,6 +1415,33 @@ export class Watcher {
     }
   }
 
+  /**
+   * A person's /defaults on a run that asks nothing gets one short note per run, and it is tried again on every check until the
+   * issue shows it. The comments are read already, so a note GitHub took although the call failed is not written again. A failed
+   * write changes nothing else: the caller adds its hold either way.
+   */
+  private async noteNothingToAnswer(n: number, run: RunSummary, comments: readonly Comment[], alive: () => void): Promise<void> {
+    const id = run.runId;
+    if (this.nothingNoted.has(id) || this.nothingPosting.has(id)) return;
+    if (comments.some((c) => c.body.includes(nothingToAnswerMarker(id)))) {
+      this.nothingNoted.add(id);
+      return;
+    }
+    if (!defaultsToNote(comments, run)) return;
+    this.nothingPosting.add(id);
+    try {
+      const next = runNextStep(run, { watched: true, failedLabel: this.L.failed, forUser: true });
+      await this.store.comment(n, nothingToAnswerComment(id, next), this.noteWriteMs);
+      this.nothingNoted.add(id);
+      alive();
+      this.act(`#${n} /defaults on a run that asks nothing → note`);
+    } catch (e) {
+      this.d.log(`[${this.cfg.id}] ! #${n} note on /defaults retries: ${errorLine(e instanceof Error ? e.message : String(e))}; a later check posts it`);
+    } finally {
+      this.nothingPosting.delete(id);
+    }
+  }
+
   /** Did this run stop on a usage limit, with all its retries used up? */
   private limitSpent(run: RunSummary): boolean {
     return this.cfg.restart_on_environment_failure && run.status === "stopped" && /usage limit reached/.test(run.reason ?? "") &&
@@ -1485,7 +1519,7 @@ export class Watcher {
         // A run that is restarted by itself after a network failure is not reported yet: the comment comes after the last try.
         const restarts = label === this.L.failed && ["wait", "due"].includes(this.envPlan(s).kind);
         if (restarts) this.act(`#${issue} failed because of the environment → it is restarted by itself`);
-        if (label === this.L.failed && this.cfg.comment_on_failure && !restarts) await this.commentFailure(issue, s).catch(() => {});
+        if (postsFailureComment(label, s, this.L.failed) && this.cfg.comment_on_failure && !restarts) await this.commentFailure(issue, s).catch(() => {});
         const asks = s.status === "stopped" && asksQuestions(s);
         const why = !asks && s.reason && !isTimeLimitStop(s.reason) ? explainError(s.reason) : undefined;
         this.act(finishedLine(issue, s, label, asks ? "asks questions" : why ? `${why.what}: ${why.why}` : undefined, set));
@@ -2367,9 +2401,19 @@ export class Watcher {
     let firstStarted = 0; // bug stories started or queued in this check
     // Code areas bug stories wait for: the runs that hold them (of this watcher, and of other watchers of this repository).
     const firstWaits = new Set<string>();
+    const peerReady = new Set<string>(); // areas a peer's bug story waits for and can take as soon as they are free
     for (const p of this.d.peers?.() ?? []) {
       if (p.watcher.id === this.cfg.id || p.watcher.github_repo !== this.repo || p.status.lastError) continue;
-      for (const t of p.issues) if (t.priority && t.claims && t.runId && this.stillClaims(t.runId, t.claims)) firstWaits.add(t.claims);
+      for (const t of p.issues) {
+        if (!t.priority || !t.claims || !t.runId || !this.stillClaims(t.runId, t.claims)) continue;
+        // A bug story its own watcher holds for a dependency or a limit cannot take the area: it does not claim it (#2176).
+        const last = (p.status.holds ?? []).find((h) => h.issue === t.issue);
+        if (last && CANNOT_GO_KINDS.has(last.next.kind)) continue;
+        firstWaits.add(t.claims);
+        // Its watcher last held it only for the area (a live holder, or a wait for the area): it goes as soon as the area
+        // is free, so the area is still its claim (#2176).
+        if (last && (last.next.kind === "one_at_a_time" || last.next.kind === "bug_first" || last.next.kind === "area_lock")) peerReady.add(t.claims);
+      }
     }
     const excluded = new Set(this.cfg.exclude_labels);
     const paused = await this.pausingPr();
@@ -2383,7 +2427,7 @@ export class Watcher {
     const checked = this.prechecked();
     const toCheck: Issue[] = [];
     // The status comment is ours too, and so is an overrule reply, but neither is a question or an approval request: they never end the wait.
-    const asked = (c: Comment) => isBot(c) && !isStatusComment(c) && !isOverruleReply(c) && !isTimeLimitNote(c);
+    const asked = (c: Comment) => isBot(c) && !isStatusComment(c) && !isOverruleReply(c) && !isTimeLimitNote(c) && !isNothingToAnswerNote(c);
     // An /overrule changes a decision of the Foundry: it is never the answer to a question. Nor is taking the recommendation
     // while every open question is an owner_action that waits for a file (idleAnswers): the run would only ask again.
     const answersOf = (c: Comment[]) => {
@@ -2908,7 +2952,14 @@ export class Watcher {
       if (wl === this.L.needsInfo && run?.status === "stopped" && labelFor(run, this.L) === this.L.needsInfo && !waitsAs(run, wl, this.L)) {
         const comments = await reads.read(n);
         if (!comments) unknown.add(n);
-        holds.push(this.labelHold(issue, comments && openQuestion(comments)));
+        const open = comments && openQuestion(comments);
+        if (comments && !asksQuestions(run) && !open?.questions && !questionedDuringRun(comments, run)) {
+          // It asks nothing: its own record, so the status comment says it stopped. A /defaults gets a note.
+          await this.noteNothingToAnswer(n, run, comments, alive);
+          holds.push(this.heldRun(issue, run));
+        } else {
+          holds.push(this.labelHold(issue, open));
+        }
         offNow.delete(n); delete track.labelOff;
         continue;
       }
@@ -3031,14 +3082,15 @@ export class Watcher {
           holds.push(this.failedHold(issue, run, run.reason));
           continue;
         }
-        const resumable = (run.status === "cancelled" && !cancelledForGood(run)) || (/interrupted/.test(run.reason ?? "") && !cancelledForGood(run)) ||
+        // A refused command stops the run for good: no word in its text (interrupted, daily budget) makes it resumable.
+        const resumable = !isRefusedCommandStop(run) && ((run.status === "cancelled" && !cancelledForGood(run)) || (/interrupted/.test(run.reason ?? "") && !cancelledForGood(run)) ||
           (run.status === "stopped" && /daily budget/.test(run.reason ?? "") && budgetLeft) ||
           (run.status === "stopped" && isUserBudgetStop(run.reason) && budgetLeft && this.budgetLeftFor(run.owner) && (!isProjectBudgetStop(run.reason) || projectLeft)) ||
           (run.status === "stopped" && /usage limit reached|signed out —/.test(run.reason ?? "") && (isSignInStop(run.reason) ? (this.d.signInReady ?? signInRetry)(run) : limit ? limit.kind === "due" : retryLimitAfter(run))) ||
           (run.status === "stopped" && isSkillGapStop(run) && !paused && this.areaMayBeFree(run) && this.d.skillReady?.(run) === true) ||
           (run.status === "stopped" && isPaused(run) && !isSkillGapStop(run) && !isUserBudgetStop(run.reason) && !/daily budget|usage limit reached|signed out —/.test(run.reason ?? "") && !paused && this.areaMayBeFree(run) &&
             // a retry after a time limit waits for the budget like any run that starts again (it would stop at its first step)
-            (!isTimeLimitStop(run.reason) || (budgetLeft && this.budgetLeftFor(run.owner))));
+            (!isTimeLimitStop(run.reason) || (budgetLeft && this.budgetLeftFor(run.owner)))));
         const asks = !resumable && run.status === "stopped" && labelFor(run, this.L) === this.L.needsInfo;
         const decides = !resumable && run.status === "waiting";
         const late = asks || decides ? await reads.read(n) : [];
@@ -3057,15 +3109,18 @@ export class Watcher {
           this.act(`#${n} label → ${this.L.queued} (its run waits for its turn)`);
         }
         const holder = steppedAsideFor(run);
+        if ((resumable || lateDecision || lateAnswers.length) && (await holdForDeps(issue, run.runId))) { offNow.delete(n); delete track.labelOff; delete track.claims; continue; }
+        // A bug story claims the area only after its dependency check let it through (#2176).
         if (isFirst && holder && !paused) { firstWaits.add(holder); track.claims = holder; }
-        if ((resumable || lateDecision || lateAnswers.length) && (await holdForDeps(issue, run.runId))) { offNow.delete(n); delete track.labelOff; continue; }
-        if (resumable && !isFirst && holder && firstWaits.has(holder)) {
+        const areaQueue = this.d.scheduler.queue();
+        if (resumable && !isFirst && holder && firstWaits.has(holder) && (runIsLive(areaQueue, holder) || bugStoryLive(areaQueue, this.repo) || peerReady.has(holder))) {
           // A bug story waits for the same code area: it gets the area first. While the run that holds the area is still
-          // queued or running, that run is the known reason; without it, the bug story is (or is not) the reason.
-          const q = this.d.scheduler.queue();
+          // queued or running, that run is the known reason; else a live bug story is. With neither, nothing holds this
+          // story and it goes on (#2176).
+          const q = areaQueue;
           holds.push(runIsLive(q, holder)
             ? this.held("one_at_a_time", issue, { runId: run.runId, blockingRun: holder })
-            : this.bugFirst(issue, { runId: run.runId }));
+            : peerReady.has(holder) ? this.held("bug_first", issue, { runId: run.runId }) : this.bugFirst(issue, { runId: run.runId }));
         } else if (resumable && !projectLeft) {
           // the project reached its daily cap: the run would stop at its first step (#792)
           holds.push(this.held("project_limit", issue, { runId: run.runId }));
@@ -3193,6 +3248,15 @@ export class Watcher {
           holds.push(this.heldRun(issue, run));
         }
       } else if (status === this.L.failed) {
+        // A run a refused command stopped: its own record (stopped, retry from the failing step). None of the retries of a failed run applies.
+        if (run && isRefusedCommandStop(run)) {
+          const comments = await reads.read(n);
+          alive();
+          if (!comments) unknown.add(n);
+          else await this.noteNothingToAnswer(n, run, comments, alive);
+          holds.push(this.heldRun(issue, run));
+          continue;
+        }
         const refused = run && refusals.find((r) => r.runIds.includes(run.runId));
         if (refused) {
           holds.push(this.held("decision", issue, { refusal: refused.facts, runId: run!.runId }));

@@ -108,10 +108,10 @@ describe("api.auditSink", () => {
     await vi.waitFor(() => expect(pluginProblems(reg, reg.entries)[0]?.reason).toContain('audit sink "fake": audit lines are not delivered: the receiver refuses them'));
     expect(log.some((m) => m.startsWith('plugin p0.mjs: audit sink "fake"'))).toBe(true);
   });
-  it("reports the api version 0.17", async () => {
+  it("reports the api version 0.18", async () => {
     let version = "";
     await load([(api) => { version = api.version; }]);
-    expect(version).toBe("0.17");
-    expect(PLUGIN_API_VERSION).toBe("0.17");
+    expect(version).toBe("0.18");
+    expect(PLUGIN_API_VERSION).toBe("0.18");
   });
 });

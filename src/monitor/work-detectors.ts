@@ -12,7 +12,7 @@ import { branchRed, redFixBlocked, redFixFailed, redFixWaiting } from "./branch-
 import { deadChains } from "./chains.js";
 import { alikeParts, batchRed, firstOwnFix, redVisitKeys, staticChecksFailed, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
-import { developTurnHeld, developTurnTimeout } from "./develop-turn.js";
+import { developTurnHeld, developTurnLong, developTurnTimeout } from "./develop-turn.js";
 import { DETECTORS, failure, HOUR, rootFailure, iso, latest, nthOldest, ownerRepo, plural, reportable, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
 import type { Finding, FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
@@ -23,6 +23,7 @@ import { SLO_DETECTORS } from "./slo-detectors.js";
 import { SKILL_SOURCE_DETECTOR } from "./skill-source-findings.js";
 import { heavyTestFiles, SHARE_DAYS, SHARE_PERCENT } from "./test-times.js";
 import { compareCodeUnits } from "../code-unit-order.js";
+import { rollbackProposed } from "../environments/watch-monitor.js";
 
 // Detectors of the slower and quieter problems: work that stands still, steps that keep failing, labels that lie.
 // Plain data in, findings out. They never call an AI or GitHub, and no evidence holds a run id.
@@ -301,6 +302,10 @@ const orphanLock: Detector = {
   name: "orphan-lock",
   repair: "auto",
   description: "A lock is held by a run that is not running any more. Other runs wait for it and nothing frees it by itself.",
+  // While the lock read is unsure (cut, or with gaps), an area finding that is not listed is kept: the read failing is not a release.
+  // Otherwise, and for a run-lock finding, the 24-hour rule applies as before (abandoned).
+  clears: () => false,
+  abandoned: ({ asleep, areaLocksUnsure }, fingerprint) => !(fingerprint.startsWith("orphan-lock|area|") && areaLocksUnsure && !asleep),
   run({ now, asleep, config, areaLocks, active, queue, wokeAt }) {
     if (asleep) return [];
     const t = now.getTime();
@@ -795,9 +800,9 @@ const longWait: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, developTurnHeld, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed, redFixWaiting];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, developTurnHeld, developTurnLong, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed, redFixWaiting];
 
-export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
+export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS, rollbackProposed];
 
 export interface DetectorInfo { name: string; description: string; repair: RepairClass; ask?: string; slo?: { owner: MeasureOwner; threshold: string; window: string; action: string } }
 

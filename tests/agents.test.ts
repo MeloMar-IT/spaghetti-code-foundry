@@ -17,8 +17,9 @@ import { readTranscript } from "../src/engine/transcript.js";
 import { withModel } from "../src/evals.js";
 import { parseFlow } from "../src/flow/load.js";
 import type { ClaudeStep } from "../src/flow/schema.js";
-import { buildClaudeArgs, FACTORY_AGENT_NOTE, runClaude, SESSION_DENY_RULES } from "../src/steps/claude.js";
-import { buildCodexArgs, CODEX_AGENT_NOTE, codexExecFlags, resetCodexFlagsCache } from "../src/steps/codex.js";
+import { firstModelPick, modelPickOf } from "../src/agents/run.js";
+import { buildClaudeArgs, claudeReportedModel, FACTORY_AGENT_NOTE, runClaude, SESSION_DENY_RULES } from "../src/steps/claude.js";
+import { buildCodexArgs, CODEX_AGENT_NOTE, codexExecFlags, codexReportedModel, resetCodexFlagsCache } from "../src/steps/codex.js";
 
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
 const cfg = (over: Record<string, unknown> = {}): Config => ConfigSchema.parse({ protected_branches: [], ...over });
@@ -1019,5 +1020,41 @@ steps:
     for (const c of commands.slice(0, -1)) expect(out).toContain(`ran 1 ${c}`);
     expect(out).toContain("ran 0 security list-keychains");
     expect(readFileSync(join(tmp, "security.log"), "utf8")).toBe("list-keychains\n");
+  });
+});
+
+describe("why a model was picked (#2109)", () => {
+  it("picks the first target by the budget fallback, then the analyst's trial, then a matching router rule, else the flow", () => {
+    expect(firstModelPick({ budgetFallback: true, tuned: true, ruleModel: "sonnet" })).toBe("fallback");
+    expect(firstModelPick({ budgetFallback: false, tuned: true, ruleModel: "sonnet" })).toBe("trial");
+    expect(firstModelPick({ budgetFallback: false, tuned: false, ruleModel: "sonnet" })).toBe("routing-rule");
+    expect(firstModelPick({ budgetFallback: false, tuned: false, ruleModel: undefined })).toBe("flow");
+  });
+
+  it("gives a target that took over from an earlier one the pick fallback, whatever the first pick was", () => {
+    expect(modelPickOf("routing-rule", "claude:anthropic:opus")).toBe("fallback");
+    expect(modelPickOf("trial", "claude:anthropic:opus")).toBe("fallback");
+    expect(modelPickOf("flow", undefined)).toBe("flow");
+    expect(modelPickOf("routing-rule", undefined)).toBe("routing-rule");
+  });
+});
+
+describe("the model id an agent reports (#2109)", () => {
+  it("reads it from the Claude init line, or the first main-session assistant line, and from the Codex thread.started line", () => {
+    expect(claudeReportedModel({ type: "system", subtype: "init", model: "claude-opus-4-5-20251101" })).toBe("claude-opus-4-5-20251101");
+    expect(claudeReportedModel({ type: "assistant", message: { model: "claude-sonnet-4-5" } })).toBe("claude-sonnet-4-5");
+    // a sub-agent line, another line type, a system line that is not init, and a value that is not a model label say nothing
+    expect(claudeReportedModel({ type: "assistant", parent_tool_use_id: "toolu_1", message: { model: "claude-haiku" } })).toBeUndefined();
+    expect(claudeReportedModel({ type: "user", message: { model: "claude-sonnet-4-5" } })).toBeUndefined();
+    expect(claudeReportedModel({ type: "system", subtype: "hook", model: "claude-sonnet-4-5" })).toBeUndefined();
+    expect(claudeReportedModel({ type: "system", subtype: "init", model: "two words" })).toBeUndefined();
+    expect(claudeReportedModel({ type: "system", subtype: "init", model: 7 })).toBeUndefined();
+    expect(claudeReportedModel(null)).toBeUndefined();
+    expect(claudeReportedModel("text")).toBeUndefined();
+    expect(codexReportedModel({ type: "thread.started", thread_id: "t", model: "gpt-5-codex" })).toBe("gpt-5-codex");
+    expect(codexReportedModel({ type: "turn.started", model: "gpt-5-codex" })).toBeUndefined();
+    expect(codexReportedModel({ type: "thread.started", thread_id: "t" })).toBeUndefined();
+    expect(codexReportedModel({ type: "thread.started", model: "a\nb" })).toBeUndefined();
+    expect(codexReportedModel(undefined)).toBeUndefined();
   });
 });

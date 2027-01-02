@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { readdirSync, readFileSync, realpathSync } from "node:fs";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cleanEnv } from "../engine/diff.js";
 import type { RunPolicy } from "../engine/policy-hooks.js";
@@ -11,6 +11,7 @@ import { blockDir, parseBlock } from "../flow/blocks.js";
 import { SKILL_LOCK_FILE } from "../skills/lock.js";
 import { claudePathVersionText, resolveClaudeBinAsync } from "../steps/claude.js";
 import { resolveCodexBin } from "../steps/codex.js";
+import { inheritedEnv } from "../steps/process.js";
 import { canonicalJson } from "./canonical.js";
 import { storedFlowHash } from "./finalize.js";
 import { CommitSchema, sha256Hex } from "./identity.js";
@@ -19,7 +20,7 @@ import { readPlainBytes } from "./stream.js";
 
 /**
  * What a run records about its own setup (`run.provenance`, #2108). Gathering is made so that it can never hurt a run:
- * - it never throws, and it never waits for a process: the programs are asked in the background, once per process, and a value
+ * - it never throws, and it never waits for a process: the programs are asked in the background, once per program, and a value
  *   that is not ready when the event is written is "unknown";
  * - every program has a timeout (SIGKILL when it passes) and a small output cap;
  * - every fact is read on its own, so one that cannot be read is "unknown" and the others stay;
@@ -70,7 +71,7 @@ function defaultRun(bin: string, args: string[], cwd?: string): Promise<string> 
     const child = execFile(
       bin,
       args,
-      { encoding: "utf8", timeout: VERSION_PROBE_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: OUTPUT_CAP, ...(cwd ? { cwd } : {}), ...(bin === "git" ? { env: cleanEnv() } : {}) },
+      { encoding: "utf8", timeout: VERSION_PROBE_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: OUTPUT_CAP, ...(cwd ? { cwd } : {}), env: bin === "git" ? cleanEnv() : inheritedEnv() },
       (err, stdout) => (err ? reject(err) : resolve(stdout)),
     );
     child.stdin?.end();
@@ -91,7 +92,54 @@ interface ProbeState {
   commit: string;
   codex: string;
   claude: string;
+  /** Chosen programs: key `${agent}\0${bin}` → version; "unknown" until its probe ends. At most CHOSEN_PROGRAMS_MAX. */
+  chosen: Map<string, string>;
+  /** The deps probes may use; undefined when probes are off. */
+  deps?: ProvenanceProbeDeps;
   pending: Promise<void>[];
+}
+
+/** The most chosen programs asked per process; a program beyond that is "unknown" and not started. */
+const CHOSEN_PROGRAMS_MAX = 16;
+
+// each probe keeps its result when it ends; nothing waits for it
+function startJob(state: ProbeState, job: () => Promise<void>): void {
+  try {
+    state.pending.push(job().catch(() => undefined));
+  } catch {
+    // a probe that cannot be started stays "unknown"
+  }
+}
+
+/**
+ * The program a chosen name means, as the steps of the run find it: a bare name is looked up on PATH; a path with a folder part
+ * is taken from the run's workspace (where the steps run). Undefined when that folder is not known.
+ */
+function chosenPath(bin: string, cwd: string | undefined): string | undefined {
+  if (!bin.includes("/") || isAbsolute(bin)) return bin;
+  return cwd !== undefined && isAbsolute(cwd) ? resolve(cwd, bin) : undefined;
+}
+
+/** The version of a chosen program: what is cached, else "unknown" while one bounded background probe runs. Never throws. */
+function chosenVersion(state: ProbeState, agent: "claude" | "codex", bin: string, cwd: string | undefined): string {
+  try {
+    if (bin === "") return PROVENANCE_UNKNOWN;
+    const target = chosenPath(bin, cwd);
+    if (target === undefined) return PROVENANCE_UNKNOWN;
+    const key = `${agent}\0${target}`;
+    const known = state.chosen.get(key);
+    if (known !== undefined) return known;
+    const d = state.deps;
+    if (!d || state.chosen.size >= CHOSEN_PROGRAMS_MAX) return PROVENANCE_UNKNOWN;
+    state.chosen.set(key, PROVENANCE_UNKNOWN); // before the probe starts, so it is started once
+    startJob(state, async () => {
+      const text = agent === "claude" && target === "claude" ? await d.claudePath() : await d.run(target, ["--version"]);
+      state.chosen.set(key, versionNumberOf(text ?? undefined));
+    });
+  } catch {
+    // stays "unknown"
+  }
+  return PROVENANCE_UNKNOWN;
 }
 
 let probes: ProbeState | undefined;
@@ -113,20 +161,14 @@ function installCommit(out: string, foundryDir: string): string {
  */
 export function startProvenanceProbes(deps?: Partial<ProvenanceProbeDeps>): void {
   if (probes) return;
-  const state: ProbeState = { version: PROVENANCE_UNKNOWN, commit: PROVENANCE_UNKNOWN, codex: PROVENANCE_UNKNOWN, claude: PROVENANCE_UNKNOWN, pending: [] };
+  const state: ProbeState = { version: PROVENANCE_UNKNOWN, commit: PROVENANCE_UNKNOWN, codex: PROVENANCE_UNKNOWN, claude: PROVENANCE_UNKNOWN, chosen: new Map(), pending: [] };
   probes = state;
   try {
     const d: ProvenanceProbeDeps = { ...defaultDeps(), ...deps };
     state.version = versionNumberOf(d.readPackageVersion());
     if (process.env.FACTORY_NO_VERSION_PROBE === "1" && !deps?.run) return;
-    // each probe keeps its result when it ends; nothing waits for it
-    const start = (job: () => Promise<void>) => {
-      try {
-        state.pending.push(job().catch(() => undefined));
-      } catch {
-        // a probe that cannot be started stays "unknown"
-      }
-    };
+    state.deps = d;
+    const start = (job: () => Promise<void>) => startJob(state, job);
     start(async () => {
       state.codex = versionNumberOf(await d.run(d.codexBin(), ["--version"]));
     });
@@ -225,15 +267,19 @@ function skillLockHashes(run: ProvenanceRun): { file: (typeof PROVENANCE_SKILL_L
  * The setup of this start of a run. Sync, never throws, never waits: a program that has not answered yet is "unknown".
  * `inContainer`: the steps run in the run's container, so the programs of this machine are not the ones that run them.
  */
-export function gatherProvenance(run: ProvenanceRun, o: { inContainer: boolean; policy?: Pick<RunPolicy, "packHashes"> }): ProvenanceFields {
+export function gatherProvenance(run: ProvenanceRun, o: { inContainer: boolean; policy?: Pick<RunPolicy, "packHashes">; claudeBin?: string; codexBin?: string; cwd?: string }): ProvenanceFields {
   startProvenanceProbes();
   const state = probes;
-  const agent = (v: string | undefined) => (o.inContainer ? PROVENANCE_UNKNOWN : (v ?? PROVENANCE_UNKNOWN));
+  const agentVersion = (name: "claude" | "codex", bin: string | undefined): string => {
+    if (o.inContainer || !state) return PROVENANCE_UNKNOWN;
+    if (bin === undefined) return state[name];
+    return chosenVersion(state, name, bin, o.cwd);
+  };
   const unknown = PROVENANCE_UNKNOWN;
   const fields = {
     foundry: { version: state?.version ?? unknown, commit: state?.commit ?? unknown },
     node: versionNumberOf(process.versions.node),
-    agents: { claude: agent(state?.claude), codex: agent(state?.codex) },
+    agents: { claude: agentVersion("claude", o.claudeBin), codex: agentVersion("codex", o.codexBin) },
     flow: { name: run.flow, sha256: safely(() => storedFlowHash(run), unknown) },
     blocks: safely(() => blockHashes(run), unknown),
     skillLocks: safely<ProvenanceFields["skillLocks"]>(() => skillLockHashes(run), unknown),

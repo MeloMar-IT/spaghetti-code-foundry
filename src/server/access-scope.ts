@@ -10,8 +10,10 @@ import {
   type AccessVerdict,
 } from "../auth/access-decider.js";
 import { findReposNamed, getRepo } from "../auth/repos.js";
+import { githubRepoOf } from "../auth/repo-url.js";
 import type { GrantTarget, Permission } from "../auth/roles.js";
 import type { User } from "../auth/users.js";
+import { hostOfRepoName } from "../code-platforms/stored-host.js";
 import { DEFAULT_WORKSPACE } from "../workspaces/index.js";
 import { validWorkspaceId } from "../workspaces/list.js";
 
@@ -228,13 +230,16 @@ export const placeOfRecord = (rec: { id: string; workspace?: string }): GrantTar
  * The places of a repository name: the record of `owner`, else every record with that name (all of them must be allowed), else the
  * workspace. Throws when the records cannot be read.
  */
-export function placesOfName(name: string | undefined, owner?: string, workspace?: string): GrantTarget[] {
+export function placesOfName(name: string | undefined, owner?: string, workspace?: string, host?: string): GrantTarget[] {
   if (name === undefined || name === "") return [{ workspace: workspaceOr(workspace) }];
+  // a name mapped to a plugin platform host (#2008) counts only the records on that host, whoever asks: a github.com namesake
+  // must not pick the target. The host comes from config.yaml when the caller passes none.
+  const wanted = (host ?? hostOfRepoName(name))?.toLowerCase();
   const names = scopes.getStore()?.answers.names;
-  const key = JSON.stringify([name.toLowerCase(), owner ?? null, workspace ?? null]);
+  const key = JSON.stringify([name.toLowerCase(), owner ?? null, workspace ?? null, wanted ?? null]);
   const have = names?.get(key);
   if (have && performance.now() - have.at < NAMES_MS) return have.places;
-  const records = findReposNamed(name);
+  const records = findReposNamed(name).filter((r) => wanted === undefined || githubRepoOf(r.url, [wanted])?.host === wanted);
   const own = owner === undefined ? undefined : records.find((r) => r.owner === owner);
   const places = own ? [placeOfRecord(own)] : records.length ? records.map(placeOfRecord) : [{ workspace: workspaceOr(workspace) }];
   names?.set(key, { places, at: performance.now() });

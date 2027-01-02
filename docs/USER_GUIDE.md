@@ -733,7 +733,8 @@ means nothing was refused.
 - **Claude Code:** the line stops the run only when that command really was refused. When the named command is one the
   step's own rules allow (such as `git diff HEAD --name-only` under the read-only set, which allows `git diff`), only a
   refusal of that same command counts, not another command of the same program (#1326). A refused image-tool call stops
-  the run even without the line.
+  the run even without the line, except a probe of the tool (the tool alone, or with `--version`, `-version`, `-v`, `-V`,
+  `--help`, `-help` or `-h`; redirections such as `2>&1` are left out) in a step that ended ok.
 - **Codex:** the line alone stops the run.
 - A refusal the agent worked around does not stop the run, also when it happens again in a later visit. It stays listed
   as blocked on the step.
@@ -742,7 +743,10 @@ means nothing was refused.
 - Claude Code refuses `NAME=value command` even when `command` is allowed. Such a refusal of an allowed command does
   not count. Commands with `;`, `|`, `&&`, `$` and the like, `gh` and the image tools are always counted.
 
-A run that stops waits as needs you, and the reason names the command, for example
+A run that a refused command stops asks nothing, so it is not shown as waiting for you. Its issue gets `factory:failed`
+(`Factory_ERROR`), and its status comment says that the run stopped, why, and what to do: allow the command or install the
+tool, then **Retry from the failing step**. **Your turn** shows that one button, and no questions. A `/defaults` on such an
+issue gets one short note that there is nothing to answer, once per run. The reason names the command, for example
 `step "implement" is blocked by a refused command: magick photo.jpg photo.png. Allow it in the flow or install the tool, then resume the run.`
 A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
 stops the parent run too.
@@ -1950,7 +1954,11 @@ An admin sets the list with `PUT /api/admin/repos/:id/environments`, or in the *
     workflow: smoke.yml          # optional: the workflow file that runs the check
 ```
 
-- `workflow`, `watch_minutes` and `production` are checked and stored; later parts of the Foundry use them. They change nothing on this page yet.
+- `workflow` and `production` are checked and stored; later parts of the Foundry use them. They change nothing on this page yet.
+- `watch_minutes` sets how long the Foundry watches an environment after a deploy (#1793). The value is used as a whole number from 5 to 240: a smaller value counts as 5, a larger one as 240. The default is 30. Only environments with `smoke` are watched. The watch runs inside the monitor's check, so it runs only while the monitor is on (see [chapter 6](#the-monitor-the-foundry-checks-itself)).
+  - **What a round checks.** About every 5 minutes a round requests the address and the `smoke` paths, as above. The monitor's check sets the rhythm, so a round is a little longer than 5 minutes when the check takes longer. When the environment has `smoke.workflow`, the round also starts that workflow again for the deployed commit and follows it for up to 30 minutes; a round never reuses an earlier run's result. A round with no answer, or one that is cut off before it finishes, is not counted as a pass, and it is not counted as a failure either.
+  - **A proposal.** Two failed rounds in a row (a failed path, or a failed workflow run) propose a rollback to the newest earlier deploy whose check passed, with another commit, and not itself given a proposal. The proposal is shown on the repository page with the two commits and the failing path. Admins also see it in **Your turn** ("waiting for you — approve a rollback"). It is never a bug story. It ends when a later round passes (within 7 days of the deploy), when another deploy of the environment starts (`newer-deploy`), when you dismiss it, or when you approve it (`rolled-back`).
+  - **Roll back… and Dismiss.** On the repository page, **Roll back…** asks first. Yes starts a normal deploy of the earlier commit through the environment's `workflow`; its audit line (`deploy-start`) names you, the environment, the commit and the commit it rolls back from. **Dismiss** ends the proposal and deploys nothing. Only the repository's owner and an admin can use either; everyone else gets "not found". The routes are `POST repos/:id/environments/:env/rollback` and `…/rollback/dismiss`, with `{ deploymentId }`, in the API table below.
 - `smoke` makes the Foundry check the running app after each successful deploy, and after each ready preview, once per deploy or preview. It requests the address and each path, one after another, with a 15 second limit per request, and keeps the status and time of each. A path that does not answer 200 to 399 makes the result `failed`. Addresses that are not https (except http to 127.0.0.1), addresses with a user name or password, and private, loopback or link-local hosts are not requested. With `smoke.workflow`, the Foundry starts that workflow for the deployed commit, follows it, and keeps its link and up to 20 artifacts. The results are stored in `environment-checks.json` in the data folder. They are shown on the run page and the epic page (see **Checks of the running change**).
 - A bad list gets 400 with the field that is wrong, for example `environments.0.name: …`. `null`, `[]` or empty text clears the list.
 - A save that finishes a leftover change from an earlier save checks the audit log first, for at most 5 seconds in all. If that check runs out of time or reads more than 32 MB, the save answers 503 "try again in a moment" and the leftover change stays pending; the next save checks again.
@@ -2783,6 +2791,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting for you — another Foundry is at work | A recent status comment on a watched repository was written by another install. The watchers wait until an administrator has stopped one of the two, so that two Foundries never work on the same repositories. |
 | waiting for you — a campaign | A campaign waits for you: its dry run is finished, or it reached its spending cap. Approve it or raise its cap, and it files the next stories by itself. |
 | waiting for you — approve a change | The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page. Without `monitor.report_to` the item says what to set instead. |
+| waiting for you — approve a rollback | The checks of a watched environment failed twice in a row after a deploy, so the Foundry proposes a rollback to the last good deploy. Press **Roll back…** on the repository page to approve it, or **Dismiss** to end the proposal. Nothing is rolled back until you do. |
 | watcher silent | The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page. |
 | closed on GitHub, run still busy | The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted. |
 | schedule run late | A daily schedule run such as the release has not started an hour after its time. The line says why, and it goes away when the run starts; a run that only waits for another schedule run that is working is listed after 6 hours. |
@@ -2855,13 +2864,26 @@ can be found.
   (#2108). Versions 1 to 15 are read as before; the migration 15 → 16 only sets the version. A delivery
   validator that only knows version 15 refuses version 16 lines, so the validator is 1.7.0 from this change
   on: update the pin first.
+  Version 17 adds `reportedModel`, `pick` and `containerImage` to the end of an agent step, and `pick` to
+  `step.routed` (#2109). Versions 1 to 16 are read as before, and the migration 16 → 17 only sets the version.
+  A delivery validator that only knows version 16 refuses version 17 lines, so the validator is 1.8.0 from
+  this change on: update the pin first.
 - **Provenance of a run (#2108).** `run.provenance` is written right after `run.started` and right after every
   `run.resumed`. It records which Foundry ran the step: the version from `package.json` and its commit, the Node
-  version, the Claude Code and Codex CLI versions, the flow name and hash, and the SHA-256 of each block, skill
+  version, the Claude Code and Codex CLI versions of the programs the run is set to use (`--claude-bin` / `--codex-bin`, or the scheduler's `claudeBin` / `codexBin`; the default programs when none is set), the flow name and hash, and the SHA-256 of each block, skill
   lock and policy pack the run uses. A value that cannot be read is `unknown`; reading it never delays or fails
   a run. So a run that was resumed after an update has two `run.provenance` events with different versions.
   A run whose skill lock changed (a new skill was locked) gets one more `run.provenance` after that write.
+  A chosen program (`--claude-bin` / `--codex-bin`) is asked in the background, so its first `run.provenance` shows
+  `unknown` for that agent until it has answered; a later one shows its version. At most 16 chosen programs are
+  asked per server process. In a run container, and with `FACTORY_NO_VERSION_PROBE=1`, no program is asked and both agents are `unknown`.
   Only versions, commit ids, hashes and names go in. Telemetry does not send this event.
+- **The model of each agent step (#2109).** The end event of an agent step (`step.completed` or `step.failed`)
+  records three facts next to the requested model: `reportedModel`, the exact model id the agent reported (not an
+  alias such as `opus`), or `"unknown"` when it reported none; `pick`, why that model was picked (`flow`,
+  `routing-rule`, `trial` or `fallback`, the last when the step moved on after a limit); and `containerImage`, the
+  Docker image id of the run container, for a step that ran in one. An administrator sees them in the evidence record
+  as **Step models**, one line per step. A run from an older Foundry shows "not recorded" for these fields.
 - **The base commit of every run.** The end events carry `base` when the run has a workspace with a commit at
   its start, so the manifest's `git.base` is set for a finished run on the host and in a container, and
   `git.final` is set when the run succeeded. A run in an empty workspace takes no base from a parent repository.
@@ -5638,7 +5660,7 @@ in GitHub:
 | `factory:needs-info` | Waiting for you — questions: reply on the issue, or reply `/defaults` |
 | `factory:waiting-approval` | Waiting for you — approval: reply `/approve` or `/reject` on the issue |
 | `factory:done` | Done — nothing to do |
-| `factory:failed` | Failed; the comment on the issue starts with what you need to do, then says what happened, why, the kind of problem, what was already tried and your options, with the failing output. Remove the label to start over, or resume the run on its page to continue at the failed step. If the Foundry itself failed, the comment says so and names the fix |
+| `factory:failed` | Failed; the comment on the issue starts with what you need to do, then says what happened, why, the kind of problem, what was already tried and your options, with the failing output. Remove the label to start over, or resume the run on its page to continue at the failed step. If the Foundry itself failed, the comment says so and names the fix. A run that a refused command stopped has this label too, but no failure comment: its status comment says what to do, and the card offers **Retry from the failing step** |
 
 The descriptions on GitHub say the same in short. They are set when the labels are created and
 refreshed at every server start. The trigger label and the review label (`vars.review_plan_label`)
@@ -5773,7 +5795,7 @@ watchers:
 | `wait_for_dependencies` | On by default: an issue with a **Depends on** / **Blocked by** section waits until those issues are done: closed (an issue closed as *not planned* is not done, so the story keeps waiting and Your turn shows it), a `dependency_done_labels` label, or in gitflow (a `develop_branch` is set) the done label (`Factory_done`, set when the run succeeds after the merge into develop; a hotfix can finish while develop is behind, so check the fix is there). This also holds a stopped run: it is not resumed and gets no auto `/defaults` until they are done. Off: only the Foundry's marked dependencies hold an issue. An `owner/name#N` in **Depends on** names an issue of another repository, which holds the story while it is open, as described under *It waits for another issue* |
 | `dependency_done_labels` | Labels that also count as "done" for dependencies, e.g. `Factory_done` |
 | `precheck_flow` | Run this flow once over all new labelled issues before any is started (`epic-questions` asks every owner decision up front) |
-| `auto_defaults` | `true`: the watcher answers the Foundry's questions itself with the recommendations (it posts `/defaults` on the issue), so nothing waits for a person. Its question comments then say "Nothing needed from you", and the questions are not in **Your turn**: an issue that waits for other issues is answered when it can start, and you may answer first. At most twice per issue; if the planner still asks after that, a person answers. Default `false` |
+| `auto_defaults` | `true`: the watcher answers the Foundry's questions itself with the recommendations (it posts `/defaults` on the issue), so nothing waits for a person. Its question comments then say "Nothing needed from you", and the questions are not in **Your turn**: an issue that waits for other issues is answered when it can start, and you may answer first. At most twice per issue; if the planner still asks after that, the technical questions are investigated in the code once (see "Investigation once per issue" under "Questions the Foundry decides itself") and only then a person answers what remains. Default `false` |
 | `pause_while_pr_open` | Start nothing while a PR from a branch with this prefix is open (for the older two-label pipeline) |
 | `comment_on_failure` | On by default: post the failure reason and output on the issue |
 | `restart_on_environment_failure` | On by default: when a run fails because of the network or the machine, not the code (a cut `git fetch`, a TLS time-out, a lost connection), the watcher restarts the same run by itself after 5, 15 and 45 minutes, at most 3 times. Before each restart it checks that GitHub can be reached; if not, the try is not used up. The run page shows how many restarts were used. After the third failed restart the story keeps its failed label and gets a comment that says it tried 3 times and why it stopped (if that comment cannot be posted, a later check posts it). A failure of the code is never restarted. A run that failed before the work started (workspace or branch setup) is also tried again, as a new run when its workspace was never made; a usage limit is tried again 3 times, after longer waits for a stopped run (30 minutes, 2 and 6 hours); after the third try that stops on the limit too, the story keeps its failed label and gets a comment. When the tests are still red before the change after 3 more tries, the story keeps its failed label for a person. Off: nothing restarts by itself, except a usage limit: it is tried again every 30 minutes, with no cap on the tries |
@@ -5821,7 +5843,7 @@ A story with a bug label is repaired before the Foundry builds anything new, up 
 - **What goes first:** in every check the watcher handles bug stories before all others: questions up front, starting, resuming and answering. When a slot is free, a waiting bug story gets it before any other story, also before stories that were queued earlier and stories of other repositories, unless bug stories already have their share (below). Among bug stories the oldest issue goes first.
 - **At most a third of the slots:** while other stories are ready to start, new bug stories take at most 33% of the runs at the same time (rounded down, at least one). With 4 runs that is 1 bug story, with 7 it is 2. When nothing else is ready, bug stories use the free slots, and they are not stopped when other work arrives. The setting **Slots for bug fixes** (`bug_slots_percent`) changes the number; 100 means no limit. A run that is resumed and the fix of a red base branch are never held back.
 - **No per-check limit:** bug stories are not counted against `max_per_tick`. Concurrency, the daily budget and `one_at_a_time` still limit what runs.
-- **Code areas:** when several stories wait for the same code area, a bug story gets it first when it becomes free. The other stories wait up to one check longer.
+- **Code areas:** when several stories wait for the same code area, a bug story gets it first when it becomes free. The other stories wait up to one check longer. A bug story that is held for its own dependency or a limit does not keep the area, so the other story goes on; a story then waits for the area only while its holder run is live, a bug story is live, or a bug story of another watcher is ready to take the area (#2176).
 - **What a bug story still waits for:** its own "Depends on" stories, the answers to its own questions, a daily budget or usage limit, and an open release pull request (`pause_while_pr_open`). It goes first after that.
 - **Nothing running is stopped.** A bug story only takes the next free slot.
 - **Taking the label off** ends it: the story goes back to its place in the queue.
@@ -6036,8 +6058,22 @@ a key or secret, or money. A file you must add (a question with `**Needs:** file
   **Full question**. The card is hidden when a run has no such rounds.
 - **The limit:** the Foundry replans at most twice in a row. After two rounds that went on, the next round
   that could be decided gives up instead. A round also gives up at once when a question title was already
-  decided earlier in this issue. Giving up posts the planner's questions as a plain comment, and the run waits
-  for you. Answer them on the issue.
+  decided earlier in this issue.
+- **Investigation once per issue:** when a round would give up, or the planner asks again after the
+  watcher already answered twice with `/defaults` (`auto_defaults`), the Foundry does not ask you at once. It
+  first investigates the technical questions in the code, once per issue. After two `/defaults` answers the
+  investigation is asked even when the planner recommended every technical question: the planner's own
+  recommendations do not decide them on their own. The investigation is read-only: it
+  reads the code, the planner's questions and the Foundry's earlier decisions on the issue, and writes each
+  technical question again with a recommendation. It has a cost limit. If it answers every technical question,
+  the Foundry posts one comment under **Decided by the Foundry**, with the line "decided once after an
+  investigation of the code", and the plan goes on. Product, policy and owner action questions are not decided
+  this way: they keep the planner's text and still wait for you, as before. Owner action questions are never
+  investigated.
+- **If it still needs you:** when the investigation fails or does not answer every technical question, or when a
+  question comes back after the investigation, the run waits for you as before. Giving up posts the planner's
+  questions as a plain comment. Answer them on the issue. An investigation whose answer cannot be used counts as
+  a give-up, so the owner still gets the questions and nothing is posted twice on a retry.
 
 #### Stories that fix failing tests
 
@@ -6356,6 +6392,7 @@ Issues with an excluded label (e.g. `geni`) are never picked up, whatever other 
 | Check a plan before it is coded | Add `Factory_review_plan` before (or together with) `Factory_go` |
 | Approve / reject a risky plan | `/approve` (+ notes), or `/reject` + what to change — or in the app, on **Today** |
 | Retry after an error | Remove `Factory_ERROR` to start over, or resume the run on its page to continue at the failed step |
+| Retry a run that a refused command stopped | Allow the command in the flow or install the tool, then press **Retry from the failing step** on **Today**, or on the run's page. Nothing to answer: `/defaults` only gets a note saying so |
 | Stop the Foundry from touching an issue | Remove `Factory_go`, or add an excluded label |
 | Get the work into `main` | Merge the release pull request `develop` → `main` (gitflow), or the rolling Foundry pull request |
 
@@ -9059,7 +9096,9 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
 | `GET /api/repos/:id/environments` | yes | yes | summary | the environments of your repository (an admin: any repository) with the commit GitHub's deployments say is live in each, when and its address; read with the repository's own sign-in, never the server's login; cached 5 minutes (60 seconds after a failed read); `unknown` with a reason when it cannot be told; with `?issues=1,2` (at most 50 numbers, 400 otherwise) also `stories`: per issue the commit of its newest merged run and whether each environment has it, `unknown` when the checks take longer than 20 seconds |
 | `POST /api/repos/:id/environments/:env/deploy` | yes | yes | secret | deploy `{ ref }` to one environment of your repository (an admin: any repository), by starting the environment's `workflow` on GitHub with the stored deploy token: `ref` is develop, main (the configured names) or a 40-character commit that is on one of them, any other ref gets 409 with the reason; with `dryRun: true` only the checks run and the commit is answered; 202 with the deploy (`queued`); 409 with a plain sentence and nothing sent when there is no stored deploy token, no `workflow` setting, no such environment, or a deploy of it is still running; 502 when GitHub refuses, or does not clearly answer (the owner then checks the Actions page); another user gets 404; no service account can be given this call; each request writes one `deploy-start` audit line |
-| `GET /api/repos/:id/deploys` | yes | yes | summary | the newest deploy of each environment of your repository (an admin: any repository), as the Foundry stored it: state (`starting`, `queued`, `running`, `succeeded`, `failed` or `unknown`), ref, commit, link to the run on GitHub and a fixed reason; no call to GitHub is made; 503 with a plain sentence when the stored deploys cannot be read (a missing file is an empty list) |
+| `POST /api/repos/:id/environments/:env/rollback` | yes | yes | secret | approve the rollback proposal of one environment of your repository (an admin: any repository) (#1793): `{ deploymentId }` is the id of the earlier deploy the proposal names (from `rollbacks` of `GET repos/:id/deploys`); that deploy's commit is deployed through the environment's `workflow`, like a deploy, and the proposal ends as rolled back; 202 with the deploy; 400 for a bad body; 409 with a plain sentence and nothing sent when there is no such proposal, it is being started, a newer deploy of the environment exists, or the deploy cannot start (see `POST repos/:id/environments/:env/deploy`); 502 when GitHub refuses, or does not clearly answer; 503 when the proposals cannot be read; another user gets 404; no service account can be given this call; the `deploy-start` audit line names the person, the environment, the commit and the commit it rolls back from |
+| `POST /api/repos/:id/environments/:env/rollback/dismiss` | yes | yes | secret | dismiss the rollback proposal of one environment of your repository (an admin: any repository) (#1793): `{ deploymentId }` as for the rollback; nothing is deployed; 200 with the proposals that are left (`rollbacks`); 400 for a bad body; 409 when there is no such proposal or it is being started; 503 when the proposals cannot be read; another user gets 404; no service account can be given this call |
+| `GET /api/repos/:id/deploys` | yes | yes | summary | the newest deploy of each environment of your repository (an admin: any repository), as the Foundry stored it, and `rollbacks`: the open rollback proposals (environment, `deploymentId` of the earlier deploy, the two commits, the failing check; `null` when they cannot be read) (#1793): state (`starting`, `queued`, `running`, `succeeded`, `failed` or `unknown`), ref, commit, link to the run on GitHub and a fixed reason; no call to GitHub is made; 503 with a plain sentence when the stored deploys cannot be read (a missing file is an empty list) |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
 | `DELETE /api/repos/:id/preview` | yes | yes | admin | stop the preview of your repository and remove its folder |
 | `DELETE /api/repos/:id` | yes | yes | admin | remove your repository and its stored token or key |
@@ -9379,9 +9418,14 @@ tests skipped, or a file the runner left out does not count. There is no "covere
 Vitest, Jest, pytest, Maven, Gradle and Go are handled. Go runs with `-count=1`, so a cached result
 cannot count. A runner that cannot give this proof ends with `RISKY: cannot-check`.
 
-**Time.** One deadline covers all the test-slot waits and test runs: `FACTORY_RISKY_CHECK_SEC`
-(seconds, 1 to 7200, default 3000). When no slot is free or the deadline ends, the check says
-`cannot-check`. This is not a failed test, so it does not start a code-fix round.
+**Time.** Two budgets cover the chain tests. `FACTORY_RISKY_CHECK_SEC` (seconds, 1 to 7200, default 3000)
+is the working time of all the test runs together. `FACTORY_RISKY_CHECK_WAIT_SEC` (seconds, 0 to 21600,
+default 5400) is the total wait for a test slot. A test that waits does not use up the working time, and
+time the load governor keeps a test paused counts for neither budget. A bad value prints a note and uses the
+default. When no slot comes free within the wait, or the working time ends, the check says `cannot-check`.
+Before the verdict it prints a line `risky: cannot check — <reason>` that names the cause in counts and fixed
+words, for example "1 chain test(s) got no test slot within the wait". This is not a failed test, so it does
+not start a code-fix round.
 
 **Report.** The check writes `risky-check.json` in the run folder after each result, so an interrupted
 run keeps the finished results. A rerun starts clean. If the report cannot be written and read back,
@@ -9501,8 +9545,8 @@ review have run again on the revised change. Only a story that touches a risky p
   `risky_approve` then goes back to `merge_develop`, and the merge is tested again.
 - **Hotfix, merge of main into develop** (`resolve_back`, `finish_back`, `check_merge_back`, `fix_back`,
   `commit_back_fix`): this run holds develop from the merge to the push, so nothing is fixed there.
-  `risky_gate_back` sends a repaired merge to `risky_check_back` (a deadline of 1800 s unless
-  `FACTORY_RISKY_CHECK_SEC` is set) and `reliability_review_back`. If both pass, `push_back` goes on. A failed
+  `risky_gate_back` sends a repaired merge to `risky_check_back` (a working time of 1800 s unless
+  `FACTORY_RISKY_CHECK_SEC` is set, and a wait for a test slot of 600 s unless `FACTORY_RISKY_CHECK_WAIT_SEC` is set) and `reliability_review_back`. If both pass, `push_back` goes on. A failed
   chain test, a blocking finding, no proof or a failed review goes to `risky_back_stop`: develop is not pushed
   and stays without the fix, which is already on main (the same way as any merge that cannot be finished).
 
@@ -9613,7 +9657,13 @@ GitHub Enterprise) is never used, and neither is the server's own access or the 
   (`containers.runs`), `sign` on a step, and a Docker-image step that needs the CA file.
 - A run whose owner has no such record stops at the step that needs a sign-in. Without a record, git does not
   run at all.
-- The resume check of a run on such a host does not ask GitHub. The release sign-in is not used there.
+- A user who owns only the platform host's repository can start a published flow. The workspace limits still apply,
+  and a GitHub repository of the same name is not used for the check.
+- Repository limits (autonomy) and the workspace of a run are read from the platform host's record only.
+- Resume and approve of a run that has an issue on such a host are refused with a fixed message. The run's GitHub
+  issue is not read, and the plugin checks that would decide it do not exist yet. A run with no issue is not refused
+  by this check.
+- The release sign-in is not used there.
 
 ### Approved connectors
 
@@ -14197,6 +14247,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `stuck-run` | fixes alone | a running run wrote nothing to its log for too long (major) |
 | `same-step-failing` | fixes alone | the same step ended runs as failed for different issues; runs that waited too long for the merge turn of develop are not counted, `develop-turn-held` reports them (major); a `findings_confirm` stop by the story's own blocking findings (its last line `FINDINGS_STOP: story — …`) is not counted either, while a check stop (`FINDINGS_STOP: check — …`) is; a `baseline_failed` stop is not counted when the red base state names its commit and every failing test it names (see [A red base branch](#a-red-base-branch)) |
 | `develop-turn-held` | asks you first | a story failed waiting for the merge turn of develop while another run held it; the finding names the holder's issue, flow and step (major) |
+| `develop-turn-long` | asks you first | a run has held the merge turn of develop for more than 2 hours while other runs wait; the finding names the holder's issue, flow and step and why it still holds the turn (major). A holder whose run the monitor cannot read is reported without a name or step. After a wake-up from sleep the finding stays open only while the hold or its waiters remain, or while a lock cannot be read |
 | `label-mismatch` | fixes alone | an issue's status label does not match its newest run (major) |
 | `waiting-unlisted` | fixes alone | an open issue has a waiting label, but Needs you does not list it (minor) |
 | `held-unknown` | fixes alone | a watcher keeps a story back for no known reason (major) |
@@ -14211,6 +14262,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `slow-test-file` | fixes alone | one test file of the `report_to` repository took more than 10% of the test suite's time on each of the last 3 days (major). Its story gets the `enhancement` label and your build label, so it is built at once |
 | `test-leftovers` | asks you first | the tests of a repository left processes running in 3 runs in a row; fix the tests so they end what they start (minor) |
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
+| `rollback-proposed` | asks you first | the checks of an environment failed twice in a row after a deploy, so the Foundry proposes a rollback to the last good deploy; a person approves or dismisses it on the repository page, and it is never a bug story (major) (#1793) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
 | `step-latency-p95` | fixes alone | the p95 of a step's working time (without the wait for a test slot, waits for a lock of another run and overload pauses, per full test run, and without a visit stopped at its step's own time limit when that limit is not above this one, unless it ran more than 5 minutes past it) is above the limit, and at least 2 visits are above it (1 when the least visits is 1) (minor) |
 | `repeated-tool-denial` | asks you first | the same tool was refused again and again (refused `Bash` commands do not count, see the notes under the detector table in [The monitor](#the-monitor-the-foundry-checks-itself)); the fix is a change to `allowed_tools`, or allowing only the one command (minor) |
@@ -15119,6 +15171,14 @@ itself." Once the investigation ends with a question, nothing found, the daily l
 investigation, and no repair was made, the run comes back to **Needs your check** as before. With the switch off, nothing
 changes.
 
+**A failure a fixed rule explains is looked into too, when acting alone is on (`help.act_alone`).** With self-healing,
+actions and acting alone on, a failed story run whose error a fixed rule explains is also looked into, when the same step
+already failed with the same explained error: earlier in this run, or in the story's previous run. The rule's repair was
+tried and the story failed again. Failures a rule explains that only a person can fix are never looked into: sign-in,
+tokens, deploy keys, the GitHub App, installs, autonomy level, budgets and limits, and the container service. With acting
+alone off, rule-explained failures are never looked into. The investigation names the rule that explained the failure and
+what was already tried. The limits and "looked into before" apply as for any failure.
+
 **Acting alone on the investigation (`help.self_heal.enabled`, `help.act_alone` and `help.actions`).** With all
 three on, Ask Foundry may carry out one safe repair by itself when its investigation names one. Nothing else
 changes without you. It does one of these, and no more than one per failure:
@@ -15882,7 +15942,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `help.investigate.max_rounds` | **Most look-ups per question:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
 | `help.investigate.max_seconds` | **Most time per question (seconds):** When this time is used up, no more look-ups are made and one last model call has to answer. | `180` | whole number from 10 to 1800 | at once | Settings |
 | `help.investigate.max_cost_usd` | **Most cost per question ($):** When this is used up, one last model call has to answer; the daily budgets apply to every call, and without cost limits or for a model without a price this is not applied. | `0.5` | number, more than 0, at most 100 | at once | Settings |
-| `help.self_heal.enabled` | **Investigate failed runs by itself:** Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; when Ask Foundry may also take actions and act alone, it may carry out one safe repair by itself. | `false` | `true` or `false` | at once | Settings |
+| `help.self_heal.enabled` | **Investigate failed runs by itself:** Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; when Ask Foundry may also take actions and act alone, it may carry out one safe repair by itself, and it also looks into a rule-explained failure whose rule's repair already failed the same way (see "A failure a fixed rule explains is looked into too"). | `false` | `true` or `false` | at once | Settings |
 | `help.self_heal.model` | **Self-healing model:** The model that investigates, a Claude Code target; not set means the Ask Foundry model, then the default model. | not set | text | at once | Settings |
 | `help.self_heal.max_rounds` | **Most look-ups per failed run:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
 | `help.self_heal.max_seconds` | **Most time per failed run (seconds):** The whole investigation of one failed run is stopped after this time. | `300` | whole number from 30 to 1800 | at once | Settings |

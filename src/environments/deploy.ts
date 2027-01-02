@@ -12,7 +12,7 @@ import type { RepoEnvironments } from "./config.js";
 import { ghDeployGitHub, GitHubFailed, pickRun, runState, FIND_SKEW_MS, type DeployGitHub, type DeployGitHubFactory } from "./deploy-github.js";
 import {
   ASK_FAILED, BAD_REF, DISPATCH_FAILED, DISPATCH_UNKNOWN, INTERRUPTED, NO_ENTRY, NO_RUN, NO_RUN_AT_DEADLINE, NO_TOKEN, NOT_GITHUB, NOT_ON_BRANCH,
-  RUN_AMBIGUOUS, STARTED_NO_RUN_FOUND, STORE_FAILED, TOKEN_GONE, TOKEN_UNREADABLE, TOO_LONG,
+  NEWER_DEPLOY, RUN_AMBIGUOUS, STARTED_NO_RUN_FOUND, STORE_FAILED, TOKEN_GONE, TOKEN_UNREADABLE, TOO_LONG,
 } from "./deploy-text.js";
 import {
   auditDetail, journalOf, readRepos, recordOf, replayPendingLocked, saveRecord, siblingOverlaps, takenRuns, writeDeployLocked,
@@ -28,6 +28,7 @@ export { BAD_REF, DISPATCH_FAILED, DISPATCH_UNKNOWN, NO_TOKEN, NOT_ON_BRANCH } f
  * environment name. Every reason or answer is a fixed sentence (deploy-text.ts): text from `gh` or GitHub is never passed on.
  * Order of a start: the checks; a `starting` record (it reserves the environment); the dispatch; the record as `queued`, `failed` or
  * `unknown` with its one audit line (the journal in deploy-store.ts). A start that was cut off is finished as `unknown` at the next start.
+ * The `reason` of a `starting` record is the request's note (a rollback's origin, #1793): it goes into the audit line and is never kept.
  * A dispatch that gave no run id: the follower looks for the run by workflow, branch and time; unclear is `unknown` (deploy-github.ts `pickRun`).
  */
 
@@ -52,6 +53,10 @@ export interface DeployAsk {
   env: string;
   body: unknown;
   by: string;
+  /** A short note for the audit line (a rollback says where it comes from). Kept in the `starting` record's `reason` until the audit line is written. */
+  note?: string;
+  /** The deploy that must still be the environment's latest record when the environment is reserved (a rollback, #1793); otherwise 409. */
+  latestId?: string;
 }
 
 export interface DeployPlan {
@@ -197,7 +202,7 @@ export class DeployService {
     try {
       p = await this.prepare(a, ref);
     } catch (e) {
-      if (e instanceof DeployRefused) this.auditRefusal(a, ref, target, e.message);
+      if (e instanceof DeployRefused) this.auditRefusal(a, ref, target, [e.message, a.note].filter(Boolean).join(", "));
       throw e;
     }
     const key = keyOf(p.githubRepo, p.environment);
@@ -212,11 +217,13 @@ export class DeployService {
       by: a.by,
       startedAt: new Date(this.now()).toISOString(),
       state: "starting",
+      // the note of the request lives here until the audit line is written (resume() reads it after a crash)
+      ...(a.note ? { reason: a.note.slice(0, 400) } : {}),
     };
     try {
-      this.reserve(p.githubRepo, rec, key);
+      this.reserve(p.githubRepo, rec, key, a.latestId);
     } catch (e) {
-      if (e instanceof DeployRefused) this.auditRefusal(a, ref, target, e.message);
+      if (e instanceof DeployRefused) this.auditRefusal(a, ref, target, [e.message, a.note].filter(Boolean).join(", "));
       throw e;
     }
     try {
@@ -252,13 +259,15 @@ export class DeployService {
   }
 
   /** Under the lock: the environment is free, and the `starting` record is saved. */
-  private reserve(githubRepo: string, rec: DeployRecord, key: string): void {
+  private reserve(githubRepo: string, rec: DeployRecord, key: string, latestId?: string): void {
     try {
       this.locked(() => {
         replayPendingLocked();
         const repos = readRepos();
         const cur = recordOf(repos, githubRepo, rec.environment);
         if (this.busy.has(key) || (cur && OPEN.includes(cur.state))) throw new DeployRefused(409, `a deploy of ${rec.environment} is still running`);
+        // a rollback only replaces the deploy it was proposed for: a newer deploy in between is refused under this same lock
+        if (latestId !== undefined && cur?.id !== latestId) throw new DeployRefused(409, NEWER_DEPLOY);
         if (cur?.runId !== undefined) this.priorRuns.set(key, new Set([...(this.priorRuns.get(key) ?? []), cur.runId]));
         saveRecord(repos, githubRepo, rec);
         this.busy.add(key);
@@ -270,7 +279,9 @@ export class DeployService {
     }
   }
 
-  private async dispatchAndSave(p: Prepared, rec: DeployRecord, key: string): Promise<DeployView> {
+  private async dispatchAndSave(p: Prepared, start: DeployRecord, key: string): Promise<DeployView> {
+    // the `starting` record's reason is the request's note: it goes to the audit line and is not kept in the saved record
+    const { reason: note, ...rec } = start;
     let next: DeployRecord;
     let result: AuditResult;
     let sentence: string | undefined;
@@ -290,7 +301,8 @@ export class DeployService {
       next = { ...rec, state: refused ? "failed" : "unknown", reason: sentence };
     }
     // owed until it is written. A failed write does not stop the follower: it retries at each tick, so the environment is never held forever.
-    this.owed.set(key, { githubRepo: p.githubRepo, rec: next, audit: { result, reason: sentence, target: p.githubRepo } });
+    const auditReason = [sentence, note].filter(Boolean).join(", ");
+    this.owed.set(key, { githubRepo: p.githubRepo, rec: next, audit: { result, ...(auditReason ? { reason: auditReason } : {}), target: p.githubRepo } });
     if (!this.settle(key)) this.log("deploy: the deploy state is kept and written again by the next check");
     // followed on every path, also after a failed or unclear dispatch: a write that is still owed is retried by the tick
     this.follow(key, p.githubRepo, rec.environment);
@@ -473,7 +485,8 @@ export class DeployService {
             if (rec.state === "starting" && !again && !this.busy.has(key) && !this.owed.has(key)) {
               try {
                 const next: DeployRecord = { ...rec, state: "unknown", reason: INTERRUPTED };
-                writeDeployLocked(journalOf(githubRepo, next, { result: "unknown", reason: INTERRUPTED, target: githubRepo }));
+                // the request's note (a rollback's origin) was kept in the record's reason: it goes into the audit line
+                writeDeployLocked(journalOf(githubRepo, next, { result: "unknown", reason: [INTERRUPTED, rec.reason].filter(Boolean).join(", "), target: githubRepo }));
               } catch (e) {
                 this.logStore(e);
                 again = true;

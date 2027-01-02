@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
+import { provenanceProbesSettled, resetProvenanceProbes, startProvenanceProbes } from "../src/evidence/provenance.js";
 import { sessionTools } from "../src/skills/tool-policy.js";
 import { SKILL_LOCK_CHANGED, ensureSkillLock, skillSession } from "../src/engine/skill-lock.js";
 import type { RunSkillCarry } from "../src/engine/plan-carry.js";
@@ -104,6 +105,24 @@ describe("ensureSkillLock with a carry", () => {
     t.summary.skillCarry = carry(digestOf("2"));
     expect(ensureSkillLock(t.engine, { discover: () => reg(sk("a", { version: "1.1.0", digest: digestOf("b") }), sk("a")), commitOf })).toBeUndefined();
     expect(t.summary.skillLock).toMatchObject({ planHash: digestOf("2"), skills: [{ id: "a", version: "1.1.0" }] });
+  });
+
+  it("records the version of the run's chosen programs in the setup event once they have answered", async () => {
+    resetProvenanceProbes();
+    try {
+      startProvenanceProbes({ readPackageVersion: () => "1.0.0", run: async () => "4.4.4 (Claude Code)", claudeBin: async () => "claude", claudePath: async () => "2.1.0", codexBin: () => "codex" });
+      await provenanceProbesSettled();
+      const t = setup(undefined, { skillCarry: carry(), flow: "demo" });
+      const seen: string[] = [];
+      const engine = { ...t.engine, claudeBin: "/chosen/claude", evidence: { provenance: (p: { agents: { claude: string } }) => seen.push(p.agents.claude) } };
+      expect(ensureSkillLock(engine as unknown as Parameters<typeof ensureSkillLock>[0], { discover: () => reg(sk("a")), commitOf })).toBeUndefined();
+      await provenanceProbesSettled();
+      t.summary.skillCarry = carry(digestOf("2"));
+      expect(ensureSkillLock(engine as unknown as Parameters<typeof ensureSkillLock>[0], { discover: () => reg(sk("a", { version: "1.1.0", digest: digestOf("b") }), sk("a")), commitOf })).toBeUndefined();
+      expect(seen).toEqual(["unknown", "4.4.4"]);
+    } finally {
+      resetProvenanceProbes();
+    }
   });
 
   it("a changed carry with a tampered summary is refused", () => {

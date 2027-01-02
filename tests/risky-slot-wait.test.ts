@@ -78,7 +78,8 @@ describe("the real risky_check step with every test slot taken (#2133)", () => {
     writeFileSync(join(slot, "pid"), String(process.pid));
     const r = await runShellStepAlone({
       flow: loadFlow("issue-gitflow", process.cwd()).flow, stepId: "risky_check", workspace: p.dir, runDir, fakeTools: p.bin,
-      vars: { test_cmd: "npx vitest run", test_slots: "1", develop_branch: "develop" }, env: { FACTORY_RISKY_CHECK_SEC: "2", FACTORY_VAR_TEST_SLOTS: "1", CALLED: p.called },
+      // the wait for a slot has its own budget (#2178): FACTORY_RISKY_CHECK_SEC is the working time only
+      vars: { test_cmd: "npx vitest run", test_slots: "1", develop_branch: "develop" }, env: { FACTORY_RISKY_CHECK_SEC: "2", FACTORY_RISKY_CHECK_WAIT_SEC: "2", FACTORY_VAR_TEST_SLOTS: "1", CALLED: p.called },
     });
     expect(r.output, r.output).toMatch(/^WAIT_TEST_SLOT: /m);
     expect(r.exitCode).toBe(0);
