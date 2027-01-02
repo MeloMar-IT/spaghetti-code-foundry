@@ -13539,6 +13539,18 @@ The data is meant to stay as your way back for 30 days (`retired.keep_days` in `
 
 Limits: a Foundry from before this feature writes no id and is not seen. A data folder that you copied by hand has the same id as the original and is not seen either: move with a bundle.
 
+### Update installs that share a lock folder
+
+Installs that share a lock folder (the `locks/` folder of the data folder, or `SCF_LOCK_DIR`) share the merge turn of `develop` and the code-area locks through it. Each of them must run the same `tools/area-lock`. An older copy ignores the line (the `.queue` folder), so while one still runs on the folder, a newer run can take the turn before a run that has waited longer, and `waiting` and `busy` can leave out a run that keeps a place. The order of arrival is guaranteed only after the drain below.
+
+Only one install uses the lock folder today, so there is no switch. When you add another install to the folder, or update an install that shares it, do this:
+
+1. Hold back new runs on each install that shares the folder (for example by pausing its watchers), so that no new run starts there.
+2. Wait until the runs that are already working on these installs have finished.
+3. Update each install (see [Upgrade](#upgrade) or [Self-update](#self-update)) and start it again.
+
+An older copy makes the `.mutex` folder of the lock folder without an owner record. The new copy breaks such a folder once it is more than a minute old, so it needs no manual step. A `.mutex` whose owner runs on another computer is never broken: the error names the folder, and you remove it by hand once you have checked that no run is working on that computer.
+
 ### Environment variables
 
 `PATH`: only its absolute folders are used. A leading `~` is written out; empty and relative entries (such as `.` or `node_modules/.bin`) are left out, also for the steps of runs.

@@ -24,8 +24,15 @@
 // The line (for one "@" area per request; "@run:<id>" has none): a run that holds nothing and cannot get the area takes a place in
 // <repo>/.queue/<hex of the area>/<run>.json. The run that has waited longest gets the area first. `since` stays the same while the
 // place is fresh. A place is fresh for the stale window after `at` (acquire), or until `until` (keep-place, at most 1 hour).
-// A run that holds any lock is never held back by the line; its places are ignored. Places are dropped when the run takes the lock,
-// ends, or is stale. Path areas have no line. Older copies ignore .queue/.
+// Only a run that holds that same "@" area skips the line (its leftover place is ignored); a run that holds other areas waits its turn.
+// To avoid a cycle, a run in line that waits in `acquire` for an area this run holds (and everyone behind it) does not hold this run back.
+// An "@" area is asked for alone: a request with an "@" area and any other area is refused (exit 2). Places are dropped when the run
+// takes the lock, ends, or is stale. Path areas have no line. Older copies ignore .queue/: while older copies still run on the same
+// lock folder the order of arrival is not guaranteed; it holds once they have finished their runs.
+//
+// The mutex (<repo>/.mutex, see area-lock-mutex.mjs) records its owner; it is broken only when it is over a minute old and its
+// owner is gone (same host: the pid does not exist; no record: age alone; another host: never). A read that fails for any reason
+// but "missing file" or "half-written" ends the command with exit 2; nothing is decided on a partial picture.
 //
 // Areas are paths ("platform/src/main/java/…/update", "desktop-compose/…/Main.kt"); two areas
 // overlap when one is a prefix of the other. "*" overlaps every path. Areas starting with "@"
@@ -36,9 +43,10 @@
 // Env: FACTORY_VAR_GITHUB_REPO (locks are per repository), SCF_LOCK_DIR / FACTORY_LOCK_DIR (default
 // <data folder>/locks). The data folder is SCF_HOME, else FACTORY_HOME, else ~/.spaghetti-code-foundry
 // (or ~/.claude-factory while that is the only one that exists and has not been moved).
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { withMutex, writeWhole } from "./area-lock-mutex.mjs";
 
 const repo = (process.env.FACTORY_VAR_GITHUB_REPO || "local").replace(/[^\w.-]+/g, "_");
 const oldHome = join(homedir(), ".claude-factory"), newHome = join(homedir(), ".spaghetti-code-foundry");
@@ -77,16 +85,30 @@ function alive(lock) {
   }
 }
 
+/**
+ * Reads and parses a record. A missing file, or text that does not parse (half-written), gives undefined: the caller skips it.
+ * Any other failure (permission, I/O) throws, so nobody decides on a partial picture.
+ */
+function readRecord(file) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch (e) {
+    if (e instanceof SyntaxError || (e && (e.code === "ENOENT" || e.code === "ENOTDIR"))) return undefined;
+    throw e;
+  }
+}
+
 function locks() {
   const out = [];
   for (const f of readdirSync(dir)) {
     if (!f.endsWith(".json")) continue;
-    try {
-      const l = JSON.parse(readFileSync(join(dir, f), "utf8"));
-      if (alive(l)) out.push({ ...l, file: f });
-      else rmSync(join(dir, f), { force: true });
-    } catch {
-      // half-written; the mutex protects writers, so skip it this round
+    const l = readRecord(join(dir, f));
+    if (!l) continue; // half-written; the mutex protects writers, so skip it this round
+    if (alive(l)) out.push({ ...l, file: f });
+    else {
+      try {
+        rmSync(join(dir, f), { force: true });
+      } catch {} // best effort: the next read tries again
     }
   }
   return out;
@@ -100,19 +122,21 @@ function waiters() {
   let files;
   try {
     files = readdirSync(waitDir);
-  } catch {
-    return [];
+  } catch (e) {
+    if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) return [];
+    throw e;
   }
   const out = [];
   for (const f of files) {
     if (!f.endsWith(".json")) continue;
-    try {
-      const w = JSON.parse(readFileSync(join(waitDir, f), "utf8"));
-      const fresh = Date.now() - Date.parse(w.at) <= Math.max(120_000, 4 * pollMs());
-      if (fresh && Array.isArray(w.areas) && alive(w)) out.push(w);
-      else rmSync(join(waitDir, f), { force: true });
-    } catch {
-      // half-written: skip it this round
+    const w = readRecord(join(waitDir, f));
+    if (!w) continue; // half-written: skip it this round
+    const fresh = Date.now() - Date.parse(w.at) <= Math.max(120_000, 4 * pollMs());
+    if (fresh && Array.isArray(w.areas) && alive(w)) out.push(w);
+    else {
+      try {
+        rmSync(join(waitDir, f), { force: true });
+      } catch {} // best effort
     }
   }
   return out;
@@ -147,7 +171,8 @@ function places(area, now = Date.now()) {
     if (e && e.code === "ENOENT") return [];
     throw e;
   }
-  const holding = new Set(locks().map((l) => l.runId));
+  // Only a run that holds this very area has left its place behind; a run that holds other areas is still in line.
+  const holding = new Set(locks().filter((l) => Array.isArray(l.areas) && l.areas.includes(area)).map((l) => l.runId));
   const out = [];
   for (const f of files) {
     if (!f.endsWith(".json")) continue;
@@ -172,10 +197,7 @@ function places(area, now = Date.now()) {
 function writePlace(area, runId, runDir, until) {
   mkdirSync(areaQueue(area), { recursive: true });
   const file = placeFile(area, runId), now = Date.now();
-  let prev;
-  try {
-    prev = JSON.parse(readFileSync(file, "utf8"));
-  } catch {}
+  const prev = readRecord(file); // an unreadable record throws: the place (and its `since`) is not overwritten
   const mine = prev && prev.runId === runId && !Number.isNaN(Date.parse(prev.since)) && freshPlace(prev, now);
   const rec = { runId, runDir, area, since: mine ? prev.since : new Date(now).toISOString(), ...(running(runId) ? { marker: true } : {}) };
   if (until) rec.until = new Date(until).toISOString();
@@ -183,32 +205,20 @@ function writePlace(area, runId, runDir, until) {
     rec.at = new Date(now).toISOString();
     if (mine && Date.parse(prev.until) > now) rec.until = prev.until;
   }
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(rec));
-  renameSync(tmp, file);
+  writeWhole(file, JSON.stringify(rec));
 }
 
 const dropPlace = (area, runId) => rmSync(placeFile(area, runId), { force: true });
 
-/** A tiny cross-process mutex (mkdir is atomic); broken if its holder died more than a minute ago. */
-async function withMutex(fn) {
-  const m = join(dir, ".mutex");
-  for (let i = 0; ; i++) {
-    try {
-      mkdirSync(m);
-      break;
-    } catch {
-      try {
-        if (Date.now() - statSync(m).mtimeMs > 60_000) rmSync(m, { recursive: true, force: true });
-      } catch {}
-      if (i > 600) fail("could not get the lock mutex");
-      await sleep(100);
-    }
-  }
+/** The cross-process mutex of this repository's lock folder (see area-lock-mutex.mjs). It throws when it cannot be had. */
+const lockMutex = (fn) => withMutex(join(dir, ".mutex"), fn);
+
+/** Runs a read or write command under the mutex; any failure ends with exit 2 ("nothing was decided"), never a partial answer. */
+async function guarded(what, fn) {
   try {
-    return fn();
-  } finally {
-    rmSync(m, { recursive: true, force: true });
+    return await lockMutex(fn);
+  } catch (e) {
+    return fail(`could not read ${what}: ${e && e.message}`);
   }
 }
 
@@ -231,6 +241,8 @@ if (cmd === "acquire") {
   // One line per request: a run that waits in two lines at once can wait behind another run in both, so such a request is refused.
   const queued = areas.filter(inQueue);
   if (queued.length > 1) fail(`one "@" area per request (${queued.join(", ")}): acquire them in separate calls`);
+  // An "@" area is asked for alone: a run that waits in the line and for paths at once can wait behind another run in both.
+  if (queued.length === 1 && areas.length > 1) fail(`an "@" area is asked for alone (${areas.join(", ")}): acquire ${queued[0]} and the paths in separate calls`);
   const deadline = Date.now() + waitSec * 1000;
   let told = "";
   // While it waits, <run dir>/area-wait.json says so (the server tells a stuck wait from real work by it).
@@ -253,24 +265,31 @@ if (cmd === "acquire") {
     const ms = Date.now() - began;
     if (!(ms > 0)) return;
     try {
-      const file = join(lockWaitDir, `${began}-${process.pid}.lockwait`);
-      writeFileSync(`${file}.tmp`, `${Math.trunc(ms)}\n`);
-      renameSync(`${file}.tmp`, file);
+      writeWhole(join(lockWaitDir, `${began}-${process.pid}.lockwait`), `${Math.trunc(ms)}\n`);
     } catch {}
   };
   for (;;) {
     let blocker;
     try {
-      blocker = await withMutex(() => {
+      blocker = await lockMutex(() => {
         const all = locks();
         const others = all.filter((l) => l.runId !== runId);
-        // A run that holds any lock is never held back by the line: otherwise a cycle of waits is possible (a run that holds
-        // src/a would wait in the @develop line behind a run that waits for src/a). Only a run that holds nothing takes a place.
-        const holdsAny = all.some((l) => l.runId === runId);
-        const queueArea = holdsAny ? undefined : areas.find(inQueue);
+        const mine = all.filter((l) => l.runId === runId);
+        // Only a run that already holds the requested "@" area skips the line. A run that holds other (path) areas takes a
+        // place and waits its turn; the cycle this could make is cut below (runs in line that wait for what this run holds).
+        const holdsArea = mine.some((l) => l.areas.includes(areas.find(inQueue)));
+        const queueArea = holdsArea ? undefined : areas.find(inQueue);
         let found = others.find((l) => l.areas.some((x) => areas.some((a) => overlaps(a, x))));
         if (!found && queueArea) {
-          const line = places(queueArea);
+          let line = places(queueArea);
+          // Deadlock guard: a run in line that waits (in acquire) for an area this run holds cannot go before this run, and nobody
+          // behind it can either. So it and everything behind it do not hold this run back.
+          if (mine.length) {
+            const held = mine.flatMap((l) => l.areas);
+            const waits = waiters();
+            const cut = line.findIndex((p) => p.runId !== runId && waits.some((w) => w.runId === p.runId && w.areas.some((x) => held.some((h) => overlaps(h, x)))));
+            if (cut >= 0) line = line.slice(0, cut).concat(line.slice(cut).filter((p) => p.runId === runId));
+          }
           const own = line.find((p) => p.runId === runId);
           const ahead = line.find((p) => p.runId !== runId && (!own || own.sinceMs - p.sinceMs > 0 || (own.sinceMs === p.sinceMs && p.runId < runId)));
           if (ahead) found = { runId: ahead.runId, areas: [queueArea], at: ahead.since, inLine: true };
@@ -283,7 +302,8 @@ if (cmd === "acquire") {
         const name = `${runId.replace(/[^\w.-]/g, "_")}__${Date.now()}.json`;
         // The issue the run works on lets the pages say who holds a lock ("held by run X, issue #N").
         const issue = /^[1-9]\d{0,9}$/.test(process.env.FACTORY_VAR_ISSUE ?? "") ? Number(process.env.FACTORY_VAR_ISSUE) : undefined;
-        writeFileSync(join(dir, name), JSON.stringify({ runId, runDir, areas, ...(issue ? { issue } : {}), at: new Date().toISOString(), ...(running(runId) ? { marker: true } : {}) }));
+        const lockFile = join(dir, name);
+        writeWhole(lockFile, JSON.stringify({ runId, runDir, areas, ...(issue ? { issue } : {}), at: new Date().toISOString(), ...(running(runId) ? { marker: true } : {}) }));
         // The lock is written first; the place goes after it. A place left behind is ignored once the run holds a lock (see places()).
         if (queueArea) {
           try {
@@ -310,18 +330,18 @@ if (cmd === "acquire") {
     if (msg !== told) console.log(msg);
     told = msg;
     try {
-      const tmp = `${waitFile}.${process.pid}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ runId, waitingFor: blocker.runId, areas: blocker.areas, ...(blocker.issue ? { issue: blocker.issue } : {}), since: blocker.at, at: new Date().toISOString() }));
-      renameSync(tmp, waitFile);
+      writeWhole(waitFile, JSON.stringify({ runId, waitingFor: blocker.runId, areas: blocker.areas, ...(blocker.issue ? { issue: blocker.issue } : {}), since: blocker.at, at: new Date().toISOString() }));
     } catch {}
     noteWait();
     // Other runs may not read this run's folder, so the lock folder says who waits (see `busy`).
+    // The line rules depend on this record (deadlock guard), so a failed write is not ignored: nothing was decided, run it again.
     try {
       mkdirSync(waitDir, { recursive: true });
-      const tmp = `${waiterFile}.${process.pid}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ runId, runDir, areas, at: new Date().toISOString(), ...(running(runId) ? { marker: true } : {}) }));
-      renameSync(tmp, waiterFile);
-    } catch {}
+      writeWhole(waiterFile, JSON.stringify({ runId, runDir, areas, at: new Date().toISOString(), ...(running(runId) ? { marker: true } : {}) }));
+    } catch (e) {
+      clearWait();
+      fail(`could not record that ${runId} waits (${e && e.message}); run the step again`);
+    }
     if (Date.now() > deadline) {
       noteWait();
       clearWait();
@@ -335,25 +355,23 @@ if (cmd === "acquire") {
   if (!runId) fail("usage: area-lock release <run-id> [area...]");
   const prefix = `${runId.replace(/[^\w.-]/g, "_")}__`;
   const drop = only.flatMap((a) => a.split(",")).map(norm).filter(Boolean);
-  await withMutex(() => {
+  // A read, write or remove that fails is not swallowed: exit 2, so the caller knows the lock may still be held.
+  await guarded("the locks", () => {
     for (const f of readdirSync(dir)) {
       if (!f.startsWith(prefix)) continue;
       if (!drop.length) {
         rmSync(join(dir, f), { force: true });
         continue;
       }
-      // With areas: only those are given up, the others stay held.
-      let l;
-      try {
-        l = JSON.parse(readFileSync(join(dir, f), "utf8"));
-      } catch {
-        continue; // half-written or unreadable: leave it
-      }
-      // A write or remove that fails is not swallowed: the caller must know the lock is still held.
+      // With areas: only those are given up, the others stay held. The record is replaced whole (tmp + rename).
+      if (!f.endsWith(".json")) continue;
+      const file = join(dir, f);
+      const l = readRecord(file);
+      if (!l || !Array.isArray(l.areas)) continue; // half-written: leave it
       const keep = l.areas.filter((a) => !drop.includes(a));
       if (keep.length === l.areas.length) continue;
-      if (keep.length) writeFileSync(join(dir, f), JSON.stringify({ ...l, areas: keep }));
-      else rmSync(join(dir, f), { force: true });
+      if (keep.length) writeWhole(file, JSON.stringify({ ...l, areas: keep }));
+      else rmSync(file, { force: true });
     }
   });
   console.log(drop.length ? `released: ${drop.join(", ")}` : "released");
@@ -362,7 +380,7 @@ if (cmd === "acquire") {
   const areas = raw.flatMap((a) => a.split(",")).map(norm).filter(Boolean);
   if (!runId || !areas.length) fail("usage: area-lock busy <run-id> <area>...");
   const hits = (l) => l.runId !== runId && l.areas.some((x) => areas.some((a) => overlaps(a, x)));
-  console.log(await withMutex(() => {
+  console.log(await guarded("the locks", () => {
     const held = locks().find(hits);
     if (held) return `BUSY: run ${held.runId} holds ${held.areas.join(", ")}`;
     const waits = waiters().find(hits);
@@ -377,7 +395,7 @@ if (cmd === "acquire") {
 } else if (cmd === "waiting") {
   const [runId, area] = rest;
   if (!runId || !area) fail("usage: area-lock waiting <run-id> <area>");
-  const ids = await withMutex(() => {
+  const ids = await guarded("the waiting runs", () => {
     const now = Date.now();
     const out = waiters().filter((w) => w.runId !== runId && w.areas.some((x) => overlaps(norm(area), x))).map((w) => w.runId);
     // Runs that keep a place with keep-place count as waiting too.
@@ -393,7 +411,7 @@ if (cmd === "acquire") {
   const sec = Math.min(Number.parseInt(secs, 10), KEEP_MAX_SEC);
   let text;
   try {
-    text = await withMutex(() => {
+    text = await lockMutex(() => {
       if (locks().some((l) => l.runId === runId && l.areas.includes(area))) return `HELD: ${area}`;
       const until = Date.now() + sec * 1000;
       writePlace(area, runId, runDir, until);
@@ -406,9 +424,15 @@ if (cmd === "acquire") {
 } else if (cmd === "queue") {
   const [area] = rest;
   if (!area) fail("usage: area-lock queue <area>");
-  for (const id of await withMutex(() => places(norm(area)).map((p) => p.runId))) console.log(id);
+  for (const id of await guarded("the line", () => places(norm(area)).map((p) => p.runId))) console.log(id);
 } else if (cmd === "list") {
-  for (const l of locks()) console.log(`${l.runId}  ${l.areas.join(", ")}  since ${l.at}`);
+  let all;
+  try {
+    all = locks();
+  } catch (e) {
+    fail(`could not read the locks: ${e && e.message}`);
+  }
+  for (const l of all) console.log(`${l.runId}  ${l.areas.join(", ")}  since ${l.at}`);
 } else {
   fail("usage: area-lock acquire <run-id> <run-dir> <area>... [--wait-sec N] | release <run-id> [area...] | busy <run-id> <area>... | waiting <run-id> <area> | keep-place <run-id> <run-dir> <area> <seconds> | queue <area> | list");
 }

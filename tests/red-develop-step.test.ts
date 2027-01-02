@@ -58,7 +58,8 @@ describe("red_develop", () => {
     writeFileSync(join(runDir, "feature-branch"), "feature/6-x\n");
     writeFileSync(join(runDir, "tests.marker"), "");
     merge(1);
-    lock("acquire", "r1", runDir, "@develop", "src/area", "--wait-sec", "0");
+    lock("acquire", "r1", runDir, "src/area", "--wait-sec", "0");
+    lock("acquire", "r1", runDir, "@develop", "--wait-sec", "0");
   });
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -295,7 +296,8 @@ describe("area-lock: release by area, and who holds develop", () => {
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
   it("release with an area frees only that area; release without areas frees everything", () => {
-    expect(lock({ FACTORY_VAR_ISSUE: "7" }, "acquire", "r3", dirs.r3!, "@develop", "src/x", "--wait-sec", "0").stdout).toContain("LOCKED");
+    lock({ FACTORY_VAR_ISSUE: "7" }, "acquire", "r3", dirs.r3!, "src/x", "--wait-sec", "0");
+    expect(lock({ FACTORY_VAR_ISSUE: "7" }, "acquire", "r3", dirs.r3!, "@develop", "--wait-sec", "0").stdout).toContain("LOCKED");
     expect(lock({}, "release", "r3", "@develop").stdout).toContain("released: @develop");
     expect(lock({}, "list").stdout).not.toContain("@develop");
     expect(lock({}, "list").stdout).toContain("src/x");

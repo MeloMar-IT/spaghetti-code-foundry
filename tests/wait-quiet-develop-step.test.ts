@@ -47,7 +47,8 @@ describe("wait_quiet_develop", () => {
     writeFileSync(join(runDir, "develop-before"), git("rev-parse", "HEAD"));
     git("merge", "--no-ff", "-q", "-m", `Merge #6: x (round ${n})`, "feature/6-x");
     writeFileSync(join(runDir, "develop-tested"), git("rev-parse", "HEAD") + "\n");
-    lock("acquire", "r1", runDir, "@develop", "src/area", "--wait-sec", "0");
+    lock("acquire", "r1", runDir, "src/area", "--wait-sec", "0");
+    lock("acquire", "r1", runDir, "@develop", "--wait-sec", "0");
   };
   const move = (n: number) => { merge(n); return sh(); };
 

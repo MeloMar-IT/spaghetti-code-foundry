@@ -98,7 +98,7 @@ describe("red_develop and wait_develop_move after 2 fix attempts", () => {
     writeFileSync(join(runDir, "feature-branch"), "feature/6-x\n");
     writeFileSync(join(runDir, "tests.marker"), "");
     merge(1);
-    spawnSync(join(TOOLS, "area-lock"), ["acquire", "r1", runDir, "@develop", "src/area", "--wait-sec", "0"], { encoding: "utf8", env: lockEnv() });
+    for (const area of ["src/area", "@develop"]) spawnSync(join(TOOLS, "area-lock"), ["acquire", "r1", runDir, area, "--wait-sec", "0"], { encoding: "utf8", env: lockEnv() });
   });
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 

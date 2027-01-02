@@ -76,7 +76,8 @@ describe("the turn around the outside approval", () => {
 
   describe("<id>_facts gives up @develop only", () => {
     it("with the setting on it keeps the code areas and lets go of @develop", async () => {
-      expect(lock("acquire", "r1", runDir, "@develop", "src", "--wait-sec", "0").status).toBe(0);
+      expect(lock("acquire", "r1", runDir, "src", "--wait-sec", "0").status).toBe(0);
+      expect(lock("acquire", "r1", runDir, "@develop", "--wait-sec", "0").status).toBe(0);
       const r = await step(gitflow, "merge_approval_facts", { vars: GATE });
       expect(r.exitCode, r.output).toBe(0);
       expect(r.output).toContain("gave up the merge turn of develop while the outside gate is asked");

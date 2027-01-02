@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -137,13 +137,58 @@ describe("area-lock: the line for @ areas", () => {
     expect(run("list").stdout).toBe("");
   });
 
-  it("a run that holds a path area is not held back by the line, so no cycle of waits forms", () => {
-    expect(acquire("r1", "src/a").stdout).toContain("LOCKED: src/a");
-    // r2 asks for the path (held by r1) and for develop: it takes its place in the develop line, but is blocked by r1
-    expect(acquire("r2", "src/a", "@develop").stdout).toContain("TIMEOUT: waiting for run r1 (src/a)");
-    expect(queue()).toEqual(["r2"]);
-    // r1 now asks for develop: r2 is ahead in line, but r1 holds a lock, so it is not in the line and gets develop
-    expect(acquire("r1", "@develop").stdout).toContain("LOCKED: @develop");
+  it("a request for an @ area together with a path is refused before anything is written", () => {
+    const r = acquire("r1", "src/a", "@develop");
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("an \"@\" area is asked for alone");
+    expect(run("list").stdout).toBe("");
+    expect(existsSync(queueRoot())).toBe(false);
+  });
+
+  it("holders of different paths wait for @develop in order of arrival", () => {
+    expect(acquire("r1", "@develop").stdout).toContain("LOCKED");
+    expect(acquire("r2", "src/b").stdout).toContain("LOCKED: src/b");
+    expect(acquire("r3", "src/c").stdout).toContain("LOCKED: src/c");
+    expect(acquire("r2", "@develop").stdout).toContain("TIMEOUT: waiting for run r1");
+    expect(acquire("r3", "@develop").stdout).toContain("TIMEOUT: waiting for run r1");
+    expect(queue()).toEqual(["r2", "r3"]);
+    run("release", "r1", "@develop");
+    expect(acquire("r3", "@develop").stdout).toContain("TIMEOUT: waiting for run r2, which is ahead in line");
+    expect(acquire("r2", "@develop").stdout).toContain("LOCKED: @develop");
+  });
+
+  it("a run that holds a path and keeps a place shows in queue, waiting and busy", () => {
+    acquire("r1", "src/a");
+    expect(run("keep-place", "r1", dirOf("r1"), "@develop", "600").stdout).toContain("KEPT");
+    expect(queue()).toEqual(["r1"]);
+    expect(run("waiting", "r3", "@develop").stdout.trim().split("\n")).toContain("r1");
+    expect(run("busy", "r3", "@develop").stdout.trim()).toBe("BUSY: run r1 waits for @develop");
+  });
+
+  it("a run in line that waits for a path this run holds does not hold it back, nor does the run behind it", () => {
+    acquire("r1", "src/a");
+    run("keep-place", "r2", dirOf("r2"), "@develop", "600");
+    run("keep-place", "r3", dirOf("r3"), "@develop", "600");
+    // r2 waits in acquire for src/a (held by r1): a real waiting process, so the waiting record is the one acquire writes
+    const waiter = spawn(TOOL, ["acquire", "r2", dirOf("r2"), "src/a", "--wait-sec", "20"], {
+      stdio: "ignore",
+      env: { ...process.env, FACTORY_LOCK_DIR: lockDir, FACTORY_VAR_GITHUB_REPO: "acme/app", AREA_LOCK_POLL_MS: "50" },
+    });
+    try {
+      const waitingFile = join(lockDir, "acme_app", ".waiting", "r2.json");
+      for (let i = 0; i < 400 && !existsSync(waitingFile); i++) run("list");
+      expect(existsSync(waitingFile)).toBe(true);
+      expect(queue()).toEqual(["r2", "r3"]);
+      expect(acquire("r1", "@develop").stdout).toContain("LOCKED: @develop");
+    } finally {
+      waiter.kill("SIGKILL");
+    }
+  });
+
+  it("a run in line that waits for an unrelated path still holds a holder back", () => {
+    acquire("r1", "src/a");
+    run("keep-place", "r2", dirOf("r2"), "@develop", "600");
+    expect(acquire("r1", "@develop").stdout).toContain("TIMEOUT: waiting for run r2, which is ahead in line");
   });
 
   it("a place that cannot be written stops acquire with exit 2, keeps the record, and is no timeout", () => {
