@@ -38,6 +38,8 @@ export const isContainerServiceDown = (text: string | undefined): boolean => CON
 
 interface Row {
   re: RegExp;
+  /** Only a person can fix it (sign-in, tokens, keys, limits, the container service): self-healing never looks into it. */
+  personOnly?: true;
   only?: ErrorAbout;
   startOver?: true;
   timedOut?: true;
@@ -82,19 +84,19 @@ const ROWS: Row[] = [
   { re: /^timed out \(waited (\d+ (?:s|min)) for a test slot, which did not count\)/, timedOut: true, make: (m, s) => ({ what: tooLong(s), why: `it ran longer than its time limit; it waited ${m[1]} for a test slot, which did not count`, todo: "Look at the output of the step to see what took so long" }) },
   { re: /^timed out \(waited (\d+ (?:s|min)) for a test slot, more than the (\d+ (?:s|min)) that can be left out\)/, timedOut: true, make: (m, s) => ({ what: tooLong(s), why: `it ran longer than its time limit; it waited ${m[1]} for a test slot, capped at ${m[2]}`, todo: "Look at the output of the step to see what took so long" }) },
   { re: /^timed out\b/, timedOut: true, make: (_m, s) => ({ what: tooLong(s), why: "it ran longer than its time limit", todo: "Look at the output of the step to see what took so long" }) },
-  { re: /(?:^signed out — (?:The Foundry has no AI sign-in|the Claude Code login has expired))|Failed to refresh OAuth token|can['’]t save to the Keychain|OAuth token has expired/i, only: "run", user: (_m, s) => ({ what: stepWhat(s), why: "the Foundry has no AI sign-in", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "the Foundry has no AI sign-in", todo: 'Run "claude setup-token", then "scf auth set-token"' }) },
+  { personOnly: true, re: /(?:^signed out — (?:The Foundry has no AI sign-in|the Claude Code login has expired))|Failed to refresh OAuth token|can['’]t save to the Keychain|OAuth token has expired/i, only: "run", user: (_m, s) => ({ what: stepWhat(s), why: "the Foundry has no AI sign-in", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "the Foundry has no AI sign-in", todo: 'Run "claude setup-token", then "scf auth set-token"' }) },
   { re: /^claude exited with code/, make: (_m, s) => ({ what: stepWhat(s), why: "the agent stopped without a result", todo: LOG }) },
-  { re: /^codex CLI not found/, user: (_m, s) => ({ what: stepWhat(s), why: "an AI tool of the Foundry is not set up", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "Codex is not installed on this computer", todo: "Install Codex on the computer that runs the Foundry" }) },
-  { re: /^the Codex model (?:Codex's own default|\S{1,200}) is not available/, user: (_m, s) => ({ what: stepWhat(s), why: "the Codex model is not available to the OpenAI account", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "the Codex model is not available to the OpenAI account", todo: "Set another model for the Codex step: on the step, in the role setting or in a routing rule" }) },
-  { re: /codex login/i, only: "run", user: (_m, s) => ({ what: stepWhat(s), why: "the Foundry is signed out of an AI account", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "Codex is not logged in", todo: "Log in to Codex on the computer that runs the Foundry" }) },
+  { personOnly: true, re: /^codex CLI not found/, user: (_m, s) => ({ what: stepWhat(s), why: "an AI tool of the Foundry is not set up", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "Codex is not installed on this computer", todo: "Install Codex on the computer that runs the Foundry" }) },
+  { personOnly: true, re: /^the Codex model (?:Codex's own default|\S{1,200}) is not available/, user: (_m, s) => ({ what: stepWhat(s), why: "the Codex model is not available to the OpenAI account", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "the Codex model is not available to the OpenAI account", todo: "Set another model for the Codex step: on the step, in the role setting or in a routing rule" }) },
+  { personOnly: true, re: /codex login/i, only: "run", user: (_m, s) => ({ what: stepWhat(s), why: "the Foundry is signed out of an AI account", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "Codex is not logged in", todo: "Log in to Codex on the computer that runs the Foundry" }) },
   { re: /^codex exited with code/, make: (_m, s) => ({ what: stepWhat(s), why: "the agent stopped with an error", todo: LOG }) },
   { re: /^claude result: error_max_turns\b/, make: (_m, s) => ({ what: stepWhat(s), why: "the agent used all its turns", todo: LOG }) },
-  { re: /^claude result: error_max_budget_usd\b/, startOver: true, user: (_m, s) => ({ what: stepWhat(s), why: "the administrator's limit was reached", todo: ASK, startOver: true, limit: true }), make: (_m, s) => ({ what: stepWhat(s), why: "the agent used up the budget of the step", todo: "Give the step a larger budget in the flow" }) },
+  { personOnly: true, re: /^claude result: error_max_budget_usd\b/, startOver: true, user: (_m, s) => ({ what: stepWhat(s), why: "the administrator's limit was reached", todo: ASK, startOver: true, limit: true }), make: (_m, s) => ({ what: stepWhat(s), why: "the agent used up the budget of the step", todo: "Give the step a larger budget in the flow" }) },
   { re: /^claude result: error_during_execution\b/, make: (_m, s) => ({ what: stepWhat(s), why: "the agent hit an error while it worked", todo: LOG }) },
   { re: /^claude result: /, make: (_m, s) => ({ what: stepWhat(s), why: "the agent ended with an error", todo: LOG }) },
   { re: /^exceeded max_visits \((\d+)\)/, make: (_m, s) => ({ what: stepWhat(s), why: "it used all its attempts", todo: "Look at why the step keeps failing in its log on the run page" }) },
-  { re: /^autonomy (\S+) does not allow ([^;]+)/, user: (_m, s) => ({ what: stepWhat(s), why: "the administrator's limit was reached", todo: ASK, startOver: true, limit: true }), make: (m, s) => ({ what: stepWhat(s), why: `its autonomy level ${m[1]} does not allow ${m[2]}`, todo: "Raise the level of the repository or flow, then resume the run" }) },
-  { re: /^run budget of /, startOver: true, user: () => ({ what: "The run stopped", why: "the administrator's limit was reached", todo: ASK, startOver: true, limit: true }), make: () => ({ what: "The run reached its budget", why: "it used the amount the flow allows for one run", todo: "Allow a larger budget for one run in the flow" }) },
+  { personOnly: true, re: /^autonomy (\S+) does not allow ([^;]+)/, user: (_m, s) => ({ what: stepWhat(s), why: "the administrator's limit was reached", todo: ASK, startOver: true, limit: true }), make: (m, s) => ({ what: stepWhat(s), why: `its autonomy level ${m[1]} does not allow ${m[2]}`, todo: "Raise the level of the repository or flow, then resume the run" }) },
+  { personOnly: true, re: /^run budget of /, startOver: true, user: () => ({ what: "The run stopped", why: "the administrator's limit was reached", todo: ASK, startOver: true, limit: true }), make: () => ({ what: "The run reached its budget", why: "it used the amount the flow allows for one run", todo: "Allow a larger budget for one run in the flow" }) },
   { re: /^rejected\b/, make: (_m, s) => ({ what: stepWhat(s), why: "a person rejected it", todo: "Read the note of the person and change the work as asked" }) },
   { re: /^invalid interval\b/, only: "watcher", make: () => ({ what: "The watcher cannot start", why: "its check interval is not a valid time", todo: "Change the check interval of the watcher to a time like 5m" }) },
   { re: /^interval must be\b/, only: "watcher", make: () => ({ what: "The watcher cannot start", why: "its check interval is outside what is allowed", todo: "Change the check interval of the watcher to a time like 5m" }) },
@@ -103,16 +105,16 @@ const ROWS: Row[] = [
   { re: /(?:^cannot access )|could not resolve host|error connecting|dial tcp|timeout|ENOTFOUND|ECONNREFUSED|HTTP 5\d\d/i, only: "watcher", make: () => ({ what: CANT_REACH_GITHUB, why: "GitHub did not answer or did not let it in", todo: "Check the network and `gh auth status`" }) },
   { re: /API rate limit (?:already )?exceeded|secondary rate limit/i, only: "watcher", make: () => ({ what: "GitHub's request limit is used up", why: "the Foundry asked GitHub too much in the last hour", todo: "Nothing — GitHub lifts the limit within the hour, and the watcher continues by itself" }) },
   { re: /Command failed: gh\b/, only: "watcher", make: () => ({ what: "The watcher cannot reach the repository", why: "a call to GitHub failed", todo: "Check that gh is logged in and the repository is there" }) },
-  { re: /^set a token for this repository under My repositories$/, make: (_m, s) => ({ what: stepWhat(s), why: "the repository has no token for runs; set one under My repositories", todo: "Set a token for the repository under My repositories" }) },
-  { re: /^(?:the (?:stored )?token of this repository (?:is missing|cannot be read)|GitHub refused the token of this repository)\b/, make: (m, s) => ({ what: stepWhat(s), why: "the repository's token is missing or refused; set it again under My repositories", todo: `Set the token of the repository again under My repositories${/cannot be read/.test(m[0]) ? ", or ask the administrator" : ""}` }) },
-  { re: /^(?:the release sign-in|GitHub refused the release sign-in)\b/, make: (_m, s) => ({ what: stepWhat(s), why: "the release pull request sign-in (release_pr_sign_in) is missing or refused", todo: "Store the GitHub token as the owner of the run and set release_pr_sign_in to its name (see the user guide)" }) },
-  { re: /^a deploy key gives git access only/, make: (_m, s) => ({ what: stepWhat(s), why: "the repository signs in with a deploy key, which cannot use issues or pull requests", todo: "Choose a token or the GitHub App for the repository under My repositories" }) },
-  { re: /^(?:the (?:stored )?deploy key of this repository (?:is missing|cannot be read)|GitHub refused the (?:deploy key of this repository|app's token for this repository))\b/, make: (m, s) => ({ what: stepWhat(s), why: "the repository's sign-in is missing or refused; reconnect it under My repositories", todo: `Reconnect the repository under My repositories${/cannot be read/.test(m[0]) ? ", or ask the administrator" : ""}` }) },
-  { re: /^the GitHub App (?:is not set up on this server|is not installed on this repository|of this server is not working)/, make: (m, s) => ({ what: stepWhat(s), why: "the GitHub App cannot sign in to this repository", todo: /not installed/.test(m[0]) ? "Install the GitHub App on the repository, then press Test connection" : "Ask the administrator to check the GitHub App settings" }) },
-  { re: /^(?:GitHub could not be reached for the app's token|GitHub's request limit is used up, so no app token|the app's token (?:could not be made|ran out during the step)|the deploy key could not be made ready)/, make: (m, s) => ({ what: stepWhat(s), why: "the repository's sign-in was not available for the step", todo: /request limit/.test(m[0]) ? "Wait a while, then resume the run" : "Resume the run to try the step again" }) },
-  { re: /^the account that owns this run could not be found/, make: (_m, s) => ({ what: stepWhat(s), why: "the account that owns the run is gone, so its commits have no name", todo: "Ask the administrator to set the bot name and e-mail in Settings, then resume the run" }) },
-  { re: /^the sign-in folder of this run could not be removed/, make: (_m, s) => ({ what: stepWhat(s), why: "a folder with the repository's sign-in was left in the run folder", todo: "Ask the administrator to delete the sign-in folder in the run folder, then resume the run" }) },
-  { re: CONTAINER_SERVICE_DOWN_RE, only: "run", user: (_m, s) => ({ what: stepWhat(s), why: "the run container service is not running", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "the run container service is not running", todo: "Start it: run `scf containers install`, or `scf containers`" }) },
+  { personOnly: true, re: /^set a token for this repository under My repositories$/, make: (_m, s) => ({ what: stepWhat(s), why: "the repository has no token for runs; set one under My repositories", todo: "Set a token for the repository under My repositories" }) },
+  { personOnly: true, re: /^(?:the (?:stored )?token of this repository (?:is missing|cannot be read)|GitHub refused the token of this repository)\b/, make: (m, s) => ({ what: stepWhat(s), why: "the repository's token is missing or refused; set it again under My repositories", todo: `Set the token of the repository again under My repositories${/cannot be read/.test(m[0]) ? ", or ask the administrator" : ""}` }) },
+  { personOnly: true, re: /^(?:the release sign-in|GitHub refused the release sign-in)\b/, make: (_m, s) => ({ what: stepWhat(s), why: "the release pull request sign-in (release_pr_sign_in) is missing or refused", todo: "Store the GitHub token as the owner of the run and set release_pr_sign_in to its name (see the user guide)" }) },
+  { personOnly: true, re: /^a deploy key gives git access only/, make: (_m, s) => ({ what: stepWhat(s), why: "the repository signs in with a deploy key, which cannot use issues or pull requests", todo: "Choose a token or the GitHub App for the repository under My repositories" }) },
+  { personOnly: true, re: /^(?:the (?:stored )?deploy key of this repository (?:is missing|cannot be read)|GitHub refused the (?:deploy key of this repository|app's token for this repository))\b/, make: (m, s) => ({ what: stepWhat(s), why: "the repository's sign-in is missing or refused; reconnect it under My repositories", todo: `Reconnect the repository under My repositories${/cannot be read/.test(m[0]) ? ", or ask the administrator" : ""}` }) },
+  { personOnly: true, re: /^the GitHub App (?:is not set up on this server|is not installed on this repository|of this server is not working)/, make: (m, s) => ({ what: stepWhat(s), why: "the GitHub App cannot sign in to this repository", todo: /not installed/.test(m[0]) ? "Install the GitHub App on the repository, then press Test connection" : "Ask the administrator to check the GitHub App settings" }) },
+  { personOnly: true, re: /^(?:GitHub could not be reached for the app's token|GitHub's request limit is used up, so no app token|the app's token (?:could not be made|ran out during the step)|the deploy key could not be made ready)/, make: (m, s) => ({ what: stepWhat(s), why: "the repository's sign-in was not available for the step", todo: /request limit/.test(m[0]) ? "Wait a while, then resume the run" : "Resume the run to try the step again" }) },
+  { personOnly: true, re: /^the account that owns this run could not be found/, make: (_m, s) => ({ what: stepWhat(s), why: "the account that owns the run is gone, so its commits have no name", todo: "Ask the administrator to set the bot name and e-mail in Settings, then resume the run" }) },
+  { personOnly: true, re: /^the sign-in folder of this run could not be removed/, make: (_m, s) => ({ what: stepWhat(s), why: "a folder with the repository's sign-in was left in the run folder", todo: "Ask the administrator to delete the sign-in folder in the run folder, then resume the run" }) },
+  { personOnly: true, re: CONTAINER_SERVICE_DOWN_RE, only: "run", user: (_m, s) => ({ what: stepWhat(s), why: "the run container service is not running", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "the run container service is not running", todo: "Start it: run `scf containers install`, or `scf containers`" }) },
   { re: /^internal error\b/, make: () => ({ what: "The run failed", why: "the Foundry hit an error of its own", todo: RUN_PAGE_LOG }) },
 ];
 
@@ -154,7 +156,18 @@ export function explainError(raw: string | undefined, about: ErrorAbout = "run",
       : { what: "The run failed", why: NO_REASON, todo: RUN_PAGE_LOG });
   }
 
-  // Unwrap "step "x" failed: " and "sub-flow x failed: ", keeping the innermost step id.
+  const { text, ctx } = unwrap(detail);
+  if (!text) return fin({ what: stepWhat(ctx), why: NO_REASON, todo: RUN_PAGE_LOG });
+  const hit = findRow(text, about);
+  if (hit) {
+    const { row, m } = hit;
+    return { ...fin({ startOver: row.startOver ?? false, ...(forUser && row.user ? row.user(m, ctx) : row.make(m, ctx)) }), ...(row.timedOut ? { timedOut: true as const } : {}) };
+  }
+  return fin(general(ctx));
+}
+
+/** Unwrap `step "x" failed: ` and `sub-flow x failed: `, keeping the innermost step id. */
+function unwrap(detail: string): { text: string; ctx: Ctx } {
   let text = detail;
   const ctx: Ctx = {};
   for (let i = 0; i < 20; i++) {
@@ -166,14 +179,30 @@ export function explainError(raw: string | undefined, about: ErrorAbout = "run",
   }
   const maxVisits = /^step "([\w./-]+)" (exceeded max_visits \(\d+\))/.exec(text);
   if (maxVisits) { ctx.step = maxVisits[1]; text = maxVisits[2]!; }
+  return { text, ctx };
+}
 
-  if (!text) return fin({ what: stepWhat(ctx), why: NO_REASON, todo: RUN_PAGE_LOG });
-  for (const row of ROWS) {
+/** The first row of ROWS that matches the text, with its index. */
+function findRow(text: string, about: ErrorAbout): { row: Row; m: RegExpExecArray; index: number } | undefined {
+  for (const [index, row] of ROWS.entries()) {
     if (row.only && row.only !== about) continue;
     const m = row.re.exec(text);
-    if (m) return { ...fin({ startOver: row.startOver ?? false, ...(forUser && row.user ? row.user(m, ctx) : row.make(m, ctx)) }), ...(row.timedOut ? { timedOut: true as const } : {}) };
+    if (m) return { row, m, index };
   }
-  return fin(general(ctx));
+  return undefined;
+}
+
+export interface RuleMatch { index: number; personOnly: boolean; what: string; why: string; todo: string }
+
+/** The row of ROWS that explains `raw`, or undefined when none does (no reason, or not explained). Pure. */
+export function explainRule(raw: string | undefined, about: ErrorAbout = "run"): RuleMatch | undefined {
+  const detail = (raw ?? "").trim();
+  if (!detail) return undefined;
+  const { text, ctx } = unwrap(detail);
+  const hit = text ? findRow(text, about) : undefined;
+  if (!hit) return undefined;
+  const { what, why, todo } = hit.row.make(hit.m, ctx);
+  return { index: hit.index, personOnly: hit.row.personOnly === true, what, why, todo };
 }
 
 /** Does a fixed rule explain this run reason? Then its sentence and kind stand; a model may only add detail. */

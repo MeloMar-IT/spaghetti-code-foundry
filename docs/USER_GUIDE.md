@@ -5773,7 +5773,7 @@ watchers:
 | `wait_for_dependencies` | On by default: an issue with a **Depends on** / **Blocked by** section waits until those issues are done: closed (an issue closed as *not planned* is not done, so the story keeps waiting and Your turn shows it), a `dependency_done_labels` label, or in gitflow (a `develop_branch` is set) the done label (`Factory_done`, set when the run succeeds after the merge into develop; a hotfix can finish while develop is behind, so check the fix is there). This also holds a stopped run: it is not resumed and gets no auto `/defaults` until they are done. Off: only the Foundry's marked dependencies hold an issue. An `owner/name#N` in **Depends on** names an issue of another repository, which holds the story while it is open, as described under *It waits for another issue* |
 | `dependency_done_labels` | Labels that also count as "done" for dependencies, e.g. `Factory_done` |
 | `precheck_flow` | Run this flow once over all new labelled issues before any is started (`epic-questions` asks every owner decision up front) |
-| `auto_defaults` | `true`: the watcher answers the Foundry's questions itself with the recommendations (it posts `/defaults` on the issue), so nothing waits for a person. Its question comments then say "Nothing needed from you", and the questions are not in **Your turn**: an issue that waits for other issues is answered when it can start, and you may answer first. At most twice per issue; if the planner still asks after that, a person answers. Default `false` |
+| `auto_defaults` | `true`: the watcher answers the Foundry's questions itself with the recommendations (it posts `/defaults` on the issue), so nothing waits for a person. Its question comments then say "Nothing needed from you", and the questions are not in **Your turn**: an issue that waits for other issues is answered when it can start, and you may answer first. At most twice per issue; if the planner still asks after that, the technical questions are investigated in the code once (see "Investigation once per issue" under "Questions the Foundry decides itself") and only then a person answers what remains. Default `false` |
 | `pause_while_pr_open` | Start nothing while a PR from a branch with this prefix is open (for the older two-label pipeline) |
 | `comment_on_failure` | On by default: post the failure reason and output on the issue |
 | `restart_on_environment_failure` | On by default: when a run fails because of the network or the machine, not the code (a cut `git fetch`, a TLS time-out, a lost connection), the watcher restarts the same run by itself after 5, 15 and 45 minutes, at most 3 times. Before each restart it checks that GitHub can be reached; if not, the try is not used up. The run page shows how many restarts were used. After the third failed restart the story keeps its failed label and gets a comment that says it tried 3 times and why it stopped (if that comment cannot be posted, a later check posts it). A failure of the code is never restarted. A run that failed before the work started (workspace or branch setup) is also tried again, as a new run when its workspace was never made; a usage limit is tried again 3 times, after longer waits for a stopped run (30 minutes, 2 and 6 hours); after the third try that stops on the limit too, the story keeps its failed label and gets a comment. When the tests are still red before the change after 3 more tries, the story keeps its failed label for a person. Off: nothing restarts by itself, except a usage limit: it is tried again every 30 minutes, with no cap on the tries |
@@ -6036,8 +6036,19 @@ a key or secret, or money. A file you must add (a question with `**Needs:** file
   **Full question**. The card is hidden when a run has no such rounds.
 - **The limit:** the Foundry replans at most twice in a row. After two rounds that went on, the next round
   that could be decided gives up instead. A round also gives up at once when a question title was already
-  decided earlier in this issue. Giving up posts the planner's questions as a plain comment, and the run waits
-  for you. Answer them on the issue.
+  decided earlier in this issue.
+- **Investigation once per issue:** when a round would give up, or the planner asks again after the
+  watcher already answered twice with `/defaults` (`auto_defaults`), the Foundry does not ask you at once. It
+  first investigates the technical questions in the code, once per issue. The investigation is read-only: it
+  reads the code, the planner's questions and the Foundry's earlier decisions on the issue, and writes each
+  technical question again with a recommendation. It has a cost limit. If it answers every technical question,
+  the Foundry posts one comment under **Decided by the Foundry**, with the line "decided once after an
+  investigation of the code", and the plan goes on. Product, policy and owner action questions are not decided
+  this way: they keep the planner's text and still wait for you, as before. Owner action questions are never
+  investigated.
+- **If it still needs you:** when the investigation fails or does not answer every technical question, or when a
+  question comes back after the investigation, the run waits for you as before. Giving up posts the planner's
+  questions as a plain comment. Answer them on the issue.
 
 #### Stories that fix failing tests
 
@@ -15131,6 +15142,14 @@ itself." Once the investigation ends with a question, nothing found, the daily l
 investigation, and no repair was made, the run comes back to **Needs your check** as before. With the switch off, nothing
 changes.
 
+**A failure a fixed rule explains is looked into too, when acting alone is on (`help.act_alone`).** With self-healing,
+actions and acting alone on, a failed story run whose error a fixed rule explains is also looked into, when the same step
+already failed with the same explained error: earlier in this run, or in the story's previous run. The rule's repair was
+tried and the story failed again. Failures a rule explains that only a person can fix are never looked into: sign-in,
+tokens, deploy keys, the GitHub App, installs, autonomy level, budgets and limits, and the container service. With acting
+alone off, rule-explained failures are never looked into. The investigation names the rule that explained the failure and
+what was already tried. The limits and "looked into before" apply as for any failure.
+
 **Acting alone on the investigation (`help.self_heal.enabled`, `help.act_alone` and `help.actions`).** With all
 three on, Ask Foundry may carry out one safe repair by itself when its investigation names one. Nothing else
 changes without you. It does one of these, and no more than one per failure:
@@ -15894,7 +15913,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `help.investigate.max_rounds` | **Most look-ups per question:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
 | `help.investigate.max_seconds` | **Most time per question (seconds):** When this time is used up, no more look-ups are made and one last model call has to answer. | `180` | whole number from 10 to 1800 | at once | Settings |
 | `help.investigate.max_cost_usd` | **Most cost per question ($):** When this is used up, one last model call has to answer; the daily budgets apply to every call, and without cost limits or for a model without a price this is not applied. | `0.5` | number, more than 0, at most 100 | at once | Settings |
-| `help.self_heal.enabled` | **Investigate failed runs by itself:** Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; when Ask Foundry may also take actions and act alone, it may carry out one safe repair by itself. | `false` | `true` or `false` | at once | Settings |
+| `help.self_heal.enabled` | **Investigate failed runs by itself:** Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; when Ask Foundry may also take actions and act alone, it may carry out one safe repair by itself, and it also looks into a rule-explained failure whose rule's repair already failed the same way (see "A failure a fixed rule explains is looked into too"). | `false` | `true` or `false` | at once | Settings |
 | `help.self_heal.model` | **Self-healing model:** The model that investigates, a Claude Code target; not set means the Ask Foundry model, then the default model. | not set | text | at once | Settings |
 | `help.self_heal.max_rounds` | **Most look-ups per failed run:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
 | `help.self_heal.max_seconds` | **Most time per failed run (seconds):** The whole investigation of one failed run is stopped after this time. | `300` | whole number from 30 to 1800 | at once | Settings |
