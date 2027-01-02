@@ -1,5 +1,6 @@
 import type { RunSummary } from "../engine/state.js";
 import { WORK_SOURCE_NAME_RE } from "../work-sources/contract.js";
+import { LINEAR_TRACKER, trackerLockKey } from "./jira-replies.js";
 import { releaseBuildLock } from "./release-trigger.js";
 import { workLockKey } from "./work-source-watch.js";
 
@@ -19,6 +20,7 @@ export function interruptedLockKey(watcherId: string, repo: string, run: Pick<Ru
     case "pr": return vars.pr ? `${repo}#${vars.pr}` : undefined;
     case "release-build": return vars.ref ? releaseBuildLock(repo, vars.ref) : undefined;
     case "jira": return /^\d+$/.test(vars.jira_issue ?? "") ? `${repo}#jira:${vars.jira_issue}` : undefined;
+    case "linear": return /^\d+$/.test(vars.linear_issue ?? "") ? trackerLockKey(LINEAR_TRACKER, repo, Number.parseInt(vars.linear_issue ?? "", 10)) : undefined;
     case "work": {
       const name = vars.work_source ?? "";
       const item = vars.work_item ?? "";

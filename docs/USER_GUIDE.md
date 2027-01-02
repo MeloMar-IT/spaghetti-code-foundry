@@ -4663,6 +4663,7 @@ then the repository) has a **Watchers** section too.
 | *CI failures* | the latest CI run of a workflow on the default branch failed | none shipped — name your own flow |
 | **Pull request review** | an open pull request that a person opened has a head commit that has no review run yet | `pr-review` (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)) |
 | **Jira** | an open Jira ticket has the watcher's label, or is assigned to the watcher's Jira account | `jira-story` (see [Jira watcher](#jira-watcher)) |
+| **Linear** | an open Linear issue has the watcher's label, or is assigned to the watcher's Linear user id | `jira-story` (see [Linear watcher](#linear-watcher)) |
 
 ![The form of + Add watcher: repository, flow, label and the option groups](images/watcher-form.png)
 
@@ -12215,9 +12216,8 @@ malformed answer is reported as `GitLab gave an answer that is not valid`.
 The Linear plugin lets the Foundry use one Linear team as a source of work items. It is in the repository at
 `plugins/linear/`, with no dependencies, so you load it by its path. It talks to `api.linear.app` over https.
 
-**What it does in this release.** It checks its settings, signs in with a Linear API key, and supplies a work
-source named `linear`. **No watcher reads Linear yet, so nothing starts a run from a Linear issue in this release.**
-A plugin that reads Linear for the Foundry comes in a later release.
+**What it does.** It checks its settings, signs in with a Linear API key, and supplies a work source named
+`linear`. A [Linear watcher](#linear-watcher) reads that source and starts a run for each matching issue.
 
 1. **Create a personal API key** in your Linear account. Use a key for an account that may read and write
    the team's issues.
@@ -12256,6 +12256,38 @@ never changes the assignee. Comments are read oldest first, and the comments a r
 **Limits.** An issue scan reads at most 10 pages, and a scan that would need more fails rather than returning
 part of the list. A write that fails with its answer lost may have happened in Linear: check the issue before
 you retry it. The key is never shown in an error, a log or an answer.
+
+#### Linear watcher
+
+A **Linear** watcher (source `linear`) starts a story for each open Linear issue in the plugin's team that has
+its label, or that is assigned to its Linear user id. What the run does goes back to the issue as comments. It
+needs the Linear plugin and its work source, set up as in [Linear work source](#linear-work-source). Like a
+Jira watcher, it is written in `config.yaml` by hand.
+
+```yaml
+watchers:
+  - id: linear-stories
+    source: linear
+    github_repo: owner/app          # the repository the pull requests are opened in
+    flow: default                   # jira-story
+    every: 5m
+    label: claude-factory           # the Linear label to watch (the default)
+    max_per_tick: 1                 # new runs per check (the default)
+    linear_transitions:             # optional: workflow states to move the issue to
+      started: In Progress
+      done: Done
+```
+
+- **Which issues.** `label` names a Linear label, of 1 to 100 characters with no control characters. Or set
+  `linear_assignee` to a Linear user id instead of `label`. The Foundry never changes the assignee. The
+  check, retry and wait rules are those of the [Jira watcher](#jira-watcher).
+- **Questions and approvals.** A Linear user's comment counts only when that user id is mapped to a Foundry
+  account. An admin maps it with `PUT /api/users/:id/linear-user`. A reply is an answer only from the run's
+  owner, and the owner must still have the right to answer that run. An approval needs a mapped account with
+  the right to approve. Any other comment changes nothing.
+- **Not yet checked on a real Linear workspace.** The Foundry's comments carry hidden markers. Before you use a
+  Linear watcher for real work, check that a comment the Foundry posts keeps its marker, and that a reply to
+  it starts the next step.
 
 ### Directory sign-in (LDAP and Active Directory)
 
@@ -16271,6 +16303,9 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `watchers.*.jira_assignee` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
 | `watchers.*.jira_transitions.started` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
 | `watchers.*.jira_transitions.done` | Jira watchers are set up by an admin in config.yaml only: they read the Foundry's Jira site (#1745). |
+| `watchers.*.linear_assignee` | Linear watchers are set up by an admin in config.yaml only: they read the Foundry's Linear team (#1747). |
+| `watchers.*.linear_transitions.started` | Linear watchers are set up by an admin in config.yaml only: they read the Foundry's Linear team (#1747). |
+| `watchers.*.linear_transitions.done` | Linear watchers are set up by an admin in config.yaml only: they read the Foundry's Linear team (#1747). |
 | `watchers.*.work_source` | Work-source watchers are set up by an admin in config.yaml only: they read a work source that a plugin supplies (#1967). |
 | `plugin_settings` | The settings of a plugin are drawn from the fields the plugin registers (#787), so there is no fixed control for them. |
 | `usage.prices.*.input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |

@@ -77,6 +77,16 @@ describe("moving the watchers of config.yaml", () => {
     expect(loadConfig(cfgPath()).watchers.map((w) => w.id)).toEqual(["jira-1"]);
   });
 
+  it("leaves a Linear watcher in config.yaml and connects no repository for it (#1747)", () => {
+    const yaml = "watchers:\n  - id: linear-1\n    source: linear\n    github_repo: acme/linear-app\n    label: factory\n";
+    write(yaml);
+    const r = run();
+    expect(r).toMatchObject({ moved: [], dropped: [], changed: false, left: [{ id: "linear-1", reason: "Linear watchers stay in config.yaml (#1747)" }] });
+    expect(text(cfgPath())).toBe(yaml);
+    expect(listAllRepos()).toEqual([]);
+    expect(loadConfig(cfgPath()).watchers.map((w) => w.id)).toEqual(["linear-1"]);
+  });
+
   it("moves watchers to repositories of the first admin, keeps the rest of the file and a backup", () => {
     write(TWO);
     const r = run();
