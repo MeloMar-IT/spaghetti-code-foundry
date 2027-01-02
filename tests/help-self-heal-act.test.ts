@@ -17,6 +17,7 @@ import { claimHeal, healKey, healPath, readStore } from "../src/help/self-heal.j
 import type { ToolRunner } from "../src/help/tools.js";
 import { repairFile, repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
 import { repairStateFile } from "../src/monitor/repair-state.js";
+import { helpResumes } from "../src/reliability/targets.js";
 import { statusTargets, type StatusView } from "../src/queue/status-comment.js";
 import { asAsker, stepsBefore } from "../src/server/help-actions.js";
 import { actOnHeal } from "../src/server/help-self-heal-act.js";
@@ -164,12 +165,19 @@ describe("acting alone", () => {
     expect(lines[0]!.detail).toContain("alone, self-heal: started without a press");
     expect(lines[2]!.detail).toContain("acted alone; resume-run done");
     expect(repairs()).toEqual([expect.objectContaining({ repair: "self-heal-action", class: "auto", where: "run res-1", result: "done" })]);
+    // the resume is the Foundry's own: it does not use up the unaided-story budget (#2173)
+    const done = env.scheduler.get("res-1")!;
+    expect(done.resumeLog?.at(-1)?.by).toBe("rule");
+    expect(done.resumesByRule).toBe(1);
+    expect(done.resumesByOwner ?? 0).toBe(0);
+    expect(helpResumes(done, undefined)).toEqual({ help: 0, unknown: 0 });
   });
 
   it("shows what it did in the status comment and keeps the fields of the record", async () => {
     const n = await storyRun("show-1");
     await healer({ action: "resume-run" }).check();
     expect(act()).toMatchObject({ name: "resume-run", result: "queued" });
+    expect(env.scheduler.queuedJob("show-1")?.job).toMatchObject({ kind: "resume", healer: "rule" });
     const run = env.scheduler.get("show-1")!;
     const view = {
       id: "w", label: "go", failedLabel: FAILED, tracked: [{ issue: n, title: "t", runId: "show-1" }], holds: [], closed: [], complete: true,

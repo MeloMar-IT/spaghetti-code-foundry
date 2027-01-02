@@ -12499,7 +12499,7 @@ counted, 2 may be bad; if 1 was, half of the budget is left. A target with no ev
 
 | Target | What counts as good | Default objective |
 |---|---|---|
-| Stories done without help | A story (a GitHub issue) delivered by one run: no earlier run of it failed, was cancelled or was stopped (also when the Foundry started the next run by itself), and no help by a person in any of its runs: a resume or restart by a person, an approval or a rejection, or an answer to a question. A resume the Foundry made by itself does not count, whatever the reason: a wait for a code area, a restart or update, a usage or time limit, a network failure, or dependencies that are done. A resume whose maker is not recorded (runs of older versions) counts as help. A story whose newest run failed is bad. | 90% |
+| Stories done without help | A story (a GitHub issue) delivered by one run: no earlier run of it failed, was cancelled or was stopped (also when the Foundry started the next run by itself), and no help by a person in any of its runs: a resume or restart by a person, an approval or a rejection, or an answer to a question. A resume the Foundry made by itself does not count, whatever the reason: a wait for a code area, a restart or update, a usage or time limit, a network failure, or dependencies that are done. A story whose run has a resume by a person that the record keeps counts as help; so does a resume whose maker cannot be established (see the rule below). A story whose newest run failed is bad. | 90% |
 | Release installed in time | A commit of `main` that the self-update installed within 24 hours of first seeing it. An install holds every earlier commit, so it ends their wait too. | 95% |
 | develop and main not red | A minute in which no watched repository had a develop or main branch red for more than 1 hour. | 99% |
 | Fault found in time | A fault the monitor found within 60 minutes of when it could first be found. | 90% |
@@ -12507,9 +12507,16 @@ counted, 2 may be bad; if 1 was, half of the budget is left. A target with no ev
 
 - **The rule of stories done without help changed on 1 January 2027.** Before that date every resume counted as help, so
   the numbers of earlier weeks are higher than the rule now gives. The weekly report says so next to the stories line when
-  its two weeks span that date. Where a run does not record who resumed it (runs of older versions), the story counts as
-  helped; the target shows this as `assumed` in `GET /api/reliability` (the stories counted that way in 7 and 30 days), and
-  the weekly report gives the number of such stories when it is above 0.
+  its two weeks span that date.
+- **How a story is counted.** A story needs help when, over its runs up to delivery, a person made a resume, restarted
+  or approved or rejected something, or answered a question. The Foundry's own resumes (a wait for a code area, a restart
+  or update, a usage or time limit, a network failure, dependencies that are done) do not count.
+- **Older records.** Runs of this version record who made each resume (`resumesByRule` and `resumesByOwner` in `run.json`,
+  and the last 50 resumes in `resumeLog`). Where the counts are missing or cannot be read, the Foundry uses the larger of the
+  recorded and the observed count, so a lost record never makes a story look better. A resume that the record does not
+  say the Foundry made counts as help. A resume whose maker cannot be established at all (runs of older versions that
+  do not record it) also counts as help, but is shown as `assumed` in `GET /api/reliability` (the stories counted that
+  way in 7 and 30 days), and the weekly report gives the number of such stories when it is above 0.
 
 The defaults are in `reliability` in `config.yaml` (and on the Settings page, under their own names): `stories_unaided`,
 `release_installed`, `branches_green`, `fault_found` and `health_up` are shares from 0 to 1; `release_hours` (24) and

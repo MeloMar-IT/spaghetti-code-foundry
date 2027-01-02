@@ -228,6 +228,8 @@ async function prepare(ctx: ApiContext, attempt: HealAttempt, account: User, nam
     grants,
     proposals,
     signer: SIGNER,
+    // the resume is the Foundry's own, not the owner's: it does not count as help (#2173)
+    healer: "rule",
     // no question of a person is counted: only whether this may still be done
     allow: () => (may() ? undefined : "not-allowed"),
     beforeWrite: () => {

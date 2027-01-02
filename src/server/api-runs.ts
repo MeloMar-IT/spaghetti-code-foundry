@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { actorOf } from "../evidence/record.js";
+import type { HealedBy } from "../monitor/healing.js";
 import { CANNOT_READ, redactedJson } from "../credentials/redact.js";
 import { supersededRuns } from "../stats.js";
 import { dirname, resolve } from "node:path";
@@ -167,14 +168,14 @@ export async function checkResume(ctx: ApiContext, user: User, id: string, actio
 }
 
 /** Synchronous: 400 when the run is active or queued, then submit and audit. */
-export function startResume(ctx: ApiContext, user: User, id: string, run: RunSummary, action: ResumeAction, opts: { from?: string; body?: Record<string, unknown>; source?: string } = {}): void {
+export function startResume(ctx: ApiContext, user: User, id: string, run: RunSummary, action: ResumeAction, opts: { from?: string; body?: Record<string, unknown>; source?: string; healer?: HealedBy } = {}): void {
   const { scheduler } = ctx;
   // The same answer for both roles; any other failure of submit is unexpected (and generic for a user).
   if (scheduler.isActive(id) || scheduler.isQueued(id)) throw new HttpError(400, `run ${id} is already queued or running`);
   try {
     scheduler.submit(
       action === "resume"
-        ? { kind: "resume", runId: id, from: opts.from }
+        ? { kind: "resume", runId: id, from: opts.from, ...(opts.healer ? { healer: opts.healer } : {}) }
         : { kind: "resume", runId: id, decision: { approved: action === "approve", by: "ui", note: str(opts.body ?? {}, "note", false) || undefined } },
       jobMetaFor(ctx, user, run, opts.source ?? `ui ${action}`),
     );
