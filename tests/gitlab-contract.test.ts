@@ -34,7 +34,7 @@ function makePlatform() {
     pipelines: [{ id: 5, ref: "feature/x", sha: sha(2), jobs: [{ name: "test", status: "success" }] }],
   });
   made.push(fake);
-  return { platform: createGitlabPlatform(clientOf(fake)), repo: PROJECT, head: "feature/x", base: "main", missing: 999 };
+  return { platform: createGitlabPlatform(clientOf(fake)), repo: PROJECT, head: "feature/x", base: "main", missing: 999, headCommit: sha(2) };
 }
 
 describe("work source contract against the fake GitLab", () => {
@@ -42,7 +42,11 @@ describe("work source contract against the fake GitLab", () => {
 });
 
 describe("code platform contract against the fake GitLab", () => {
-  for (const c of codePlatformContract(makePlatform)) it(c.name, () => c.run());
+  const cases = codePlatformContract(makePlatform);
+  it("runs all fifteen cases", () => {
+    expect(cases).toHaveLength(15);
+  });
+  for (const c of cases) it(c.name, () => c.run());
 });
 
 describe("requests", () => {

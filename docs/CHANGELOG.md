@@ -11,6 +11,14 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
   - Code: `tools/decide-questions.mjs` (`wantsInvestigation` without the `decided` parameter, `postInvestigation`, the `GAVE_UP` message).
   - Tests: `tests/investigate-questions.test.ts` (a fully recommended text after two `/defaults` answers, an empty investigation answer, a recommended technical question next to a product question, the one-`/defaults` case).
   - Docs: `docs/USER_GUIDE.md` ("Investigation once per issue" and "If it still needs you" under "Questions the Foundry decides itself").
+- Added (#2202, part 2 of 7 of #1970): a code platform can find the open change of a branch, tell a change's state and tell whether a branch is merged. Plugin API `0.18`.
+  - **Three optional lookups.** `findChange(repo, head)` answers `{ id, url }` or `null`; `changeState(repo, id)` answers `open`, `merged`, `closed` or `gone`; `branchMerged(repo, base, head)` answers `merged`, `not_merged` or `gone` (`head` may be a branch or a commit id). A platform gives all three or none: one or two are refused at load, and the problem list names the missing ones.
+  - **Contract tests.** `codePlatformContract` has five more cases for the lookups, which pass without a call when the platform does not give them. The subject takes an optional `headCommit`, required when the platform has `branchMerged`.
+  - **GitLab plugin.** `findChange` lists open merge requests by source branch, skips forks, and fails rather than answering `null` when the scan is cut short (500 at most). `changeState` answers `gone` only for 404; 401, 403 and 5xx are errors. `branchMerged` uses the repository compare call; a squash merge answers `not_merged`.
+  - Code: `src/code-platforms/contract.ts` (`CODE_PLATFORM_LOOKUPS`, `PlatformChangeState`, `PlatformBranchMerge`, the guard of the lookups), `src/code-platforms/contract-suite.ts`, `src/plugins/load.ts` (`PLUGIN_API_VERSION` `0.18`), `plugins/gitlab/gitlab-platform.js`.
+  - Tests: `tests/code-platform-contract.test.ts`, `tests/plugins-code-platform.test.ts` (including a platform with one or two lookups, refused at load), `tests/gitlab-contract.test.ts`, `tests/gitlab-requests.test.ts` (paging, malformed entries, 401/403/500, the cut-short scan), and the fakes in `tests/fixtures/fake-code-platform.ts` and `tests/fixtures/fake-gitlab.ts`.
+  - Docs: `docs/PLUGIN_API.md` (the version table, "Code platforms", "Code platform contract tests", "The GitLab plugin").
+  - Not covered: real GitLab behaviour for compare with an unknown ref (expected 404), for very large compares (the 10 MB answer cap) and for squash merges is not checked against a live GitLab.
 
 ## 0.19.0 — 2027-01-01
 
