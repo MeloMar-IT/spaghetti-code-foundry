@@ -1047,22 +1047,24 @@ export class Scheduler {
         const same = (q: QueuedJob) => (repoLock && q.repoLock === repoLock) || (lockKey && q.lockKey === lockKey);
         // The lock owner: an active job, else an earlier job in the queue that holds the same lock.
         const blocker = [...this.active.values()].find((a) => same(a.queued))?.queued ?? this.pending.slice(0, i).find(same);
+        // a saved resume waits for the run that took its area, as pump() holds it (#2208)
+        const waitRun = blocker?.runId ?? this.areaHolder(this.pending[i]!);
         const vars = job.kind === "run" ? job.vars : undefined;
         // a cap of 0, the computer's budget or the account holds a schedule run even while it waits for a lock (no `capped` or `limit` says so)
         const choreHeld = isChoreRun(source) && (zero || hostFull || accountHeld(this.pending[i]!));
         return {
-          runId, lockKey, repoLock, source, enqueuedAt, kind: job.kind, waitingFor: blocker?.runId,
+          runId, lockKey, repoLock, source, enqueuedAt, kind: job.kind, waitingFor: waitRun,
           ...(this.paused ? { draining: true as const } : {}),
           ...(priority ? { priority: true as const } : {}),
           ...(limit ? { limit } : {}),
           // nothing but a helper's cap keeps this new run waiting: on purpose, not a queue that stands still
-          ...((capFull && (job.kind === "run" || asNewRun) && (zero || !ownLane(source)) || hostFull) && !blocker && !limit ? { capped: true as const } : {}),
+          ...((capFull && (job.kind === "run" || asNewRun) && (zero || !ownLane(source)) || hostFull) && !waitRun && !limit ? { capped: true as const } : {}),
           // one schedule run at a time on the machine: this one waits for the one that is working (not while something else holds it too)
-          ...(choreRun && isChoreRun(source) && !blocker && !choreHeld ? { afterChore: choreRun } : {}),
+          ...(choreRun && isChoreRun(source) && !waitRun && !choreHeld ? { afterChore: choreRun } : {}),
           ...(choreHeld ? { choreHeld: true as const } : {}),
           ...(!priority && !limit && this.priorityAhead(i, bugsFull) ? { behindPriority: true as const } : {}),
           // the queue's watchdog saw that it does not start, and no reason is known (#913)
-          ...(this.stuck.has(runId) && !this.paused && !blocker && !limit ? { stuck: true as const } : {}),
+          ...(this.stuck.has(runId) && !this.paused && !waitRun && !limit ? { stuck: true as const } : {}),
           ...(typeof vars?.chore_day === "string" ? { choreDay: vars.chore_day } : {}),
           githubRepo: vars?.github_repo, issue: vars?.issue,
           ...(typeof vars?.pr === "string" && vars.pr ? { pr: vars.pr } : {}),
@@ -1595,7 +1597,10 @@ export class Scheduler {
     if (!this.saveResumes()) log(`✘ the resume after the other run is not saved yet; a restart waits until it is`);
   }
 
-  /** Does the run that a resume waits for still work (and so hold its code area)? */
+  /**
+   * Does the run that a resume waits for still work (and so hold its code area)?
+   * A run.json that cannot be read counts as still working until a later check reads it (#2208).
+   */
   private stillHolds(q: QueuedJob): boolean {
     const id = q.afterRun;
     if (!id) return false;
@@ -1603,7 +1608,19 @@ export class Scheduler {
     try {
       return loadRun(this.o.runsDir, id)?.status === "running";
     } catch {
-      return false;
+      return true;
+    }
+  }
+
+  /**
+   * The run a queued resume waits for while that run still works (its code area); undefined otherwise.
+   * The same check pump() holds the job with, so the wait shown is the wait that holds it (#2208). Never throws.
+   */
+  private areaHolder(q: QueuedJob): string | undefined {
+    try {
+      return q.afterRun && this.stillHolds(q) ? q.afterRun : undefined;
+    } catch {
+      return q.afterRun;
     }
   }
 

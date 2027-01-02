@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import type { RunIndex } from "../src/engine/run-index.js";
 import { parseFlow } from "../src/flow/load.js";
+import { readyWork } from "../src/monitor/work-detectors.js";
 import { queuedNext } from "../src/next-step.js";
 import { setCap } from "../src/ops/caps.js";
 import { QUEUE_WATCH_MS, QueueWatch, STUCK_AFTER_MS, STUCK_QUIET_MS } from "../src/queue/queue-watch.js";
@@ -149,6 +150,49 @@ describe("scheduler: a free slot and a job that does not start", () => {
     expect(t.lines).toEqual([]);
     t.pass(QUEUE_WATCH_MS);
     expect(t.w.notice()).toMatchObject({ jobs: 1 });
+  });
+
+  // #2208: a resume held for the run that took its code area names that wait; it is not a job that could start
+  it("names the run a resume waits for, does not count it as ready, and starts it when that run ends", async () => {
+    mk({ areaRecheckMs: 10 });
+    const flow = parseFlow("name: appr\nworkspace: empty\nsteps:\n  - {id: ok, type: approval, message: \"Go?\"}\n  - {id: b, type: shell, run: 'true'}\n");
+    const id = s.submit({ kind: "run", task: "t", repo: tmp, vars: {}, flow }, { source: "ui" });
+    await waitFor(() => !s.isActive(id) && s.get(id)?.status === "waiting");
+    const other = join(tmp, "runs", "B");
+    mkdirSync(other, { recursive: true });
+    const record = (status: string) => writeFileSync(join(other, "run.json"), JSON.stringify({ runId: "B", status, history: [], vars: {} }));
+    record("running");
+    s.submit({ kind: "resume", runId: id, decision: { approved: true, by: "t" } }, { source: "ui", afterRun: "B" });
+
+    expect(s.queue().pending.map((p) => [p.runId, p.waitingFor])).toEqual([[id, "B"]]);
+    expect(readyWork(s.queue()).ready).toEqual([]);
+    expect(s.holdReasons().get(id)).toBe("lock");
+    expect(queuedNext(s.queue().pending[0]!)).toMatchObject({ kind: "one_at_a_time", data: { blockingRun: "B" } });
+    const t = watch();
+    t.pass(STUCK_AFTER_MS + QUEUE_WATCH_MS);
+    expect(t.lines.some((l) => l.includes("held by none"))).toBe(false);
+    expect(t.w.notice()).toBeUndefined();
+    expect(s.queue().pending[0]).not.toHaveProperty("stuck");
+
+    record("succeeded");
+    await waitFor(() => s.get(id)?.status === "succeeded");
+    expect(s.queue().pending.find((p) => p.runId === id)).toBeUndefined();
+  });
+
+  // #2208 review F1: a run.json that cannot be read keeps the wait; the job is not reported as ready
+  it("keeps the wait for a run whose run.json cannot be read", async () => {
+    mk({ areaRecheckMs: 10 });
+    const flow = parseFlow("name: appr\nworkspace: empty\nsteps:\n  - {id: ok, type: approval, message: \"Go?\"}\n  - {id: b, type: shell, run: 'true'}\n");
+    const id = s.submit({ kind: "run", task: "t", repo: tmp, vars: {}, flow }, { source: "ui" });
+    await waitFor(() => !s.isActive(id) && s.get(id)?.status === "waiting");
+    const other = join(tmp, "runs", "C");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, "run.json"), "{not json");
+    s.submit({ kind: "resume", runId: id, decision: { approved: true, by: "t" } }, { source: "ui", afterRun: "C" });
+
+    expect(s.queue().pending.map((p) => [p.runId, p.waitingFor])).toEqual([[id, "C"]]);
+    expect(readyWork(s.queue()).ready).toEqual([]);
+    expect(s.holdReasons().get(id)).toBe("lock");
   });
 
   function stubCtx(queueWatch: QueueWatch): ApiContext {
