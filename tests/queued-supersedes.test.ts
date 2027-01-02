@@ -50,8 +50,10 @@ describe("a queued new run supersedes the failed run of its work", () => {
     expect(kindOf({ runs: [f], pendingJobs: [{ runId: "q1", kind: "resume" }] })).toBe("failed");
   });
 
-  it("a job older than the failed run does not supersede it", () => {
-    expect(kindOf({ runs: [failed()], pendingJobs: [{ ...job, enqueuedAt: ago(3) }] })).toBe("failed");
+  it("a job older than the stopped run does not supersede it", () => {
+    // (a failed run is superseded by any waiting job of its story since #2143; the time check holds for the other statuses)
+    const s = failed({ status: "stopped", reason: "stopped by the user" });
+    expect(kindOf({ runs: [s], pendingJobs: [{ ...job, enqueuedAt: ago(3) }] })).toBe("stopped");
   });
 
   it("pull request and CI work match by their own identifiers", () => {

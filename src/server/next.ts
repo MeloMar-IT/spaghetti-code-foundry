@@ -578,11 +578,6 @@ export function collectNext(ctx: ApiContext, list: RunSummary[], forUser = false
   }
 
   const byRun = new Map(list.map((r) => [r.runId, r]));
-  // A watcher's hold about a run is out of date when the run has succeeded, or when a queued new run replaces it (#2181): the run's own record wins then.
-  const outOfDate = (h: { next: NextStep }): boolean => {
-    const r = h.next.runId ? byRun.get(h.next.runId) : undefined;
-    return !!r && (r.status === "succeeded" || next(r).kind === "superseded");
-  };
   const live = new Set([...q.active.map((a) => a.runId), ...q.pending.map((p) => p.runId)]);
   const issues: IssueEntry[] = [];
   for (const t of tracked) {
@@ -592,7 +587,7 @@ export function collectNext(ctx: ApiContext, list: RunSummary[], forUser = false
       const isLive = !!i.runId && live.has(i.runId);
       const watcherHold = (t.status.holds ?? []).find((h) => h.issue === i.issue);
       // A watcher's hold about a run that has since succeeded is out of date (its reconcile may not have run yet): the run wins.
-      const rawHold = watcherHold && outOfDate(watcherHold) ? undefined : watcherHold;
+      const rawHold = watcherHold && watcherHold.next.runId && byRun.get(watcherHold.next.runId)?.status === "succeeded" ? undefined : watcherHold;
       const hold = rawHold && honestHold(rawHold, q);
       const data = { watched: true, issueUrl: `https://github.com/${t.watcher.github_repo}/issues/${i.issue}` };
       let e: Entry;
@@ -606,10 +601,10 @@ export function collectNext(ctx: ApiContext, list: RunSummary[], forUser = false
         if (forUser && USER_REPLACES.has(hold!.next.kind)) e = { ...e, next: userWords(e.next) };
       }
       else e = { next: rec.next };
-      // A watcher's hold of a failure is stale when the run is healing, or a job of its story waits in the queue (the
-      // watcher has not reconciled yet): the run's own record replaces it. Another watcher's newer run does not: that
-      // decision stays for the person (see next-dedupe.test.ts).
-      if (rec.source === "hold" && e.next.kind === "failed" && e.next.runId) {
+      // A watcher's hold of a failure or of a stopped run ("a bug story goes first", unknown hold) is stale when the run is
+      // healing, or a job of its story waits in the queue (the watcher has not reconciled yet): the run's own record
+      // replaces it (#2181). Another watcher's newer run does not: that decision stays for the person (see next-dedupe.test.ts).
+      if (rec.source === "hold" && (e.next.kind === "failed" || e.next.kind === "bug_first" || e.next.kind === "held_unknown") && e.next.runId) {
         const failedRun = byRun.get(e.next.runId);
         const own = failedRun && !live.has(failedRun.runId) ? next(failedRun) : undefined;
         const story = (r: { runId: string; vars?: Record<string, string> }) => r.runId !== failedRun?.runId && !!failedRun?.vars?.issue && r.vars?.github_repo === failedRun?.vars?.github_repo && r.vars?.issue === failedRun?.vars?.issue;
