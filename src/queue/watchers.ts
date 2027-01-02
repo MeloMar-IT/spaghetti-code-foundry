@@ -7,6 +7,7 @@ import { ciWatchFile, mainReds } from "../ci-watch.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { selfBuild, selfContains, selfDir } from "../engine/guards.js";
 import { changedFiles } from "../monitor/attempts.js";
+import { watchDeploys } from "../environments/watch.js";
 import { flowDir, parseFlow } from "../flow/load.js";
 import { readRateLimit, withGhEnv, type RateReading } from "../github.js";
 import { dropIssueStates, storedIssueRepos } from "../issue-states.js";
@@ -369,6 +370,8 @@ export class WatcherManager {
       // Asked at every check, not only when an issue watcher reads its issues: the records are local, so a GitHub failure must not hide a spent budget.
       errorBudgets: async () => { await this.refreshBudgets(); return ofWatched([...this.budgetReadings.values()]); },
       budgetRepos: () => this.watchedRepos(), // from the config: a watcher that did not start is still watched
+      // The watch after deploys (#1793): the monitor's check is its only clock. It stops with the monitor (`signal`).
+      deployWatch: (now, signal) => watchDeploys(now, { log: (m) => this.o.log(`[${cfg.id}] ${m}`), signal }),
       botPrsResolved: () => botPrsResolved(ciWatchFile(this.o.runsDir)),
       thresholds: () => this.o.config().monitor,
       disk: this.o.disk,

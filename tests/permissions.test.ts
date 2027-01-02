@@ -368,6 +368,8 @@ const EXAMPLES: Record<string, Example> = {
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
   "GET repos/:id/environments": { path: `repos/${UNKNOWN}/environments`, user: 404, admin: 404 },
   "POST repos/:id/environments/:env/deploy": { path: `repos/${UNKNOWN}/environments/staging/deploy`, body: { ref: "develop" }, user: 404, admin: 404 },
+  "POST repos/:id/environments/:env/rollback": { path: `repos/${UNKNOWN}/environments/staging/rollback`, body: { deploymentId: "00000000-0000-4000-8000-000000000000" }, user: 404, admin: 404 },
+  "POST repos/:id/environments/:env/rollback/dismiss": { path: `repos/${UNKNOWN}/environments/staging/rollback/dismiss`, body: { deploymentId: "00000000-0000-4000-8000-000000000000" }, user: 404, admin: 404 },
   "GET repos/:id/deploys": { path: `repos/${UNKNOWN}/deploys`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
   "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },

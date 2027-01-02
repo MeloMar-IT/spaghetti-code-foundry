@@ -115,6 +115,27 @@ export function healingWellFormed(raw: unknown): boolean {
   return h.unlinked === undefined || (Array.isArray(unlinked?.starts) && unlinked.starts.every((s: unknown) => startOf(s) !== undefined));
 }
 
+/**
+ * A stored healing record that reads in full (#2174): every case parses, and every `owner`, `rules` and `last` a case
+ * carries, and every `unlinked` start, parses too. `healingOf` drops the rest without a word. Absent is read in full. Never throws.
+ */
+export function healingReadInFull(raw: unknown): boolean {
+  try {
+    if (raw === undefined) return true;
+    if (!healingWellFormed(raw)) return false;
+    const h = objectOf(raw);
+    const cases: unknown[] = Array.isArray(h?.cases) ? h.cases : [];
+    return cases.every((rawCase) => {
+      const c = caseOf(rawCase);
+      const o = objectOf(rawCase);
+      if (!c || !o) return false;
+      return (o.owner === undefined || c.owner !== undefined) && (o.rules === undefined || c.rules !== undefined) && (o.last === undefined || c.last !== undefined);
+    });
+  } catch {
+    return false;
+  }
+}
+
 const nonEmpty = (v: unknown): v is string => typeof v === "string" && v !== "";
 
 /** A run record (run.json) the figures can count: identity and start are there, and its healing record is well formed. Undefined otherwise. */
@@ -143,7 +164,7 @@ export function healingOf(raw: unknown): RunHealing | undefined {
   return { cases: h.cases.flatMap((c: unknown) => caseOf(c) ?? []), ...(unlinked ? { unlinked } : {}) };
 }
 
-const openCase = (h: RunHealing | undefined): HealingCase | undefined => h?.cases.filter((c) => c.endedAt === undefined).at(-1);
+export const openCase = (h: RunHealing | undefined): HealingCase | undefined => h?.cases.filter((c) => c.endedAt === undefined).at(-1);
 export const hasOpenCase = (h: RunHealing | undefined): boolean => openCase(h) !== undefined;
 const replaceCase = (h: RunHealing, old: HealingCase, next: HealingCase): RunHealing => ({ ...h, cases: h.cases.map((c) => (c === old ? next : c)) });
 
@@ -365,6 +386,14 @@ function linkLate(out: Map<string, MergedCase>, runs: readonly HealingRun[]): vo
       out.delete(id);
     }
   }
+}
+
+/**
+ * The story's case with this id, as the figures link it: its starts by rules and persons, the late links of runs that could
+ * not read the history (#2174), and the ids and runs that hold a copy of it. Undefined when the figures cannot give it.
+ */
+export function linkedCaseOf(runs: readonly HealingRun[], caseId: string): { c: HealingCase; runs: ReadonlySet<string>; ids: ReadonlySet<string> } | undefined {
+  return [...mergedCases(runs).values()].find((m) => m.ids.has(caseId));
 }
 
 /** The record a new run of a story starts with: a copy of the story's open case, with this start. Undefined when none is open. */

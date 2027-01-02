@@ -42,13 +42,98 @@ describe("workSourceContract: the fake source", () => {
   }
 });
 
+const writesSubject = (patch: Partial<WorkSource> = {}): WorkSourceContractSubject => ({
+  source: {
+    ...fakeWorkSource({ writes: true, items: [{ item: workItem(1, { statuses: ["ready"] }), comments: [comment] }, { item: workItem(2) }, { item: workItem(3, { state: "closed" }) }] }).source,
+    ...patch,
+  },
+  open: { id: 1, status: "ready" },
+  missing: 99,
+  closed: 3,
+});
+const WRITE_CASES = ["creates an item and reads it back", "edits the title and text of an item it created", "closes an item it created, and tells that it is closed", "reopens an item it closed"];
+
+describe("workSourceContract: the writes", () => {
+  for (const c of workSourceContract(() => writesSubject())) {
+    it(`fake with writes: ${c.name}`, async () => {
+      await expect(c.run()).resolves.toBeUndefined();
+    });
+  }
+  it("returns at once, with no write call, for a source without writes", async () => {
+    const f = fakeWorkSource({ items: [{ item: workItem(1, { statuses: ["ready"] }) }, { item: workItem(3, { state: "closed" }) }] });
+    const cs = workSourceContract(() => ({ source: f.source, open: { id: 1, status: "ready" }, missing: 99, closed: 3 }));
+    for (const c of cs.filter((x) => WRITE_CASES.includes(x.name))) await expect(c.run()).resolves.toBeUndefined();
+    expect(f.calls.filter((x) => /^(create|edit|close|reopen) /.test(x))).toEqual([]);
+    expect(f.calls).toEqual([]);
+  });
+  it("fails a source with only some of the four, in the shape case and in a write case", async () => {
+    const { reopen: _gone, ...some } = writesSubject().source;
+    const partial = () => ({ ...writesSubject(), source: some });
+    for (const name of ["has a valid name and all seven functions", "creates an item and reads it back"]) {
+      const c = workSourceContract(partial).find((x) => x.name === name)!;
+      await expect(c.run()).rejects.toThrow("come as a set");
+    }
+  });
+  const broken: [string, string, Partial<WorkSource>, string][] = [
+    ["a create that answers a closed item", "creates an item and reads it back", { create: () => workItem(7, { state: "closed" }) }, "which is not open"],
+    ["a create that answers {}", "creates an item and reads it back", { create: () => ({}) as never }, "answered an item that is not valid"],
+    ["a create that answers another title", "creates an item and reads it back", { create: () => workItem(7, { title: "other" }) }, "other title or text than was sent"],
+    ["a create that stores nothing", "creates an item and reads it back", { create: (i) => workItem(7, { title: i.title, body: i.body }) }, "read(7) answered null"],
+    ["an edit that does nothing", "edits the title and text of an item it created", { edit: () => undefined }, "does not show the new title and text"],
+    ["a close that does nothing", "closes an item it created, and tells that it is closed", { close: () => undefined }, 'isClosed(4) answered false after close(4, "completed")'],
+    ["a reopen that does nothing", "reopens an item it closed", { reopen: () => undefined }, "answered true after reopen("],
+    ["a rejecting reopen", "reopens an item it closed", { reopen: () => Promise.reject(new Error("no way")) }, "reopen(4) threw: no way"],
+  ];
+  for (const [what, name, patch, text] of broken) {
+    it(`${what}: "${name}" fails with a readable message`, async () => {
+      const c = workSourceContract(() => writesSubject(patch)).find((x) => x.name === name)!;
+      const e = await c.run().then(
+        () => new Error("passed"),
+        (x: Error) => x,
+      );
+      expect(e).toBeInstanceOf(ContractFailure);
+      expect(e.message).toContain(text);
+    });
+  }
+  it("fails an edit that clears the title when the text alone is edited", async () => {
+    const items = new Map<number, { title: string; body: string }>();
+    const base = writesSubject();
+    const source: WorkSource = {
+      ...base.source,
+      create: (i) => {
+        items.set(4, { title: i.title, body: i.body });
+        return workItem(4, { title: i.title, body: i.body });
+      },
+      edit: (id, ch) => {
+        items.set(id, { title: ch.title ?? "a reset title", body: ch.body });
+      },
+      read: (id) => (items.has(id) ? { item: workItem(id, { ...items.get(id)!, statuses: ["scf-contract-added"] }), comments: [] } : null),
+    };
+    const c = workSourceContract(() => ({ ...base, source })).find((x) => x.name === "edits the title and text of an item it created")!;
+    await expect(c.run()).rejects.toThrow("shows another title");
+  });
+});
+
 describe("workSourceContract: the list of cases", () => {
-  it("has the same 12 unique cases for every source, in order", () => {
+  it("has the same 16 unique cases for every source, in order", () => {
     const all = names(workSourceContract(fakeSubject));
-    expect(all).toHaveLength(12);
-    expect(new Set(all).size).toBe(12);
-    expect(all[9]).toBe("tells that a closed item is closed");
-    expect(all[10]).toBe("shows a posted and edited comment on the next read");
+    expect(all).toHaveLength(16);
+    expect(new Set(all).size).toBe(16);
+    expect(all.slice(0, 12)).toEqual([
+      "has a valid name and all seven functions",
+      "lists open items with a status",
+      "lists nothing for a status no item has",
+      "reads an item with its comments",
+      "answers null for an item that is not there",
+      "tells that an open item is not closed",
+      "posts a comment and answers its id",
+      "edits the comment it posted",
+      "adds and removes a status",
+      "tells that a closed item is closed",
+      "shows a posted and edited comment on the next read",
+      "shows an added status, and not after removing it",
+    ]);
+    expect(all.slice(12)).toEqual(WRITE_CASES);
   });
   it("makes the subject when a case runs, once for each run", async () => {
     const make = vi.fn(fakeSubject);

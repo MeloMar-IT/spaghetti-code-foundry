@@ -3,8 +3,11 @@ import type { WorkComment, WorkItem, WorkSource } from "../../src/work-sources/c
 /** An item as the fake keeps it. */
 export const workItem = (id: number, o: Partial<WorkItem> = {}): WorkItem => ({ id, title: `Item ${id}`, body: "", statuses: [], state: "open", ...o });
 
-/** An in-memory work source: all seven functions, each call logged in `calls` ("read 1"). Tests override single functions with a spread. */
-export function fakeWorkSource(o: { name?: string; items?: { item: WorkItem; comments?: WorkComment[] }[] } = {}) {
+/**
+ * An in-memory work source: all seven functions, each call logged in `calls` ("read 1"). Tests override single functions with a spread.
+ * With `writes: true` it also has create, edit, close and reopen (#2201).
+ */
+export function fakeWorkSource(o: { name?: string; items?: { item: WorkItem; comments?: WorkComment[] }[]; writes?: boolean } = {}) {
   const items = new Map<number, { item: WorkItem; comments: WorkComment[] }>();
   for (const x of o.items ?? []) items.set(x.item.id, { item: { ...x.item, statuses: [...x.item.statuses] }, comments: [...(x.comments ?? [])] });
   const calls: string[] = [];
@@ -63,6 +66,31 @@ export function fakeWorkSource(o: { name?: string; items?: { item: WorkItem; com
       calls.push(`isClosed ${id}`);
       return need(id).item.state === "closed";
     },
+    ...(o.writes
+      ? {
+          create(item) {
+            const id = Math.max(0, ...items.keys()) + 1;
+            calls.push(`create ${id}`);
+            const made: WorkItem = { id, title: item.title, body: item.body, statuses: [...item.statuses], state: "open", createdAt: stamp() };
+            items.set(id, { item: made, comments: [] });
+            return { ...made, statuses: [...made.statuses] };
+          },
+          edit(id, change) {
+            calls.push(`edit ${id}`);
+            const e = need(id);
+            if (change.title !== undefined) e.item.title = change.title;
+            e.item.body = change.body;
+          },
+          close(id, reason) {
+            calls.push(`close ${id} ${reason}`);
+            need(id).item.state = "closed";
+          },
+          reopen(id) {
+            calls.push(`reopen ${id}`);
+            need(id).item.state = "open";
+          },
+        }
+      : {}),
   };
   return { source, items, calls, addComment };
 }

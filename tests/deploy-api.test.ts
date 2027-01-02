@@ -3,7 +3,11 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { withAuthLock } from "../src/auth/store.js";
+import { readRepos, saveRecord } from "../src/environments/deploy-store.js";
+import { updateEntry } from "../src/environments/watch-store.js";
 import { clearDeployToken, setDeployToken } from "../src/auth/deploy-token.js";
 import { addRepo } from "../src/auth/repos.js";
 import { idsOfRecord } from "../src/containers/run-docker.js";
@@ -77,6 +81,7 @@ beforeAll(async () => {
     { name: "qa", github_environment: "QA", workflow: "deploy.yml" },
     { name: "bare", github_environment: "Bare" },
     { name: "uat", github_environment: "UAT", workflow: "deploy.yml" },
+    { name: "canary", github_environment: "Canary", workflow: "deploy.yml" },
   ], ann.user.id);
   // the fake remote has main; develop is one commit ahead of it
   main = gh.remoteGit("rev-parse", "main").trim();
@@ -238,11 +243,100 @@ describe("the deploy routes", () => {
       rmSync(file, { recursive: true, force: true });
       const none = await call(ann, "GET", url);
       expect(none.status).toBe(200);
-      expect(none.json()).toEqual({ deploys: [] });
+      expect(none.json()).toEqual({ deploys: [], rollbacks: [] });
     } finally {
       rmSync(file, { recursive: true, force: true });
       writeFileSync(file, text);
     }
     expect((await call(ann, "GET", url)).status).toBe(200);
+  });
+});
+
+describe("the rollback routes (#1793)", () => {
+  const ENV = "canary";
+  const NOW = new Date().toISOString();
+  const rollbackUrl = (suffix = "") => `/api/repos/${annRepo.id}/environments/${ENV}/rollback${suffix}`;
+  /** A settled deploy of `dev` that is the latest of the environment, and an open proposal to go back to `main`. */
+  function seed(): { fromId: string; toId: string } {
+    const fromId = randomUUID();
+    const toId = randomUUID();
+    withAuthLock(() =>
+      saveRecord(readRepos(), "acme/app", {
+        id: fromId, environment: ENV, githubEnvironment: "Canary", workflow: "deploy.yml", workflowRef: "develop", ref: "develop", commit: dev, by: ann.user.id, startedAt: NOW, state: "succeeded",
+      }));
+    updateEntry("acme/app", ENV, () => ({
+      goods: [],
+      bad: [],
+      watch: {
+        deployId: fromId, environment: ENV, githubEnvironment: "Canary", commit: dev, ref: "develop", by: ann.user.id, since: NOW, until: NOW, address: "https://canary.example.invalid/",
+        rounds: [], fails: 2,
+        proposal: { id: randomUUID(), at: NOW, failing: "/health", from: { deployId: fromId, commit: dev }, to: { deployId: toId, commit: main }, state: "open" },
+      },
+    }));
+    return { fromId, toId };
+  }
+  const listed = async () => (await call(ann, "GET", `/api/repos/${annRepo.id}/deploys`)).json().rollbacks as Array<Record<string, unknown>>;
+
+  it("lists the open proposal with GET deploys, with no person in it", async () => {
+    const { toId } = seed();
+    const r = await listed();
+    expect(r).toEqual([expect.objectContaining({ environment: ENV, deploymentId: toId, from: dev, to: main, failing: "/health" })]);
+    expect(JSON.stringify(r)).not.toContain(ann.user.id);
+  });
+
+  it("answers 404 to another user, and 400 or 409 to the owner, and sends nothing", async () => {
+    const { toId } = seed();
+    const before = dispatches().length;
+    expect((await call(bob, "POST", rollbackUrl(), { deploymentId: toId })).status).toBe(404);
+    expect((await call(bob, "POST", rollbackUrl("/dismiss"), { deploymentId: toId })).status).toBe(404);
+    expect((await call(ann, "POST", rollbackUrl(), {})).status).toBe(400);
+    expect((await call(ann, "POST", rollbackUrl("/dismiss"), { deploymentId: "x" })).status).toBe(400);
+    expect((await call(ann, "POST", rollbackUrl(), { deploymentId: randomUUID() })).status).toBe(409);
+    expect((await call(ann, "POST", `/api/repos/${annRepo.id}/environments/staging/rollback`, { deploymentId: toId })).status).toBe(409);
+    expect(dispatches()).toHaveLength(before);
+    expect(await listed()).toHaveLength(1);
+  });
+
+  it("the owner approves: the earlier commit is deployed through the workflow, audited with the person and the origin, and the proposal ends", async () => {
+    const { fromId, toId } = seed();
+    const r = await call(ann, "POST", rollbackUrl(), { deploymentId: toId });
+    expect(r.status).toBe(202);
+    expect(r.json().deploy).toMatchObject({ environment: ENV, state: "queued", commit: main });
+    expect(dispatches().at(-1)).toMatchObject({ ref: "main", inputs: { ref: main, environment: "Canary" } });
+    const line = auditLines().at(-1);
+    expect(line?.by).toBe(ann.user.id);
+    expect(line?.detail).toContain(`environment ${ENV}`);
+    expect(line?.detail).toContain(`commit ${main}`);
+    expect(line?.detail).toContain(`rollback from commit ${dev}`);
+    expect(line?.detail).not.toContain(fromId);
+    expect(await listed()).toEqual([]);
+    // the same request again finds no proposal
+    expect((await call(ann, "POST", rollbackUrl(), { deploymentId: toId })).status).toBe(409);
+  });
+
+  it("refuses with 409 when a newer deploy exists, sends nothing and ends the proposal", async () => {
+    const { toId } = seed();
+    // another deploy became the latest of the environment after the proposal
+    withAuthLock(() =>
+      saveRecord(readRepos(), "acme/app", {
+        id: randomUUID(), environment: ENV, githubEnvironment: "Canary", workflow: "deploy.yml", workflowRef: "develop", ref: "develop", commit: dev, by: ann.user.id, startedAt: NOW, state: "succeeded",
+      }));
+    const before = dispatches().length;
+    const r = await call(ann, "POST", rollbackUrl(), { deploymentId: toId });
+    expect(r.status).toBe(409);
+    expect(r.text).toMatch(/newer deploy/);
+    expect(dispatches()).toHaveLength(before);
+    expect(await listed()).toEqual([]);
+  });
+
+  it("an admin dismisses a proposal: nothing is deployed, and it is gone", async () => {
+    const { toId } = seed();
+    const before = dispatches().length;
+    const r = await call(admin, "POST", rollbackUrl("/dismiss"), { deploymentId: toId });
+    expect(r.status).toBe(200);
+    expect(r.json()).toEqual({ rollbacks: [] });
+    expect(dispatches()).toHaveLength(before);
+    expect(await listed()).toEqual([]);
+    expect((await call(admin, "POST", rollbackUrl("/dismiss"), { deploymentId: toId })).status).toBe(409);
   });
 });
