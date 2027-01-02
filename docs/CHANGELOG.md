@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tests (#2192, follow-up of the reliability review of #2178): a real risky-check → test-slot test pauses a chain test through the load governor's pause file and checks that the pause counts for no budget, that test-slot moves the start forward, and that the next test keeps its working time.
+
 ## 0.19.0 — 2027-01-01
 
 - Fixed (#2189, follow-up of the reliability review of #2175): the monitor's lock checks no longer hang the server, and one broken lock no longer hides healthy repositories.
