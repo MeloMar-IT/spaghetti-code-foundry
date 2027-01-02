@@ -188,11 +188,11 @@ describe("codePlatformContract: the fake passes", () => {
       await expect(caseOf(name, {}).run()).resolves.toBeUndefined();
     });
   }
-  it("lists fifteen unique cases and builds the subject only when a case runs", async () => {
+  it("lists 21 unique cases and builds the subject only when a case runs", async () => {
     let made = 0;
     const cases = codePlatformContract(() => (made++, subjectOf()));
-    expect(cases).toHaveLength(15);
-    expect(new Set(cases.map((c) => c.name)).size).toBe(15);
+    expect(cases).toHaveLength(21);
+    expect(new Set(cases.map((c) => c.name)).size).toBe(21);
     expect(cases[0]!.name).toBe("has a valid name and all six functions");
     expect(cases[9]!.name).toBe("fails for a change that is not there");
     expect(cases[14]!.name).toBe("tells whether the head is merged, by branch and by commit id");
@@ -321,7 +321,7 @@ describe("codePlatformContract: the lookups are optional", () => {
     f.branch("o/r", "main", "c".repeat(40));
     f.branch("o/r", "feature/x", fakeHeadSha(1));
     const platform: CodePlatform = { ...f.platform, ...patchOf(noLookups) };
-    const cases = codePlatformContract(() => ({ platform, repo: "o/r", head: "feature/x", base: "main", missing: 99 })).slice(10);
+    const cases = codePlatformContract(() => ({ platform, repo: "o/r", head: "feature/x", base: "main", missing: 99 })).slice(10, 15);
     expect(cases).toHaveLength(5);
     for (const c of cases) await expect(c.run()).resolves.toBeUndefined();
     expect(f.calls.filter((c) => /^(findChange|changeState|branchMerged) /.test(c))).toEqual([]);

@@ -98,6 +98,7 @@ export interface PluginApi {
    * comment). Once per plugin, and only while register(api) runs; an invalid platform stops the start, and so does the name
    * `github` (the built-in platform). A second plugin with the same name is reported in the problem list. The repository broker opens
    * pull requests through it for a repository whose `code_platform.repositories` entry names it (#1875). Detect it with `typeof api.codePlatform === "function"`.
+   * A platform may also give the optional `releases` group of eleven functions (#2203), all or none.
    */
   readonly codePlatform: (platform: CodePlatform) => void;
   /**

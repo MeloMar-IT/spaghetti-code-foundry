@@ -88,7 +88,7 @@ source of product faults (#1801; the built-in `plugins/sentry` uses it). Version
 `poll(request, signal)` of such a source (#2038; see [Fault sources](#fault-sources)). Version `0.18` added
 the optional lookups of a code platform, `findChange`, `changeState` and `branchMerged` (#2202; see
 [Code platforms](#code-platforms)), and the optional `create`, `edit`, `close` and `reopen` of a work
-source (#2201; see [Work sources](#work-sources)).
+source (#2201; see [Work sources](#work-sources)). The optional `releases` group of a code platform (#2203) is part of `0.18` as well (see [Releases group](#releases-group-2203)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -837,12 +837,46 @@ that gives only one or two is refused at load, and the problem list names the mi
   itself keeps its own `ca_file` option, as in [The GitLab plugin](#the-gitlab-plugin). Runs on such a
   repository are not supported yet (#1969).
 
+### Releases group (#2203)
+
+A platform may give an optional `releases` group: eleven functions that list, make, publish and remove
+releases, attach and remove files, and read and make tags. It is all or none: a group with a function
+missing, or a function that is not a function, is refused at load, and the problem list names it. A
+platform without the group loads as before. Nothing in the Foundry calls the group yet.
+
+| Function | Arguments | Answer |
+|---|---|---|
+| `list` | `repo`; `signal` | an array of releases (at most 1000) |
+| `get` | `repo`, `id` | the release, or `null` when there is none |
+| `latest` | `repo` | the newest published release, or `null`; a draft is never answered |
+| `createDraft` | `repo`, `release`: `tag`, `body`, `prerelease`, optional `commit` (7 to 64 lower-case hex digits) | a draft release with that tag |
+| `updateNotes` | `repo`, `id`, `body` | nothing |
+| `publish` | `repo`, `id` | the release, no longer a draft |
+| `remove` | `repo`, `id` | nothing; a release that is not there counts as removed |
+| `uploadAsset` | `repo`, `id`, `file`: `name`, `file` (an absolute path) | `{ id, name, url?, size? }` of the asset |
+| `removeAsset` | `repo`, `id`, `assetId` | nothing; an asset that is not there counts as removed |
+| `tagRef` | `repo`, `name` | `{ name, commit }`, or `null` when there is no such tag |
+| `createTag` | `repo`, `tag`: `name`, `commit`, `message` | `{ name, commit }` of the new tag |
+
+- **Inputs.** Arguments are checked before any call. A tag is not empty, has no whitespace, control
+  character or `..` and does not start with `-`; it has no length limit. An asset name is a word character
+  followed by up to 254 letters, digits, `_`, `.` or `-`. A file path is absolute, at most 4096
+  characters, with no control character. Release notes are at most 1,000,000 characters; a tag message is
+  1 to 100,000 characters. A refused argument fails in fixed words, and your function is not called.
+- **Answers.** Each answer is checked in shape. A release has a valid id, tag and `draft` and `prerelease`
+  flags, and at most 1000 assets with unique ids. `createDraft` must answer a draft with the tag asked for,
+  `publish` a release that is no longer a draft, and `uploadAsset` an asset with the name asked for.
+  `createTag` must answer the tag name asked for, at a commit that one of the two commit ids starts with
+  (an abbreviation is accepted). A bad answer fails in fixed words; its text never reaches a log.
+- **Limits.** Each call has the 30 seconds of the contract, except `uploadAsset`, which has 10 minutes.
+
 ### Code platform contract tests
 
 `codePlatformContract(make, options?)` turns the rules above into test cases. It is exported from
-`@melomar-it/scf-core` and imports no test framework. It returns fifteen cases `{ name, run() }`; give each
-one to your runner. The last five test the optional lookups: they pass without a call when the platform
-does not give them. The cases open, edit, comment on, close and merge changes, so run them only against
+`@melomar-it/scf-core` and imports no test framework. It returns twenty-one cases `{ name, run() }`; give each
+one to your runner. Eleven of them test the optional parts: five for the lookups and six for the releases
+group. Each of these passes without a call when the platform does not give that part. The cases open, edit,
+comment on, close and merge changes, and make releases and tags, so run them only against
 a disposable repository, never a real one.
 
 ```js
@@ -870,6 +904,8 @@ describe("gitlab code platform", () => {
 - **Subject.** `make()` runs once for each case and must answer a fresh object with `platform`, `repo`,
   `head`, `base` and `missing`. `headCommit` (a commit id of `head`, 7 to 64 lower-case hex digits) is
   optional, but required when the platform has `branchMerged`. Each case opens at most one change from `head`.
+  `releaseTag` is a tag name for the release cases (the same rules as a tag above); it is required when the
+  platform has `releases`, and then `headCommit` is required too. The release cases make a tag at `headCommit`.
 - **Cases.** The platform has a valid name and six functions; a change opens and its id and address
   are checked; it is updated; the checks of `head` and the reviews of the change are read in their shape;
   two comments get two ids; a change merges once, and the second merge answers `merged: false`; a merge
@@ -878,6 +914,10 @@ describe("gitlab code platform", () => {
   When the platform has the optional lookups, five more cases run: a change is found by its head after it
   opens; it is not found after a merge or a close; the state after a merge and after a close is `merged` and
   `closed`; a missing id answers `gone`; and `branchMerged` answers by branch and by commit id.
+  When the platform has the `releases` group, six more cases run: a draft is made, read, listed and given new
+  notes; a draft is published, and `latest` answers it; a file is uploaded to a draft and removed again; a
+  release is removed and is then neither found nor listed; a tag is made and its commit is read; and a
+  missing release and a missing tag each answer `null`.
 - **Options.** `timeoutMs` is the deadline of a whole case, the making of the subject included: a whole
   number from 1 to 30000, default 4000. A bad option throws a `TypeError` at once.
 - **Failures.** A broken rule rejects with `ContractFailure`. Its message starts with the platform's name
@@ -888,7 +928,7 @@ describe("gitlab code platform", () => {
 - **Passing answers.** The checks are the rules of this section: the answer shapes, the states, `merged`
   as true or false, and the `sha` of a merge when one is given.
 
-The Foundry's own tests run the same ten cases against a test fake. The built-in `github` code platform
+The Foundry's own tests run the same cases against a test fake. The built-in `github` code platform
 is not built on this contract yet.
 
 ### The GitLab plugin
@@ -909,10 +949,18 @@ contract suites (`workSourceContract` and `codePlatformContract`) against its ow
 | `changeState` | merge request `state`: `opened` and `locked` are `open`; 404 is `gone` |
 | `branchMerged` | repository compare call: no commits between base and head is `merged`; 404 is `gone` |
 | `create`, `edit`, `close`, `reopen` | issue `POST` (with `labels` as a comma list), issue `PUT` with `description` and `title`, and `PUT` with `state_event` `close` or `reopen` |
+| `releases` group | GitLab release (id = the tag name); release links for the files; generic package `scf-release-files` for the bytes; tags through the repository tags API |
 
 - **Issue writes (#2201).** GitLab keeps no close reason for an issue, so both `completed` and `not_planned`
   send `state_event: "close"`; any other reason is refused before a request. The GitLab plugin keeps
   `apiVersion "0.9"`, so older Foundries still load it and ignore the four writes.
+- **Releases (#2203).** A draft is a release with a `released_at` far in the future, which GitLab shows as
+  "upcoming"; publishing sets it to now. Each uploaded file is stored once as a generic package, at a path
+  built from a hash of its name and bytes, and linked from the release, so a rerun writes the same path. A
+  link name already on the release is refused before the upload. `createDraft` with `prerelease: true` is
+  refused before any request, since GitLab has no pre-releases. A 404 on `remove` or `removeAsset` counts as
+  done. A file must be a regular file (not a symlink, FIFO or folder) of at most 100 MiB; the read stops when
+  the call is cancelled. These are not yet checked against a live GitLab.
 
 - **Merges.** `mergeChange` reads the merge request first and merges only when it is open and its head is
   valid. It sends the head it read as `sha`, so a head that moved answers `merged: false`. A `rebase` merge is

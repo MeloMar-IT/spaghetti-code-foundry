@@ -138,7 +138,7 @@ export function httpsFetch(ca, request = https.request) {
 
 /**
  * `opts`: { origin }. `deps`: { token: () => string | undefined, fetch?, ca?: string[], request? }.
- * `begin(signal)` reads the token once and gives { read, write, pages }.
+ * `begin(signal)` reads the token once and gives { read, write, upload, pages }. `origin` is the address of the server.
  */
 export function createGitlabClient(opts, deps) {
   let viaHttps;
@@ -153,15 +153,17 @@ export function createGitlabClient(opts, deps) {
     if (typeof token !== "string" || token === "") throw new Error("no GitLab token is stored");
     // the bytes of all answers of this operation: a page list cannot add up to more than this
     let consumed = 0;
+    // a Uint8Array body is sent as it is (a file); any other body is JSON
     const once = async (method, path, body, write) => {
       let res;
+      const isFile = body instanceof Uint8Array;
       try {
         res = await transport()(`${opts.origin}/api/v4${path}`, {
           method,
           redirect: "error",
           signal,
-          headers: { "private-token": token, accept: "application/json", ...(body !== undefined ? { "content-type": "application/json" } : {}) },
-          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+          headers: { "private-token": token, accept: "application/json", ...(body !== undefined ? { "content-type": isFile ? "application/octet-stream" : "application/json" } : {}) },
+          ...(body !== undefined ? { body: isFile ? body : JSON.stringify(body) } : {}),
         });
       } catch {
         if (signal.aborted && !write) throw abortReason(signal);
@@ -202,6 +204,8 @@ export function createGitlabClient(opts, deps) {
       read,
       /** A write: sent once, never repeated. */
       write: (method, path, body) => once(method, path, body ?? {}, true),
+      /** A file upload (a PUT of raw bytes): a write, sent once, never repeated. */
+      upload: (path, bytes) => once("PUT", path, bytes, true),
       /**
        * A list read page by page (100 a page). `from` entries are skipped; at most `max` are answered.
        * Answers { list, more }: `more` is true when the list may go on.
@@ -233,5 +237,5 @@ export function createGitlabClient(opts, deps) {
     };
   }
 
-  return { begin };
+  return { begin, origin: opts.origin };
 }

@@ -1,8 +1,10 @@
 // The GitLab code platform (REST API v4): repo = project path, change id = merge request iid, checks = pipeline jobs,
 // reviews = approvals, comments = merge request notes. Also the three lookups: findChange (open merge requests by source branch),
-// changeState (the merge request, 404 = gone) and branchMerged (the repository compare call).
+// changeState (the merge request, 404 = gone) and branchMerged (the repository compare call). Also the optional `releases` group (#2203),
+// in gitlab-releases.js: GitLab releases, release links and generic packages.
 
 import { badAnswer, clean, isoDate, projectPath, validProject } from "./gitlab-client.js";
+import { createGitlabReleases } from "./gitlab-releases.js";
 
 const MAX_JOBS = 500;
 const MAX_APPROVALS = 1000;
@@ -204,5 +206,5 @@ export function createGitlabPlatform(client) {
     return got.commits.length === 0 ? "merged" : "not_merged";
   }
 
-  return { name: "gitlab", openChange, updateChange, mergeChange, checks, reviews, comment, findChange, changeState, branchMerged };
+  return { name: "gitlab", openChange, updateChange, mergeChange, checks, reviews, comment, findChange, changeState, branchMerged, releases: createGitlabReleases(client) };
 }
