@@ -4,6 +4,7 @@
  * checks of agents/targets.ts and errors.ts. The key only goes into the request headers.
  */
 import { isLoopbackHost } from "../mail/smtp.js";
+import { reportedModelOf } from "../evidence/identity.js";
 import { API_TOOLS, runTool } from "./api-tools.js";
 import { timedOutError } from "./slot-waits.js";
 
@@ -48,6 +49,8 @@ export interface ApiResult {
   filesRead: string[];
   /** The number of requests made. */
   numTurns: number;
+  /** The model id the service answered with (its `model` field), when it is a model label (#2109). May differ from the requested alias. */
+  reportedModel?: string;
 }
 
 export const DEFAULT_BASE_URLS: Record<ApiKind, string> = { anthropic: "https://api.anthropic.com/v1", openai: "https://api.openai.com/v1" };
@@ -316,6 +319,8 @@ export async function runApi(o: ApiRunOptions): Promise<ApiResult> {
   const read = new Set<string>();
   let numTurns = 0;
   let output = "";
+  // the first model id the service answered with (#2109); the requested alias is not it
+  let reportedModel: string | undefined;
 
   /** The one place a result is built, so every string of it is redacted. */
   const result = (error?: string): ApiResult => ({
@@ -327,6 +332,7 @@ export async function runApi(o: ApiRunOptions): Promise<ApiResult> {
     cachedInputTokens: used.cached,
     filesRead: [...read].map((file) => redact(file, key)),
     numTurns,
+    ...(reportedModel ? { reportedModel } : {}),
   });
   const progress = (line: string): void => o.onProgress?.(redact(line, key).slice(0, 200));
 
@@ -390,6 +396,7 @@ export async function runApi(o: ApiRunOptions): Promise<ApiResult> {
 
       const json = parseJson(body);
       if (!json.ok) return result(`${api} answered with something that is not JSON`);
+      reportedModel ??= reportedModelOf(record(json.value).model);
       const usage = adapter.usage(json.value);
       used.input += usage.input;
       used.output += usage.output;

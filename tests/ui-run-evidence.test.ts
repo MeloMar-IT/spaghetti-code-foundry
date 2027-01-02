@@ -104,6 +104,28 @@ describe("evidenceRecordModel", () => {
     expect(m.rows.find((r: any) => r.label === "Files").lines[0]).toBe("transcript logs/02-plan.log — unchanged");
     expect(m.rows.find((r: any) => r.label === "Files").lines[4]).toBe("diff evidence.diff — changed (optional)");
   });
+  it("shows an administrator the model of each step, with not recorded for an older record (#2109)", () => {
+    const opus = { agent: "claude", provider: "anthropic", model: "opus" };
+    const stepModels = {
+      lines: [
+        { step: step("code", "claude"), outcome: "completed", requested: opus, reported: "claude-opus-4-5-20251101", pick: "routing-rule", image: "abcdef012345" },
+        { step: { ...step("review", "claude"), visit: 2 }, outcome: "failed", requested: opus, reported: "not recorded", pick: "not recorded", image: "not recorded" },
+      ],
+      omitted: 2,
+    };
+    const view = verified(true, { stepModels });
+    const row = mod.evidenceRecordModel(view, { admin: true }).rows.find((r: any) => r.label === "Step models");
+    expect(row.lines).toEqual([
+      "code: claude · anthropic · opus · reported claude-opus-4-5-20251101 · picked by a routing rule · image abcdef012345",
+      "review (visit 2): claude · anthropic · opus · reported not recorded · picked by not recorded · image not recorded",
+      "… and 2 more",
+    ]);
+    expect(rowLabels(mod.evidenceRecordModel(verified(true, { stepModels: { lines: [], omitted: 0 } }), { admin: true }))).toContain("Step models");
+    expect(mod.evidenceRecordModel(verified(true, { stepModels: { lines: [], omitted: 0 } }), { admin: true }).rows.find((r: any) => r.label === "Step models").lines).toEqual(["None"]);
+    // a user gets no row, even when the view has the list
+    expect(rowLabels(mod.evidenceRecordModel(view, { admin: false }))).not.toContain("Step models");
+    expect(rowLabels(mod.evidenceRecordModel(verified(true), { admin: true }))).not.toContain("Step models");
+  });
   it("shows a user no models and no policies, and a fixed sentence", () => {
     const m = mod.evidenceRecordModel(verified(false), { admin: false });
     expect(rowLabels(m)).toEqual(["Result", "Flow", "Flow version", "Commits", "Approvals", "Tests", "Pull request", "Files"]);

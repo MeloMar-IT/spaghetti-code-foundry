@@ -342,6 +342,22 @@ describe("the manifest of a chain", () => {
       expect(m.git).toEqual({ base: sha("a"), final: sha("b") });
       expect(m.events.count).toBe(6);
     });
+
+    it("reads a stream that began in version 16 and went on in version 17 (#2109)", () => {
+      const step = { id: "code", visit: 1, type: "claude" };
+      const model = { agent: "claude", provider: "anthropic", model: "opus" };
+      const end = (time: string, more: Record<string, unknown>) => ({ type: "step.completed", time, step, model, durationMs: 5, artifacts: [], ...more });
+      const bodies = [
+        CREATED,
+        { type: "run.started", time: "2026-01-31T12:00:00.100Z", base: { commit: sha("a") } },
+        end("2026-01-31T12:00:01.000Z", {}),
+        end("2026-01-31T12:01:01.000Z", { reportedModel: "claude-opus-4-5-20251101", pick: "flow", containerImage: "c".repeat(64) }),
+        { type: "run.completed", time: "2026-01-31T12:02:00.000Z", base: { commit: sha("a") }, final: { commit: sha("b") } },
+      ];
+      const m = read(bodies, (seq) => (seq < 3 ? 16 : 17));
+      expect(m.events.count).toBe(5);
+      expect(m.models).toEqual([model]);
+    });
   });
 
   it("hashes a flow definition by its canonical form, as it is stored", () => {
