@@ -4,6 +4,13 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2159): `run.provenance` no longer records the version of the default Claude Code or Codex program for a run that is set to use another one (`--claude-bin` / `--codex-bin`, or the scheduler's `claudeBin` / `codexBin`).
+  - **Chosen programs.** A chosen program is probed in the background, once per process and per program. Until that probe has answered, the event records `unknown` for that agent; a later `run.provenance` (after a resume or a skill-lock change) records the version. A bare name is looked up on PATH; a path with a folder part is taken from the run's workspace.
+  - **Limit.** At most 16 chosen programs are probed per process. A program beyond that is `unknown` and is not started.
+  - **No probe.** In a run container, and under `FACTORY_NO_VERSION_PROBE=1`, no program is started, so the agents are `unknown` (unless a test passes its own probe).
+  - **No chosen program.** The default programs are probed as before, once per process.
+  - **Environment.** The version probes get the environment the agent steps get (secrets are dropped); `git` keeps its clean environment.
+  - Code: `src/evidence/provenance.ts` (`gatherProvenance` takes `claudeBin`, `codexBin`, `cwd`), `src/engine/runner.ts`, `src/engine/skill-lock.ts`. Tests: `tests/evidence-provenance.test.ts`, `tests/evidence-run.test.ts`, `tests/engine-skill-lock.test.ts`. No change to the evidence schema.
 - Fixed (#2139): a resume the Foundry made itself (after a restart, an update, a limit or an outage) no longer counts as help for Stories done without help. A resume by a person, or one whose maker the evidence does not show, still counts, and so does a story whose evidence lost a resume. Code: `src/outcome-facts.ts` (`personResumes`, set only when the evidence is whole), `src/reliability/targets.ts` (`helpResumes`, used by `storyEvents` and `pendingAnalysis`; the target's definition text). Tests: `tests/outcome-facts.test.ts`, `tests/reliability.test.ts`, `tests/error-budget.test.ts`. Docs: `docs/USER_GUIDE.md` (the target table, the error budget detectors).
 
 ## 0.18.0 — 2026-12-31

@@ -146,12 +146,22 @@ steps:
       const s = await start(TWO);
       expect(after(s, "run.started")).toEqual(["run.provenance"]);
       const [p] = provenance(s);
-      expect(p).toMatchObject({ foundry: { version: "1.0.0" }, node: process.versions.node, agents: { claude: "2.1.0", codex: "0.46.0" }, flow: { name: "two" }, blocks: [], policyPacks: [{ id: "foundry.baseline" }] });
+      expect(p).toMatchObject({ foundry: { version: "1.0.0" }, node: process.versions.node, agents: { claude: "unknown", codex: "0.46.0" }, flow: { name: "two" }, blocks: [], policyPacks: [{ id: "foundry.baseline" }] });
       // the flow hash is the one of the manifest, and the pack hash the one the decisions of that pack carry
       expect(p!.flow.sha256).toBe(JSON.parse(readFileSync(join(s.runDir, "evidence.json"), "utf8")).flow.sha256);
       const decision = events(s).flatMap((e) => (e.type === "policy.decided" && e.decision.policy.id === "foundry.baseline" ? [e.decision] : []))[0];
       expect(p!.policyPacks).toEqual([{ id: "foundry.baseline", sha256: decision!.packSha256 }]);
       expect(text(s)).not.toContain(tmp);
+    });
+
+    it("records the version of the chosen program once it has answered, also on a resume", async () => {
+      probes("1.0.0");
+      const s = await start(FLOW);
+      // the run's own claude has not answered when its first event is written; its probe was started then
+      expect(provenance(s).map((p) => p.agents.claude)).toEqual(["unknown"]);
+      await provenanceProbesSettled();
+      const r = await resumeRun({ runId: s.runId, runsDir, claudeBin, config: cfg(), decision: { approved: true, by: "someone" }, actor: { kind: "cli" } });
+      expect(provenance(r).map((p) => p.agents.claude)).toEqual(["unknown", "0.46.0"]);
     });
 
     it("is written after every resume, and a resume after an update shows both versions", async () => {

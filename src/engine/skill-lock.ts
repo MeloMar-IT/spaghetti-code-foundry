@@ -167,7 +167,7 @@ function verifyLock(engine: Pick<Engine, "config" | "log">, lock: RunSkillLock, 
 }
 
 /** What the lock needs of the engine. `evidence`, `policy` and `container` only say what the setup event (`run.provenance`) records when the lock is written. */
-type LockEngine = Pick<Engine, "summary" | "config" | "log" | "save"> & Partial<Pick<Engine, "evidence" | "policy" | "container">>;
+type LockEngine = Pick<Engine, "summary" | "config" | "log" | "save"> & Partial<Pick<Engine, "evidence" | "policy" | "container" | "claudeBin" | "codexBin">>;
 
 function ensure(engine: LockEngine, deps: SkillLockDeps, out?: EnsureOut): string | undefined {
   const s = engine.summary;
@@ -275,7 +275,7 @@ function ensure(engine: LockEngine, deps: SkillLockDeps, out?: EnsureOut): strin
     s.skillLock = runSkillLockSummary(built, lockDigest);
     engine.save();
     // the lock this run uses was made or replaced: the setup is recorded again with its hash (#2108); never throws
-    engine.evidence?.provenance(gatherProvenance(s, { inContainer: engine.container !== undefined, ...(engine.policy ? { policy: engine.policy } : {}) }));
+    engine.evidence?.provenance(gatherProvenance(s, { inContainer: engine.container !== undefined, claudeBin: engine.claudeBin, codexBin: engine.codexBin, cwd: s.workdir, ...(engine.policy ? { policy: engine.policy } : {}) }));
     engine.log(
       built.skills.length === 0
         ? "    · skill lock: no skills"

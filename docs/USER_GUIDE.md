@@ -2851,10 +2851,13 @@ can be found.
   on: update the pin first.
 - **Provenance of a run (#2108).** `run.provenance` is written right after `run.started` and right after every
   `run.resumed`. It records which Foundry ran the step: the version from `package.json` and its commit, the Node
-  version, the Claude Code and Codex CLI versions, the flow name and hash, and the SHA-256 of each block, skill
+  version, the Claude Code and Codex CLI versions of the programs the run is set to use (`--claude-bin` / `--codex-bin`, or the scheduler's `claudeBin` / `codexBin`; the default programs when none is set), the flow name and hash, and the SHA-256 of each block, skill
   lock and policy pack the run uses. A value that cannot be read is `unknown`; reading it never delays or fails
   a run. So a run that was resumed after an update has two `run.provenance` events with different versions.
   A run whose skill lock changed (a new skill was locked) gets one more `run.provenance` after that write.
+  A chosen program (`--claude-bin` / `--codex-bin`) is asked in the background, so its first `run.provenance` shows
+  `unknown` for that agent until it has answered; a later one shows its version. At most 16 chosen programs are
+  asked per server process. In a run container, and with `FACTORY_NO_VERSION_PROBE=1`, no program is asked and both agents are `unknown`.
   Only versions, commit ids, hashes and names go in. Telemetry does not send this event.
 - **The base commit of every run.** The end events carry `base` when the run has a workspace with a commit at
   its start, so the manifest's `git.base` is set for a finished run on the host and in a container, and

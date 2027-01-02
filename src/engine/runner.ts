@@ -590,7 +590,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   // the setup of this start (#2108), right after the resume: the policy is built here once, and `drive` goes on with it
   const packs = loadRunPacks(summary, config);
   const policy = runPolicy(summary, config, liveLog(summary, opts), evidence, undefined, packs);
-  evidence.provenance(gatherProvenance(summary, { inContainer: runContainersOn(config), policy }));
+  evidence.provenance(gatherProvenance(summary, { inContainer: runContainersOn(config), policy, claudeBin: opts.claudeBin, codexBin: opts.codexBin, cwd: summary.workdir }));
   // a risky check that the end of its process cut off: its record and its end event are finished before any step runs (#1128)
   const pending = recoverRiskyStep(summary);
   if (pending) {
@@ -888,7 +888,7 @@ async function drive(
   let result: LoopResult;
   if (!resume) {
     engine.evidence?.started(summary);
-    engine.evidence?.provenance(gatherProvenance(summary, { inContainer, policy }));
+    engine.evidence?.provenance(gatherProvenance(summary, { inContainer, policy, claudeBin: opts.claudeBin, codexBin: opts.codexBin, cwd: summary.workdir }));
   }
   const client = opts.containerClient ?? socketClient(target);
   let box: StepContainer | undefined;
