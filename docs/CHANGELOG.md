@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2211, follow-up of the reliability review of #2208): a queued resume no longer starts early when the run it waits for cannot be looked at (for example a run folder without read rights). Such a holder keeps the wait. The server log says once per failure period that its run.json cannot be read, without file content, and the resume starts when a later check reads the record. Code: `src/queue/scheduler.ts` (`stillHolds`). Tests: `tests/scheduler-queue-watch.test.ts`.
 - Tests (#2190, follow-up of the reliability review of #2174): a chain test for a story whose failed run was replaced by a new run, by a rule or by a person, also while the failed run's record cannot be read for a while: through the scheduler, the engine, the read-back and the error budget (`tests/error-budget-replacement-chain.test.ts`).
 - Added (#2203, part 3 of 7 of #1970): a code platform can make tags and draft releases with files attached. The optional `releases` group has eleven functions (list, get, latest, create draft, update notes, publish, remove, upload asset, remove asset, read a tag, make a tag), given all or none; nothing in the Foundry calls it yet. Plugin API `0.18`.
   - **Checks.** Arguments are checked before any call (tag, asset name, absolute file path, commit). Answers have a fixed shape; a bad one is refused with a fixed text, and the platform's text never reaches a log.

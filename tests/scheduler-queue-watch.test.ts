@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -14,12 +14,16 @@ import type { ApiContext } from "../src/server/server.js";
 import { turnFor } from "../src/server/your-turn.js";
 import { waitForFile } from "./helpers/gate-wait.js";
 
+const isRoot = process.getuid?.() === 0;
+
 // #913: the queue starts jobs when a cap goes up, and says so when it does not start them for no known reason.
 describe("scheduler: a free slot and a job that does not start", () => {
   let tmp: string;
   let home: string | undefined;
   let s: Scheduler;
+  let problems: string[];
   beforeEach(() => {
+    problems = [];
     tmp = mkdtempSync(join(tmpdir(), "queue-watch-"));
     mkdirSync(join(tmp, "gates"));
     home = process.env.FACTORY_HOME;
@@ -181,7 +185,7 @@ describe("scheduler: a free slot and a job that does not start", () => {
 
   // #2208 review F1: a run.json that cannot be read keeps the wait; the job is not reported as ready
   it("keeps the wait for a run whose run.json cannot be read", async () => {
-    mk({ areaRecheckMs: 10 });
+    mk({ areaRecheckMs: 10, onProblem: (l) => problems.push(l) });
     const flow = parseFlow("name: appr\nworkspace: empty\nsteps:\n  - {id: ok, type: approval, message: \"Go?\"}\n  - {id: b, type: shell, run: 'true'}\n");
     const id = s.submit({ kind: "run", task: "t", repo: tmp, vars: {}, flow }, { source: "ui" });
     await waitFor(() => !s.isActive(id) && s.get(id)?.status === "waiting");
@@ -193,6 +197,42 @@ describe("scheduler: a free slot and a job that does not start", () => {
     expect(s.queue().pending.map((p) => [p.runId, p.waitingFor])).toEqual([[id, "C"]]);
     expect(readyWork(s.queue()).ready).toEqual([]);
     expect(s.holdReasons().get(id)).toBe("lock");
+    s.kick();
+    s.queue();
+    expect(problems.filter((l) => l.includes("C"))).toHaveLength(1);
+    expect(problems.join("\n")).not.toContain("not json");
+  });
+
+  /** A waiting approval run, and a resume of it queued after the run `holder`. */
+  const resumeAfter = async (holder: string, status: string) => {
+    mk({ areaRecheckMs: 10, onProblem: (l) => problems.push(l) });
+    const flow = parseFlow("name: appr\nworkspace: empty\nsteps:\n  - {id: ok, type: approval, message: \"Go?\"}\n  - {id: b, type: shell, run: 'true'}\n");
+    const id = s.submit({ kind: "run", task: "t", repo: tmp, vars: {}, flow }, { source: "ui" });
+    await waitFor(() => !s.isActive(id) && s.get(id)?.status === "waiting");
+    const dir = join(tmp, "runs", holder);
+    mkdirSync(dir, { recursive: true });
+    const record = (st: string) => writeFileSync(join(dir, "run.json"), JSON.stringify({ runId: holder, status: st, history: [], vars: {} }));
+    record(status);
+    return { id, dir, record, submit: () => s.submit({ kind: "resume", runId: id, decision: { approved: true, by: "t" } }, { source: "ui", afterRun: holder }) };
+  };
+
+  // #2211: a holder whose folder cannot be looked at keeps the wait, and is reported once
+  it.skipIf(isRoot)("keeps the wait and reports once while the holder's run folder cannot be looked at", async () => {
+    const t = await resumeAfter("D", "running");
+    chmodSync(t.dir, 0o000);
+    try {
+      t.submit();
+      expect(s.queue().pending.map((p) => [p.runId, p.waitingFor])).toEqual([[t.id, "D"]]);
+      expect(readyWork(s.queue()).ready).toEqual([]);
+      expect(s.holdReasons().get(t.id)).toBe("lock");
+      for (let i = 0; i < 3; i++) { s.kick(); s.queue(); }
+      expect(problems.filter((l) => l.includes("D"))).toHaveLength(1);
+      expect(problems.join("\n")).toContain("EACCES");
+    } finally {
+      chmodSync(t.dir, 0o755);
+    }
+    t.record("succeeded");
+    await waitFor(() => s.get(t.id)?.status === "succeeded");
   });
 
   function stubCtx(queueWatch: QueueWatch): ApiContext {

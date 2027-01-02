@@ -1,4 +1,5 @@
 import { hostRunCap, readHostSize, runLimit, type HostSize } from "../ops/caps.js";
+import { UnreadHolders } from "./unread-holders.js";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { flowFileId } from "../promotion/flow-id.js";
@@ -270,6 +271,7 @@ export function queuerOf(q: QueuedJob): string | undefined {
 export class Scheduler {
   private pending: QueuedJob[] = [];
   private active = new Map<string, Active>();
+  private unread = new UnreadHolders((l) => (this.o.onProblem ?? ((x: string) => console.error(x)))(l), (r) => this.isQueued(r)); // #2211
   /** Stop requests of active runs: the reason they stop with before their next step. Memory only. */
   private stopRequests = new Map<string, string>();
   private lastStartAt = new Date().toISOString();
@@ -1599,17 +1601,14 @@ export class Scheduler {
 
   /**
    * Does the run that a resume waits for still work (and so hold its code area)?
-   * A run.json that cannot be read counts as still working until a later check reads it (#2208).
+   * A run.json that cannot be read or parsed, or a folder that cannot be looked at, counts as still working
+   * until a later check reads it (#2208, #2211). It is reported once per failure period.
    */
   private stillHolds(q: QueuedJob): boolean {
     const id = q.afterRun;
     if (!id) return false;
     if (this.active.has(id) || markedRunning(id, queuedWorkspace(q))) return true;
-    try {
-      return loadRun(this.o.runsDir, id)?.status === "running";
-    } catch {
-      return true;
-    }
+    return this.unread.holds(q.runId, id, () => loadRunStrict(this.o.runsDir, id));
   }
 
   /**
