@@ -2877,6 +2877,11 @@ can be found.
   A chosen program (`--claude-bin` / `--codex-bin`) is asked in the background, so its first `run.provenance` shows
   `unknown` for that agent until it has answered; a later one shows its version. At most 16 chosen programs are
   asked per server process. In a run container, and with `FACTORY_NO_VERSION_PROBE=1`, no program is asked and both agents are `unknown`.
+  The block folders are read in the background, with limits (at most 200 entries per folder, 256 KiB per file, 4 MiB in
+  total, 5 seconds). `blocks` is `unknown` when the read has not finished when the event is written, which is usually the
+  case for `run.started`, and when a folder has more entries than the limit or cannot be read. A block file that matches
+  by id but cannot be read (or is too large, or is not a plain file) is listed with `sha256` `"unknown"`; files that are
+  not blocks at all are left out.
   Only versions, commit ids, hashes and names go in. Telemetry does not send this event.
 - **The model of each agent step (#2109).** The end event of an agent step (`step.completed` or `step.failed`)
   records three facts next to the requested model: `reportedModel`, the exact model id the agent reported (not an

@@ -107,7 +107,7 @@ import type { Actor } from "../evidence/identity.js";
 import { logAutonomyProblems, recordRunAutonomy, runAutonomyAtStart, runAutonomyOnResume } from "../governance/run-autonomy.js";
 import { AutonomyLevelSchema, autonomyOfRun, autonomyRefuses } from "../governance/autonomy.js";
 import { dropRunEvidence, finalizeRunEvidence } from "../evidence/finalize.js";
-import { gatherProvenance, startProvenanceProbes } from "../evidence/provenance.js";
+import { gatherProvenance, startBlockProvenance, startProvenanceProbes } from "../evidence/provenance.js";
 import { homeWatchEnv, recordHomeChanges } from "../test-home.js";
 import { governanceCheckFailed, isProductionRun, type GovernanceDecision } from "../promotion/governance.js";
 import { flowFileId } from "../promotion/flow-id.js";
@@ -290,6 +290,7 @@ export function effectiveVars(flow: Flow, repo: string, given: Record<string, st
 /** Start a new run of a flow. */
 export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary> {
   startProvenanceProbes(); // the versions a run records are asked for in the background, once per process (#2108)
+  startBlockProvenance(opts.repo); // block files are read in the background, bounded (#2160)
   const config = opts.config ?? loadConfig();
   configureTelemetry(config);
   const unknownConnectors = unknownFlowConnectors(flow.steps, config.connectors);
@@ -494,6 +495,7 @@ export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
   recoverRunBeforeRead(opts.runsDir, opts.runId);
   const found = loadRun(opts.runsDir, opts.runId);
   if (!found) throw new Error(`run ${opts.runId} not found`);
+  startBlockProvenance(found.repo); // block files are read in the background, bounded (#2160)
   if (isInRunsArchive(opts.runsDir, opts.runId)) throw new Error(RUN_IN_ARCHIVE);
   if (!knownWorkspace(validWorkspaceId(found.workspace) ? found.workspace : DEFAULT_WORKSPACE)) throw new Error(WORKSPACE_REMOVED);
   // before anything is written: only one process drives a run (throws RunHeldError)
