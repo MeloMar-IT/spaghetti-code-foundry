@@ -4,6 +4,15 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#2208): a queued resume that waits for another run still working now names that run as its wait, and `queue-stalled` no longer counts it as a job that could start.
+  - **The wait is shown.** The queue lists the run a resume waits for (its `afterRun`) as `waitingFor`, the same check that holds the job in `pump()`. The watchdog no longer logs such a job as "held by none", and it shows the lock hold reason instead.
+  - **No false alarm.** A resume held this way is not counted as ready, so it does not raise `queue-stalled` and gets no `stuck` flag. A run.json that cannot be read keeps the wait until a later check reads it.
+  - **Starts by itself.** When the other run ends, the resume starts on the next area check, with no wait shown.
+  - Code: `src/queue/scheduler.ts` (`queue()`, `stillHolds()`, the new `areaHolder()`).
+  - Tests: `tests/scheduler-queue-watch.test.ts` (the named wait, not ready, the start after the other run succeeds, and a run.json that cannot be read).
+  - Docs: `docs/USER_GUIDE.md` (the `queue-stalled` row).
+  - Not covered: a resume whose other run has already succeeded shows no wait; a stale running marker that keeps the other run "running" is not examined here.
+
 ## 0.19.0 — 2027-01-01
 
 - Fixed (#2189, follow-up of the reliability review of #2175): the monitor's lock checks no longer hang the server, and one broken lock no longer hides healthy repositories.
