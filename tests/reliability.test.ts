@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunSummary } from "../src/engine/state.js";
+import { healingAtEnd, healingOf, healingReadInFull, healingRunOf, inheritedHealing, noteSuccess, storyKeyOf } from "../src/monitor/healing.js";
 import { detectableTime, mergeFindings, readFindings, saveFindings } from "../src/monitor/findings.js";
 import type { EvidenceEvent } from "../src/evidence/schema.js";
 import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
@@ -64,6 +65,110 @@ describe("the error budget", () => {
   });
   it("has no share when nothing is allowed", () => {
     expect(budgetOf(1, 0, 10)).toMatchObject({ allowed: 0, left: 0, leftShare: null });
+  });
+});
+
+describe("a story the Foundry started again as a new run (#2174)", () => {
+  const FAILED_AT = ago(8 * HOUR);
+  const RESTART_AT = ago(7 * HOUR);
+  const DONE_AT = ago(6 * HOUR);
+  const goods = (runs: RunSummary[]) => storyEvents(runs, facts(runs)).events.map((e) => e.good);
+  const keyOf = (r: RunSummary): string => storyKeyOf(healingRunOf(r)) ?? "";
+  const caseIdOf = (r: RunSummary): string => healingOf(r.healing)?.cases[0]?.id ?? "";
+  // a stored record as a damaged run.json could hold it (the type of RunSummary.healing is the parsed form)
+  const storeRaw = (r: RunSummary, raw: unknown): void => { Object.assign(r, { healing: raw }); };
+  // a failed run (8 hours ago) and a later run of the same issue, started by `by` and delivered
+  function pair(issue: number, by: "rule" | "owner", over?: Partial<RunSummary>): [RunSummary, RunSummary] {
+    const failed = run(issue, { status: "failed", startedAt: ago(9 * HOUR), finishedAt: FAILED_AT });
+    failed.healing = healingAtEnd(undefined, { outcome: "failed", envFailed: true, failedStep: { id: "implement" } }, { at: FAILED_AT, runId: failed.runId, interrupted: false });
+    const restart = run(issue, { startedAt: RESTART_AT, finishedAt: DONE_AT, ...over });
+    restart.healing = noteSuccess(inheritedHealing([healingRunOf(failed)], keyOf(failed), { at: RESTART_AT, by }), DONE_AT);
+    return [failed, restart];
+  }
+
+  it("counts a restart by a rule as good and one by a person as bad", () => {
+    expect(goods(pair(1, "rule"))).toEqual([true]);
+    expect(goods(pair(2, "owner"))).toEqual([false]);
+  });
+
+  it("counts a rule start followed by a person as bad", () => {
+    const [failed, restart] = pair(3, "rule", { status: "failed" });
+    const delivered = run(3, { startedAt: ago(5 * HOUR), finishedAt: ago(4 * HOUR) });
+    delivered.healing = noteSuccess(inheritedHealing([healingRunOf(failed), healingRunOf(restart)], keyOf(failed), { at: delivered.startedAt, by: "owner" }), delivered.finishedAt ?? DONE_AT);
+    expect(goods([failed, restart, delivered])).toEqual([false]);
+  });
+
+  it("counts help when there is no record, a cancelled run, or a copy that started too early", () => {
+    expect(goods([run(4, { status: "failed", finishedAt: FAILED_AT }), run(4)])).toEqual([false]);
+    const [cancelledFailed, cancelledRestart] = pair(6, "rule");
+    cancelledFailed.status = "cancelled";
+    expect(goods([cancelledFailed, cancelledRestart])).toEqual([false]);
+    const [early, earlyRestart] = pair(7, "rule", { startedAt: ago(8.5 * HOUR) });
+    expect(goods([early, earlyRestart])).toEqual([false]);
+  });
+
+  it("counts a failure that no later run linked to as help, also when the later run only has unlinked starts", () => {
+    const failed = run(5, { status: "failed", finishedAt: FAILED_AT });
+    const restart = run(5, { startedAt: RESTART_AT, finishedAt: DONE_AT });
+    restart.healing = { cases: [], unlinked: { starts: [{ at: RESTART_AT, by: "rule" }], endedAt: DONE_AT } };
+    expect(goods([failed, restart])).toEqual([false]);
+  });
+
+  it("counts a restart by a rule that came in unlinked, once the history reads again (#2174)", () => {
+    const [failed] = pair(12, "rule");
+    const restart = run(12, { startedAt: RESTART_AT, finishedAt: DONE_AT });
+    restart.healing = { cases: [], unlinked: { starts: [{ at: RESTART_AT, by: "rule" }], endedAt: DONE_AT } };
+    expect(goods([failed, restart])).toEqual([true]);
+  });
+
+  it("counts a restart by a person that came in unlinked as bad (#2174)", () => {
+    const [failed] = pair(13, "rule");
+    const restart = run(13, { startedAt: RESTART_AT, finishedAt: DONE_AT });
+    restart.healing = { cases: [], unlinked: { starts: [{ at: RESTART_AT, by: "owner" }], endedAt: DONE_AT } };
+    expect(goods([failed, restart])).toEqual([false]);
+  });
+
+  it("does not let a run after the delivery change its verdict (#2174)", () => {
+    const [failed, restart] = pair(14, "rule");
+    const later = run(14, { startedAt: ago(3 * HOUR), finishedAt: ago(2 * HOUR) });
+    storeRaw(later, { cases: "x" });
+    expect(goods([failed, restart, later])).toEqual([true]);
+  });
+
+  it("counts help for damaged records, and never throws", () => {
+    const [a, b] = pair(8, "rule");
+    storeRaw(b, { cases: "x" });
+    expect(goods([a, b])).toEqual([false]);
+    const [c, d] = pair(9, "rule");
+    storeRaw(d, { cases: [{ id: caseIdOf(c), at: FAILED_AT, cause: "environment", failures: 0, rules: 1, owner: { at: "x", last: "not a date", cause: "code" } }] });
+    expect(goods([c, d])).toEqual([false]);
+    const [e, f] = pair(10, "rule");
+    storeRaw(f, { cases: [{ id: caseIdOf(e), at: FAILED_AT, cause: "environment", failures: 0, rules: 1 }, { id: 5 }] });
+    expect(goods([e, f])).toEqual([false]);
+  });
+
+  it("keeps the budget of the issue's evidence: 30 stories, 3 restarted by rules", () => {
+    const build = (by: "rule" | "owner"): RunSummary[] => {
+      const runs: RunSummary[] = [];
+      for (let i = 0; i < 30; i++) runs.push(...(i < 3 ? pair(100 + i, by) : [run(100 + i)]));
+      return runs;
+    };
+    const byRule = { ...empty(), runs: build("rule") };
+    byRule.facts = facts(byRule.runs);
+    expect(result(byRule, "stories_unaided")).toMatchObject({ bad: 0, good: 30 });
+    const byPerson = { ...empty(), runs: build("owner") };
+    byPerson.facts = facts(byPerson.runs);
+    expect(result(byPerson, "stories_unaided")).toMatchObject({ bad: 3, good: 27 });
+  });
+
+  it("healingReadInFull", () => {
+    const [failed, restart] = pair(11, "owner");
+    const copy = { id: caseIdOf(failed), at: FAILED_AT, cause: "environment", failures: 0, rules: 1 };
+    expect(healingReadInFull(undefined)).toBe(true);
+    expect(healingReadInFull(restart.healing)).toBe(true);
+    expect(healingReadInFull({ cases: [{ ...copy, owner: { at: "x", last: "y", cause: "code" } }] })).toBe(false);
+    expect(healingReadInFull({ cases: [copy, { id: 1 }] })).toBe(false);
+    expect(healingReadInFull("x")).toBe(false);
   });
 });
 

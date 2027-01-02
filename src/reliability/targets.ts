@@ -7,6 +7,7 @@ import type { Finding } from "../monitor/findings.js";
 import { wholeResumesBy } from "../monitor/healing.js";
 import type { Incident } from "../monitor/incidents.js";
 import type { OutcomeFacts } from "../outcome-facts.js";
+import { healingOf, healingReadInFull, healingRunOf, linkedCaseOf, openCase } from "../monitor/healing.js";
 import { endOfRun, firstDeliveries, round4 } from "../outcomes.js";
 import { downBetween, upMinutes, type ReleaseRecord, type UpRecord } from "./record.js";
 
@@ -51,7 +52,7 @@ export const STORIES_RULE_SINCE = "2027-01-01";
 export const TARGET_DEFINITIONS: readonly TargetDefinition[] = [
   {
     id: "stories_unaided", label: "Stories done without help", counts: "stories", setting: "reliability.stories_unaided", owner: "admin",
-    definition: "The share of stories (GitHub issues the Foundry worked on) that reached done with no help: delivered by a run, with no earlier run of the story that failed, was cancelled or was stopped (also when the Foundry started the next run by itself), and no help by a person in any of its runs: a resume or restart by a person, an approval or a rejection, or an answer to a question. A resume the Foundry made by itself is no help, whatever the reason: a wait for a code area, a restart or update, a usage or time limit, a network failure, or dependencies that are done. A resume whose maker is not recorded (runs of older versions) counts as help; the weekly report says how many stories that is. A story that ended failed counts as not done. Counted by when it was delivered or failed. This rule holds since 1 January 2027.",
+    definition: "The share of stories (GitHub issues the Foundry worked on) that reached done with no help: delivered by a run, with no earlier run of the story that failed, was cancelled or was stopped (a run that failed and that the Foundry started again by itself as a new run, after the network, a usage limit or a failure before the work, is no help, as its record of repairs shows; a restart by a person, or a record that cannot be read in full, counts as help), and no help by a person in any of its runs: a resume or restart by a person, an approval or a rejection, or an answer to a question. A resume the Foundry made by itself is no help, whatever the reason: a wait for a code area, a restart or update, a usage or time limit, a network failure, or dependencies that are done. A resume whose maker is not recorded (runs of older versions) counts as help; the weekly report says how many stories that is. A story that ended failed counts as not done. Counted by when it was delivered or failed. This rule holds since 1 January 2027.",
     exclusions: "Stories still in progress, cancelled or stopped. Refinement runs. Runs without readable evidence cannot show a delivery.",
   },
   {
@@ -159,7 +160,8 @@ function whole(n: unknown): number {
 /** Whether a story needed help from a person, or only has resumes whose maker is not recorded, over its runs so far. */
 function helpOf(list: readonly RunSummary[], fx: (r: RunSummary) => OutcomeFacts | undefined, delivered: RunSummary | undefined, endedOnly: boolean): { person: boolean; unknown: boolean } {
   const ended = (r: RunSummary) => Number.isFinite(endOfRun(r));
-  let person = list.some((r) => (!endedOnly || ended(r)) && r !== delivered && r.status !== "succeeded");
+  // #2174: a failed run is no help when the Foundry took up its failure again by itself as a new run
+  let person = list.some((r) => (!endedOnly || ended(r)) && r !== delivered && r.status !== "succeeded" && failureNeededHelp(r, list));
   let unknown = false;
   for (const r of list) {
     const h = helpResumes(r, fx(r));
@@ -169,6 +171,33 @@ function helpOf(list: readonly RunSummary[], fx: (r: RunSummary) => OutcomeFacts
     if (Array.isArray(r.answers) && r.answers.length > 0) person = true;
   }
   return { person, unknown };
+}
+
+/**
+ * Whether an earlier run that did not succeed means the story needed help (#2174). A failed run is no help when a later
+ * run of the story took up its open failure case with a start by a rule and no copy of the case has a start by a person.
+ * Anything else, and anything that cannot be read in full, is help. Pure, never throws.
+ */
+export function failureNeededHelp(failed: RunSummary, story: readonly RunSummary[]): boolean {
+  try {
+    if (failed.status !== "failed") return true;
+    if (!story.every((r) => healingReadInFull(r.healing))) return true;
+    const open = openCase(healingOf(failed.healing));
+    const endedAt = Date.parse(failed.finishedAt ?? "");
+    if (!open || !Number.isFinite(endedAt)) return true;
+    const linked = linkedCaseOf(story.map((r) => healingRunOf(r)), open.id);
+    if (!linked || linked.c.owner !== undefined) return true;
+    return !story.some((r) => linked.runs.has(r.runId) && Date.parse(r.startedAt) >= endedAt && startedByRule(r, linked.ids));
+  } catch {
+    return true;
+  }
+}
+
+/** Whether a run holds a start by a fixed rule on the case: in a copy of it, or an unlinked start that the figures linked to it. */
+function startedByRule(r: RunSummary, ids: ReadonlySet<string>): boolean {
+  const h = healingOf(r.healing);
+  if (!h) return false;
+  return h.cases.some((c) => ids.has(c.id) && (c.rules ?? 0) > 0) || (h.unlinked?.starts.some((s) => s.by === "rule") ?? false);
 }
 
 /** The stories of the runs, each with the time it was delivered or failed and whether it needed help. Pure. */
