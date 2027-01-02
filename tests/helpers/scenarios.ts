@@ -33,7 +33,7 @@ export interface World {
   /** Run ids queued without a run file yet. */
   pending?: string[];
   /** Queued jobs with the repository and issue they are for (as a job of a run has them). */
-  pendingJobs?: { runId: string; githubRepo: string; issue: string }[];
+  pendingJobs?: { runId: string; githubRepo?: string; issue?: string; pr?: string; ciRun?: string; waitingFor?: string; kind?: "run" | "resume"; enqueuedAt?: string }[];
   restart?: { why: "new_version" | "data_folder"; since: string };
 }
 
@@ -61,7 +61,7 @@ export function scenarioCtx(w: World): ApiContext {
       queue: () => ({
         pending: [
           ...(w.pending ?? []).map((runId) => ({ runId, kind: "run", enqueuedAt: ago(0.01) })),
-          ...(w.pendingJobs ?? []).map((j) => ({ runId: j.runId, kind: "run", githubRepo: j.githubRepo, issue: j.issue, enqueuedAt: ago(0.01) })),
+          ...(w.pendingJobs ?? []).map((j) => ({ runId: j.runId, kind: j.kind ?? "run", githubRepo: j.githubRepo, issue: j.issue, pr: j.pr, ciRun: j.ciRun, waitingFor: j.waitingFor, enqueuedAt: j.enqueuedAt ?? ago(0.01) })),
         ],
         active: (w.active ?? []).map((runId) => ({ runId })),
       }),

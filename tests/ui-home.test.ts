@@ -139,6 +139,12 @@ describe("todayModel", () => {
     expect(m.total).toBe(9); // the legacy run has no record
   });
 
+  it("shows no card for a failed run that is superseded by its queued job, and counts the job as waiting (#2181)", () => {
+    const m = today.todayModel([run("old", "superseded", { status: "failed" })], [job("q1")], { now: NOON });
+    expect(m.attention.length).toBe(0);
+    expect(m.counts.waiting).toBe(1);
+  });
+
   it("drops a failed run whose change is closed or put aside, and counts a split that made all its parts as finished", () => {
     const m = today.todayModel([
       failed("closed", { issueClosed: true }),
