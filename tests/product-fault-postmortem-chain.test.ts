@@ -149,6 +149,10 @@ describe("a monitor check writes the postmortem of a serious product fault", () 
     expect(gapStories()).toEqual([]);
     expect(incidents()[0]!.postmortem!.issue).toBeUndefined();
     expect(incidents()[0]!.postmortem!.triedAt).toBeDefined();
-    expect(gh.ghLog()).not.toContain(`repos/${REPO}/issues`);
+    // Nothing is written to the repository's issues. The repository's own issues watcher (started by the manager) may read them at
+    // any moment of the check, so a read is no proof of anything: only a write (POST or PATCH) counts.
+    expect(gh.ghLog()).not.toMatch(new RegExp(`repos/${REPO}/issues[^\\n]* -X (?:POST|PATCH)`));
+    expect(gh.createdBodies()).toEqual([]);
+    expect(gh.updatedBodies()).toEqual([]);
   });
 });

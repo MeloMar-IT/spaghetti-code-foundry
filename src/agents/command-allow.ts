@@ -522,7 +522,7 @@ function markedCommand(output: string): string | undefined {
  * Claude: the marker counts only with a real refusal of the same command or program that was not excused; without a marker only an
  * image-tool refusal counts. Codex and GitHub Copilot: the marker alone counts.
  */
-export function refusedCommand(o: { output: string; refusals?: readonly CommandRefusal[]; agent: Agent; allowRules?: readonly string[] }): string | undefined {
+export function refusedCommand(o: { output: string; refusals?: readonly CommandRefusal[]; agent: Agent; allowRules?: readonly string[]; stepOk?: boolean }): string | undefined {
   const bash = (o.refusals ?? []).filter((r) => r.tool === "Bash" && !excusedRefusal(r, o.allowRules));
   const named = markedCommand(o.output);
   if (named) {
@@ -531,10 +531,110 @@ export function refusedCommand(o: { output: string; refusals?: readonly CommandR
     if (o.agent !== "claude") return named;
   }
   if (o.agent !== "claude") return undefined;
-  return bash.find((r) => commandParts(r.command).some((p) => GATED_IMAGE.has(commandProgram(p) ?? "")))?.command;
+  // A refusal of a probe that the step went on without does not stop a step that ended ok.
+  return bash.find((r) => commandParts(r.command).some((p) => GATED_IMAGE.has(commandProgram(p) ?? "")) && !(o.stepOk && imageProbeOnly(r.command, r.source)))?.command;
 }
 
 const GATED_IMAGE = new Set<string>(IMAGE_TOOLS);
+const PROBE_FLAGS: ReadonlySet<string> = new Set(["--version", "-version", "-v", "-V", "--help", "-help", "-h"]);
+/** The operator of a redirection where the scan stands: `>`, `>>`, `2>`, `&>`, `&>>` (sticky: tried only at that position). */
+const REDIRECT_OP = /&>>?|[12]?>>?/y;
+const WHITESPACE = /\s/;
+const WORD_END = /[\s;|&<>()]/;
+
+/** Where the word that starts at `k` ends, quotes and escapes kept with it; -1 when a quote is never closed. */
+function wordEnd(command: string, k: number): number {
+  let q = "";
+  let i = k;
+  for (; i < command.length; i++) {
+    const c = command[i]!;
+    if (q) {
+      if (c === "\\" && q === '"') i++;
+      else if (c === q) q = "";
+    } else if (c === "'" || c === '"') q = c;
+    else if (c === "\\") i++;
+    else if (WORD_END.test(c)) break;
+  }
+  return q ? -1 : Math.min(i, command.length);
+}
+
+/**
+ * The command with its redirections removed (`2>&1`, `> file`, `>"file name"`, `&> file`), outside quotes only: a `>` inside quotes
+ * is text. A redirection without a complete target stays in the text, so the command does not look like a probe.
+ */
+function stripRedirections(command: string): string {
+  let out = "";
+  let q = "";
+  let i = 0;
+  while (i < command.length) {
+    const c = command[i]!;
+    if (q) {
+      out += c;
+      if (c === "\\" && q === '"' && i + 1 < command.length) out += command[++i];
+      else if (c === q) q = "";
+      i++;
+    } else if (c === "'" || c === '"') {
+      q = c;
+      out += c;
+      i++;
+    } else if (c === "\\" && i + 1 < command.length) {
+      out += c + command[i + 1];
+      i += 2;
+    } else {
+      REDIRECT_OP.lastIndex = i;
+      const op = REDIRECT_OP.exec(command);
+      if (!op) {
+        out += c;
+        i++;
+        continue;
+      }
+      const j = i + op[0].length;
+      // `2>&1`, `>&2`, `>&-`: a duplicated or closed descriptor, no target word
+      if (command[j] === "&" && /[12-]/.test(command[j + 1] ?? "")) {
+        out += " ";
+        i = j + 2;
+        continue;
+      }
+      let k = j;
+      while (k < command.length && WHITESPACE.test(command[k]!)) k++;
+      const end = wordEnd(command, k);
+      if (end <= k) {
+        out += op[0];
+        i = j;
+      } else {
+        out += " ";
+        i = end;
+      }
+    }
+  }
+  return out;
+}
+
+/** A probe: the image tool alone, or with one of PROBE_FLAGS (the words of one simple command, program first). */
+function isProbe(words: readonly string[]): boolean {
+  if (!GATED_IMAGE.has(basename(words[0] ?? ""))) return false;
+  const rest = words.slice(1);
+  return rest.length === 0 || (rest.length === 1 && PROBE_FLAGS.has(rest[0]!));
+}
+
+/**
+ * Was this refusal only a look at whether an image tool is there (`<tool>` alone, or with one of --version, -version, -v, -V,
+ * --help, -help, -h)? A Bash command of the agent is shell text: redirections outside quotes are removed, and every part that runs
+ * an image tool must be such a probe (other parts, like `| head -1`, do not count); a command whose quotes do not close is no probe.
+ * A gate record is the tool's argument list, joined with spaces and without quotes: it is split at spaces only, so `>` is an argument.
+ */
+export function imageProbeOnly(command: string, source: "claude" | "gate" = "claude"): boolean {
+  if (source === "gate") return isProbe(command.trim().split(/\s+/));
+  const parts = commandParts(stripRedirections(command));
+  if (parts.some((part) => scanWords(part).open)) return false;
+  let found = false;
+  for (const part of parts) {
+    if (!GATED_IMAGE.has(commandProgram(part) ?? "")) continue;
+    if (!isProbe(completeWords(part.replace(LEADING_ASSIGNMENTS, "")))) return false;
+    found = true;
+  }
+  return found;
+}
 
 /** Longest command in a stop reason. */
 export const REASON_COMMAND_MAX = 200;
@@ -579,7 +679,7 @@ export function refusedCommandReason(stepId: string, command: string, line?: str
 export function refusedCommandStop(step: ClaudeStep, engine: Pick<Engine, "log" | "signal">, res: StepResult, agent: Agent, story?: () => string): StepResult {
   if (!step.allow_commands?.length || res.limited || res.held || engine.signal?.aborted) return res;
   if (/timed out/i.test(res.error ?? "")) return res;
-  const command = refusedCommand({ output: res.output, refusals: res.refusals, agent, allowRules: res.allowRules });
+  const command = refusedCommand({ output: res.output, refusals: res.refusals, agent, allowRules: res.allowRules, stepOk: res.ok });
   if (!command) return res;
   const reason = refusedCommandReason(step.id, command, story ? lineForCommand(story(), command) : undefined);
   engine.log(`    ! ${reason}`);

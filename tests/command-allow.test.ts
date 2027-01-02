@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  IMAGE_TOOLS, commandParts, commandProgram, cutCommand, deniedProgram, excusedRefusal, findOnPath, gateDenied, imageToolRules, installedImageTools, projectScriptRules, readGateRefusals, refusedCommand, refusedCommandReason, refusedCommandStop, ruleAllows, stepCommands,
+  IMAGE_TOOLS, imageProbeOnly, commandParts, commandProgram, cutCommand, deniedProgram, excusedRefusal, findOnPath, gateDenied, imageToolRules, installedImageTools, projectScriptRules, readGateRefusals, refusedCommand, refusedCommandReason, refusedCommandStop, ruleAllows, stepCommands,
 } from "../src/agents/command-allow.js";
 import { allowedCommand, deliberateRefusal, lookupCommand, refusedCommandName } from "../src/agents/command-allow.js";
 import { readOnlyGitRules } from "../src/agents/read-only-set.js";
@@ -321,8 +321,56 @@ describe("refusals", () => {
 
   it("does not take a command that only looks like \"none\" for no refusal", () => {
     expect(refusedCommand({ output: "REFUSED_COMMAND: magick", agent: "codex" })).toBe("magick");
+    expect(refusedCommand({ output: "REFUSED_COMMAND: magick -version", agent: "codex", stepOk: true })).toBe("magick -version");
     expect(refusedCommand({ output: "REFUSED_COMMAND: none-tool x", agent: "codex" })).toBe("none-tool x");
     expect(refusedCommand({ output: "REFUSED_COMMAND: nothing-to-do.sh", agent: "codex" })).toBe("nothing-to-do.sh");
+  });
+
+  describe("an image tool that was only probed", () => {
+    const found = (command: string, stepOk: boolean) => marked("all done", { refusals: [claude(command)], stepOk });
+    it.each(["magick -version", "magick -version 2>&1 | head -1", "magick -version 2>/dev/null", "magick -version>out.txt", "sips --help", "cwebp -h", "magick"])("%s is ignored when the step ended ok", (command) => {
+      expect(found(command, true)).toBeUndefined();
+    });
+    it("but counts when the step failed", () => {
+      expect(found("magick -version", false)).toBe("magick -version");
+      expect(found("magick -version 2>&1", false)).toBe("magick -version 2>&1");
+    });
+    it("an image operation still counts, also with a redirection", () => {
+      expect(found("magick a.png b.webp", true)).toBe("magick a.png b.webp");
+      expect(found("magick a.png 2>&1 | head -1", true)).toBe("magick a.png 2>&1 | head -1");
+    });
+    it("a redirection inside quotes is text, not a redirection: the refusal stands", () => {
+      expect(found('magick ">input.png" output.png', true)).toBe('magick ">input.png" output.png');
+      expect(imageProbeOnly('magick ">input.png" output.png')).toBe(false);
+      expect(imageProbeOnly("magick -version 'a>b'")).toBe(false);
+    });
+    it("a redirection with a quoted target is removed: the probe still counts", () => {
+      expect(found('magick --version >"log.txt"', true)).toBeUndefined();
+      expect(imageProbeOnly('magick --version >"log.txt"')).toBe(true);
+      expect(imageProbeOnly('magick -version 2>"err log.txt"')).toBe(true);
+    });
+    it("a redirection without a target is not removed: no probe", () => {
+      expect(imageProbeOnly("magick -version >")).toBe(false);
+      expect(found("magick -version >", true)).toBe("magick -version >");
+    });
+    it("a gate record is argv: its > characters are arguments, so the refusal stands", () => {
+      const record = (command: string) => ({ tool: "Bash", command, source: "gate" as const });
+      // the gate logs the arguments without quotes: `magick ">input.png" ">output.png"` is logged as this
+      expect(marked("all done", { refusals: [record("magick >input.png >output.png")], stepOk: true })).toBe("magick >input.png >output.png");
+      expect(imageProbeOnly("magick >input.png >output.png", "gate")).toBe(false);
+      expect(imageProbeOnly("magick -version", "gate")).toBe(true);
+      expect(marked("all done", { refusals: [record("magick -version")], stepOk: true })).toBeUndefined();
+    });
+    it("a command whose quotes do not close is no probe", () => {
+      expect(imageProbeOnly('magick -version "x')).toBe(false);
+      expect(found('magick -version "x', true)).toBe('magick -version "x');
+    });
+    it("imageProbeOnly", () => {
+      expect(imageProbeOnly("sips --help")).toBe(true);
+      expect(imageProbeOnly("sips -s format png a b")).toBe(false);
+      expect(imageProbeOnly("git status")).toBe(false);
+      expect(imageProbeOnly("magick -version; magick a b")).toBe(false);
+    });
   });
 
   it("reads only the last marker line", () => {
