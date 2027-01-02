@@ -140,6 +140,7 @@ describe("risky-check: pure parts", () => {
     expect(budgetsAfter(left, { waitedMs: 9000, workedMs: 9000 })).toEqual({ waitLeftMs: 0, workLeftMs: 0 });
   });
 
+  // These use fake readers; the real pause chain (risky-check -> test-slot) is tested in risky-check-slots.test.ts.
   describe("the backstop's look at pause and start", () => {
     it("does not kill a test whose long pause ends between the two reads", () => {
       // the pause record is read while it is still there; test-slot then publishes the new start and closes the record
