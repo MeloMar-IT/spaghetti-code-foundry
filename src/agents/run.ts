@@ -69,7 +69,7 @@ import { modelOf } from "../analyst/reference.js";
 import type { Config } from "../config.js";
 import { costOf, priceFor } from "../usage/events.js";
 import { repositoryOf, stepIdentity } from "../evidence/record.js";
-import { ToolIdentitySchema } from "../evidence/identity.js";
+import { ToolIdentitySchema, type ModelPick } from "../evidence/identity.js";
 import { emitLiveTelemetry } from "../telemetry/telemetry.js";
 import { repositoryFact } from "../engine/policy-hooks.js";
 import type { ToolProfile } from "../tool-profile/schema.js";
@@ -822,7 +822,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     // Local models cost nothing; others are priced by model (config, the provider's price, the built-in table). An unknown model has no cost.
     const cached = r.cachedInputTokens ?? 0;
     const costUsd = local ? 0 : costOf({ input: r.inputTokens, cached, output: r.outputTokens }, priceFor(t.model, engine.config, t.provider));
-    return { ok: r.ok, ...(r.noResult ? { noResult: true } : {}), ...(r.crashed ? { crashed: true as const } : {}), output: r.output, error: r.error, sessionId: r.sessionId, codexHome: home, ...(costUsd !== undefined ? { costUsd } : {}), agent: t.label, ...(effort ? { effort } : {}), tokens: { input: r.inputTokens, output: r.outputTokens, cached }, ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...skills, ...catalogueRecord(o) };
+    return { ok: r.ok, ...(r.noResult ? { noResult: true } : {}), ...(r.crashed ? { crashed: true as const } : {}), output: r.output, error: r.error, sessionId: r.sessionId, ...(r.reportedModel ? { reportedModel: r.reportedModel } : {}), codexHome: home, ...(costUsd !== undefined ? { costUsd } : {}), agent: t.label, ...(effort ? { effort } : {}), tokens: { input: r.inputTokens, output: r.outputTokens, cached }, ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...skills, ...catalogueRecord(o) };
   }
 
   // No --max-budget-usd at all when cost limits are off (fixed-price subscriptions); costs are still recorded.
@@ -898,6 +898,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     output: r.output,
     error: r.error,
     sessionId: r.sessionId,
+    ...(r.reportedModel ? { reportedModel: r.reportedModel } : {}),
     ...(r.sessionLost ? { lostSession: true } : {}),
     ...(r.denied ? { denied: r.denied } : {}),
     ...(r.refusals ? { refusals: r.refusals } : {}),
@@ -946,6 +947,21 @@ export function withoutAgentTime(r: StepResult): StepResult {
   return copy;
 }
 
+/**
+ * Why the first target of a step was picked (#2109): a budget fallback, then the analyst's trial, then a router rule that
+ * matched the step (`ruleModel`), else the flow (step, role or default). Pure.
+ */
+export function firstModelPick(o: { budgetFallback: boolean; tuned: boolean; ruleModel?: string }): ModelPick {
+  if (o.budgetFallback) return "fallback";
+  if (o.tuned) return "trial";
+  return o.ruleModel ? "routing-rule" : "flow";
+}
+
+/** The pick of the target a try runs on: a target that took over from an earlier one (`fallbackFrom`) is always a fallback (#2109). Pure. */
+export function modelPickOf(first: ModelPick, fallbackFrom: string | undefined): ModelPick {
+  return fallbackFrom ? "fallback" : first;
+}
+
 async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFile: string, keeps: boolean, timeoutMs?: number, meter?: ProcessMeter): Promise<StepResult> {
   const { config } = engine;
   // A stored run can hold a flow that was not checked by this version: a reviewer must not be able to write.
@@ -968,6 +984,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   const boxed = sb === "on";
   let target: Target;
   let elseRoute: ElseRoute | undefined;
+  // Why the first target was picked (#2109): see firstModelPick.
+  let firstPick: ModelPick = "flow";
   try {
     const visit = scope.visits[step.id] ?? 1;
     const roles = runRoles(engine.summary);
@@ -976,11 +994,14 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     const tuned = engine.budgetFallback ? undefined : analystSet(step, scope.flow, config, visit, roles, risk).target;
     target = engine.budgetFallback ?? tuned ?? resolveTarget(step, scope.flow, config, visit, roles, risk);
     if (tuned) engine.log(`    · model ${tuned.model}: set by the analyst`);
+    let ruleModel: string | undefined;
     if (!engine.budgetFallback && !tuned) {
       const match = stepRule(step, scope.flow, config, visit, roles, risk);
       if (risk !== undefined && match?.rule.max_risk !== undefined) engine.log(riskRuleLine(match, risk));
       if (match) elseRoute = elseRouteOf(match, config, target, engine.log);
+      ruleModel = match?.rule.model;
     }
+    firstPick = firstModelPick({ budgetFallback: Boolean(engine.budgetFallback), tuned: Boolean(tuned), ruleModel });
   } catch (e) {
     return { ok: false, output: "", error: (e as Error).message };
   }
@@ -1038,7 +1059,9 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     if (r.tools) toolTimes = { calls: (toolTimes?.calls ?? 0) + r.tools.calls, totalMs: (toolTimes?.totalMs ?? 0) + r.tools.totalMs, maxMs: Math.max(toolTimes?.maxMs ?? 0, r.tools.maxMs) };
     if (r.contextTokens !== undefined) contextTokens = Math.max(contextTokens ?? 0, r.contextTokens);
   };
+  const pickNow = (): ModelPick => modelPickOf(firstPick, fallbackFrom);
   const tries = () => ({
+    modelPick: pickNow(),
     ...(launchedOn ? { aiAccount: launchedOn } : {}),
     ...(blips || models ? { retried: { blips, models } } : {}),
     ...(switched ? { switched } : {}),
@@ -1212,7 +1235,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       const write = engine.policy?.at("agent.write", { repository, step: step.id, isolated: iso !== undefined, sandboxed }, identity);
       if (write?.denied) return { ...refuseByPolicy(engine, identity, write.denied), ...tries() };
     }
-    if (!tried.has(target.label)) engine.evidence?.stepRouted(identity, evidenceTarget(target.label, config), stepOverride(scope.flow.name, step.id).effort ?? step.effort ?? scope.flow.defaults.effort, fallbackFrom && evidenceTarget(fallbackFrom, config));
+    if (!tried.has(target.label)) engine.evidence?.stepRouted(identity, evidenceTarget(target.label, config), stepOverride(scope.flow.name, step.id).effort ?? step.effort ?? scope.flow.defaults.effort, fallbackFrom && evidenceTarget(fallbackFrom, config), pickNow());
     tried.add(target.label);
     // Every try records how well this agent holds the profile; a declared profile it cannot hold is refused here, with no retry or fallback.
     const gated = gateTarget(target, resolved, { step, engine, boxed, isolated: iso !== undefined, skills: session.payload, check: session.tools, draft: Boolean(session.draft), repo: scope.ctx.vars.github_repo });

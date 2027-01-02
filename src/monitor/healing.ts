@@ -115,6 +115,27 @@ export function healingWellFormed(raw: unknown): boolean {
   return h.unlinked === undefined || (Array.isArray(unlinked?.starts) && unlinked.starts.every((s: unknown) => startOf(s) !== undefined));
 }
 
+/**
+ * A stored healing record that reads in full (#2174): every case parses, and every `owner`, `rules` and `last` a case
+ * carries, and every `unlinked` start, parses too. `healingOf` drops the rest without a word. Absent is read in full. Never throws.
+ */
+export function healingReadInFull(raw: unknown): boolean {
+  try {
+    if (raw === undefined) return true;
+    if (!healingWellFormed(raw)) return false;
+    const h = objectOf(raw);
+    const cases: unknown[] = Array.isArray(h?.cases) ? h.cases : [];
+    return cases.every((rawCase) => {
+      const c = caseOf(rawCase);
+      const o = objectOf(rawCase);
+      if (!c || !o) return false;
+      return (o.owner === undefined || c.owner !== undefined) && (o.rules === undefined || c.rules !== undefined) && (o.last === undefined || c.last !== undefined);
+    });
+  } catch {
+    return false;
+  }
+}
+
 const nonEmpty = (v: unknown): v is string => typeof v === "string" && v !== "";
 
 /** A run record (run.json) the figures can count: identity and start are there, and its healing record is well formed. Undefined otherwise. */
@@ -143,7 +164,7 @@ export function healingOf(raw: unknown): RunHealing | undefined {
   return { cases: h.cases.flatMap((c: unknown) => caseOf(c) ?? []), ...(unlinked ? { unlinked } : {}) };
 }
 
-const openCase = (h: RunHealing | undefined): HealingCase | undefined => h?.cases.filter((c) => c.endedAt === undefined).at(-1);
+export const openCase = (h: RunHealing | undefined): HealingCase | undefined => h?.cases.filter((c) => c.endedAt === undefined).at(-1);
 export const hasOpenCase = (h: RunHealing | undefined): boolean => openCase(h) !== undefined;
 const replaceCase = (h: RunHealing, old: HealingCase, next: HealingCase): RunHealing => ({ ...h, cases: h.cases.map((c) => (c === old ? next : c)) });
 
@@ -203,8 +224,36 @@ export function healerOfResume(o: { decision: boolean; healer?: HealedBy; envRes
   return o.person ? "owner" : "rule";
 }
 
+/** Who made the resumes of a run (#2163): counted from this version on. Whole only when rule + owner equals the run's resumes. */
+export interface ResumesBy { rule: number; owner: number }
+
+const count = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
+
+function readResumesBy(v: unknown): ResumesBy | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const o = v as Record<string, unknown>;
+  const rule = count(o.rule);
+  const owner = count(o.owner);
+  return rule === undefined || owner === undefined ? undefined : { rule, owner };
+}
+
+/** The record with one more resume by `by`. A missing or malformed record starts from zero, so it stays short of `resumes` and is not trusted. */
+export function addResume(prev: unknown, by: HealedBy): ResumesBy {
+  const base = readResumesBy(prev) ?? { rule: 0, owner: 0 };
+  return by === "owner" ? { rule: base.rule, owner: base.owner + 1 } : { rule: base.rule + 1, owner: base.owner };
+}
+
+/** The record of who made the resumes, only when it covers every resume of the run. Otherwise undefined. Never throws. */
+export function wholeResumesBy(r: { resumes?: unknown; resumesBy?: unknown }): ResumesBy | undefined {
+  const made = readResumesBy(r.resumesBy);
+  if (!made) return undefined;
+  const resumes = r.resumes === undefined ? 0 : count(r.resumes);
+  if (resumes === undefined) return undefined;
+  return made.rule + made.owner === resumes ? made : undefined;
+}
+
 /** A repository watcher queues with the owner's account, so the actor alone would say "person": its jobs are a rule unless it says otherwise. */
-export function healerOfQueued(jobHealer: "owner" | undefined, watcherSource: boolean): HealedBy | undefined {
+export function healerOfQueued(jobHealer: HealedBy | undefined, watcherSource: boolean): HealedBy | undefined {
   return jobHealer ?? (watcherSource ? "rule" : undefined);
 }
 
@@ -337,6 +386,14 @@ function linkLate(out: Map<string, MergedCase>, runs: readonly HealingRun[]): vo
       out.delete(id);
     }
   }
+}
+
+/**
+ * The story's case with this id, as the figures link it: its starts by rules and persons, the late links of runs that could
+ * not read the history (#2174), and the ids and runs that hold a copy of it. Undefined when the figures cannot give it.
+ */
+export function linkedCaseOf(runs: readonly HealingRun[], caseId: string): { c: HealingCase; runs: ReadonlySet<string>; ids: ReadonlySet<string> } | undefined {
+  return [...mergedCases(runs).values()].find((m) => m.ids.has(caseId));
 }
 
 /** The record a new run of a story starts with: a copy of the story's open case, with this start. Undefined when none is open. */

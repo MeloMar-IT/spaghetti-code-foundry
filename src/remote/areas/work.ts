@@ -186,7 +186,7 @@ function showClarity(d: unknown): string {
   if (x.sampled === false) return "nothing was measured yet";
   const misses = list(x.misses).map((m) => ({ what: m.id, status: m.status, since: when(m.since), until: when(m.until) }));
   return blocks([
-    fields({ "waiting now": x.waitingNow, "oldest since": when(x.oldestSince), "waits ended (30 days)": x.count, "half took at most": duration(x.halfMs), longest: duration(x.longestMs), dismissed: x.dismissed, "missed by Your turn": x.missed, "missed now": x.missedNow }),
+    fields({ "waiting now": x.waitingNow, "oldest since": when(x.oldestSince), "waits ended (30 days)": x.count, "half took at most": duration(x.halfMs), longest: duration(x.longestMs), dismissed: x.dismissed, "missing from Your turn now": x.missedNow, "missed (last 30 days)": x.missedRecent, "counting since": when(x.countSince) }),
     misses.length > 0 && `Missed:\n${table(misses, cols("what", "status", "since", "until"))}`,
   ]);
 }

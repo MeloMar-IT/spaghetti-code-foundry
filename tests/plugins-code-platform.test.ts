@@ -7,7 +7,7 @@ import { disposeCodePlatforms, supplyCodePlatform, suppliedCodePlatform, type Co
 import { ContractFailure } from "../src/work-sources/contract-suite.js";
 import { loadPlugins, PluginLoadError, type PluginApi, type PluginEntry, type PluginRegistry } from "../src/plugins/load.js";
 import { suppliedWorkSource } from "../src/work-sources/contract.js";
-import { fakeCodePlatform } from "./fixtures/fake-code-platform.js";
+import { fakeCodePlatform, fakeHeadSha } from "./fixtures/fake-code-platform.js";
 import { fakeWorkSource } from "./fixtures/fake-work-source.js";
 
 const entry = (module: string): PluginEntry => ({ module, options: {} });
@@ -112,14 +112,14 @@ describe("api.codePlatform", () => {
     expect(suppliedWorkSource("fake")).toBeDefined();
     expect(suppliedCodePlatform("fake")).toBeDefined();
   });
-  it("reports the api version 0.17", async () => {
+  it("reports the api version 0.18", async () => {
     let version = "";
     await load([
       (api) => {
         version = api.version;
       },
     ]);
-    expect(version).toBe("0.17");
+    expect(version).toBe("0.18");
   });
   it("lets the fake work through a loaded plugin", async () => {
     const f = fakeCodePlatform();
@@ -174,7 +174,9 @@ const patchOf = (p: Patch): Partial<CodePlatform> => p as Partial<CodePlatform>;
 const subjectOf = (patch: Patch = {}, over: Record<string, unknown> = {}) => {
   const f = fakeCodePlatform();
   f.setChecks("o/r", "feature/x", [{ name: "build", state: "success", url: "https://example.invalid/ci/1" }]);
-  return { platform: { ...f.platform, ...patchOf(patch) }, repo: "o/r", head: "feature/x", base: "main", missing: 99, ...over };
+  f.branch("o/r", "main", "c".repeat(40));
+  f.branch("o/r", "feature/x", fakeHeadSha(1));
+  return { platform: { ...f.platform, ...patchOf(patch) }, repo: "o/r", head: "feature/x", base: "main", missing: 99, headCommit: fakeHeadSha(1), ...over };
 };
 const CASES = codePlatformContract(() => subjectOf()).map((c) => c.name);
 const caseOf = (name: string, patch: Patch, o?: { timeoutMs?: number }) => codePlatformContract(() => subjectOf(patch), o).find((c) => c.name === name)!;
@@ -186,13 +188,14 @@ describe("codePlatformContract: the fake passes", () => {
       await expect(caseOf(name, {}).run()).resolves.toBeUndefined();
     });
   }
-  it("lists ten unique cases and builds the subject only when a case runs", async () => {
+  it("lists 21 unique cases and builds the subject only when a case runs", async () => {
     let made = 0;
     const cases = codePlatformContract(() => (made++, subjectOf()));
-    expect(cases).toHaveLength(10);
-    expect(new Set(cases.map((c) => c.name)).size).toBe(10);
+    expect(cases).toHaveLength(21);
+    expect(new Set(cases.map((c) => c.name)).size).toBe(21);
     expect(cases[0]!.name).toBe("has a valid name and all six functions");
     expect(cases[9]!.name).toBe("fails for a change that is not there");
+    expect(cases[14]!.name).toBe("tells whether the head is merged, by branch and by commit id");
     expect(made).toBe(0);
     await cases[1]!.run();
     expect(made).toBe(1);
@@ -214,6 +217,8 @@ describe("codePlatformContract: the subject", () => {
     expect((await run({ base: "feature/x" })).message).toContain("the subject is not valid: head and base must differ");
     expect((await run({ repo: "nope" })).message).toContain("the subject is not valid: repo");
     expect((await run({ platform: undefined })).message).toContain("the subject is not valid: platform is missing");
+    expect((await run({ headCommit: undefined })).message).toContain("the subject is not valid: headCommit is needed");
+    expect((await run({ headCommit: "zz" })).message).toContain("the subject is not valid: headCommit must be");
   });
   it("fails with the text of a make() that throws, or that never answers", async () => {
     const e = await failure(
@@ -233,6 +238,7 @@ describe("codePlatformContract: the subject", () => {
 describe("codePlatformContract: broken platforms fail the matching case", () => {
   const review = (id: string, over: Record<string, unknown> = {}) => ({ id, author: "a", state: "approved", body: "", ...over });
   const merged = () => ({ merged: true, sha: "abc1234" });
+  const url = "https://example.invalid/c/1";
   const cases: [string, number, Patch, string][] = [
     ["a missing reviews", 0, { reviews: undefined }, "reviews() is missing"],
     ["a bad name", 0, { name: "Bad" }, "lower-case"],
@@ -267,6 +273,28 @@ describe("codePlatformContract: broken platforms fail the matching case", () => 
     ["an update that ignores the state", 8, { updateChange: () => undefined, mergeChange: merged }, "closed change"],
     ["reviews that answer for any id", 9, { reviews: () => [] }, 'reviews("o/r", 99) answered for a change that is not there'],
     ["an update that does nothing", 9, { updateChange: () => undefined }, "updateChange"],
+    ["a findChange that never finds", 10, { findChange: () => null }, "answered null, not the change 1"],
+    ["a findChange with a bad answer", 10, { findChange: () => ({ id: 0, url }) }, "id"],
+    ["a findChange that finds after a merge", 11, { findChange: () => ({ id: 1, url }) }, "found a change after it was merged"],
+    ["a changeState that always says open (merge)", 11, { changeState: () => "open" }, 'answered "open" for a merged change'],
+    ["a changeState that always says open (close)", 12, { changeState: () => "open" }, 'answered "open" for a closed change'],
+    ["a changeState with a word of its own", 12, { changeState: () => "opened" }, 'not "open", "merged", "closed" or "gone"'],
+    [
+      "a changeState that throws for a missing id",
+      13,
+      {
+        changeState: () => {
+          throw new Error("no such change");
+        },
+      },
+      "threw: no such change",
+    ],
+    ["a changeState that is not gone", 13, { changeState: () => "closed" }, 'not "gone"'],
+    ["a branchMerged that always says merged", 14, { branchMerged: () => "merged" }, 'answered "merged" before the merge'],
+    ["a branchMerged that says not_merged after", 14, { branchMerged: () => "not_merged" }, 'answered "not_merged" after the merge'],
+    ["a branchMerged with a bad answer", 14, { branchMerged: () => true }, 'not "merged", "not_merged" or "gone"'],
+    ["one lookup only", 10, { changeState: undefined, branchMerged: undefined }, "come together"],
+    ["two lookups only", 14, { branchMerged: undefined }, "come together"],
   ];
   it.each(cases)("%s", async (_what, index, patch, text) => {
     const e = await rejectionOf(CASES[index]!, patch);
@@ -283,6 +311,63 @@ describe("codePlatformContract: broken platforms fail the matching case", () => 
     expect(e.message.startsWith('code platform "fake": ')).toBe(true);
     expect(e.message).not.toContain("\u0007");
     expect(e.message.length).toBeLessThan(400);
+  });
+});
+
+describe("codePlatformContract: the lookups are optional", () => {
+  const noLookups = { findChange: undefined, changeState: undefined, branchMerged: undefined };
+  it("passes the five lookup cases without any lookup call when the platform has none", async () => {
+    const f = fakeCodePlatform();
+    f.branch("o/r", "main", "c".repeat(40));
+    f.branch("o/r", "feature/x", fakeHeadSha(1));
+    const platform: CodePlatform = { ...f.platform, ...patchOf(noLookups) };
+    const cases = codePlatformContract(() => ({ platform, repo: "o/r", head: "feature/x", base: "main", missing: 99 })).slice(10, 15);
+    expect(cases).toHaveLength(5);
+    for (const c of cases) await expect(c.run()).resolves.toBeUndefined();
+    expect(f.calls.filter((c) => /^(findChange|changeState|branchMerged) /.test(c))).toEqual([]);
+    expect(f.calls).toEqual([]);
+  });
+  it("runs every lookup when the platform has them", async () => {
+    const calls: string[] = [];
+    const make = () => {
+      const s = subjectOf();
+      return s;
+    };
+    for (const c of codePlatformContract(() => {
+      // a fresh fake for each case; the lookups write to `calls` through a wrapper
+      const s = make();
+      const p = s.platform;
+      const spy = (fn: "findChange" | "changeState" | "branchMerged") => (...a: never[]) => {
+        calls.push(fn);
+        return (p[fn] as (...x: never[]) => unknown)(...a);
+      };
+      return { ...s, platform: { ...p, findChange: spy("findChange"), changeState: spy("changeState"), branchMerged: spy("branchMerged") } as CodePlatform };
+    }).slice(10)) {
+      await c.run();
+    }
+    for (const fn of ["findChange", "changeState", "branchMerged"]) expect(calls).toContain(fn);
+  });
+});
+
+describe("a code platform with the three lookups at load", () => {
+  it("refuses a platform that gives only findChange, naming the missing functions", async () => {
+    const err = await failure(load([(api) => api.codePlatform(invalid({ ...fakeCodePlatform().platform, changeState: undefined, branchMerged: undefined }))]));
+    expect(err).toBeInstanceOf(PluginLoadError);
+    expect(err.message).toContain("changeState");
+    expect(err.message).toContain("branchMerged");
+  });
+  it("exposes the lookups on the handle only when the platform has them (the mixed case)", async () => {
+    await load([
+      (api) => api.codePlatform(fakeCodePlatform().platform),
+      (api) => api.codePlatform({ ...fakeCodePlatform({ name: "plain" }).platform, findChange: undefined, changeState: undefined, branchMerged: undefined }),
+    ]);
+    const full = suppliedCodePlatform("fake")!;
+    const plain = suppliedCodePlatform("plain")!;
+    expect([typeof full.findChange, typeof full.changeState, typeof full.branchMerged]).toEqual(["function", "function", "function"]);
+    expect([plain.findChange, plain.changeState, plain.branchMerged]).toEqual([undefined, undefined, undefined]);
+    const changeState = full.changeState;
+    if (typeof changeState !== "function") throw new Error("the handle of a full platform has no changeState()");
+    expect(await changeState.call(full, "o/r", 5)).toBe("gone");
   });
 });
 
@@ -326,13 +411,17 @@ describe("codePlatformContract: deadline", () => {
 describe("codePlatformContract: agrees with the guard", () => {
   const url = "https://example.invalid/c/1";
   const rv = (over: Record<string, unknown> = {}) => ({ id: "r", author: "a", state: "approved", body: "", ...over });
-  type Fn = "openChange" | "mergeChange" | "checks" | "reviews" | "comment";
+  type Fn = "openChange" | "mergeChange" | "checks" | "reviews" | "comment" | "findChange" | "changeState" | "branchMerged";
   const groups: { fn: Fn; caseIndex: number; samples: [string, unknown][] }[] = [
     { fn: "openChange", caseIndex: 1, samples: [["valid", { id: 1, url }], ["id 0", { id: 0, url }], ["id 1.5", { id: 1.5, url }], ["ftp url", { id: 1, url: "ftp://example.invalid/" }], ["url with space", { id: 1, url: "https://example.invalid/a b" }], ["no url", { id: 1 }], ["null", null], ["text", "x"]] },
     { fn: "mergeChange", caseIndex: 6, samples: [["merged with sha", { merged: true, sha: "abc1234" }], ["merged without sha", { merged: true }], ["bad sha", { merged: true, sha: "XYZ" }], ["merged as text", { merged: "yes" }], ["null", null]] },
     { fn: "checks", caseIndex: 3, samples: [["empty", []], ["valid", [{ name: "b", state: "success", url }]], ["bad state", [{ name: "b", state: "ok" }]], ["empty name", [{ name: "", state: "success" }]], ["bad url", [{ name: "b", state: "success", url: "x" }]], ["text", "x"], ["sparse list", new Array(1)]] },
     { fn: "reviews", caseIndex: 4, samples: [["empty", []], ["valid", [rv({ submittedAt: "2026-11-04T10:00:00Z" })]], ["same id twice", [rv(), rv()]], ["bad state", [rv({ state: "ok" })]], ["bad date", [rv({ submittedAt: "never" })]], ["no body", [{ id: "r", author: "a", state: "approved" }]], ["sparse list", new Array(1)]] },
     { fn: "comment", caseIndex: 5, samples: [["valid", { id: "c1" }], ["empty id", { id: "" }], ["number id", { id: 5 }], ["no id", {}], ["null", null]] },
+    { fn: "findChange", caseIndex: 10, samples: [["valid", { id: 1, url }], ["id 0", { id: 0, url }], ["ftp url", { id: 1, url: "ftp://example.invalid/" }], ["undefined", undefined], ["text", "x"]] },
+    { fn: "changeState", caseIndex: 13, samples: [["gone", "gone"], ["opened", "opened"], ["number", 5], ["null", null]] },
+    // no valid sample: the case needs a different answer before and after the merge
+    { fn: "branchMerged", caseIndex: 14, samples: [["yes", "yes"], ["boolean", true], ["null", null], ["undefined", undefined]] },
   ];
   const guardAccepts = async (fn: Fn, platform: CodePlatform): Promise<boolean> => {
     expect(supplyCodePlatform({ owner: "agree", plugin: "agree", platform, report: () => {} })).toBe("ok");
@@ -342,6 +431,9 @@ describe("codePlatformContract: agrees with the guard", () => {
       else if (fn === "mergeChange") await h.mergeChange("o/r", 1, { method: "merge" });
       else if (fn === "checks") await h.checks("o/r", "feature/x");
       else if (fn === "reviews") await h.reviews("o/r", 1);
+      else if (fn === "findChange") await h.findChange!("o/r", "feature/x");
+      else if (fn === "changeState") await h.changeState!("o/r", 1);
+      else if (fn === "branchMerged") await h.branchMerged!("o/r", "main", "feature/x");
       else await h.comment("o/r", 1, "x");
       return true;
     } catch {

@@ -6,6 +6,7 @@ import { trackingWatcher } from "../next-step.js";
 import { hiddenRuns } from "../release/superseded.js";
 import { runOrigin } from "../your-turn.js";
 import type { User } from "../auth/users.js";
+import type { RunBrief } from "../engine/state.js";
 import { seesName } from "./access-scope.js";
 import { boardFor } from "./board.js";
 import { send } from "./http.js";
@@ -37,6 +38,37 @@ function writeState(s: ClarityState) {
   const tmp = `${f}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(s, null, 2));
   renameSync(tmp, f);
+}
+
+const storyOf = (b: { githubRepo?: string; issue?: string }): string | undefined =>
+  b.githubRepo && b.issue ? `${b.githubRepo.toLowerCase()}#${b.issue}` : undefined;
+
+/**
+ * For a failed or stopped run: is its story being retried or done since? True when the run itself is queued or active (a resume),
+ * when a job of the story is queued or active, or when a later run of the story is running, waiting or succeeded.
+ */
+export function retriedLater(
+  briefs: Pick<RunBrief, "runId" | "status" | "startedAt" | "githubRepo" | "issue">[],
+  queue: { pending: { runId: string; githubRepo?: string; issue?: string }[]; active: { runId: string }[] },
+): (b: Pick<RunBrief, "runId" | "startedAt" | "githubRepo" | "issue">) => boolean {
+  const busy = new Set([...queue.active.map((a) => a.runId), ...queue.pending.map((p) => p.runId)]);
+  const newest = new Map<string, number>();
+  const raise = (story: string | undefined, at: number) => {
+    if (story && at > (newest.get(story) ?? -Infinity)) newest.set(story, at);
+  };
+  for (const p of queue.pending) raise(storyOf(p), Infinity);
+  for (const b of briefs) {
+    const started = Date.parse(b.startedAt);
+    if (busy.has(b.runId)) raise(storyOf(b), Infinity);
+    else if (b.status === "running" || b.status === "waiting" || b.status === "succeeded") raise(storyOf(b), Number.isNaN(started) ? -Infinity : started);
+  }
+  return (b) => {
+    if (busy.has(b.runId)) return true;
+    const story = storyOf(b);
+    if (!story) return false;
+    const own = Date.parse(b.startedAt);
+    return (newest.get(story) ?? -Infinity) > (Number.isNaN(own) ? -Infinity : own);
+  };
 }
 
 /** Everything that needs the user, as the Board, the watchers and the runs know it: Your turn must list each of them. */
@@ -72,9 +104,12 @@ export function candidatesFor(ctx: ApiContext, now = new Date()): Candidate[] {
   const next = nextFor(ctx, list);
   let evalIds: Set<string> | undefined;
   const briefs = ctx.scheduler.briefs();
+  const later = retriedLater(briefs, q);
   for (const b of briefs) {
     const recent = now.getTime() - Date.parse(b.finishedAt ?? b.startedAt) <= CANDIDATE_RECENT_MS;
     if (!(b.status === "waiting" || ((b.status === "failed" || b.status === "stopped") && recent))) continue;
+    // a newer run or a resume of the story is queued, running or waiting, or a later one succeeded (#2186)
+    if (b.status !== "waiting" && later(b)) continue;
     const origin = runOrigin(b.source);
     if (origin === "eval" || origin === "refinement") continue;
     if (origin === "unknown" && (evalIds ??= evalRunIds()).has(b.runId)) continue;

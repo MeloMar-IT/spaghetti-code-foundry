@@ -1,6 +1,11 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { githubHelperStep, githubTestsBefore, type Engine, type Scope } from "../src/engine/execute.js";
-import { loadFlow } from "../src/flow/load.js";
+import { ConfigSchema } from "../src/config.js";
+import { workMs } from "../src/estimate.js";
+import { addGithubWait, githubHelperStep, githubTestsBefore, recordStep, timeGithubHelper, type Engine, type Scope } from "../src/engine/execute.js";
+import { loadFlow, parseFlow } from "../src/flow/load.js";
 import type { Step } from "../src/flow/schema.js";
 // @ts-expect-error a tool without types
 import { BUDGET_SEC, CLEANUP_SEC, HELPER_LIFE_SEC } from "../tools/github-ci.mjs";
@@ -34,12 +39,104 @@ describe("githubHelperStep", () => {
   });
 });
 
+describe("addGithubWait (#2177)", () => {
+  it("adds over calls for one log file, keeps files apart, and ignores unusable values", () => {
+    const e: Pick<Engine, "githubWaits"> = {};
+    for (const bad of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) addGithubWait(e, "a.log", bad);
+    expect(e.githubWaits).toBeUndefined();
+    addGithubWait(e, "a.log", 30_000);
+    addGithubWait(e, "a.log", 20_000);
+    addGithubWait(e, "b.log", 5_000);
+    expect(e.githubWaits?.get("a.log")).toBe(50_000);
+    expect(e.githubWaits?.get("b.log")).toBe(5_000);
+  });
+});
+
+describe("timeGithubHelper (#2177)", () => {
+  // A fake clock: the helper's run moves it forward, as a real helper would take time.
+  const clock = () => {
+    let t = 1_000_000;
+    return { now: () => t, advance: (ms: number) => { t += ms; } };
+  };
+
+  it("adds the helper's time when it completes", async () => {
+    const c = clock();
+    const e: Pick<Engine, "githubWaits"> = {};
+    const out = await timeGithubHelper(e, "a.log", async () => { c.advance(30 * 60_000); return "done"; }, c.now);
+    expect(out).toBe("done");
+    expect(e.githubWaits?.get("a.log")).toBe(30 * 60_000);
+  });
+
+  it("adds the helper's time when it fails, and the error still reaches the caller", async () => {
+    const c = clock();
+    const e: Pick<Engine, "githubWaits"> = {};
+    await expect(timeGithubHelper(e, "a.log", async () => { c.advance(7 * 60_000); throw new Error("no answer"); }, c.now)).rejects.toThrow("no answer");
+    expect(e.githubWaits?.get("a.log")).toBe(7 * 60_000);
+  });
+
+  it("chains into the recorded step and the working time the monitor uses", async () => {
+    const c = clock();
+    const dir = mkdtempSync(join(tmpdir(), "github-chain-"));
+    try {
+      const logFile = join(dir, "001-run_tests.log");
+      const engine = { summary: { runDir: dir, history: [], totalCostUsd: 0, outputs: {}, flow: "t", runId: "r" }, config: ConfigSchema.parse({}), log: () => {}, save: () => {}, accessFailed: false } as unknown as Engine;
+      // the helper takes 50 min; the test step itself (the visit's duration) takes 110 min
+      await timeGithubHelper(engine, logFile, async () => { c.advance(50 * 60_000); }, c.now);
+      const sc = { flow: parseFlow(`name: t\nsteps:\n  - { id: a, type: shell, run: "echo" }\n`, "t.yaml"), ctx: { vars: {}, steps: {}, run: {} }, visits: {}, prefix: "", depth: 0 } as unknown as Scope;
+      const rec = recordStep({ id: "a", type: "shell", run: "echo" } as Step, sc, engine, { ok: true, output: "x" }, new Date(Date.now() - 110 * 60_000), logFile, 1);
+      expect(rec.githubWaitMs).toBe(50 * 60_000);
+      expect(workMs({ durationMs: 110 * 60_000, githubWaitMs: rec.githubWaitMs })).toBe(60 * 60_000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("recordStep with a wait for the tests on GitHub (#2177)", () => {
+  const record = (waitMs: number | undefined, ago: number) => {
+    const lines: string[] = [];
+    const dir = mkdtempSync(join(tmpdir(), "github-wait-"));
+    try {
+      const logFile = join(dir, "l.log");
+      const githubWaits = waitMs === undefined ? undefined : new Map([[logFile, waitMs]]);
+      const engine = { summary: { runDir: dir, history: [], totalCostUsd: 0, outputs: {}, flow: "t", runId: "r" }, config: ConfigSchema.parse({}), log: (l: string) => lines.push(l), save: () => {}, accessFailed: false, githubWaits } as unknown as Engine;
+      const stepDef = { id: "a", type: "shell", run: "echo" } as Step;
+      const sc = { flow: parseFlow(`name: t\nsteps:\n  - { id: a, type: shell, run: "echo" }\n`, "t.yaml"), ctx: { vars: {}, steps: {}, run: {} }, visits: {}, prefix: "", depth: 0 } as unknown as Scope;
+      const rec = recordStep(stepDef, sc, engine, { ok: true, output: "x" }, new Date(Date.now() - ago), logFile, 1);
+      return { rec, lines, left: githubWaits?.size };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it("saves the wait, removes the entry and says so in the run log", () => {
+    const { rec, lines, left } = record(30 * 60_000, 60 * 60_000);
+    expect(rec.githubWaitMs).toBe(30 * 60_000);
+    expect(workMs(rec)).toBeLessThan(rec.durationMs);
+    expect(left).toBe(0);
+    expect(lines.join("\n")).toContain("waited 30 min for the tests on GitHub");
+  });
+
+  it("caps the wait at the duration", () => {
+    const { rec } = record(10 * 60 * 60_000, 60_000);
+    expect(rec.githubWaitMs).toBe(rec.durationMs);
+    expect(workMs(rec)).toBe(0);
+  });
+
+  it("writes no field and no line without an entry", () => {
+    const { rec, lines } = record(undefined, 60_000);
+    expect(rec.githubWaitMs).toBeUndefined();
+    expect(lines.join("\n")).not.toContain("tests on GitHub");
+  });
+});
+
 describe("githubTestsBefore", () => {
   it("does not ask GitHub for a run without a sign-in for the repository, and does not fail the run", async () => {
     const { e, lines } = engine();
     await githubTestsBefore(step(true), scope({ github_repo: "acme/app" }), e, "/x/001-run_tests.log");
     expect(lines.join("\n")).toContain("no sign-in for the repository");
     expect(e.accessFailed).toBe(false);
+    expect(e.githubWaits).toBeUndefined();
   });
 
   it.each([

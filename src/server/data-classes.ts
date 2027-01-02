@@ -31,7 +31,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
     "GET flows", "GET flows/:name", "PUT flows/:name", "DELETE flows/:name", "GET promotions", "POST promotions",
     "GET blocks", "PUT blocks/:id", "DELETE blocks/:id", "POST validate", "POST generate",
     "GET runs/:id/issue-limit", "PUT runs/:id/issue-limit", "GET health", "GET me/view", "PUT me/view",
-    "GET skills/lifecycle", "POST skills/lifecycle", "POST skills/lifecycle/allow-run",
+    "GET skills/lifecycle", "POST skills/lifecycle", "POST skills/lifecycle/allow-run", "GET skills/library", "GET skills/library-versions", "POST skills/library-versions",
     "GET repos/methods", "POST repos", "PUT repos/:id/auth", "POST repos/:id/move-to-github", "POST repos/:id/test", "POST repos/:id/safe-points/restore",
     "PUT repos/:id/run-image", "POST repos/:id/preview", "DELETE repos/:id/preview", "DELETE repos/:id", "DELETE repos/:owner/:name",
     "GET admin/repos", "GET admin/repos/:id/budget", "PUT admin/repos/:id/budget", "PUT admin/repos/:id/workspace", "PUT admin/repos/:id/ready", "PUT repos/:id/review-acceptance","PUT admin/repos/:id/controller", "PUT admin/repos/:id/run-docker", "PUT admin/repos/:id/environments", "PUT admin/repos/:id/review-rules",

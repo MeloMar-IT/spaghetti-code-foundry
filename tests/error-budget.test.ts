@@ -8,6 +8,7 @@ import type { RunSummary } from "../src/engine/state.js";
 import { auditPath } from "../src/auth/audit.js";
 import { backText, budgetOf, burnPercent, burningTargets, burnText, daysLeft, edgeTargets, edgeText, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, pendingTargets, pendingText, SHRINK_DAYS, shrinkTargets, shrinkText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
 import { backLines, readBudgetFile, setOverride, settleBudget } from "../src/reliability/budget-record.js";
+import { healingAtEnd, healingRunOf, inheritedHealing, storyKeyOf } from "../src/monitor/healing.js";
 import { markUp, type UpRecord } from "../src/reliability/record.js";
 import { DEFAULT_SETTINGS, computeReliability, pendingAnalysis, pendingBadStories, type ReliabilityInput } from "../src/reliability/targets.js";
 import { deliveryEvidenceUncertain } from "../src/server/budget-service.js";
@@ -145,6 +146,22 @@ describe("stories still running that already needed help (#2036)", () => {
     expect(pendingOf([failedRun(10), openRun(10, "stopped")])).toEqual({ count: 1, issues: [10] });
   });
 
+  it("does not list a running story whose failure a rule restarted, but lists one a person restarted (#2174)", () => {
+    const FAILED_AT = ago(8 * HOUR);
+    const build = (by: "rule" | "owner"): RunSummary[] => {
+      const r0 = story(50, { status: "failed", startedAt: ago(9 * HOUR), finishedAt: FAILED_AT });
+      r0.healing = healingAtEnd(undefined, { outcome: "failed", envFailed: true }, { at: FAILED_AT, runId: r0.runId, interrupted: false });
+      const r1 = openRun(50, "running", { startedAt: ago(7 * HOUR) });
+      r1.healing = inheritedHealing([healingRunOf(r0)], storyKeyOf(healingRunOf(r0)) ?? "", { at: ago(7 * HOUR), by });
+      return [r0, r1];
+    };
+    const byRule = build("rule");
+    const rule = pendingAnalysis(byRule, factsFor(byRule));
+    expect(rule.count).toBe(0);
+    expect(rule.openKeys).toHaveLength(1);
+    expect(pendingOf(build("owner"))).toEqual({ count: 1, issues: [50] });
+  });
+
   it("finds a story with a cancelled run and a running run", () => {
     expect(pendingOf([story(11, { status: "cancelled" }), openRun(11)])).toEqual({ count: 1, issues: [11] });
   });
@@ -152,6 +169,23 @@ describe("stories still running that already needed help (#2036)", () => {
   it("finds a waiting run that was resumed, with no facts", () => {
     const r = openRun(12, "waiting", { resumes: 1 });
     expect(pendingBadStories([r], new Map())).toEqual({ count: 1, issues: [12] });
+  });
+
+  it("does not count resumes the Foundry made itself on a running run (#2163)", () => {
+    const own = openRun(50, "running", { resumes: 2, resumesBy: { rule: 2, owner: 0 } });
+    expect(pendingBadStories([own], new Map())).toEqual({ count: 0, issues: [] });
+    expect(pendingBadStories([openRun(51, "waiting", { resumes: 2, resumesBy: { rule: 1, owner: 1 } })], new Map())).toEqual({ count: 1, issues: [51] });
+  });
+
+  it("keeps the cautious count when the record is not whole or malformed (#2163)", () => {
+    for (const [n, over] of [[52, { resumes: 2, resumesBy: { rule: 1, owner: 0 } }], [53, { resumes: 2, resumesBy: { rule: "2", owner: 0 } }], [54, { resumes: 1 }], [55, { resumes: 1, resumesBy: "x" }]] as const) {
+      expect(pendingBadStories([openRun(n, "running", over as Partial<RunSummary>)], new Map()).count).toBe(1);
+    }
+  });
+
+  it("counts more observed resumes than the record holds as help (#2163)", () => {
+    const r = openRun(56, "running", { resumes: 1, resumesBy: { rule: 1, owner: 0 } });
+    expect(pendingBadStories([r], new Map([[r.runId, { runId: r.runId, resumes: 2, evidence: { read: false } } as unknown as OutcomeFacts]])).count).toBe(1);
   });
 
   it("counts only the resumes a person made on an ended run (#2139)", () => {

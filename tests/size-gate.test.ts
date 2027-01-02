@@ -449,7 +449,7 @@ describe("size_gate: the room of a split part", () => {
       steps: [
         { id: "plan", type: "shell", run: "printf '%s\\n' \"$FACTORY_VAR_PLAN_TEXT\"" },
         realShell("size_gate"), forceStub, realShell("risk_gate"),
-        stub("fit_plan"), stub("split_check"), stub("pull_ticket"), realShell("send_back"), stub("plan_rewrite"), stub("approve_plan"), stub("close_parts"),
+        stub("fit_plan"), stub("split_check"), stub("pull_ticket"), realShell("send_back"), stub("investigate_questions"), stub("post_investigation"), stub("plan_rewrite"), stub("approve_plan"), stub("close_parts"),
       ],
     }));
     expect(fs.on_success).toBe("send_back");

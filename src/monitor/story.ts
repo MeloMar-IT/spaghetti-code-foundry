@@ -370,6 +370,15 @@ const TEMPLATES: Record<string, Template> = {
     where: ["the holder named in the evidence", "`tools/area-lock` (the `@develop` lock)", "`src/monitor/develop-turn.ts`"],
     criteria: ["A run that holds the merge turn of develop lets go of it, or a person is told why it cannot.", "Tests cover the case."],
   },
+  "develop-turn-long": {
+    title: "A run holds the merge turn of develop for hours",
+    happened: "A run has held the merge turn of develop for more than 2 hours while other runs wait for it at `wait_develop`. The finding names the run's issue, flow and step, and what that step is doing.",
+    effect: "The stories waiting behind it stand still, and they fail at `wait_develop` after about 8 hours unless the holder lets go of the turn.",
+    expected: "A run holds the merge turn only for a short time, and a story waiting behind it gets its turn.",
+    reproduce: ["Open the finding on the Problems page and read which issue holds the merge turn and at which step.", "Open that issue's run and read the log of that step.", "Check whether the step still makes progress or hangs."],
+    where: ["the holder and the step named in the evidence", "the step in the flow's definition (for a built-in flow: `scripts/build-flows.mjs`)", "`tools/area-lock` (the `@develop` lock)", "`src/monitor/develop-turn.ts`"],
+    criteria: ["The step named in the evidence gives up the merge turn of develop in time, or tells a person why it cannot.", "Tests cover the case."],
+  },
   "same-step-failing-baseline": {
     title: "The tests fail before any change, story after story",
     happened: "Runs of several different issues stopped at the tests before any change (`baseline_failed`), because the tests of the base branch failed before the story changed anything. A base branch already known to be red, and stops that named their failing tests on a commit the Foundry judged red, are not counted, since the red branch has its own fix story.",

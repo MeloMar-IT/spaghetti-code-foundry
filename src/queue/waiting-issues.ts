@@ -1,6 +1,7 @@
 import { isStatusComment, isOverruleReply, isBot, type Comment } from "../github.js";
 import { isTimeLimitStop, isUserBudgetStop, type RunSummary } from "../engine/state.js";
 import { isTimeLimitNote } from "../engine/auto-retry.js";
+import { isNothingToAnswerNote } from "./blocked-stop.js";
 import { asksQuestions, countQuestions } from "../next-step.js";
 import { flowRetired } from "../run-gate.js";
 import { isSkillGapStop } from "../skills/gap-issues.js";
@@ -92,11 +93,20 @@ export function waitsAs(run: RunSummary, label: string, L: WaitingLabels): boole
 export function openQuestion(comments: readonly Comment[]): { questions: number; since?: string } | undefined {
   for (let i = comments.length - 1; i >= 0; i--) {
     const c = comments[i]!;
-    if (isStatusComment(c) || isOverruleReply(c) || isTimeLimitNote(c)) continue;
+    if (isStatusComment(c) || isOverruleReply(c) || isTimeLimitNote(c) || isNothingToAnswerNote(c)) continue;
     if (!isBot(c)) return undefined;
     return { questions: countQuestions(c.body), ...(c.createdAt ? { since: c.createdAt } : {}) };
   }
   return undefined;
+}
+
+/**
+ * Was a question asked on the issue while this run lived (after it started)? Even when a person has answered it since: the
+ * answer may be meant for this stop. A question from before the run was answered earlier and does not count.
+ */
+export function questionedDuringRun(comments: readonly Comment[], run: Pick<RunSummary, "startedAt">): boolean {
+  const since = Date.parse(run.startedAt);
+  return comments.some((c) => isBot(c) && !isStatusComment(c) && !isOverruleReply(c) && !isTimeLimitNote(c) && !isNothingToAnswerNote(c) && countQuestions(c.body) > 0 && !(Date.parse(c.createdAt) < since));
 }
 
 /** At most this many comment reads for needs-info extras per check. */

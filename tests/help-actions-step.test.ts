@@ -190,6 +190,7 @@ describe("the effect and the read-back", () => {
     expect(outcome.result).toBe("done");
     expect(outcome.words).toContain('step "a"');
     expect(loadRun(env.runsDir, s.runId)!.resumeLog?.at(-1)?.from).toBe("a");
+    expect(loadRun(env.runsDir, s.runId)!.resumeLog?.at(-1)?.by).toBe("owner");
     expect(lastAudit()).toBe(`resume-from-step; run ${s.runId}; done`);
     await env.scheduler.wait(s.runId);
   });
@@ -200,6 +201,16 @@ describe("the effect and the read-back", () => {
     expect(outcome.result).toBe("queued");
     expect(outcome.words).toContain('step "a"');
     expect(env.scheduler.queuedJob(s.runId)?.job).toMatchObject({ kind: "resume", from: "a" });
+    // a person's press carries no marker
+    expect(env.scheduler.queuedJob(s.runId)?.job).not.toHaveProperty("healer");
+  });
+
+  it("marks a resume as the rule's when the caller says so", async () => {
+    const s = setup({ status: "succeeded" });
+    const token = prep(s, "a").token!;
+    const { outcome } = await confirmAction(env.ctx, users.admin, s.conversation, async () => ({ token, ...bodyOf(s, "a") }), { ...env.deps(), healer: "rule" });
+    expect(outcome.result).toBe("queued");
+    expect(env.scheduler.queuedJob(s.runId)?.job).toMatchObject({ kind: "resume", from: "a", healer: "rule" });
   });
 
   it("says that it did not start", async () => {

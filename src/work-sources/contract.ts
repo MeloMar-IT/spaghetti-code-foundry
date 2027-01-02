@@ -14,7 +14,23 @@ export const GITHUB_SOURCE_NAME = "github";
 export const WORK_SOURCE_NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
 export const WORK_SOURCE_FUNCTIONS = ["listOpen", "read", "postComment", "editComment", "addStatus", "removeStatus", "isClosed"] as const;
 export type WorkSourceFunction = (typeof WORK_SOURCE_FUNCTIONS)[number];
+/** The four optional write functions (#2201): a source gives all of them or none. */
+export const WORK_SOURCE_WRITE_FUNCTIONS = ["create", "edit", "close", "reopen"] as const;
+export type WorkSourceWriteFunction = (typeof WORK_SOURCE_WRITE_FUNCTIONS)[number];
 type Answer<T> = T | PromiseLike<T>;
+
+/** What `create` is given: a new item. */
+export interface NewWorkItem {
+  title: string;
+  body: string;
+  statuses: readonly string[];
+}
+/** What `edit` is given: the new text, and a new title when it changes. */
+export interface WorkItemEdit {
+  title?: string;
+  body: string;
+}
+export type WorkCloseReason = "completed" | "not_planned";
 
 /** One work item of a source. */
 export interface WorkItem {
@@ -65,6 +81,11 @@ export interface WorkSource {
   addStatus(id: number, status: string, signal: AbortSignal): Answer<unknown>;
   removeStatus(id: number, status: string, signal: AbortSignal): Answer<unknown>;
   isClosed(id: number, signal: AbortSignal): Answer<boolean>;
+  /** The four writes come as a set: all four or none (#2201). `create` answers the new item, which must be open. */
+  create?(item: NewWorkItem, signal: AbortSignal): Answer<WorkItem>;
+  edit?(id: number, change: WorkItemEdit, signal: AbortSignal): Answer<unknown>;
+  close?(id: number, reason: WorkCloseReason, signal: AbortSignal): Answer<unknown>;
+  reopen?(id: number, signal: AbortSignal): Answer<unknown>;
 }
 
 /** What the Foundry calls: checked arguments, a deadline, checked answers. Rejects with WorkSourceError (or TypeError for bad arguments). */
@@ -80,6 +101,11 @@ export interface WorkSourceHandle {
   addStatus(id: number, status: string): Promise<void>;
   removeStatus(id: number, status: string): Promise<void>;
   isClosed(id: number): Promise<boolean>;
+  /** Rejects with a WorkSourceError ("is not supported") when the source has no writes. */
+  create(item: NewWorkItem): Promise<WorkItem>;
+  edit(id: number, change: WorkItemEdit): Promise<void>;
+  close(id: number, reason: WorkCloseReason): Promise<void>;
+  reopen(id: number): Promise<void>;
 }
 
 export class WorkSourceError extends Error {
@@ -105,6 +131,13 @@ export function workSourceProblem(source: unknown): string | undefined {
     if (s[fn] === undefined) return `${fn}() is missing`;
     if (typeof s[fn] !== "function") return `${fn} must be a function`;
   }
+  let writes = 0;
+  for (const fn of WORK_SOURCE_WRITE_FUNCTIONS) {
+    if (s[fn] === undefined) continue;
+    if (typeof s[fn] !== "function") return `${fn} must be a function`;
+    writes++;
+  }
+  if (writes > 0 && writes < WORK_SOURCE_WRITE_FUNCTIONS.length) return "create(), edit(), close() and reopen() come as a set: give all four or none";
   return undefined;
 }
 
@@ -126,13 +159,17 @@ export function readWorkSource(source: unknown): { source: WorkSource } | { prob
       addStatus: s.addStatus,
       removeStatus: s.removeStatus,
       isClosed: s.isClosed,
+      create: s.create,
+      edit: s.edit,
+      close: s.close,
+      reopen: s.reopen,
     };
   } catch {
     return { problem: "the source could not be read" };
   }
   const problem = workSourceProblem(copy);
   if (problem) return { problem };
-  // workSourceProblem has just checked the name and each of the seven functions of this copy
+  // workSourceProblem has just checked the name, each of the seven functions and the set of four writes of this copy
   return { source: copy as unknown as WorkSource };
 }
 
@@ -251,6 +288,37 @@ function checkBody(v: unknown): string {
   if (typeof v !== "string" || v.length > MAX_TEXT) throw new TypeError(`the text must be a string of at most ${MAX_TEXT} characters`);
   return v;
 }
+function checkTitle(v: unknown): string {
+  if (typeof v !== "string" || v.length < 1 || v.length > 1000 || CONTROL.test(v)) throw new TypeError("the title must be 1 to 1000 characters without control characters");
+  return v;
+}
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+function checkNewItem(v: unknown): NewWorkItem {
+  if (!isPlainObject(v)) throw new TypeError("the new item must be an object");
+  const title = checkTitle(v.title);
+  const body = checkBody(v.body);
+  const list = v.statuses;
+  if (!Array.isArray(list) || list.length > 100) throw new TypeError("the statuses must be a list of at most 100 names");
+  const statuses: string[] = [];
+  for (const x of list as unknown[]) {
+    const st = checkLabel(x, "a status");
+    if (statuses.includes(st)) throw new TypeError("the statuses must not repeat");
+    statuses.push(st);
+  }
+  return Object.freeze({ title, body, statuses: Object.freeze(statuses) });
+}
+function checkEdit(v: unknown): WorkItemEdit {
+  if (!isPlainObject(v)) throw new TypeError("the change must be an object");
+  const body = checkBody(v.body);
+  if (v.title === undefined) return Object.freeze({ body });
+  return Object.freeze({ title: checkTitle(v.title), body });
+}
+function checkReason(v: unknown): WorkCloseReason {
+  if (v !== "completed" && v !== "not_planned") throw new TypeError('the reason must be "completed" or "not_planned"');
+  return v;
+}
 function checkLimit(v: unknown): number {
   if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1 || v > MAX_LIST) throw new TypeError(`the limit must be a whole number from 1 to ${MAX_LIST}`);
   return v;
@@ -289,6 +357,10 @@ export function supplyWorkSource(s: { owner: string; plugin: string; source: Wor
     addStatus: src.addStatus.bind(src),
     removeStatus: src.removeStatus.bind(src),
     isClosed: src.isClosed.bind(src),
+    ...(src.create ? { create: src.create.bind(src) } : {}),
+    ...(src.edit ? { edit: src.edit.bind(src) } : {}),
+    ...(src.close ? { close: src.close.bind(src) } : {}),
+    ...(src.reopen ? { reopen: src.reopen.bind(src) } : {}),
   });
   registry.set(name, { owner: s.owner, plugin: s.plugin, name, fns, report: s.report, reported: new Set(), waiting: 0, disposed: false });
   return "ok";
@@ -321,7 +393,7 @@ function fail(reg: Registration, reason: string): WorkSourceError {
 }
 
 /** The guarded call: a deadline with an abort, a cap of waiting calls, a checked answer. */
-async function call<T>(reg: Registration, fn: WorkSourceFunction, timeoutMs: number, invoke: (signal: AbortSignal) => unknown, check: (v: unknown) => T | undefined): Promise<T> {
+async function call<T>(reg: Registration, fn: WorkSourceFunction | WorkSourceWriteFunction,timeoutMs: number, invoke: (signal: AbortSignal) => unknown, check: (v: unknown) => T | undefined): Promise<T> {
   if (reg.disposed) throw new WorkSourceError(`work source "${reg.name}" is no longer supplied`);
   if (reg.waiting >= MAX_WAITING_CALLS) throw fail(reg, `${fn}() has ${MAX_WAITING_CALLS} calls waiting`);
   const controller = new AbortController();
@@ -368,6 +440,12 @@ async function call<T>(reg: Registration, fn: WorkSourceFunction, timeoutMs: num
   }
   if (out === undefined) throw fail(reg, `${fn}() gave an answer that is not valid`);
   return out;
+}
+
+/** The caller's mistake, not the plugin's: a fixed text, and nothing is reported. */
+function unsupported(reg: Registration, fn: WorkSourceWriteFunction): WorkSourceError {
+  if (reg.disposed) return new WorkSourceError(`work source "${reg.name}" is no longer supplied`);
+  return new WorkSourceError(`work source "${reg.name}": ${fn}() is not supported`);
 }
 
 /** The handle of a supplied source; undefined when no plugin supplies that name. */
@@ -442,6 +520,35 @@ export function suppliedWorkSource(name: string, o?: { timeoutMs?: number }): Wo
       const n = checkId(id);
       const r = await call(reg, "isClosed", t, (sig) => f.isClosed(n, sig), (v) => (typeof v === "boolean" ? { closed: v } : undefined));
       return r.closed;
+    },
+    async create(item: NewWorkItem): Promise<WorkItem> {
+      const run = f.create;
+      if (!run || reg.disposed) throw unsupported(reg, "create");
+      const copy = checkNewItem(item);
+      return call(reg, "create", t, (sig) => run(copy, sig), (v) => {
+        const it = parseWorkItem(v);
+        return it && it.state === "open" ? it : undefined;
+      });
+    },
+    async edit(id: number, change: WorkItemEdit): Promise<void> {
+      const run = f.edit;
+      if (!run || reg.disposed) throw unsupported(reg, "edit");
+      const n = checkId(id);
+      const c = checkEdit(change);
+      await call(reg, "edit", t, (sig) => run(n, c, sig), () => true);
+    },
+    async close(id: number, reason: WorkCloseReason): Promise<void> {
+      const run = f.close;
+      if (!run || reg.disposed) throw unsupported(reg, "close");
+      const n = checkId(id);
+      const why = checkReason(reason);
+      await call(reg, "close", t, (sig) => run(n, why, sig), () => true);
+    },
+    async reopen(id: number): Promise<void> {
+      const run = f.reopen;
+      if (!run || reg.disposed) throw unsupported(reg, "reopen");
+      const n = checkId(id);
+      await call(reg, "reopen", t, (sig) => run(n, sig), () => true);
     },
   });
 }

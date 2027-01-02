@@ -723,6 +723,10 @@ describe("Your turn dismissals", () => {
       expect(JSON.stringify(out)).not.toContain(S);
       expect(() => dismissTurn(stub({ config: conf(), statuses: [monitor] }), key, NOW)).toThrow(expect.objectContaining({ status: 404 }));
     });
+    it("gives no general Approve item for a rollback proposal (#1793): it has its own item, and is never a bug story", () => {
+      saveFindings([asking({ detector: "rollback-proposed", fingerprint: "rollback-proposed|acme/app|staging|id-1" })]);
+      expect(turn().filter((i) => i.key.startsWith("monitor|"))).toEqual([]);
+    });
     it("shows no item when gone, muted, with an open story, or without a monitor", () => {
       const story = { repo: "acme/app", issue: 9, url: "u", at: ago(2), seen: 1 };
       for (const f of [asking({ gone: true }), asking({ report: story })]) {

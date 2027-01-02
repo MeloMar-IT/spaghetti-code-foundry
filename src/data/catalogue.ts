@@ -122,6 +122,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("state", "ai-accounts-pending.set-aside.*.json", "such a record that was not replayed, because the log shows another removal (ids and kinds only, never a secret)", { ...PERSONAL, ...VERSIONED }),
   item("state", "plugin-install-pending.json", "a plugin install whose audit line may not be written yet (the module name only, never options)", { ...PERSONAL, ...VERSIONED }),
   item("state", "plugin-install-pending-id.json", "the audit time that identifies that plugin install, so a recovery does not write its line twice (the module name and a time only)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "deploy-watch.json", "the watch after each deploy: rounds, verdicts, smoke run ids, rollback proposals and who started, dismissed or approved them (never a token)", { ...PERSONAL, ...VERSIONED }),
   item("state", "deploys.json","the newest deploy of each environment: ref, commit, state, the GitHub run link and who started it (never a token)", { ...PERSONAL, ...VERSIONED }),
   item("state", "deploys-pending.json", "a deploy whose audit line may not be written yet (names and actor only, never a token)", { ...PERSONAL, ...VERSIONED }),
   item("state", "environments-pending.json", "an environments change whose audit line may not be written yet (names and actor only)", { ...PERSONAL, ...VERSIONED }),
@@ -261,6 +262,7 @@ const MACHINE: CatalogueItem[] = [
   tree("machine", "containers", "the run container service: its socket and start-up lock (this computer only)"),
   tree("machine", "test-slot-waits", "runs waiting for a test slot"),
   item("state", "audit-sink-*.json", "how far each audit sink of a plugin has read the audit log, and how many lines it missed (never the text of a line)", VERSIONED),
+  item("state", "audit-ids-intent.json", "a change of the audit id switch whose audit line is not written yet; no secret", VERSIONED),
   item("essential", "audit-ids.json", "whether new audit lines carry an id for a SIEM (on only when no older version reads this data folder); no secret", VERSIONED),
   item("state", "home-watch.json", "which runs of each repository changed the Keychain or the home folder", VERSIONED),
   tree("lock", "home-watch.lock", "lock for changing the home-watch state"),
@@ -344,12 +346,13 @@ const JOBS: CatalogueItem[] = [
 ];
 
 const SKILLS: CatalogueItem[] = [
-  ...["skill-approvals", "skill-auto-updates", "skill-update-checks", "skill-plans", "skill-quarantine"].map((n) =>
+  ...["skill-approvals", "skill-auto-updates", "skill-update-checks", "skill-plans", "skill-quarantine", "skill-library-choices"].map((n) =>
     tree("lock", `${n}.lock`, "a lock of the skill store"),
   ),
   tree("lock", "skill-auto-update-*.lock", "lock of the automatic update of one skill source"),
   item("state", "skill-auto-updates.json", "automatic skill updates", { v: 1, field: "schema" }),
   item("state", "skill-update-checks.json", "checks for skill updates", { v: 1, field: "schema" }),
+  item("state", "skill-library-choices.json", "library versions of built-in skills the owner chose", { v: 1, field: "schema" }),
   item("state", "skill-gaps.json", "missing skills", VERSIONED),
   item("cache", "skill-source-candidates.json", "found skill sources"),
   tree("state", "skill-quarantine", "imported skills that wait for review"),

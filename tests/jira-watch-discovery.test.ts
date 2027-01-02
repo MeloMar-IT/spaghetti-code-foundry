@@ -50,6 +50,7 @@ function world(items: WorkItem[], o: { hooks?: Hooks; maxPerTick?: number; runsF
       return Promise.resolve(it ? { item: { ...it, state: hit?.closed ? "closed" : "open" }, comments: [] } : null);
     },
     postComment: nope, editComment: nope, addStatus: nope, removeStatus: nope, isClosed: nope,
+    create: nope, edit: nope, close: nope, reopen: nope,
   };
   const source = o.wrap ? o.wrap(base) : base;
   const runs: JiraRunRef[] = [];

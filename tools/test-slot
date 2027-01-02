@@ -25,7 +25,8 @@
 //      FACTORY_TEST_SLOT_LIMIT_SEC (working time in seconds, counted from the start of the command after the wait;
 //        at the limit the command's whole process tree is stopped — SIGTERM, SIGKILL after 5 s, at most 6 s — the slot
 //        is freed, "test-slot: stopped after <n> s — the time limit is <m> s" is printed and the exit code is 124; default: none),
-//      FACTORY_TEST_SLOT_STARTED_FILE (the epoch seconds are written here just before the command starts),
+//      FACTORY_TEST_SLOT_STARTED_FILE (the epoch seconds are written here just before the command starts; the same
+//        moment in milliseconds goes to <file>.ms),
 //      FACTORY_TEST_SLOT_TRACK_FILE (the command does not get the variable. With it, what the command leaves running is stopped
 //        when it ends — SIGTERM, SIGKILL after 5 s, only a process with the same pid and start time — and one line per process
 //        is printed; the exit code stays. A shared build daemon (Gradle, Kotlin, mvnd) and what runs under it is left running
@@ -606,6 +607,7 @@ const startedAt = Date.now();
 if (startedFile) {
   try {
     writeFileSync(startedFile, `${Math.floor(startedAt / 1000)}\n`);
+    writeFileSync(`${startedFile}.ms`, `${startedAt}\n`);
   } catch (e) {
     console.error(`test-slot: cannot write the started file (${e.message})`);
   }
@@ -650,6 +652,7 @@ if (recordRun) {
     try { rmSync(pendingFile, { force: true }); } catch { /* stays: not known */ }
     release();
     try { if (startedFile) rmSync(startedFile, { force: true }); } catch { /* the step reads no start */ }
+    try { if (startedFile) rmSync(`${startedFile}.ms`, { force: true }); } catch { /* the step reads no start */ }
     console.error(`test-slot: cannot record the test run in ${waitDir} — not running`);
     process.exit(75);
   }
@@ -739,19 +742,25 @@ const countedMs = () => {
   const now = Date.now();
   return now - startedAt - pausedMs - (paused ? now - pausedAt : 0);
 };
-/** The started file says when the command started, as if it had never been paused. */
+/** The started file says when the command started, as if it had never been paused (seconds; `.ms` has the milliseconds). */
 function writeStarted() {
   if (!startedFile) return;
+  const at = startedAt + pausedMs;
   try {
-    writeFileSync(startedFile, `${Math.floor((startedAt + pausedMs) / 1000)}\n`);
+    writeFileSync(startedFile, `${Math.floor(at / 1000)}\n`);
+    writeFileSync(`${startedFile}.ms`, `${at}\n`);
   } catch { /* the first write already reported */ }
 }
-/** Ends a pause: the time is added up and the record closed. `go` also continues the group. */
-function endPause(go) {
+/**
+ * Ends a pause: the time is added up, `publish` writes the new start, and only then the record is closed. A reader that
+ * finds no pause record therefore already finds the new start. `go` also continues the group.
+ */
+function endPause(go, publish) {
   if (!paused) return;
   if (go && child.pid) signalGroup(child.pid, "SIGCONT");
   paused = false;
   pausedMs += Date.now() - pausedAt;
+  if (publish) publish();
   pauseRecord.end();
 }
 function checkPause() {
@@ -776,8 +785,7 @@ function checkPause() {
     console.log("test-slot: paused — the machine is overloaded");
   } else if (!want && paused) {
     const from = pausedAt;
-    endPause(true);
-    writeStarted();
+    endPause(true, writeStarted);
     armLimit();
     console.log(`test-slot: going on after ${Math.round((Date.now() - from) / 1000)} s paused`);
   } else if (paused) pauseRecord.beat();

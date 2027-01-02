@@ -1,5 +1,5 @@
 {
-  "apiVersion": "0.17",
+  "apiVersion": "0.18",
   "exports": {
     "AlertSource": "type",
     "AlertSourceContractSubject": "type",

@@ -1,6 +1,8 @@
 // The Skills card of the Settings page: one generated control for each described skills key.
 import { h, mount } from "./dom.js";
+import { button } from "./kit/actions.js";
 import { settingControl } from "./kit/forms.js";
+import { explainError, loadingState } from "./states.js";
 
 /** The longest key that is `path` or a dotted prefix of it; undefined when none is. */
 export function issueKey(path, keys) {
@@ -124,19 +126,106 @@ export function riskyChanges(saved, draft) {
 
 const clone = (v) => structuredClone(v ?? {});
 
+export const UNUSED_TITLE = "Skills not used by runs";
+export const UNUSED_WORDS = {
+  published: "Published, not in a release",
+  blocked: "Blocked by a gate",
+  staged: "Imported, not released",
+  unapproved: "Waiting for approval",
+  missing: "Not in the release store",
+  unpinned: "Not pinned",
+  ineligible: "Not eligible",
+};
+const UNUSED_EMPTY = "Every published or imported skill can be used by runs.";
+
+const isRow = (r) => r !== null && typeof r === "object" && typeof r.name === "string" && typeof r.source === "string" && typeof r.next === "string" && Object.hasOwn(UNUSED_WORDS, r.state);
+
+/** The read-only group of skills no run can use. Text only: it has no button; the next step is a command or a place to look. */
+export function unusedSkillsGroup(answer, error) {
+  const head = h("h4", {}, UNUSED_TITLE);
+  if (error !== undefined) {
+    return h("div", { class: "stack mt-10" }, head, h("p", { class: "status bad", role: "alert" }, explainError(error, { what: "The skills not used by runs could not be loaded." }).what));
+  }
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.skills) || !Array.isArray(answer.problems)) {
+    return h("div", { class: "stack mt-10" }, head, h("p", { class: "muted flush" }, "The server gave no list of skills."));
+  }
+  const rows = answer.skills.filter(isRow);
+  const problems = answer.problems.filter((p) => typeof p === "string");
+  return h(
+    "div",
+    { class: "stack mt-10" },
+    head,
+    rows.length ? h("ul", { class: "flush" }, rows.map((r) => h("li", {}, h("span", { class: "mono" }, r.name), ` — ${UNUSED_WORDS[r.state]}. From ${r.source}. Next: ${r.next}`))) : null,
+    problems.map((p) => h("p", { class: "muted flush" }, p)),
+    rows.length === 0 && problems.length === 0 ? h("p", { class: "muted flush" }, UNUSED_EMPTY) : null,
+  );
+}
+
+export const LIBRARY_TITLE = "Library versions of built-in skills";
+const LIBRARY_EMPTY = "No built-in skill has an approved copy in your skill library.";
+const isLibraryRow = (r) => r !== null && typeof r === "object" && typeof r.id === "string" && (r.choice === "library" || r.choice === "built-in") && (r.uses === "library" || r.uses === "built-in");
+
+/** One line: what runs use for this id now, with the version and, for a fallback, the reason. */
+export function libraryRowText(r) {
+  const version = (o) => (typeof o?.version === "string" ? `@${o.version}` : "");
+  // A run that also needs other skills can still push the copy out of its blocks, so that run uses the built-in version.
+  if (r.uses === "library") return `Runs use the library version ${r.library?.id ?? r.id}${version(r.library)}.${r.mayFallBack === true ? " A run with other skills can still use the built-in version." : ""}`;
+  const why = r.choice === "library" && typeof r.text === "string" ? ` The library version cannot be used: ${r.text}.` : "";
+  return `Runs use the built-in version ${r.id}${version(r.builtin)}.${why}`;
+}
+
+/**
+ * The group that lets the owner choose the library copy of a built-in skill. `onChoose(id, use)` does the call; `error` is the text
+ * of a failed call or load. With `disabled` (read-only) it has no buttons.
+ */
+export function libraryVersionsGroup(answer, error, { onChoose, disabled = false } = {}) {
+  const head = h("h4", {}, LIBRARY_TITLE);
+  if (error !== undefined) {
+    return h("div", { class: "stack mt-10" }, head, h("p", { class: "status bad", role: "alert" }, explainError(error, { what: "The library versions of built-in skills could not be loaded or changed." }).what));
+  }
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.rows)) {
+    return h("div", { class: "stack mt-10" }, head, h("p", { class: "muted flush" }, "The server gave no list of library versions."));
+  }
+  const rows = answer.rows.filter(isLibraryRow);
+  return h(
+    "div",
+    { class: "stack mt-10" },
+    head,
+    typeof answer.problem === "string" ? h("p", { class: "status bad", role: "alert" }, answer.problem) : null,
+    rows.length
+      ? h("ul", { class: "flush" }, rows.map((r) => {
+          const next = r.choice === "library" ? "built-in" : "library";
+          return h("li", {},
+            h("span", { class: "mono" }, r.id), ` — ${r.choice === "library" ? "You chose the library version." : "You use the built-in version."} ${libraryRowText(r)} `,
+            disabled || typeof onChoose !== "function"
+              ? null
+              : button({ size: "small", onClick: () => onChoose(r.id, next), "aria-label": `${next === "library" ? "Use the library version" : "Use the built-in version"} of ${r.id}` }, next === "library" ? "Use the library version" : "Use the built-in version"));
+        }))
+      : h("p", { class: "muted flush" }, LIBRARY_EMPTY),
+  );
+}
+
 /** The card. `value()` is the `skills` to save, `risks()` the risky changes since the last save, `saved(skills)` moves the baseline. */
 export function skillsSection(descriptions, skills, { disabled = false } = {}) {
   let baseline = clone(skills);
   let draft = clone(skills);
   const shown = (Array.isArray(descriptions) ? descriptions : []).filter((d) => groupOf(d?.key) !== undefined);
+  // The group of skills no run can use loads on its own; `showUnused(answer, error)` fills it.
+  const unusedSlot = h("div", {}, loadingState("Loading the skills not used by runs…"));
+  const showUnused = (answer, error) => mount(unusedSlot, unusedSkillsGroup(answer, error));
+  // The library versions of built-in skills load on their own too; `showLibrary(answer, error, { onChoose })` fills it.
+  const librarySlot = h("div", {}, loadingState("Loading the library versions of built-in skills…"));
+  const showLibrary = (answer, error, opts = {}) => mount(librarySlot, libraryVersionsGroup(answer, error, { disabled, ...opts }));
   if (shown.length === 0) {
     return {
-      el: h("div", { class: "card mb-14" }, h("h3", {}, "Skills"), h("p", { class: "muted flush" }, "The skills settings could not be described by the server.")),
+      el: h("div", { class: "card mb-14" }, h("h3", {}, "Skills"), h("p", { class: "muted flush" }, "The skills settings could not be described by the server."), librarySlot, unusedSlot),
       value: () => skills,
       risks: () => [],
       saved: () => {},
       busy: () => {},
       showIssues: (issues) => (Array.isArray(issues) ? issues : []),
+      showUnused,
+      showLibrary,
     };
   }
   const slots = {};
@@ -166,7 +255,9 @@ export function skillsSection(descriptions, skills, { disabled = false } = {}) {
   });
   const shownKeys = Object.keys(slots);
   return {
-    el: h("div", { class: "card mb-14" }, h("h3", {}, "Skills"), ...groups),
+    el: h("div", { class: "card mb-14" }, h("h3", {}, "Skills"), ...groups, librarySlot, unusedSlot),
+    showUnused,
+    showLibrary,
     value: () => draft,
     risks: () => riskyChanges(baseline, draft),
     saved: (s) => { baseline = clone(s); },

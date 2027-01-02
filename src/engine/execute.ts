@@ -42,7 +42,7 @@ import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./son
 import { platformStepEnv, startPlatformChannel, type PlatformChannel, type PlatformEnv } from "./platform-requests.js";
 import { SECURITY_NAMES_OFF, securityChannelStep, securityStepEnv, startSecurityChannel } from "./security-requests.js";
 import { openStepSandbox, ownDir, removedLine, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths, type StepSandbox } from "./os-sandbox.js";
-import { clearForNewTry, lockWaitForRecord, lockWaitLine, readLeftovers, readTestRuns, removeLeftovers, removeLockWaits, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
+import { clearForNewTry, lockWaitForRecord, lockWaitLine, readLeftovers, readTestRuns, removeLeftovers, slotWaitText, removeLockWaits, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
 import { stepContextUncited } from "./context-index.js";
 import { SIGN_NOT_READY, SIGN_NOT_REMOVED, SIGNING_OFF, SigningError, prepareSignStep, removeSignDir, signRefusal, signingFor } from "./repo-signing.js";
@@ -62,6 +62,7 @@ import { emitLiveTelemetry, telemetryEnabled } from "../telemetry/telemetry.js";
 import { stepIdentity, type RunRecorder } from "../evidence/record.js";
 import { drainPushLog, pushLogFile, repositoryFact, type PolicyAnswer, type PolicyDenied, type RunPolicy } from "./policy-hooks.js";
 import { agentName } from "../agents/targets.js";
+import { evidenceTarget } from "../agents/api-step.js";
 import { unknownConnectorsText, unknownFlowConnectors } from "../tool-profile/resolve.js";
 import { agentEnvName, failedEnvName, outputEnvName, ranEnvName, varEnvName, withScfAliases, type TemplateContext } from "./template.js";
 import { boundEnv, capEnvValue, labelOutput, renderTrusted, stepTypesOf, trustOf, type OutputClassifier } from "./untrusted.js";
@@ -123,6 +124,8 @@ export interface Engine {
   finalRelease?: "on" | "other";
   /** Log files of step visits with a try whose test runs could not be recorded. */
   unrecordedTests?: Set<string>;
+  /** Time (ms) the github_tests helper ran, per log file of a step's try. */
+  githubWaits?: Map<string, number>;
   logsDir: string;
   claudeBin?: string;
   codexBin?: string;
@@ -199,7 +202,7 @@ export interface ApprovalDecision {
   wait?: string;
 }
 
-export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "continuesSwitch" |"tools" | "contextTokens" | "agentTime" | "skills" | "connectors" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
+export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "continuesSwitch" |"tools" | "contextTokens" | "agentTime" | "skills" | "connectors" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount" | "reportedModel" | "modelPick"> & {
   /** The agent's execution failed (a Codex turn or a Copilot session error): a crash, set by the adapter. Not stored. */
   crashed?: true;
   /** Why a `flow` step's sub-flow failed or stopped, for the run's healing record (#1653). Not stored. */
@@ -305,6 +308,9 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
   const lockWait = lockWaitForRecord(reports, durationMs, startedAt.getTime());
   // Only shell and agent steps run commands. A folder that is there and cannot be read is missing evidence, not zero.
   const runsCommands = step.type === "shell" || step.type === "claude";
+  const githubWait = engine.githubWaits?.get(logFile);
+  engine.githubWaits?.delete(logFile);
+  const githubWaitMs = githubWait ? Math.min(githubWait, durationMs) : 0;
   const unrecorded = engine.unrecordedTests?.delete(logFile) === true;
   const testRuns = runsCommands ? readTestRuns(reports) : undefined;
   const testRunsMissing = unrecorded || (runsCommands && !testRuns && existsSync(reports));
@@ -318,6 +324,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     logFile,
     ...stored,
     ...(lockWait ? { lockWaitMs: lockWait } : {}),
+    ...(githubWaitMs > 0 ? { githubWaitMs } : {}),
     ...(leftovers ? { leftovers } : {}),
     ...(risky ? { reliability: risky.reliability } : {}),
     ...(testRuns ? { testRuns } : {}),
@@ -431,7 +438,11 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     engine.save();
   }
   if (!rec.ok) dropOldRefusal(engine.summary, identity);
-  engine.evidence?.stepEnded(rec);
+  // #2109: the image of the run container (agent steps only; the recorder leaves it out of other steps); an API-backed step is named as the evidence format reads it
+  engine.evidence?.stepEnded(rec, {
+    ...(engine.container && engine.summary.containerImage ? { containerImage: engine.summary.containerImage.id } : {}),
+    ...(rec.agent?.startsWith("api:") ? { target: evidenceTarget(rec.agent, engine.config) } : {}),
+  });
   if (risky) finishRiskyStep(engine); // the note goes only once the end event is written
   if (!scope.prefix) deliveryAfterStep(engine);
   const pushed = logged.filter((p) => !p.refused); // nothing was pushed for a refused line
@@ -446,6 +457,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
   }
   if (res.slotWaitMs) engine.log(`    · ${waitedLine(res.slotWaitMs)}`);
   if (rec.lockWaitMs) engine.log(`    · ${lockWaitLine(rec.lockWaitMs)}`);
+  if (rec.githubWaitMs && rec.githubWaitMs >= 1000) engine.log(`    · waited ${slotWaitText(rec.githubWaitMs)} for the tests on GitHub`);
   const left = leftovers ? leftovers.stopped - (leftovers.atLimit ?? 0) : 0;
   if (left > 0) engine.log(`    · the tests left ${left} process(es) behind — stopped (${leftovers!.programs.join(", ")})`);
   // the usage event of the step (once per history record; it never throws into the run)
@@ -535,11 +547,11 @@ export function refuseByPolicy(engine: Engine, step: StepIdentity, denied: Polic
  * fixed sentence and the denial goes into the evidence. Undefined when the action is allowed. Unlike `refuseByPolicy` it does not
  * stop the run: the flow's own `on_failure` path runs.
  */
-export function autonomyStop(engine: Pick<Engine, "summary" | "log" | "evidence">, step: StepIdentity, action: AutonomyAction): StepResult | undefined {
+export function autonomyStop(engine: Pick<Engine, "summary" | "log" | "evidence"> & Partial<Pick<Engine, "config">>, step: StepIdentity, action: AutonomyAction): StepResult | undefined {
   const level = autonomyOfRun(engine.summary);
   if (!autonomyRefuses(level, action)) return undefined;
   const sentence = autonomyRefusal(level, action);
-  const cmd = action === "push" || action === "pull-request" ? raiseCommand(engine.summary ?? {}) : undefined;
+  const cmd = action === "push" || action === "pull-request" ? raiseCommand(engine.summary ?? {}, engine.config ? platformHostOf(engine.config, engine.summary?.vars?.github_repo)?.host : undefined) : undefined;
   const reason = cmd ? `${sentence}: ${cmd}, then approve it and resume this run` : sentence;
   engine.evidence?.stepDenied(step, { kind: "policy", policy: AUTONOMY_POLICY, reasonCode: AUTONOMY_DENIED });
   if (engine.summary) noteRefusal(engine.summary, autonomyRecord(engine.summary, action, stepAt(step)));
@@ -606,13 +618,33 @@ export async function githubTestsBefore(step: Step, scope: Scope, engine: Engine
   }
   const failedBefore = engine.accessFailed;
   try {
-    const r = await executeStep(helper, scope, engine, logFile.replace(/\.log$/, "-github.log"), meter);
+    const r = await timeGithubHelper(engine, logFile, () => executeStep(helper, scope, engine, logFile.replace(/\.log$/, "-github.log"), meter));
     engine.log(`    · ${step.id}: ${r.ok ? "GitHub was asked for the tests" : "GitHub could not be asked; the tests run here"}`);
   } catch (e) {
     engine.log(`    · ${step.id}: GitHub could not be asked (${e instanceof Error ? e.message : String(e)}); the tests run here`);
   } finally {
     engine.accessFailed = failedBefore;
   }
+}
+
+/**
+ * Runs the github_tests helper and adds the time it took (also when it fails) to the wait of the test step's log file (#2177).
+ * The clock is read through `now`, so a test can drive it with a fake clock.
+ */
+export async function timeGithubHelper<T>(engine: Pick<Engine, "githubWaits">, logFile: string, run: () => Promise<T>, now: () => number = Date.now): Promise<T> {
+  const began = now();
+  try {
+    return await run();
+  } finally {
+    addGithubWait(engine, logFile, now() - began);
+  }
+}
+
+/** Adds the time (ms) the github_tests helper ran to the entry of a step's log file. Zero, negative and non-finite values are ignored. */
+export function addGithubWait(engine: Pick<Engine, "githubWaits">, logFile: string, ms: number): void {
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  const map = (engine.githubWaits ??= new Map<string, number>());
+  map.set(logFile, (map.get(logFile) ?? 0) + Math.round(ms));
 }
 
 /** The read paths of a sandboxed step: the admin's own, and the CA file of a code platform host (#2007) so that git can read it. */

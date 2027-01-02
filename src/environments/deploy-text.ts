@@ -16,3 +16,4 @@ export const RUN_AMBIGUOUS = "GitHub shows more than one run that may be this de
 export const TOO_LONG = "the run is no longer followed after 2 hours; check the Actions page of the repository";
 export const TOKEN_GONE = "the deploy token was removed; the run is no longer followed; check the Actions page of the repository";
 export const INTERRUPTED = "the start was interrupted or not confirmed; check the Actions page of the repository";
+export const NEWER_DEPLOY = "a newer deploy of this environment exists, so it is not rolled back; look at the environment and decide again";

@@ -127,6 +127,7 @@ describe("outcomeFactsOf", () => {
     it("counts only the resumes a rule did not make, when the stream holds every resume", () => {
       const f = outcomeFactsOf(run({ resumes: 3 }), resumeEvents(), EV);
       expect(f.personResumes).toBe(2);
+      expect(f.unknownResumes).toBe(1); // the third resume has no recorded maker (#2169)
       expect(f.resumes).toBe(3);
     });
 
@@ -136,6 +137,7 @@ describe("outcomeFactsOf", () => {
       expect(outcomeFactsOf(run({ resumes: 4 }), resumeEvents(), EV).personResumes).toBeUndefined();
       expect(outcomeFactsOf(run({ resumes: 3 }), resumeEvents().slice(0, -1), EV).personResumes).toBeUndefined();
       expect(outcomeFactsOf(run({ resumes: 3 }), [], EV).personResumes).toBeUndefined();
+      expect(outcomeFactsOf(run({ resumes: 3 }), resumeEvents(), EV, 1).unknownResumes).toBeUndefined();
     });
 
     it("a nonempty stream that lost its only resume leaves personResumes out", () => {

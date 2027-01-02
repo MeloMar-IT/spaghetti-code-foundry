@@ -44,6 +44,15 @@ export function actButtons(item, onAct) {
       h("button", { onClick: () => openDetail("Retry with a hint", (detail, close) => hintPanel({ ...item, stamp: detail.stamp }, { onAct, close })) }, "Retry with a hint…"),
     ];
   }
+  if (kind === "stopped") {
+    // A run a refused command stopped asks nothing: one button resumes it at the failing step.
+    if (!(item.acts ?? []).includes("resume")) return [];
+    const resume = (btn) => {
+      btn.disabled = true;
+      onAct({ key: item.key, action: "resume" }).then(() => toast("Done — continuing"), (e) => { btn.disabled = false; toast(e.message, "error"); });
+    };
+    return [h("button", { class: "primary", onClick: (e) => resume(e?.currentTarget ?? e?.target ?? {}) }, "Retry from the failing step")];
+  }
   const label = SHOW[kind];
   return label ? [h("button", { class: "primary", onClick: () => openTurnItem(item, onAct) }, label)] : [];
 }

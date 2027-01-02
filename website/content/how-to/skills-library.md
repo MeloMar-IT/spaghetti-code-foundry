@@ -105,9 +105,24 @@ Copy the `APPROVE` line into `skills.releases.approved` (catalogue, version and 
 scf skills release diff scf-skills@0.1.0 scf-skills@0.2.0
 ```
 
-### 9. Let your own library update itself (optional)
+### 9. Let your own library update itself (optional, legacy)
+
+This option is for a source declared in `skill-sources.yaml`. A skill library you mark in its run settings (see the section above) never approves by itself.
 
 A first-party source can have `update: { cadence: weekly, auto: true }`. A due update then stages the new commit, runs the licence, scan and profile gates and the catalogue's evaluation suite, and publishes and approves a release without a pull request. A skill that fails a gate is left out, and gets one issue in the source's own repository, titled `Skill <id> failed the <gate> gate`. The issue has the label of the `skill-write` flow, so the Foundry can fix the skill: it writes and checks the skill, measures its effect with and without it, and only then publishes it to the library.
+
+## Your own skill library: from skill-write to a run
+
+This is a second path, separate from the steps above. It is for a skill library you own, where the `skill-write` flow publishes new skills to `main`. You do not declare that library in `skill-sources.yaml`. Do not also declare the same repository there: a file-declared source for that repository takes precedence over this path, and the steps below no longer apply.
+
+1. Set `skills.authoring.repository` to `owner/name` of the library (the **Skills** card, **Skill gaps: repository**).
+2. Mark that repository as a skill library in its run settings under **My repositories**. The Foundry then offers it as a first-party source named `skill-library`.
+3. Set `skills.update_check.folder` to the absolute path of a local clone of the library, and `skills.update_check.every` to how often to check, for example `6h`.
+4. Wait for the release. When `skill-write` publishes `skills/<name>/` to `main`, the **Skills not used by runs** part of the Skills card lists the skill as `published`. The next check publishes the release `skill-library@1.0.<n>`; `scf skills update skill-library` runs the check at once. It prints `APPROVE skill-library <version> <digest>`, and the card then lists the skill as `unapproved`, with that digest.
+5. Approve the release: add catalogue `skill-library`, the version and the digest under **Approved releases** on the Skills card. Before you approve a newer release, run `scf skills release diff skill-library@1.0.1 skill-library@1.0.2` (use your versions).
+6. The skill is now in the catalogue (`scf skills` lists `skill-library-<name>-…`), a run's plan can select it, and the card no longer lists it.
+
+Until step 5, a run that asks for the skill stops with `skills not resolved`. The library path never approves, promotes or signs by itself: a person approves each release. For the details, see [Guide: Automatic skills](/guide/#automatic-skills) and [Guide: Skill library sources](/guide/#skill-library-sources).
 
 ## Check that it worked
 
@@ -117,6 +132,7 @@ A first-party source can have `update: { cadence: weekly, auto: true }`. A due u
 ## Next steps
 
 - [Keep your code and secrets safe](/how-to/safety/)
+- [Guide: Automatic skills](/guide/#automatic-skills)
 - [Guide: Skill library sources](/guide/#skill-library-sources)
 - [Guide: Measure the effect of a skill](/guide/#measure-the-effect-of-a-skill)
 - [Guide: Publish a catalogue release](/guide/#publish-a-catalogue-release)

@@ -3,6 +3,7 @@
 // Prompt directives: "WRITE <file> <text>" writes a file (with an assistant line that has `usage` and a tool_use id, then a user line with its tool_result); "SAY <text>" sets the result;
 // "ERROR" returns an error result; "DENY <Tool> <text>" adds a refused tool call to the result's
 // permission_denials (command for Bash, file_path otherwise); "SHOWPROMPT" answers with the arguments and the whole prompt (as `args=…` and `PROMPT<<…>>`); "SHOWGH" reports whether it saw a GH_TOKEN; "OUT_TOKENS <n>" puts `usage` with n output tokens on the result, "IN_TOKENS_ONLY" usage with input tokens only. Args are echoed into the result for assertions.
+// "REPORT_MODEL <id>" (#2109) reports that model id on the init line, as the real CLI does; without the line no model is reported.
 // Plans that ask for a skill request: a line "REQUEST_SKILLS <id> [<id>…]" requests those ids; a line "REQUEST_CATALOGUE_SKILLS" requests every id of the
 // <foundry-skill-catalogue> block of the prompt (the empty request without one); FAKE_SKILL_REQUEST wins when set. The lines come from the issue body.
 // A help turn of Ask Foundry ("You are Ask Foundry, the help assistant") has a canned JSON answer: FAKE_HELP replaces it, FAKE_HELP=ECHO reports args, folder and token state.
@@ -121,7 +122,9 @@ const shown = [];
 let writes = 0;
 let mcpCalls = 0;
 // "TIMED": like the real CLI, the session starts with an init line, so its time can be measured.
-if (/^TIMED$/m.test(prompt)) emit({ type: "system", subtype: "init" });
+// "REPORT_MODEL <id>": that init line also carries `model: <id>` (the model the session says it runs on); one init line, also with TIMED.
+const reportedModel = /^REPORT_MODEL (\S+)$/m.exec(prompt)?.[1];
+if (/^TIMED$/m.test(prompt) || reportedModel) emit({ type: "system", subtype: "init", ...(reportedModel ? { model: reportedModel } : {}) });
 for (const line of prompt.split("\n")) {
   // With `--tools ""` the real CLI has no tools: nothing is written or refused.
   const noTools = args.includes("--tools") && args[args.indexOf("--tools") + 1] === "";
@@ -623,6 +626,9 @@ else if (prompt.includes("CI failed on this branch")) {
   }
   if (process.env.FAKE_RESOLVE_NO_RESULT) noResult = true;
   canned = files.map((f) => `- ${f}: kept both${process.env.FAKE_RESOLVE_PICK ? " with conflict-pick" : ""}`).join("\n") || "nothing to resolve";
+} else if (prompt.includes("Investigate these questions in the code")) {
+  // The one investigation of questions that came back (investigate_questions). FAKE_INVESTIGATE replaces the answer (default: an answer that cannot be used).
+  canned = process.env.FAKE_INVESTIGATE ?? "The fake did not investigate.";
 } else if (prompt.includes("Check each review point in the code")) {
   if (process.env.FAKE_REVISE_COST) cost = Number(process.env.FAKE_REVISE_COST);
   canned = process.env.FAKE_REVISE ?? "## Goal\nAdd feature.txt (revised)\n## Review notes\n- adopted: add an edge-case test\nPLAN_STATUS: READY";

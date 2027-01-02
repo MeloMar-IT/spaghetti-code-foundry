@@ -34,7 +34,7 @@ function makePlatform() {
     pipelines: [{ id: 5, ref: "feature/x", sha: sha(2), jobs: [{ name: "test", status: "success" }] }],
   });
   made.push(fake);
-  return { platform: createGitlabPlatform(clientOf(fake)), repo: PROJECT, head: "feature/x", base: "main", missing: 999 };
+  return { platform: createGitlabPlatform(clientOf(fake)), repo: PROJECT, head: "feature/x", base: "main", missing: 999, headCommit: sha(2), releaseTag: "v1.0.0" };
 }
 
 describe("work source contract against the fake GitLab", () => {
@@ -42,7 +42,17 @@ describe("work source contract against the fake GitLab", () => {
 });
 
 describe("code platform contract against the fake GitLab", () => {
-  for (const c of codePlatformContract(makePlatform)) it(c.name, () => c.run());
+  const cases = codePlatformContract(makePlatform);
+  it("runs all 21 cases", () => {
+    expect(cases).toHaveLength(21);
+    expect(cases.map((c) => c.name)).toContain("publishes a draft, and latest answers it");
+    expect(cases.map((c) => c.name)).toContain("uploads a file to a draft and removes it");
+  });
+  for (const c of cases) {
+    it(c.name, async () => {
+      await expect(c.run()).resolves.toBeUndefined();
+    });
+  }
 });
 
 describe("requests", () => {
@@ -50,5 +60,10 @@ describe("requests", () => {
     const all = made.flatMap((f) => f.requests);
     expect(all.length).toBeGreaterThan(20);
     expect(all.every((r) => r.url.startsWith(`${ORIGIN}/api/v4/`) && r.headers["private-token"] === TOKEN && r.redirect === "error")).toBe(true);
+  });
+  it("sent the writes of create and reopen", () => {
+    const all = made.flatMap((f) => f.requests);
+    expect(all.some((r) => r.method === "POST" && r.pathname.endsWith("/issues"))).toBe(true);
+    expect(all.some((r) => r.method === "PUT" && (r.body as { state_event?: string }).state_event === "reopen")).toBe(true);
   });
 });
