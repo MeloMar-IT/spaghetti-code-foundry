@@ -82,7 +82,8 @@ export type HealFile = Omit<z.infer<typeof FileSchema>, "entries"> & { entries: 
 
 export const healPath = (): string => join(dataHome(), "help-self-heal.json");
 export const healSpendPath = (): string => join(dataHome(), "help-self-heal-spend.json");
-export const healKey = (runId: string, step: string): string => `${runId}|${step}`;
+/** The key of a failure: `<run>|<step>`, and `<run>|<step>|rule` for one a fixed rule explains (a separate try). */
+export const healKey = (runId: string, step: string, kind?: "rule"): string => (kind === "rule" ? `${runId}|${step}|rule` : `${runId}|${step}`);
 
 const dayOf = (iso: string): string => iso.slice(0, 10);
 /** The spending by day; an entry without it spent its cost on the day of `spentAt`, else of `at`. */
@@ -197,6 +198,8 @@ export interface HealCandidate {
   run: string;
   step: string;
   fingerprint: string;
+  /** Set for a failure a fixed rule explains; it only changes the key, nothing is stored of it. */
+  kind?: "rule";
 }
 export interface HealLimits {
   perRunUsd: number;
@@ -224,7 +227,7 @@ interface ClaimPlan {
  * old audited entries are compacted before the capacity is checked, as the claim does.
  */
 function planClaim(file: Readable, c: HealCandidate, limits: HealLimits, now: Date): ClaimPlan {
-  const key = healKey(c.run, c.step);
+  const key = healKey(c.run, c.step, c.kind);
   const fingerprint = createHash("sha256").update(c.fingerprint).digest("hex");
   if (isKnown(file, key)) return { claim: "done", key, fingerprint, entries: [], done: [] };
   const from = new Date(now.getTime() - HEAL_KEEP_DAYS * 86_400_000).toISOString();
@@ -354,7 +357,7 @@ export interface HealPendingFacts {
   /** The failure self-healing would look into (`healCandidate`); called only when every cheaper check says it may. */
   lookInto: () => HealCandidateStep | undefined;
 }
-export type HealCandidateStep = Pick<HealCandidate, "step" | "fingerprint">;
+export type HealCandidateStep = Pick<HealCandidate, "step" | "fingerprint" | "kind">;
 
 /** The results of an action of self-healing that mean the Foundry changed something, or is changing it now. */
 const ACTED = ["started", "done", "queued"];

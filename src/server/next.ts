@@ -5,7 +5,7 @@ import { stepLogFile } from "../engine/execute.js";
 import { isCantReachGitHub } from "../errors.js";
 import { askedFor, healPending, readHealView, type HealCandidateStep, type HealPendingFacts, type HealView } from "../help/self-heal.js";
 import { readActs, type ActEntry } from "../help/self-heal-acts.js";
-import { ALONE_FLOWS, healCandidate, healTarget, selfHealOn } from "../help/self-heal-runs.js";
+import { ALONE_FLOWS, healActOn, healCandidate, healTarget, previousStoryRun, selfHealOn } from "../help/self-heal-runs.js";
 import { spentToday } from "../help/store.js";
 import type { Config } from "../config.js";
 import { buildHistory, runProgress, runTiming, withWaitLeft, type DurationHistory } from "../estimate.js";
@@ -245,7 +245,9 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
       } catch {
         full = undefined;
       }
-      found = full ? healCandidate(full) : undefined;
+      // the previous run of the story is looked for only when acting alone is on
+      const actOn = healActOn(cfg);
+      found = full ? healCandidate(full, undefined, { actOn, previous: actOn ? previousStoryRun(ctx.scheduler, full) : undefined }) : undefined;
     }
     candidates.set(run.runId, found);
     return found;

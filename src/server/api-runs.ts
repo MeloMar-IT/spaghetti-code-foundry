@@ -133,7 +133,7 @@ function placesOfStart(user: User, flow: Flow, folder: string, vars: Record<stri
 export type ResumeAction ="resume" | "approve" | "reject";
 
 /** The lock key and the place of a bug story, for a job that resumes a run. */
-export function jobMetaFor(ctx: ApiContext, user: User, s: RunSummary, source: string): JobMeta {
+export function jobMetaFor(ctx: ApiContext, user: Pick<User, "id">, s: RunSummary, source: string): JobMeta {
   const vars = s.vars ?? {};
   const lockKey = vars.github_repo && (vars.issue || vars.pr) ? `${vars.github_repo}#${vars.issue || vars.pr}` : undefined;
   // A bug story keeps its place at the front: its watcher saw the label at its last check.
@@ -148,7 +148,7 @@ function refuseHeld(scheduler: ApiContext["scheduler"], id: string): void {
 }
 
 /** The checks of a resume, approve or reject in the route's order: 404 run, 400 from, 403 from for a non-admin, 403 four-eyes (approve), 409 refinement, gate 409, 409 not waiting. Changes nothing. */
-export async function checkResume(ctx: ApiContext, user: User, id: string, action: ResumeAction, body: Record<string, unknown>, gate: typeof gateRun = gateRun): Promise<{ run: RunSummary; from?: string }> {
+export async function checkResume(ctx: ApiContext, user: Pick<User, "id" | "role" | "kind">, id: string, action: ResumeAction, body: Record<string, unknown>, gate: typeof gateRun = gateRun): Promise<{ run: RunSummary; from?: string }> {
   const s = ctx.scheduler.get(id);
   if (!s) throw new HttpError(404, "run not found");
   if (ctx.scheduler.inRunsArchive(id)) throw new HttpError(409, RUN_IN_ARCHIVE);
@@ -168,7 +168,7 @@ export async function checkResume(ctx: ApiContext, user: User, id: string, actio
 }
 
 /** Synchronous: 400 when the run is active or queued, then submit and audit. */
-export function startResume(ctx: ApiContext, user: User, id: string, run: RunSummary, action: ResumeAction, opts: { from?: string; body?: Record<string, unknown>; source?: string } = {}): void {
+export function startResume(ctx: ApiContext, user: Pick<User, "id">, id: string, run: RunSummary, action: ResumeAction, opts: { from?: string; body?: Record<string, unknown>; source?: string } = {}): void {
   const { scheduler } = ctx;
   // The same answer for both roles; any other failure of submit is unexpected (and generic for a user).
   if (scheduler.isActive(id) || scheduler.isQueued(id)) throw new HttpError(400, `run ${id} is already queued or running`);

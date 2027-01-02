@@ -63,6 +63,13 @@ describe("the risky-area steps in the story flows", () => {
     if (name === "issue-gitflow") expect(load(name).steps.map((s) => s.id)).not.toContain("review_gate");
   });
 
+  it("only the hotfix recheck sets a short wait for slots", () => {
+    const back = (stepOf("issue-gitflow", "risky_check_back") as ShellStep).run;
+    expect(back).toContain("FACTORY_RISKY_CHECK_WAIT_SEC:-600");
+    expect(back).toContain("FACTORY_RISKY_CHECK_SEC:-1800");
+    for (const name of FLOWS) expect((stepOf(name, "risky_check") as ShellStep).run).not.toContain("FACTORY_RISKY_CHECK_WAIT_SEC");
+  });
+
   it.each(FLOWS)("%s: the control fields of the steps", (name) => {
     const check = stepOf(name, "risky_check") as ShellStep;
     expect(check.timeout_sec).toBeGreaterThan(7200);

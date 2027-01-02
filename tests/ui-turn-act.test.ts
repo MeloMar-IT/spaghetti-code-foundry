@@ -92,6 +92,21 @@ describe("actButtons", () => {
     expect(posted).toEqual([{ key: "kf", action: "retry" }]);
     expect((document as any).getElementById("toast").textContent).toBe("Done — continuing");
   });
+
+  it("a stopped item with the resume act has one button that resumes at the failing step", async () => {
+    const stopped = { ...item("stopped", "ks"), acts: ["resume"] };
+    const root = new FakeElement("div");
+    root.append(...ui.actButtons(stopped, onAct));
+    expect(root.all("button").map((b) => b.textContent)).toEqual(["Retry from the failing step"]);
+    click(button(root, "Retry from the failing step"));
+    await flush();
+    expect(posted).toEqual([{ key: "ks", action: "resume" }]);
+    expect((document as any).getElementById("toast").textContent).toBe("Done — continuing");
+  });
+
+  it("a stopped item without the act has no button", () => {
+    expect(ui.actButtons({ ...item("stopped"), acts: [] }, onAct)).toEqual([]);
+  });
 });
 
 describe("questions", () => {

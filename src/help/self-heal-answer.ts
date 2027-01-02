@@ -159,11 +159,13 @@ export const hintComment = (hint: string): string => `A hint for the next try, w
 export const FILED_BY_HEAL = "Filed by self-healing of Spaghetti Code Foundry, without a press.";
 
 /** The story self-healing files: fixed words and fixed fields only. The cause is one guarded line, shown literally. */
-export function healStoryDraft(f: { run: string; story?: string; flow: string; step: string; cause: string; confirmed: boolean }): { title: string; text: string } {
+export function healStoryDraft(f: { run: string; story?: string; flow: string; step: string; cause: string; confirmed: boolean; rule?: boolean }): { title: string; text: string } {
   const named = `Self-healing: ${f.flow} failed at step ${f.step}`;
   const safe = SAFE_NAME.test(f.flow) && SAFE_NAME.test(f.step) && named.length <= TEXT_MAX.label;
   const text = [
-    "A run failed with an error that no rule of the Foundry explains. Self-healing looked into it by itself.",
+    f.rule
+      ? "A run failed with an error a fixed rule explains, and the repair it leads to did not solve it. Self-healing looked into it by itself."
+      : "A run failed with an error that no rule of the Foundry explains. Self-healing looked into it by itself.",
     "",
     `- Run: ${f.run}`,
     ...(f.story ? [`- Story: ${f.story}`] : []),
@@ -177,12 +179,20 @@ export function healStoryDraft(f: { run: string; story?: string; flow: string; s
   return { title: safe ? named : "Self-healing: a run failed", text };
 }
 
+/** What a fixed rule said about the failure and what was already tried: guarded lines, put in the data of the prompt. */
+export interface HealRuleNote {
+  rule: string;
+  tried: string;
+}
+
 /** The prompt of one call of an investigation. The data is one JSON value on one line, so it cannot start or end a part. */
-export function healPrompt(data: Record<string, string>, ready: Pick<Prepared, "offered" | "excerpts">, tools: PromptTools, act = false, steps: readonly string[] = []): string {
+export function healPrompt(data: Record<string, string>, ready: Pick<Prepared, "offered" | "excerpts">, tools: PromptTools, act = false, steps: readonly string[] = [], rule?: HealRuleNote): string {
   const offer = act && steps.length > 0;
   return [
     "You are Ask Foundry, the help assistant inside Spaghetti Code Foundry (SCF), a tool that runs flows of AI coding steps on git repositories.",
-    "A run of a flow failed with an error that no rule of the Foundry explains. Find the cause. Nobody asked this: the server does it by itself. You only read: you cannot start, stop, change, delete or send anything.",
+    rule
+      ? "A run of a flow failed with an error that a fixed rule of the Foundry explains (`rule` in the data), and the repair that rule leads to was already tried: the same step failed with the same error before (`tried` in the data). Find why that repair did not solve it. Nobody asked this: the server does it by itself. You only read: you cannot start, stop, change, delete or send anything."
+      : "A run of a flow failed with an error that no rule of the Foundry explains. Find the cause. Nobody asked this: the server does it by itself. You only read: you cannot start, stop, change, delete or send anything.",
     "",
     "Rules:",
     ...(tools.stop ? [`- No more look-ups can be made. ${STOP_WORDS[tools.stop]} Answer now, with what you have: a look-up request is not accepted.`] : []),
@@ -210,6 +220,6 @@ export function healPrompt(data: Record<string, string>, ready: Pick<Prepared, "
     "EXCERPTS:",
     JSON.stringify(ready.excerpts),
     "DATA:",
-    JSON.stringify({ ...data, ...(offer ? { steps } : {}), sources: ready.offered.map((e) => ({ id: e.id, title: e.title })) }),
+    JSON.stringify({ ...data, ...(rule ? { rule: rule.rule, tried: rule.tried } : {}), ...(offer ? { steps } : {}), sources: ready.offered.map((e) => ({ id: e.id, title: e.title })) }),
   ].join("\n");
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Stand-in for `codex exec --json`: reads the prompt from stdin, emits Codex JSONL events.
 // Prompt directives: "WRITE <file> <text>" writes a file; "SAY <text>" sets the answer;
+// "REPORT_MODEL <id>" (a whole line) reports that model id on the thread.started event.
 // "SHOWALLENV" answers "env: " and the sorted names (no values) of its environment.
 // "LIMIT" fails with a rate limit. Args are echoed into the answer for assertions.
 // "READ <path>" lists a folder or reads a file and answers "read ok <path> <count>" (never the content); an error is not caught.
@@ -124,7 +125,9 @@ const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const resumeAt = args.indexOf("resume");
 const thread = resumeAt >= 0 ? args[args.indexOf("-") - 1] : `thread-${Math.random().toString(36).slice(2, 8)}`;
 
-emit({ type: "thread.started", thread_id: thread });
+// "REPORT_MODEL <id>" (#2109): thread.started carries `model: <id>`. Without the line no model is reported.
+const reportedModel = /^REPORT_MODEL (\S+)$/m.exec(prompt)?.[1];
+emit({ type: "thread.started", thread_id: thread, ...(reportedModel ? { model: reportedModel } : {}) });
 emit({ type: "turn.started" });
 // "at capacity" until the file named by CODEX_CAPACITY_ONCE exists (fails once, then works).
 // A prompt line "PAID_FAIL" makes a failed try report token usage too (a try that cost money and still failed).

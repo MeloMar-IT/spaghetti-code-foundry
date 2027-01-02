@@ -24,7 +24,7 @@ const g = (phase: Phase, ids: string): [Phase, string][] => ids.split(" ").map((
 const REVIEW = "test_budget_1 review_1 address_review_1 run_tests_1 fix_tests_1 test_budget_2 review_2 address_review_2 run_tests_2 fix_tests_2 security_gate security_review security_round address_security run_tests_security fix_tests_security security_settle risky_check wait_for_test_slot risky_round reliability_review reliability_question reliability_reread reliability_pass_over fix_chain address_reliability run_tests_3 fix_tests_3 risky_approve docs final_guard fixed_tests fix_fixed_tests";
 const FLOWS: Record<string, Groups> = {
   "issue-gitflow": [
-    ...g("planning", "pull_ticket feature_branch baseline_tests fetch_main baseline_main hotfix_branch plan plan_review revise_gate revise_plan wait_for_story send_back already_fixed_gate already_fixed_review already_fixed_verdict already_fixed_close split_check split_rewrite split_gate approve_split create_split size_gate fit_plan force_split risk_gate plan_rewrite approve_plan close_parts claim_areas wait_for_area"),
+    ...g("planning", "pull_ticket feature_branch baseline_tests fetch_main baseline_main hotfix_branch plan plan_review revise_gate revise_plan wait_for_story send_back investigate_questions post_investigation already_fixed_gate already_fixed_review already_fixed_verdict already_fixed_close split_check split_rewrite split_gate approve_split create_split size_gate fit_plan force_split risk_gate plan_rewrite approve_plan close_parts claim_areas wait_for_area"),
     // issue-gitflow has one fix step for all findings (#1755): no fix_tests, address_review_*, review_gate or the security fix loop
     ...g("coding", "gate_checks implement guard fix_guard run_tests"),
     ...g("reviewing", "test_budget_1 review_1 security_gate security_review security_round security_settle risky_check wait_for_test_slot risky_round reliability_review risky_collect reliability_question reliability_reread reliability_pass_over fix_chain address_reliability run_tests_3 fix_tests_3 risky_approve findings_list rule_fix fix_findings run_tests_1 test_budget_2 review_2 findings_confirm docs final_guard fixed_tests fix_fixed_tests"),
@@ -32,15 +32,15 @@ const FLOWS: Record<string, Groups> = {
     ...g("planning", "baseline_failed"),
   ],
   "issue-deliver": [
-    ...g("planning", "pull_ticket daily_branch baseline_tests plan plan_review revise_plan wait_for_story send_back split_check split_rewrite split_gate approve_split create_split risk_gate plan_rewrite approve_plan"),
+    ...g("planning", "pull_ticket daily_branch baseline_tests plan plan_review revise_plan wait_for_story send_back investigate_questions post_investigation split_check split_rewrite split_gate approve_split create_split risk_gate plan_rewrite approve_plan"),
     ...g("coding", "implement guard fix_guard run_tests fix_tests"), ...g("reviewing", REVIEW),
     ...g("merging", "commit push open_pr report"), ...g("planning", "baseline_failed"),
   ],
   "issue-code-daily": [
     ...g("planning", "pull_ticket daily_branch plan_check baseline_tests"), ...g("coding", "implement guard fix_guard run_tests fix_tests"),
-    ...g("reviewing", REVIEW), ...g("merging", "commit push report"), ...g("planning", "baseline_failed wait_for_merge force_split send_back split_check split_rewrite split_gate approve_split create_split"),
+    ...g("reviewing", REVIEW), ...g("merging", "commit push report"), ...g("planning", "baseline_failed wait_for_merge force_split send_back investigate_questions post_investigation split_check split_rewrite split_gate approve_split create_split"),
   ],
-  "issue-plan": g("planning", "pull_ticket clone plan plan_review revise_plan wait_for_story send_back post_plan"),
+  "issue-plan": g("planning", "pull_ticket clone plan plan_review revise_plan wait_for_story send_back investigate_questions post_investigation post_plan"),
   "github-issue": [
     ...g("planning", "check_repo pull_ticket pull_repo plan ask_for_info push_plan"), ...g("coding", "implement run_tests fix_tests"),
     ...g("reviewing", "review address_review"), ...g("merging", "commit push push_result"),
