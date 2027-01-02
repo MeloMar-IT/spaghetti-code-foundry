@@ -1,6 +1,6 @@
 import { cleanLine } from "../errors.js";
 import { HOUR, latest, nthOldest, plural, reportable, type Detector, type DetectorInput, type ErrorBudgetReading } from "./detectors.js";
-import { BUDGET_DAYS, BURN_MIN_BAD, BURN_SHARE, burnPercent, burnText, daysLeft, edgeText, LOW_SHARE, lowText, pendingText, usedPercent } from "../reliability/budget.js";
+import { BUDGET_DAYS, BURN_MIN_BAD, BURN_SHARE, burnPercent, burnText, daysLeft, edgeText, LOW_SHARE, lowText, pendingText, SHRINK_DAYS, shrinkText, usedPercent } from "../reliability/budget.js";
 import type { Finding, FindingInput } from "./findings.js";
 import { SETTLE_MS, type StepVisit } from "./slo-input.js";
 import { compareCodeUnits } from "../code-unit-order.js";
@@ -279,6 +279,7 @@ const round1 = (n: number) => Math.round(n * 10) / 10;
 const budgetFingerprint = (repo: string, id: string) => `error-budget-low|${repo.toLowerCase()}|${id}`;
 const burnFingerprint = (repo: string, id: string) => `error-budget-burn|${repo.toLowerCase()}|${id}`;
 const edgeFingerprint = (repo: string, id: string) => `error-budget-edge|${repo.toLowerCase()}|${id}`;
+const shrinkFingerprint = (repo: string, id: string) => `error-budget-shrink|${repo.toLowerCase()}|${id}`;
 const pendingFingerprint = (repo: string, id: string) => `error-budget-pending|${repo.toLowerCase()}|${id}`;
 const freshReading =(b: { at: string }, now: Date) => {
   const t0 = Date.parse(b.at);
@@ -307,7 +308,8 @@ export function errorBudgetResolved(stored: readonly Finding[], readings: readon
     const burn = f.detector === "error-budget-burn";
     const edge = f.detector === "error-budget-edge";
     const pending = f.detector === "error-budget-pending";
-    if (!burn && !edge && !pending && f.detector !== "error-budget-low") continue;
+    const shrink = f.detector === "error-budget-shrink";
+    if (!burn && !edge && !pending && !shrink && f.detector !== "error-budget-low") continue;
     if (f.gone || !f.repo) continue;
     const repo = f.repo.toLowerCase();
     if (!watched.has(repo)) { out.push(f.fingerprint); continue; }
@@ -319,6 +321,8 @@ export function errorBudgetResolved(stored: readonly Finding[], readings: readon
     let fingerprintOf = budgetFingerprint;
     if (burn) { shown = burnOrLow; fingerprintOf = burnFingerprint; }
     if (edge) { shown = [...(reading.edge ?? []), ...burnOrLow]; fingerprintOf = edgeFingerprint; }
+    // A shrink finding stays open while its target is shrinking or low (a used-up budget is the same fault, only worse).
+    if (shrink) { shown = [...(reading.shrink ?? []), ...reading.low]; fingerprintOf = shrinkFingerprint; }
     // A pending finding stays open while its target is pending, or spent (the stories ended as bad: the fault got worse).
     if (pending) {
       // Unsure pending stories: no judgement either way, so the finding stays open.
@@ -435,7 +439,7 @@ const errorBudgetPending: Detector = {
   description: "Stories that already needed help are still running. If they end as bad, they use up a repository's 7-day error budget for stories done without help, before any other budget warning shows it.",
   slo: {
     owner: "admin",
-    threshold: () => `at least 1 story that already needed help (a failed, cancelled or resumed run, or a decided approval) is still running, and counting it as bad would use up the ${BUDGET_DAYS}-day error budget of Stories done without help, which is not used up yet`,
+    threshold: () => `at least 1 story that already needed help (a failed or cancelled run, a resume by a person, or a decided approval) is still running, and counting it as bad would use up the ${BUDGET_DAYS}-day error budget of Stories done without help, which is not used up yet`,
     window: () => `last ${BUDGET_DAYS} days`,
     action: "Open the stories named in the finding, find why their runs failed or needed help, and fix that cause before they end.",
   },
@@ -462,4 +466,38 @@ const errorBudgetPending: Detector = {
   },
 };
 
-export const SLO_DETECTORS: Detector[] = [policyServiceFailure, evidenceFinalization, stepLatencyP95, repeatedToolDenial, abnormalOutput, errorBudgetLow, errorBudgetBurn, errorBudgetEdge, errorBudgetPending];
+const errorBudgetShrink: Detector = {
+  name: "error-budget-shrink",
+  repair: "auto",
+  description: "Good events older than 6 days leave a reliability target's 7-day window while its bad events stay, so its error budget is used up within 24 hours without a new bad one. The low, burn and edge warnings do not show this.",
+  slo: {
+    owner: "admin",
+    threshold: () => `at least 1 bad story or fault in the last ${BUDGET_DAYS} days and less than ${Math.round(LOW_SHARE * 100)}% of the error budget used, while the events of the last ${SHRINK_DAYS} days alone use it up`,
+    window: () => `last ${BUDGET_DAYS} days`,
+    action: "Open the Reliability card, look at the bad events of the target named in the finding, and fix their cause: when the older good events leave the window, the budget is used up.",
+  },
+  run({ now, errorBudgets }) {
+    const out: FindingInput[] = [];
+    for (const b of errorBudgets ?? []) {
+      if (!freshReading(b, now)) continue;
+      // A target that is low is left to error-budget-low. With records missing, the bad events may only look like too many: it is
+      // not judged, and an open finding stays (see errorBudgetResolved).
+      const skip = new Set([...b.low.map((t) => t.id), ...(b.unknown ?? [])]);
+      for (const t of b.shrink ?? []) {
+        if (skip.has(t.id)) continue;
+        out.push({
+          detector: "error-budget-shrink",
+          fingerprint: shrinkFingerprint(b.repo, t.id),
+          severity: "minor",
+          summary: `${t.label} of ${b.repo} has used ${usedPercent(t)}% of its error budget for the last ${BUDGET_DAYS} days; when ${plural(t.leaving, "event")} older than ${SHRINK_DAYS} days leave the window, it is used up within 24 hours unless new ones are counted.`,
+          evidence: { counts: { bad: round1(t.used), allowed: round1(t.allowed), used_percent: usedPercent(t), bad_next: round1(t.usedNext), allowed_next: round1(t.allowedNext), leaving: t.leaving }, times: [b.at], repos: [b.repo], lines: [shrinkText(t)] },
+          about: "foundry",
+          repo: b.repo,
+        });
+      }
+    }
+    return out;
+  },
+};
+
+export const SLO_DETECTORS: Detector[] = [policyServiceFailure, evidenceFinalization, stepLatencyP95, repeatedToolDenial, abnormalOutput, errorBudgetLow, errorBudgetBurn, errorBudgetEdge, errorBudgetPending, errorBudgetShrink];

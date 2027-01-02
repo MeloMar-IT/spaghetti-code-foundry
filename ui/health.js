@@ -43,6 +43,7 @@ export function renderHealth(el, health, { onCancel, readOnly = false } = {}) {
       health.skillProblemsMore > 0 ? h("li", {}, `and ${health.skillProblemsMore} more skill problem${health.skillProblemsMore === 1 ? "" : "s"}: run "scf skills" to see all`) : null,
     ]) : null,
     plugins.length ? h("ul", { class: "holds" }, plugins.map((p) => h("li", {}, `Plugin ${p.plugin}: ${p.reason}`))) : null,
+    health.auditIdsProblem ? h("ul", { class: "holds" }, h("li", {}, `Audit ids: ${health.auditIdsProblem.reason}`)) : null,
     services.length ? h("ul", { class: "holds" }, services.map((s) => h("li", {}, serviceText(s)))) : null,
     health.monitorFindings ? h("a", { class: "health-findings", "data-focus": "health-findings", href: "#/problems" }, findingsLink(health.monitorFindings)) : null,
     typeof health.runIndexBuilding === "string" && health.runIndexBuilding ? h("span", { class: "health-index muted" }, health.runIndexBuilding[0].toUpperCase() + health.runIndexBuilding.slice(1)) : null,

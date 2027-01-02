@@ -9,9 +9,10 @@ import { DECIDED_HEADING, commentFirst, commentText, reportFirst } from "../src/
 import { userRun } from "../src/server/user-view.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
+// test-budget: every case runs the whole issue-plan flow with the fake claude, codex and gh; the details are unit tests in decide-questions.test.ts and investigate-questions.test.ts.
 // The planner flows decide technical questions themselves (tools/decide-questions.mjs post-plan) and plan again.
 const OWNER = "11111111-1111-4111-8111-111111111111";
-const FAKES = ["FAKE_ISSUE_PLAN", "FAKE_ISSUE_PLAN_THEN", "FAKE_PLAN_COUNT", "FAKE_CODEX_PLAN_VERDICT", "FAKE_REVISE", "FAKE_REVISE_COUNT", "FAKE_REVISE_THEN", "FAKE_GH_FAIL", "FAKE_GH_COMMENT_MKDIR", "FAKE_GH_COMMENTS_FROM_LOG"];
+const FAKES = ["FAKE_INVESTIGATE", "FAKE_ISSUE_PLAN","FAKE_ISSUE_PLAN_THEN", "FAKE_PLAN_COUNT", "FAKE_CODEX_PLAN_VERDICT", "FAKE_REVISE", "FAKE_REVISE_COUNT", "FAKE_REVISE_THEN", "FAKE_GH_FAIL", "FAKE_GH_COMMENT_MKDIR", "FAKE_GH_COMMENTS_FROM_LOG"];
 
 const tech = (t: string, n = 1) => `**Q${n}. ${t}**\n**Kind:** technical\nOptions: a or b.\n**Recommendation:** a — simpler`;
 const product = "**Q2. Who uses it?**\n**Kind:** product\nAdmins or users.\n**Recommendation:** none";
@@ -168,6 +169,24 @@ describe("the planner decides technical questions itself", () => {
     expect(c[0]!.body).not.toContain("decided=");
     expect(existsSync(join(runDir(), "decided.json"))).toBe(false);
     expect(existsSync(join(runDir(), "decided-pending.json"))).toBe(false);
+  });
+
+  it("investigates questions that come back once, decides them in one comment, and asks the person when they come back again", async () => {
+    process.env.FAKE_ISSUE_PLAN = tech("Which store?") + NEEDS;
+    process.env.FAKE_ISSUE_PLAN_THEN = tech("Which store?") + NEEDS;
+    process.env.FAKE_INVESTIGATE = "**Q1. Which store?**\n**Kind:** technical\nThe code uses sqlite (src/db.ts).\n**Recommendation:** sqlite — it is already used\nINVESTIGATION: DONE";
+    const s = await go("20260101-000000-dq11");
+    expect(s.status).toBe("failed");
+    expect(s.history.at(-1)).toMatchObject({ id: "send_back", ok: false });
+    expect(outcomes()).toEqual(["went_on", "went_on", "gave_up"]);
+    expect((record().rounds[1] as { via?: string }).via).toBe("investigation");
+    const c = gh.comments();
+    expect(c).toHaveLength(3);
+    expect(c[1]!.body).toContain(DECIDED_HEADING);
+    expect(c[1]!.body).toContain("decided once after an investigation of the code");
+    expect(c[2]!.body).not.toContain(DECIDED_HEADING);
+    for (const id of ["investigate_questions", "post_investigation"]) expect(s.history.filter((h) => h.id === id)).toHaveLength(1);
+    expect(s.history.filter((h) => h.id === "send_back").some((h) => h.output.includes("DECIDED: investigate"))).toBe(true);
   });
 
   it("gives up in the third round", async () => {

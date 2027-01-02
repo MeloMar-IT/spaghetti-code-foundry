@@ -44,7 +44,7 @@ export function resumeSignInStopped(deps: SignInSweepDeps): string[] {
       if (origin === "eval" || origin === "refinement") continue;
       if (origin !== "hand" && trackingWatcher(deps.watchers(), run)) continue;
       if ((hidden ??= hiddenRuns(briefs)).has(b.runId) || !ready(run)) continue;
-      deps.scheduler.submit({ kind: "resume", runId: b.runId }, { source: run.source, owner: run.owner });
+      deps.scheduler.submit({ kind: "resume", runId: b.runId, healer: "rule" }, { source: run.source, owner: run.owner });
       queued.push(b.runId);
     } catch {
       continue;

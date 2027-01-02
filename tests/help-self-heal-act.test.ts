@@ -311,6 +311,8 @@ describe("partial and unknown results", () => {
     expect(await commentsOf(n)).toHaveLength(1);
     expect(act()).toMatchObject({ result: "partly" });
     expect(act()!.note).toContain("It tried to retry the story with a hint.");
+    expect(act()!.note).toMatch(/^It tried to retry the story with a hint\. \S/);
+    expect(act()!.note).not.toMatch(/\.[A-Z]/);
     expect(act()!.note).not.toContain("Nothing was changed");
     expect(repairs()).toEqual([expect.objectContaining({ result: "failed" })]);
   });
@@ -402,6 +404,22 @@ describe("resuming from an earlier step", () => {
     const lines = audit().filter((l) => l.action === "help-action");
     expect(lines[0]!.detail).toContain("alone, self-heal: started without a press");
     expect(lines[0]!.detail).toContain("step a");
+  });
+
+  it("resumes a failure a rule explains from the step, and refuses it when a person-only rule stopped the run", async () => {
+    const n = await storyRun("step-rule");
+    const fail = (error: string, n2 = 1) => ({ ...visit("c", false, n2), error });
+    const history = [visit("a", true), visit("b", true), fail("exit code 1"), fail("exit code 1", 2)];
+    const run = failedAt("step-rule", history, { vars: { github_repo: local, issue: String(n) } });
+    const attempt = { run, key: healKey(run.runId, "c", "rule"), step: "c", kind: "rule" as const, answer: { cause: "x", confirmed: true, action: "resume-from-step" as const, step: "a" }, account: asAsker(users.admin) };
+    const deps = { flows: () => true, actions: { gate: async () => ({ ok: true as const }), grants: env.grants } };
+    const stopped = failedAt("step-rule-stop", history, { vars: { github_repo: local, issue: String(n) }, reason: "run budget of $5 reached" });
+    const refused = await actOnHeal(env.ctx, { ...attempt, run: stopped, key: healKey(stopped.runId, "c", "rule") }, deps);
+    expect(refused?.result).toBe("refused");
+    expect(env.scheduler.queue().pending).toEqual([]);
+    const got = await actOnHeal(env.ctx, attempt, deps);
+    expect(got?.result).not.toBe("refused");
+    expect(env.scheduler.queuedJob("step-rule")?.job).toMatchObject({ kind: "resume", from: "a" });
   });
 
   it.each([

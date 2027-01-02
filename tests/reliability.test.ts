@@ -10,7 +10,7 @@ import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
 import type { PolicyDecision } from "../src/policy/schema.js";
 import { outcomeFactsOf, type OutcomeFacts } from "../src/outcome-facts.js";
 import { UpRecorder, downBetween, markUp, noteRelease, readReleases, readUpFile, recordRelease, releasesFile, upFile, upMinutes, type UpRecord } from "../src/reliability/record.js";
-import { DEFAULT_SETTINGS, TARGET_DEFINITIONS, TARGET_IDS, budgetOf, computeReliability, faultEvents, redIntervals, releaseEvents, storyEvents, type ReliabilityInput } from "../src/reliability/targets.js";
+import { DEFAULT_SETTINGS, TARGET_DEFINITIONS, TARGET_IDS, budgetOf, computeReliability, faultEvents, helpResumes, pendingAnalysis, redIntervals, releaseEvents, storyEvents, type ReliabilityInput } from "../src/reliability/targets.js";
 import { ConfigSchema } from "../src/config.js";
 import { startHeartbeat } from "../src/heartbeat.js";
 
@@ -123,6 +123,85 @@ describe("stories done without help (target 1)", () => {
     const fx = facts(runs, { [runs[9]!.runId]: { resumes: 2, personResumes: 0 } });
     const t = result({ ...empty(), runs, facts: fx }, "stories_unaided");
     expect(t).toMatchObject({ good: 10, bad: 0 });
+  });
+
+  describe("without whole evidence (#2169)", () => {
+    const at = "2026-12-01T00:00:00.000Z";
+    const rule = (n: number) => Array.from({ length: n }, () => ({ at, from: "claim_areas", by: "rule" as const }));
+    // the facts say the run was delivered, but its evidence is not whole: the record of run.json decides
+    const damaged = (runs: RunSummary[]) => facts(runs, Object.fromEntries(runs.map((r) => [r.runId, { evidence: { stream: true, read: true, manifest: true, incomplete: true } }])));
+    const goodOf = (runs: RunSummary[]) => storyEvents(runs, damaged(runs));
+
+    it("counts a story with only its own resumes in run.json as good, also past the 50 of the log", () => {
+      const a = run(1, { resumes: 2, resumeLog: rule(2), resumesByRule: 2 });
+      const capped = run(2, { resumes: 60, resumeLog: rule(50), resumesByRule: 60 });
+      expect(goodOf([a, capped]).events.map((e) => e.good)).toEqual([true, true]);
+    });
+
+    it("counts a resume by a person, an approval and an answer as help, with no assumed mark", () => {
+      const owner = run(1, { resumes: 1, resumeLog: [{ at, from: "a", by: "owner" }] });
+      const ownerNoCounter = run(2, { resumeLog: [{ at, from: "a", by: "owner" }] });
+      const answered = run(3, { answers: [{ at, by: "x", text: "y" } as never] });
+      const approved = run(4);
+      const fx = facts([approved], { [approved.runId]: { approvals: { decided: 1, totalMs: 1, maxMs: 1 } } });
+      const events = [...goodOf([owner, ownerNoCounter, answered]).events, ...storyEvents([approved], fx).events];
+      expect(events.map((e) => e.good)).toEqual([false, false, false, false]);
+      expect(events.some((e) => e.assumed)).toBe(false);
+    });
+
+    it("counts an earlier failed run as help, also when the later run had only its own resumes", () => {
+      const failed = run(1, { status: "failed", finishedAt: ago(8 * HOUR) });
+      const later = run(1, { resumes: 1, resumeLog: rule(1), resumesByRule: 1 });
+      const { events } = goodOf([failed, later]);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ good: false });
+      expect(events[0]!.assumed).toBeUndefined();
+    });
+
+    it("marks a resume with no recorded maker as help that is assumed, and the window says how many", () => {
+      const old = run(1, { resumes: 1, resumeLog: [{ at, from: "a" }] });
+      const none = run(2, { resumes: 1 });
+      const fine = run(3);
+      const runs = [old, none, fine];
+      const { events } = goodOf(runs);
+      expect(events.filter((e) => e.assumed)).toHaveLength(2);
+      expect(result({ ...empty(), runs, facts: damaged(runs) }, "stories_unaided")).toMatchObject({ good: 1, bad: 2, assumed: 2 });
+      expect(result({ ...empty(), runs: [fine], facts: damaged([fine]) }, "stories_unaided")).not.toHaveProperty("assumed");
+    });
+
+    it("keeps a person's resume when the counters are missing, malformed or inconsistent", () => {
+      const bad = [
+        run(1, { resumes: Number.NaN, resumeLog: [{ at, from: "a", by: "owner" }] }),
+        run(2, { resumes: "3" as never, resumesByRule: "3" as never, resumeLog: "x" as never }),
+        run(3, { resumes: 1, resumesByRule: 5, resumeLog: [null as never, { at, from: "a", by: "owner" }] }),
+        run(4, { resumes: 2, resumesByRule: -1 }),
+      ];
+      expect(goodOf(bad).events.map((e) => e.good)).toEqual([false, false, false, false]);
+      expect(helpResumes(bad[2]!, undefined)).toEqual({ help: 1, unknown: 0 });
+      expect(helpResumes(bad[3]!, undefined)).toEqual({ help: 2, unknown: 2 });
+    });
+
+    it("counts a run with whole evidence by the evidence, not by run.json", () => {
+      const r = run(1, { resumes: 1 });
+      expect(helpResumes(r, facts([r], { [r.runId]: { resumes: 1, personResumes: 0, unknownResumes: 0 } }).get(r.runId))).toEqual({ help: 0, unknown: 0 });
+      expect(helpResumes(r, facts([r], { [r.runId]: { resumes: 1, personResumes: 1, unknownResumes: 1 } }).get(r.runId))).toEqual({ help: 1, unknown: 1 });
+    });
+
+    it("has pending stories only for help, not for its own resumes", () => {
+      const running = (over: Partial<RunSummary>) => run(1, { status: "running", finishedAt: undefined, ...over });
+      const none = new Map<string, OutcomeFacts>();
+      expect(pendingAnalysis([running({ resumes: 2, resumeLog: rule(2), resumesByRule: 2 })], none).count).toBe(0);
+      expect(pendingAnalysis([running({ resumes: 1, resumeLog: [{ at, from: "a", by: "owner" }] })], none).count).toBe(1);
+      expect(pendingAnalysis([running({ resumes: 1 })], none).count).toBe(1);
+      expect(pendingAnalysis([running({ answers: [{ at } as never] })], none).count).toBe(1);
+    });
+
+    it("says in the definition what counts", () => {
+      const text = TARGET_DEFINITIONS.find((d) => d.id === "stories_unaided")!.definition;
+      expect(text).toContain("code area");
+      expect(text).toContain("answer");
+      expect(text).toContain("1 January 2027");
+    });
   });
 
   it("counts a story whose newest run failed as bad, and leaves out one that is still open, cancelled or a pull request", () => {

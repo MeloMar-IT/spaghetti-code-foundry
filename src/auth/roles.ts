@@ -4,6 +4,7 @@ import { z } from "zod";
 import { knownWorkspace } from "../workspaces/index.js";
 import { prepareAuditBatchLocked, prepareAuditLocked, type AuditEvent, type PreparedAudit } from "./audit.js";
 import { replayGrantLinesLocked } from "./grant-lines.js";
+import { auditIdsOn } from "./audit-ids.js";
 import { readIntents, saveIntentsLocked, type Intent } from "./role-audit.js";
 import { setRoleAuditSettler } from "./role-pending.js";
 import { getRepo } from "./repos.js";
@@ -230,7 +231,8 @@ export function replayAuditsLocked(): number {
         proven = true;
       }
       const detail = intent.detail === undefined ? {} : { detail: intent.detail };
-      batch = prepareAuditBatchLocked(intent.by, [{ action: intent.action, result: "ok", target: intent.target, ...detail }], intent.time);
+      const id = intent.eventId === undefined ? {} : { id: intent.eventId };
+      batch = prepareAuditBatchLocked(intent.by, [{ action: intent.action, result: "ok", target: intent.target, ...detail, ...id }], intent.time);
       batch.write();
     } catch {
       // not lost: tried again at the next start or change. A proven intent is kept as committed.
@@ -282,10 +284,13 @@ interface AuditedChange {
  */
 function audited<T>(by: string | undefined, c: AuditedChange, change: () => T): T {
   if (by === undefined) return change();
-  const event: AuditEvent = { action: c.action, result: "ok", target: c.target, ...(c.detail === undefined ? {} : { detail: c.detail }) };
-  const log = prepareAuditLocked(by, event);
+  // the id is made before the intent is saved, so the intent and the line (also a replayed one) share it (#2132)
+  const ids = auditIdsOn();
+  const eventId = ids ? randomUUID() : undefined;
+  const event: AuditEvent = { action: c.action, result: "ok", target: c.target, ...(c.detail === undefined ? {} : { detail: c.detail }), ...(eventId === undefined ? {} : { id: eventId }) };
+  const log = prepareAuditLocked(by, event, undefined, ids);
   try {
-    const intent: Intent = { id: randomUUID(), by, time: new Date().toISOString(), action: c.action, target: c.target, ...(c.detail === undefined ? {} : { detail: c.detail }), expect: c.expect };
+    const intent: Intent = { id: randomUUID(), by, time: new Date().toISOString(), action: c.action, target: c.target, ...(c.detail === undefined ? {} : { detail: c.detail }), ...(eventId === undefined ? {} : { eventId }), expect: c.expect };
     saveIntentsLocked([...readIntents(), intent]);
     const result = change();
     try {

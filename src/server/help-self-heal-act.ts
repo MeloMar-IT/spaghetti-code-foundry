@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { MONITOR_ACTOR, writeAudit } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
-import type { Config } from "../config.js";
 import type { RunSummary } from "../engine/state.js";
 import { reserveAlone } from "../help/alone.js";
 import { ACTIONS, type About } from "../help/contract.js";
@@ -9,8 +8,8 @@ import { grantsOf } from "../help/grants.js";
 import type { Outcome } from "../help/outcome.js";
 import { FILED_BY_HEAL, healStoryDraft, hintComment, holdsPath, type CleanAnswer, type HealAction } from "../help/self-heal-answer.js";
 import { UNCONFIRMED_NOTE, dropAct, finishAct, intendAct } from "../help/self-heal-acts.js";
-import { helpPaused, type Asker } from "../help/turn.js";
-import { unexplainedFailure } from "../monitor/detectors.js";
+import { healActOn, stillFailsAt } from "../help/self-heal-runs.js";
+import type { Asker } from "../help/turn.js";
 import { ActionRefused, stepsBefore, type ActionDeps, type ProposalSource, type ProposedAction } from "./help-actions.js";
 import { aloneKeys, countsFor, runMayGoAlone, watchersRunStoryFlows } from "./help-alone.js";
 import { currentAccount } from "./help-context.js";
@@ -26,8 +25,8 @@ import { hidePaths } from "./user-view.js";
  * before the change; the outcome is never guessed.
  */
 
-export const healActOn = (config: Config): boolean =>
-  config.help.enabled && !helpPaused(config) && config.help.actions === true && config.help.act_alone === true && config.help.self_heal.enabled;
+// `healActOn` lives in `help/self-heal-runs.ts` (the record builder needs it); it is still exported from here.
+export { healActOn };
 
 /** The name a hint is signed with. */
 const SIGNER = "Self-healing";
@@ -45,6 +44,9 @@ export interface HealAttempt {
   run: RunSummary;
   /** The key of the failure in the record of self-healing. */
   key: string;
+  /** The failed step and the kind of the failure (`rule`: a fixed rule explains it); without them the key gives the step. */
+  step?: string;
+  kind?: "rule";
   answer: CleanAnswer;
   account: Asker;
 }
@@ -169,10 +171,10 @@ async function prepare(ctx: ApiContext, attempt: HealAttempt, account: User, nam
     }
   };
 
-  const failed = failedStepOf(run, attempt.key);
+  const failed = attempt.step ?? failedStepOf(run, attempt.key);
   /** Whether the step is still one before the failed step, and the run still failed at the step that was looked into. */
   const stepHolds = (now: RunSummary | undefined): boolean =>
-    !!answer.step && !!now && stepsBefore(now, failed).includes(answer.step) && unexplainedFailure(now)?.step === failed;
+    !!answer.step && !!now && stepsBefore(now, failed).includes(answer.step) && stillFailsAt(now, failed, attempt.kind);
 
   /** Whether the action may still be done: asked after every wait and before each write. Synchronous. */
   const may = (): boolean => {
@@ -203,7 +205,7 @@ async function prepare(ctx: ApiContext, attempt: HealAttempt, account: User, nam
   } else {
     if (!repo || answer.redacted) return undefined;
     about = { kind: "repo", repo };
-    draft = healStoryDraft({ run: run.runId, ...(story ? { story: `${repo}#${issue}` } : {}), flow: run.flow, step: attempt.key.slice(run.runId.length + 1), cause: answer.cause, confirmed: answer.confirmed });
+    draft = healStoryDraft({ run: run.runId, ...(story ? { story: `${repo}#${issue}` } : {}), flow: run.flow, step: failed, cause: answer.cause, confirmed: answer.confirmed, ...(attempt.kind ? { rule: true } : {}) });
     // filed only as written: no path, and nothing for the check for secrets to take out
     const filed = filedText(draft, { patterns: ctx.config().help.sensitive_patterns ?? [] }, FILED_BY_HEAL);
     if (!filed || filed.title !== draft.title || filed.body !== `${draft.text}\n\n${FILED_BY_HEAL}`) return undefined;

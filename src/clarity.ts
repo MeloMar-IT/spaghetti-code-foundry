@@ -3,7 +3,7 @@ import { needsUser } from "./your-turn.js";
 
 /**
  * The clarity measure: how long items wait for the user, and how often something waited for the user
- * without being on Your turn. Pure: the server passes in what it sees every minute.
+ * without being on Your turn (missing now, and counted in the last 30 days). Pure: the server passes in what it sees every minute.
  */
 
 export const CLARITY_VERSION = 1;
@@ -52,6 +52,10 @@ export interface ClarityState {
   misses: Miss[];
   /** Missing at the last sample, not yet counted. */
   suspects: Record<string, { status: string; since: string }>;
+  /** Since when `missedDays` counts (#2186). Both fields are set together; without them the count starts again. */
+  countSince?: string;
+  /** Misses counted per UTC day ("2026-09-25"), only the last 30 days. */
+  missedDays?: Record<string, number>;
 }
 
 export const emptyClarity = (): ClarityState => ({ version: CLARITY_VERSION, waits: [], missed: 0, misses: [], suspects: {} });
@@ -74,6 +78,9 @@ export function parseClarity(raw: unknown): ClarityState {
   const missOk = (m: unknown) => isObj(m) && isStr(m.id) && isStr(m.status) && isStr(m.since) && isStr(m.lastSeen) && (m.until === undefined || isStr(m.until));
   const suspectOk = (s: unknown) => isObj(s) && isStr(s.status) && isStr(s.since);
   if (!raw.waits.every(waitOk) || !raw.misses.every(missOk) || !Object.values(raw.suspects).every(suspectOk)) return emptyClarity();
+  // countSince and missedDays are one unit: when either is missing or bad, both go and the count restarts (the waits stay).
+  const days = validDays(raw.missedDays);
+  const since = isStr(raw.countSince) && isoDate(raw.countSince) ? raw.countSince : undefined;
   return {
     version: CLARITY_VERSION,
     updatedAt: isStr(raw.updatedAt) ? raw.updatedAt : undefined,
@@ -81,7 +88,29 @@ export function parseClarity(raw: unknown): ClarityState {
     missed: raw.missed,
     misses: raw.misses as Miss[],
     suspects: raw.suspects as ClarityState["suspects"],
+    ...(days && since ? { countSince: since, missedDays: days } : {}),
   };
+}
+
+/** A timestamp as `toISOString` writes it. */
+function isoDate(s: string): boolean {
+  const ms = Date.parse(s);
+  return !Number.isNaN(ms) && new Date(ms).toISOString() === s;
+}
+
+/** A real calendar day "YYYY-MM-DD". */
+function isDay(s: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) && isoDate(`${s}T00:00:00.000Z`);
+}
+
+function validDays(v: unknown): Record<string, number> | undefined {
+  if (!isObj(v)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, n] of Object.entries(v)) {
+    if (!isDay(k) || typeof n !== "number" || !Number.isFinite(n) || n < 0) return undefined;
+    out[k] = n;
+  }
+  return out;
 }
 
 /** An item as Your turn knows it (shown, dismissed or done-continuing). */
@@ -154,10 +183,19 @@ export interface SampleInput {
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
+const dayOf = (ms: number) => iso(ms).slice(0, 10);
+
+/** Is a day inside the window: the 30 UTC days up to and including today. */
+const inWindow = (day: string, t: number) => day > dayOf(t - WINDOW_MS) && day <= dayOf(t);
 
 /** Folds one sample (the state of the world now) into the state. Returns a new state. */
-export function sampleState(prev: ClarityState, input: SampleInput, now: Date): ClarityState {
+export function sampleState(before: ClarityState, input: SampleInput, now: Date): ClarityState {
   const t = now.getTime();
+  // No valid count yet (an old file): the count restarts; the waits stay.
+  const fresh = !before.countSince || !before.missedDays;
+  const prev: ClarityState = fresh ? { ...before, missed: 0, misses: [], suspects: {} } : before;
+  const missedDays: Record<string, number> = {};
+  for (const [d, n] of Object.entries(prev.missedDays ?? {})) if (inWindow(d, t)) missedDays[d] = n;
   const waits = prev.waits.map((w) => ({ ...w }));
   const open = new Map<string, Wait>();
   for (const w of waits) if (w.until === undefined) open.set(w.key, w);
@@ -227,6 +265,7 @@ export function sampleState(prev: ClarityState, input: SampleInput, now: Date): 
       continue;
     }
     missed++;
+    missedDays[dayOf(t)] = (missedDays[dayOf(t)] ?? 0) + 1;
     misses.push({ id: m.id, status: m.status, since: before.since, lastSeen: now_ });
   }
   // Only finished history is capped: an incident that goes on must stay, or it would be counted again.
@@ -236,7 +275,7 @@ export function sampleState(prev: ClarityState, input: SampleInput, now: Date): 
     misses.splice(old, 1);
   }
 
-  return { version: CLARITY_VERSION, updatedAt: now_, waits: keep, missed, misses, suspects };
+  return { version: CLARITY_VERSION, updatedAt: now_, waits: keep, missed, misses, suspects, countSince: fresh ? now_ : prev.countSince, missedDays };
 }
 
 export interface ClaritySummary {
@@ -246,7 +285,10 @@ export interface ClaritySummary {
   /** Half of the waits lasted this long or less (ms); the lower of the two middle ones for an even number. */
   halfMs?: number;
   longestMs?: number;
-  missed: number;
+  /** Misses counted in the last 30 days, since `countSince`. */
+  missedRecent: number;
+  /** Since when misses are counted; only given when that is less than 30 days ago. */
+  countSince?: string;
   /** Misses that are still going on. */
   missedNow: number;
   /** The newest five. */
@@ -255,15 +297,25 @@ export interface ClaritySummary {
 
 export function summarize(state: ClarityState, now: Date): ClaritySummary {
   const t = now.getTime();
-  const inWindow = state.waits.filter((w) => w.until === undefined || t - time(w.until) <= WINDOW_MS);
-  const done = inWindow.filter((w) => w.until !== undefined && !w.dismissed);
+  const recentWaits = state.waits.filter((w) => w.until === undefined || t - time(w.until) <= WINDOW_MS);
+  const done = recentWaits.filter((w) => w.until !== undefined && !w.dismissed);
   const ms = done.map((w) => w.ms ?? 0).sort((a, b) => a - b);
+  // Without a valid count start there is nothing to report yet: the first sample starts it.
+  const counted = !!state.countSince && !!state.missedDays;
+  const since = state.countSince ? time(state.countSince) : Number.NaN;
+  const missedRecent = counted
+    ? Object.entries(state.missedDays ?? {}).reduce((sum, [d, n]) => (inWindow(d, t) ? sum + n : sum), 0)
+    : 0;
+  const misses = counted
+    ? state.misses.filter((m) => m.until === undefined || t - time(m.until) <= WINDOW_MS)
+    : [];
   return {
     count: ms.length,
-    dismissed: inWindow.filter((w) => w.dismissed).length,
+    dismissed: recentWaits.filter((w) => w.dismissed).length,
     ...(ms.length ? { halfMs: ms[Math.ceil(ms.length / 2) - 1], longestMs: ms[ms.length - 1] } : {}),
-    missed: state.missed,
-    missedNow: state.misses.filter((m) => m.until === undefined).length,
-    misses: state.misses.slice(-5).reverse(),
+    missedRecent,
+    ...(counted && state.countSince && !Number.isNaN(since) && t - since < WINDOW_MS ? { countSince: state.countSince } : {}),
+    missedNow: misses.filter((m) => m.until === undefined).length,
+    misses: misses.slice(-5).reverse(),
   };
 }

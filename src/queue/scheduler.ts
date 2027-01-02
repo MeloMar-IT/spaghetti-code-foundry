@@ -22,6 +22,7 @@ import { aiAccountIdsOf, type RunAiAccounts } from "../auth/ai-accounts.js";
 import { projectDailyBudget as storedProjectBudget } from "../auth/repos.js";
 import type { AutonomyLevel } from "../governance/autonomy.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
+import { platformHostOf } from "../code-platforms/project.js";
 
 /**
  * A schedule chore of a watcher (the daily release, the daily report): `watcher <id> schedule`. Chores have their own lane:
@@ -46,10 +47,10 @@ const CAP_RECHECK_MS = 30_000;
 
 export type Job =
   | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** The connector ids the watcher allows (#1739); checked again by runFlow. */ connectors?: string[];/** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
-  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The one retry after the container service came back (#1600): the run records it when it starts. */ dependencyRetry?: true; /** A person caused this resume (#1568). */ healer?: "owner"; /** The pause of a waiting restart this resume was queued with (#1588). */ pause?: RestartPauseIntent | undefined };
+  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The one retry after the container service came back (#1600): the run records it when it starts. */ dependencyRetry?: true; /** owner: a person caused this resume (#1568); rule: the scheduler queued it itself (#2169). */ healer?: HealedBy; /** The pause of a waiting restart this resume was queued with (#1588). */ pause?: RestartPauseIntent | undefined };
 
 /** Who started a queued resume, for the run's healing record; nothing when the actor says it. */
-function healerOption(jobHealer: "owner" | undefined, source: string | undefined): { healer?: HealedBy } {
+function healerOption(jobHealer: HealedBy | undefined, source: string | undefined): { healer?: HealedBy } {
   const healer = healerOfQueued(jobHealer, actorOf(source).kind === "watcher");
   return healer ? { healer } : {};
 }
@@ -87,10 +88,10 @@ export interface QueuedJob {
 }
 
 /** The level a run job has now, or undefined for a resume or when a store has a problem. Never throws. */
-function levelAtQueue(job: Job): AutonomyLevel | undefined {
+function levelAtQueue(job: Job, host?: string): AutonomyLevel | undefined {
   if (job.kind !== "run") return undefined;
   try {
-    const r = runAutonomyAtStart({ githubRepo: job.vars.github_repo ?? job.flow.vars?.github_repo, flow: job.flow.name });
+    const r = runAutonomyAtStart({ githubRepo: job.vars.github_repo ?? job.flow.vars?.github_repo, flow: job.flow.name, host });
     return r.problems.length ? undefined : r.autonomy.level;
   } catch {
     return undefined;
@@ -588,9 +589,18 @@ export class Scheduler {
       if (job.kind === "resume") return queuedWorkspace({ workspace: loadRun(this.o.runsDir, job.runId)?.workspace });
       if (validWorkspaceId(given)) return given;
       const vars = job.kind === "run" && job.frozenVars ? job.vars : effectiveVars(job.flow, job.repo, job.vars);
-      return workspaceForJob({ githubRepo: vars.github_repo, owner });
+      return workspaceForJob({ githubRepo: vars.github_repo, owner, host: this.platformHostFor(vars.github_repo) });
     } catch {
       return DEFAULT_WORKSPACE;
+    }
+  }
+
+  /** The listed host of the plugin platform a repository is on (#2008); undefined for GitHub, or when the config cannot be read. Never throws. */
+  private platformHostFor(repo: string | undefined): string | undefined {
+    try {
+      return platformHostOf(this.o.config(), repo)?.host;
+    } catch {
+      return undefined;
     }
   }
 
@@ -618,7 +628,7 @@ export class Scheduler {
     if (!knownWorkspace(workspace)) throw new Error(WORKSPACE_REMOVED);
     // the id is looked up here, once, and never taken from the caller: a file edited while the job waits keeps its id
     const flowId = job.kind === "run" && !this.o.localTest ? flowFileId(job.flow, job.repo) : undefined;
-    const autonomy = levelAtQueue(job);
+    const autonomy = levelAtQueue(job, job.kind === "run" ? this.platformHostFor(job.vars.github_repo ?? job.flow.vars?.github_repo) : undefined);
     const q: QueuedJob = {
       runId,
       job,
@@ -805,7 +815,7 @@ export class Scheduler {
     a.savedAhead = true;
     this.unsavedResumes.set(runId, a.queued);
     this.enqueue({
-      runId, job: a.pause ? { kind: "resume", runId, pause: a.pause } : { kind: "resume", runId }, lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, repoLock,
+      runId, job: a.pause ? { kind: "resume", runId, healer: "rule", pause: a.pause } : { kind: "resume", runId, healer: "rule" }, lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, repoLock,
       enqueuedAt: new Date().toISOString(),
     });
     this.saveResumes();
@@ -854,7 +864,7 @@ export class Scheduler {
         if (this.isQueued(runId)) this.persist(); // put() queues the job before it writes the file
         else {
           const { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, afterRun } = q;
-          this.put({ kind: "resume", runId }, { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, ...(afterRun ? { afterRun } : {}) });
+          this.put({ kind: "resume", runId, healer: "rule" }, { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, ...(afterRun ? { afterRun } : {}) });
         }
       } catch (e) {
         // another process drives the run now: it is left to that process, and the restart does not wait for it
@@ -1474,7 +1484,7 @@ export class Scheduler {
         // a removed workspace is read-only: a resume of it could never be saved, and would hold every restart
         if (!run || !knownWorkspace(queuedWorkspace(run))) continue;
         const { runId, source, owner, workspace } = run;
-        this.resumeAfterArea({ runId, job: { kind: "resume", runId }, source, owner, workspace, enqueuedAt: new Date().toISOString() }, run, report);
+        this.resumeAfterArea({ runId, job: { kind: "resume", runId, healer: "rule" }, source, owner, workspace, enqueuedAt: new Date().toISOString() }, run, report);
       } catch (e) {
         report(`✘ could not look whether run ${b.runId} still waits for its code area: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -1579,7 +1589,7 @@ export class Scheduler {
       return;
     }
     if (this.isQueued(q.runId)) return;
-    this.unsavedResumes.set(q.runId, { ...q, job: { kind: "resume", runId: q.runId }, afterRun: holder });
+    this.unsavedResumes.set(q.runId, { ...q, job: { kind: "resume", runId: q.runId, healer: "rule" }, afterRun: holder });
     if (!this.saveResumes()) log(`✘ the resume after the other run is not saved yet; a restart waits until it is`);
   }
 

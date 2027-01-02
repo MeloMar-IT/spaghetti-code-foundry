@@ -134,6 +134,7 @@ Usage:
   scf user break-glass <e-mail> on|off           Mark the emergency local admin
   scf user block <e-mail> [--stop-work] | unblock <e-mail>   Block or unblock an account
   scf user delete <e-mail>                       Delete an account and wipe its stored credentials
+  scf audit ids on --older-versions-read-ids | off | status   Add an id to each new audit line (for a SIEM); on only when no older version reads this data
   scf watchers downgrade                         Prepare repo-watchers.json for the version before pr-review watchers
   scf watchers downgrade-undo [--discard <id>]   Put the saved watchers and options back after the upgrade
   scf workspaces downgrade                       Prepare config.yaml for the version before team review rules
@@ -332,6 +333,7 @@ async function main(argv: string[]): Promise<number> {
       "codex-bin": { type: "string" },
       "gh-bin": { type: "string" },
       reason: { type: "string" },
+      "older-versions-read-ids": { type: "boolean" },
       replacement: { type: "string" },
       global: { type: "boolean" },
       force: { type: "boolean" },
@@ -1034,6 +1036,13 @@ async function main(argv: string[]): Promise<number> {
       const { userCommand, terminalIo } = await import("./auth/cli.js");
       const { help: _h, ...given } = values;
       return userCommand({ positionals: positionals.slice(1), values: given }, terminalIo());
+    }
+
+    case "audit": {
+      const { auditCommand } = await import("./auth/audit-ids-cli.js");
+      const { terminalIo } = await import("./auth/cli.js");
+      const { help: _h, ...given } = values;
+      return auditCommand({ positionals: positionals.slice(1), values: given }, terminalIo());
     }
 
     case "watchers": {
