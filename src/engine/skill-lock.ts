@@ -25,7 +25,7 @@ import {
 } from "../skills/run-lock.js";
 import { checkSkillTools, type SessionTools, type SkillToolNeed, type ToolCheck } from "../skills/tool-policy.js";
 import type { Engine } from "./execute.js";
-import { gatherProvenance } from "../evidence/provenance.js";
+import { gatherProvenance, startBlockProvenance } from "../evidence/provenance.js";
 import { DRIVER_LOST } from "./run-driver.js";
 
 // The skill lock of a run, made at the first agent step after a checked plan (or a plan record carried at plan_check) and verified before every agent session.
@@ -343,6 +343,8 @@ function ensure(engine: LockEngine, deps: SkillLockDeps, out?: EnsureOut): strin
     s.skillLock = runSkillLockSummary(built, lockDigest);
     engine.save();
     // the lock this run uses was made or replaced: the setup is recorded again with its hash (#2108); never throws
+    // the block folders are checked again in the background; until that has finished, `blocks` is "unknown" rather than a stale list (#2160)
+    startBlockProvenance(s.repo);
     engine.evidence?.provenance(gatherProvenance(s, { inContainer: engine.container !== undefined, claudeBin: engine.claudeBin, codexBin: engine.codexBin, cwd: s.workdir, ...(engine.policy ? { policy: engine.policy } : {}) }));
     engine.log(
       built.skills.length === 0

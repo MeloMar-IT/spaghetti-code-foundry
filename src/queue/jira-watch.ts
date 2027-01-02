@@ -4,10 +4,13 @@ import { answerWaitKey } from "../engine/runner.js";
 import type { RunStatus, RunSummary } from "../engine/state.js";
 import { errorLine } from "../errors.js";
 import { MAX_COMMENTS, isAfterCursor, type WorkComment, type WorkCursor, type WorkItem, type WorkSourceHandle } from "../work-sources/contract.js";
+import { join } from "node:path";
+import { factoryHome } from "../home.js";
 import { JIRA_POST_LOG_RUNS, JiraPostLog, jiraPostsFile } from "./jira-post-log.js";
 import {
-  jiraAnswerBy, jiraAnswerText, jiraCommentRef, pendingNotes, pendingRef, questionRound, rejectedOf, withRejected,
-  repliesAfter, savedRefs, jiraLockKey, jiraMarker, ticketKeyOf, type IgnoredKind, type JiraPerson,
+  JIRA_TRACKER, jiraAnswerBy, jiraAnswerText, pendingNotes, pendingRef, questionRound, rejectedOf, withRejected,
+  repliesAfter, savedRefs, jiraLockKey, jiraMarker, ticketKeyOf, trackerCommentRef, trackerLockKey, trackerMarker,
+  type IgnoredKind, type JiraPerson, type Tracker,
 } from "./jira-replies.js";
 import { approvalPhase, approvalPost, type JiraApprovalDeps } from "./jira-approvals.js";
 import { JIRA_NOTE_PHASE_MS, drainNotes, noteBudget, noteIgnored, type NoteBudget, type NoteDeps, type NoteLock, type NoteLog } from "./jira-notes.js";
@@ -26,7 +29,7 @@ export const JIRA_SOURCE_NAME = "jira";
 export const JIRA_LIST_LIMIT = 100;
 /** When every ticket of a full list has a run already, the next list asks for twice as many, up to this many. */
 export const JIRA_LIST_MAX = 800;
-const LIST_FULL = `Jira: the oldest ${JIRA_LIST_MAX} open tickets of this watcher all have a run or cannot start; later tickets wait. Close finished tickets or remove their label`;
+const listFull = (t: Tracker): string => `${t.label}: the oldest ${JIRA_LIST_MAX} open ${t.item}s of this watcher all have a run or cannot start; later ${t.item}s wait. Close finished ${t.item}s or remove their label`;
 export const JIRA_RETRY_BASE_MS = 60_000;
 export const JIRA_RETRY_MAX_MS = 3_600_000;
 export const JIRA_POSTS_PER_CHECK = 20;
@@ -40,17 +43,32 @@ export const JIRA_READ_FAILS_PER_CHECK = 3;
 /** The most tickets with a read backoff that are remembered. */
 export const JIRA_READ_RETRY_MAX = 1000;
 export const JIRA_CURSOR_IDS_MAX = 1000;
-const READS_TIMED_OUT = "Jira: the time for reading tickets in this check is used up; the other tickets wait for the next check";
-const CURSOR_TIE = `Jira: more than ${JIRA_CURSOR_IDS_MAX} tickets share one creation time; discovery starts again at the oldest ticket`;
+const readsTimedOut = (t: Tracker): string => `${t.label}: the time for reading ${t.item}s in this check is used up; the other ${t.item}s wait for the next check`;
+const cursorTie = (t: Tracker): string => `${t.label}: more than ${JIRA_CURSOR_IDS_MAX} ${t.item}s share one creation time; discovery starts again at the oldest ${t.item}`;
 
-const SOURCE_RE = /^watcher ([\w-]+) jira #(\d+)$/;
 const PR_URL_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/;
 
+/** The source text of a run this watcher started for an item. */
+export const trackerRunSource = (t: Tracker, watcherId: string, id: number): string => `watcher ${watcherId} ${t.name} #${id}`;
 /** The source text of a run this watcher started for a ticket. */
-export const jiraRunSource = (watcherId: string, ticketId: number): string => `watcher ${watcherId} jira #${ticketId}`;
-/** The status the watcher asks the work source for: the assignee (`assignee:<account id>`) or the label. */
+export const jiraRunSource = (watcherId: string, ticketId: number): string => trackerRunSource(JIRA_TRACKER, watcherId, ticketId);
+/** The status the watcher asks the work source for: the assignee (`assignee:<id>`) or the label. */
+export function trackerTrigger(t: Tracker, cfg: Pick<WatcherConfig, "label" | "jira_assignee" | "linear_assignee">): string {
+  const assignee = t.name === "linear" ? cfg.linear_assignee : cfg.jira_assignee;
+  return assignee !== undefined ? `assignee:${assignee}` : cfg.label;
+}
 export function jiraTrigger(cfg: Pick<WatcherConfig, "label" | "jira_assignee">): string {
-  return cfg.jira_assignee !== undefined ? `assignee:${cfg.jira_assignee}` : cfg.label;
+  return trackerTrigger(JIRA_TRACKER, cfg);
+}
+
+/** The post log file of a Linear watcher. */
+export const linearPostsFile = (watcherId: string): string => join(process.env.FACTORY_HOME ?? factoryHome(), "linear-posts", `${encodeURIComponent(watcherId)}.json`);
+/**
+ * The post log of a watcher. Jira keeps its compacting log. Linear uses the strict log: its comment ids have no order, so each keeps an
+ * exact key, and a file that cannot be read is never overwritten (the watcher stops and says so).
+ */
+export function openTrackerPostLog(t: Tracker, watcherId: string): JiraPostLog {
+  return t.name === "linear" ? new JiraPostLog(linearPostsFile(watcherId), "Linear post log", true) : new JiraPostLog(jiraPostsFile(watcherId));
 }
 
 const CUT_NOTE = `(The ticket text was cut: it is longer than ${JIRA_TASK_MAX_BYTES} bytes.)`;
@@ -95,10 +113,15 @@ export interface JiraRunRef {
  * is not 0 the list cannot prove that a ticket has no run, so nothing new is started.
  */
 export function jiraRuns(s: Pick<Scheduler, "runsMatching" | "queue">): { runs: JiraRunRef[]; unreadable: number } {
-  const { found, unreadable } = s.runsMatching((b) => SOURCE_RE.test(b.source ?? ""));
+  return trackerRuns(JIRA_TRACKER, s);
+}
+
+/** The same for the runs of the watchers of one tracker. */
+export function trackerRuns(t: Tracker, s: Pick<Scheduler, "runsMatching" | "queue">): { runs: JiraRunRef[]; unreadable: number } {
+  const { found, unreadable } = s.runsMatching((b) => t.sourceRe.test(b.source ?? ""));
   const byId = new Map<string, JiraRunRef>();
   const ref = (source: string | undefined) => {
-    const m = SOURCE_RE.exec(source ?? "");
+    const m = t.sourceRe.exec(source ?? "");
     const ticketId = Number.parseInt(m?.[2] ?? "", 10);
     return m && Number.isSafeInteger(ticketId) ? { watcherId: m[1]!, ticketId } : undefined;
   };
@@ -134,10 +157,10 @@ const part = (text: string): string => redactText(text).trim().slice(0, JIRA_COM
 const PLAN_LINES = /^(PLAN_STATUS|ROUTE):.*$/gm;
 
 /** What a run has to say to its ticket now, in the order it is posted. A cancelled run says nothing. */
-export function postsWanted(ref: JiraRunRef, run: RunSummary | undefined, link?: string): JiraPost[] {
+export function postsWanted(ref: JiraRunRef, run: RunSummary | undefined, link?: string, t: Tracker = JIRA_TRACKER): JiraPost[] {
   if (ref.status === "cancelled" || run?.status === "cancelled") return [];
   const where = link ? `\n\nRun: ${link}` : "";
-  const posts: JiraPost[] = [{ key: "started", body: `🤖 Spaghetti Code Foundry started work on this ticket.${where}`, transition: "started" }];
+  const posts: JiraPost[] = [{ key: "started", body: `🤖 Spaghetti Code Foundry started work on this ${t.item}.${where}`, transition: "started" }];
   if (!run) return posts;
   const resumes = run.resumes ?? 0;
   const plan = [...run.history].reverse().find((r) => r.id === "plan" && r.ok && r.output);
@@ -148,19 +171,19 @@ export function postsWanted(ref: JiraRunRef, run: RunSummary | undefined, link?:
   if (run.status === "stopped" && last?.id === "ask_for_info") {
     posts.push({
       key: `needs_info-${resumes}`,
-      body: `🤖 Spaghetti Code Foundry needs more information before it can work on this ticket:\n\n${part(last.output)}\n\nAnswer in a comment on this ticket; the run goes on at the next check. Only comments by people whose Jira account is mapped to a Foundry account count. You can also answer on the run page.${where}`,
+      body: `🤖 Spaghetti Code Foundry needs more information before it can work on this ${t.item}:\n\n${part(last.output)}\n\nAnswer in a comment on this ${t.item}; the run goes on at the next check. Only comments by people whose ${t.account} is mapped to a Foundry account count. You can also answer on the run page.${where}`,
     });
   }
   if (run.status === "succeeded") {
     const pr = run.outputs?.pull_request;
     const summary = [...run.history].reverse().find((r) => r.id === "implement" && r.ok && r.output);
-    const lines = ["🤖 Spaghetti Code Foundry finished work on this ticket."];
+    const lines = [`🤖 Spaghetti Code Foundry finished work on this ${t.item}.`];
     if (typeof pr === "string" && PR_URL_RE.test(pr.trim())) lines.push("", `Pull request: ${pr.trim()}`);
     if (summary) lines.push("", part(summary.output));
     posts.push({ key: "done", body: `${lines.join("\n")}${where}`, transition: "done" });
   }
   if (run.status === "failed" && !ref.interrupted) {
-    posts.push({ key: `failed-${resumes}`, body: `🤖 Spaghetti Code Foundry could not finish this ticket: ${part(errorLine(run.reason)) || "the run failed"}${where}` });
+    posts.push({ key: `failed-${resumes}`, body: `🤖 Spaghetti Code Foundry could not finish this ${t.item}:${part(errorLine(run.reason)) || "the run failed"}${where}` });
   }
   return posts;
 }
@@ -172,6 +195,8 @@ export interface JiraDiscovery {
 }
 
 export interface JiraCheckDeps {
+  /** The tracker this watcher reads (Jira when missing): its name in markers, lock keys, refs and texts. */
+  tracker?: Tracker;
   source: WorkSourceHandle;
   watcherId: string;
   repo: string;
@@ -263,6 +288,7 @@ const undelivered = (d: JiraCheckDeps, runId: string, wanted: JiraPost[]): numbe
 
 /** One run's posts and transitions. Returns true when every one is delivered. */
 async function deliver(d: JiraCheckDeps, ref: JiraRunRef, wanted: JiraPost[]): Promise<boolean> {
+  const t = d.tracker ?? JIRA_TRACKER;
   const first = await d.source.read(ref.ticketId);
   if (!d.alive()) return false;
   const target = (p: JiraPost) => targetOf(d, p);
@@ -274,14 +300,14 @@ async function deliver(d: JiraCheckDeps, ref: JiraRunRef, wanted: JiraPost[]): P
   const latest = wanted.filter((p) => target(p) !== undefined).at(-1);
   for (const p of wanted) {
     if (!d.posts.has(ref.runId, p.key)) {
-      const marker = jiraMarker(ref.runId, key, p.key);
+      const marker = trackerMarker(t, ref.runId, key, p.key);
       // our own comment with exactly this marker: posted before (a lost log, a lost answer)
       if (!first.comments.some((c) => c.mine && c.body.includes(marker))) {
         // the plugin hands over the oldest comments only: a marker beyond them cannot be seen, so a repost could be a second one
         if (first.comments.length >= MAX_COMMENTS) throw new Error("the ticket has too many comments to look for a marker safely");
         if (!d.alive()) return false;
         await d.source.postComment(ref.ticketId, `${p.body}\n\n${marker}`);
-        d.act(`Jira ${key}: posted ${p.key}`);
+        d.act(`${t.label} ${key}: posted ${p.key}`);
       }
       d.posts.add(ref.runId, p.key);
     }
@@ -320,7 +346,7 @@ async function deliver(d: JiraCheckDeps, ref: JiraRunRef, wanted: JiraPost[]): P
           continue;
         }
       }
-      d.actOnce(`Jira ${key}: the ticket did not move to "${to}"; use the plugin's status names in jira_transitions`);
+      d.actOnce(`${t.label} ${key}: the ${t.item} did not move to "${to}"; use the plugin's status names in ${t.name}_transitions`);
     }
   }
   return undelivered(d, ref.runId, wanted) === 0;
@@ -328,6 +354,7 @@ async function deliver(d: JiraCheckDeps, ref: JiraRunRef, wanted: JiraPost[]): P
 
 /** Delivers the posts that are due for this watcher's runs. A failure is said and never stops the next run or the start phase. */
 async function postPhase(d: JiraCheckDeps): Promise<void> {
+  const t = d.tracker ?? JIRA_TRACKER;
   const deadline = d.now() + JIRA_POST_PHASE_MS;
   const keep = new Set<string>();
   let worked = 0;
@@ -353,8 +380,8 @@ async function postPhase(d: JiraCheckDeps): Promise<void> {
     try {
       if (ref.updatedAt !== undefined && ref.status !== "queued" && ref.status !== "active" && d.seen.get(ref.runId) === ref.updatedAt) continue;
       const run = d.getRun(ref.runId);
-      const ask = d.approvals && run ? approvalPost(run, d.runLink(ref.runId)) : undefined;
-      const wanted = [...postsWanted(ref, run, d.runLink(ref.runId)), ...(ask ? [ask] : [])];
+      const ask = d.approvals && run ? approvalPost(run, d.runLink(ref.runId), t) : undefined;
+      const wanted = [...postsWanted(ref, run, d.runLink(ref.runId), t), ...(ask ? [ask] : [])];
       if (undelivered(d, ref.runId, wanted) === 0) {
         if (ref.updatedAt !== undefined) d.seen.set(ref.runId, ref.updatedAt);
         continue;
@@ -368,7 +395,7 @@ async function postPhase(d: JiraCheckDeps): Promise<void> {
       } else if (d.alive()) later();
     } catch (e) {
       later();
-      d.actOnce(`Jira: the posts of run ${ref.runId} could not be delivered: ${failure(e)}`);
+      d.actOnce(`${t.label}: the posts of run ${ref.runId} could not be delivered: ${failure(e)}`);
     }
   }
   // the notes of ignored comments and the rejected replies of a run that still waits for an answer are needed at every check
@@ -379,7 +406,7 @@ async function postPhase(d: JiraCheckDeps): Promise<void> {
     if (pendingNotes(keys).length > 0 || (!x.archived && (x.status === "stopped" || x.status === "waiting") && notes)) keep.add(x.runId);
   }
   d.posts.prune(keep);
-  if (d.posts.problem) d.actOnce(`Jira: ${d.posts.problem}`);
+  if (d.posts.problem) d.actOnce(`${t.label}: ${d.posts.problem}`);
 }
 
 /** The most tickets one check reads for replies (the next check goes on after them). */
@@ -395,8 +422,8 @@ export interface JiraReplyDeps extends NoteLog {
   answer(o: { runId: string; ticketId: number; text: string; by: string; comments: string[]; waitKey: string }): "saved" | "too long" | { refused: string };
   /** Queues the resume of an answer that was saved before a crash, only while the run is still in that round. Returns "queued", or why not. */
   replay(o: { runId: string; ticketId: number; waitKey: string; ref: string }): string;
-  /** Whether this Foundry account may answer this run (the run's owner, as on the run page). */
-  mayAnswer(runId: string, userId: string): boolean;
+  /** Whether this Foundry account may answer this run (the run's owner, as on the run page). May wait (a Linear watcher checks the rights too). */
+  mayAnswer(runId: string, userId: string): boolean | Promise<boolean>;
   /** Where the next check goes on (an index into the waiting runs, by run id). */
   cursor: { value: number };
   /** The run the note drain worked on last (in memory): the next check starts with the run after it. */
@@ -407,13 +434,14 @@ export interface JiraReplyDeps extends NoteLog {
 
 /** Takes the replies on the tickets of this watcher's stopped runs: a reply by a mapped person is the run's answer. A failure of one run never stops the next. */
 async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps, nd: NoteDeps, budget: NoteBudget): Promise<void> {
+  const t = d.tracker ?? JIRA_TRACKER;
   const own = d.runs();
   const waiting = own.runs
     .filter((x) => x.watcherId === d.watcherId && x.status === "stopped" && !x.archived)
     .sort((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
   if (waiting.length === 0) return;
   if (own.unreadable > 0) {
-    d.actOnce("no Jira replies taken: some run records cannot be read");
+    d.actOnce(`no ${t.label} replies taken: some run records cannot be read`);
     return;
   }
   const end = Math.min(d.now() + JIRA_REPLY_PHASE_MS, d.deadline ?? Number.POSITIVE_INFINITY);
@@ -431,7 +459,7 @@ async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps, nd: NoteDeps, budg
     if (!run || round === undefined) continue;
     const hold = d.holdReason();
     if (hold) {
-      d.actOnce(`no Jira replies taken: ${hold}`);
+      d.actOnce(`no ${t.label} replies taken: ${hold}`);
       return;
     }
     reads++;
@@ -448,14 +476,14 @@ async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps, nd: NoteDeps, budg
       if (got.comments.length >= MAX_COMMENTS) throw new Error("the ticket has too many comments to read the replies safely");
       const saved = savedRefs(run);
       const rejected = rejectedOf(d.posts.keys(ref.runId));
-      const fresh = repliesAfter(got.comments, jiraMarker(ref.runId, key, `needs_info-${round}`))
-        .filter((c) => !saved.has(jiraCommentRef(ref.ticketId, c.id)) && !rejected(c.id));
+      const fresh = repliesAfter(got.comments, trackerMarker(t, ref.runId, key, `needs_info-${round}`))
+        .filter((c) => !saved.has(trackerCommentRef(t, ref.ticketId, c.id)) && !rejected(c.id));
       const used: { comment: WorkComment; person: JiraPerson }[] = [];
       const ignored: { comment: WorkComment; kind: IgnoredKind }[] = [];
       for (const c of fresh) {
         const person = c.authorId === undefined ? undefined : r.person(c.authorId); // throws: the answers wait, nothing is noted
         if (!person) ignored.push({ comment: c, kind: "unmapped" });
-        else if (!r.mayAnswer(ref.runId, person.userId)) ignored.push({ comment: c, kind: "not-owner" });
+        else if (!(await r.mayAnswer(ref.runId, person.userId))) ignored.push({ comment: c, kind: "not-owner" });
         else used.push({ comment: c, person });
       }
       const noted = await noteIgnored(nd, r, ref.runId, ignored, budget);
@@ -466,8 +494,8 @@ async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps, nd: NoteDeps, budg
       // A record that could not be written yet is "later" too. A delivery that failed with everything recorded, or a record that can never
       // fit ("failed"), is reported there and tried again by the drain: the answer goes ahead.
       if (noted === "later") continue;
-      if (d.isLocked(jiraLockKey(d.repo, ref.ticketId))) continue;
-      const pending = used.length === 0 ? pendingRef(run, ref.ticketId) : undefined;
+      if (d.isLocked(trackerLockKey(t, d.repo, ref.ticketId))) continue;
+      const pending = used.length === 0 ? pendingRef(run, ref.ticketId, t) : undefined;
       if (used.length === 0 && pending === undefined) continue;
       if (answered >= d.maxPerTick) continue;
       if (pending !== undefined) {
@@ -475,52 +503,60 @@ async function replyPhase(d: JiraCheckDeps, r: JiraReplyDeps, nd: NoteDeps, budg
         const result = r.replay({ runId: ref.runId, ticketId: ref.ticketId, waitKey, ref: pending });
         if (result === "queued") {
           answered++;
-          d.act(`Jira ${key}: resumed run ${ref.runId} with the answer saved before`);
+          d.act(`${t.label} ${key}: resumed run ${ref.runId} with the answer saved before`);
         } else {
-          d.actOnce(`Jira ${key}: run ${ref.runId} was not resumed: ${result}`);
+          d.actOnce(`${t.label} ${key}: run ${ref.runId} was not resumed: ${result}`);
         }
         continue;
       }
       const result = r.answer({
-        runId: ref.runId, ticketId: ref.ticketId, text: jiraAnswerText(used), by: jiraAnswerBy(used),
-        comments: used.map((u) => jiraCommentRef(ref.ticketId, u.comment.id)), waitKey,
+        runId: ref.runId, ticketId: ref.ticketId, text: jiraAnswerText(used, t), by: jiraAnswerBy(used),
+        comments: used.map((u) => trackerCommentRef(t, ref.ticketId, u.comment.id)), waitKey,
       });
       if (result === "saved") {
         answered++;
-        d.act(`Jira ${key}: answer of ${used.length} comment${used.length === 1 ? "" : "s"} → run ${ref.runId} resumes`);
+        d.act(`${t.label} ${key}: answer of ${used.length} comment${used.length === 1 ? "" : "s"} → run ${ref.runId} resumes`);
       } else if (result === "too long") {
         // these replies are superseded: a shorter reply is then answered alone, and they are not counted again
         if (d.posts.replace(ref.runId, withRejected(d.posts.keys(ref.runId), used.map((u) => u.comment.id), got.comments.map((c) => c.id)))) {
-          d.actOnce(`Jira ${key}: the answer is too long for run ${ref.runId}; the comments are not used, a shorter reply is`);
+          d.actOnce(`${t.label} ${key}: the answer is too long for run ${ref.runId}; the comments are not used, a shorter reply is`);
         } else {
-          d.actOnce(`Jira ${key}: ${d.posts.problem ?? "the Jira post log cannot be written"}; the answer for run ${ref.runId} waits`);
+          d.actOnce(`${t.label} ${key}: ${d.posts.problem ?? `the ${t.label} post log cannot be written`}; the answer for run ${ref.runId} waits`);
         }
       } else {
-        d.actOnce(`Jira ${key}: the answer for run ${ref.runId} was not taken: ${result.refused}`);
+        d.actOnce(`${t.label} ${key}: the answer for run ${ref.runId} was not taken: ${result.refused}`);
       }
     } catch (e) {
       if (!d.alive()) return;
-      d.actOnce(`Jira: the replies of run ${ref.runId} could not be read: ${failure(e)}`);
+      d.actOnce(`${t.label}: the replies of run ${ref.runId} could not be read: ${failure(e)}`);
     }
   }
 }
 
 /** One check of a Jira watcher: first the posts that are due, then the replies to questions, then new runs. Rejects when the Jira listing failed or the check was given up. */
 export async function checkJira(d: JiraCheckDeps): Promise<void> {
+  const t = d.tracker ?? JIRA_TRACKER;
+  // A strict post log that cannot be read is never overwritten: without it no post, answer, approval or start can be made once only.
+  const blocked = (): boolean => {
+    if (!d.posts.blocked) return false;
+    d.actOnce(`${t.label}: ${d.posts.problem ?? `the ${t.label} post log cannot be read`}; nothing is posted, answered, approved or started until it is fixed`);
+    return true;
+  };
+  if (blocked()) return;
   await postPhase(d);
-  if (!d.alive()) return;
+  if (!d.alive() || blocked()) return;
   if (d.replies) {
     // the pending notes of every run go first: a run that finished or was archived still gets its note
     // one budget for the drain and the reply phase: a check writes a bounded number of notes and goes on at the next check
     const budget = noteBudget(Math.min(d.now() + JIRA_NOTE_PHASE_MS, d.deadline ?? Number.POSITIVE_INFINITY));
-    const nd: NoteDeps = { posts: d.posts, actOnce: d.actOnce, alive: d.alive, now: d.now, lock: d.replies.noteLock };
+    const nd: NoteDeps = { posts: d.posts, actOnce: d.actOnce, alive: d.alive, now: d.now, lock: d.replies.noteLock, tracker: t };
     await drainNotes(nd, d.replies, d.runs().runs.filter((x) => x.watcherId === d.watcherId).map((x) => x.runId), { budget, cursor: d.replies.noteCursor });
-    if (!d.alive()) return;
+    if (!d.alive() || blocked()) return;
     await replyPhase(d, d.replies, nd, budget);
-    if (!d.alive()) return;
+    if (!d.alive() || blocked()) return;
     if (d.approvals) {
       await approvalPhase(d, d.replies, d.approvals, nd, budget);
-      if (!d.alive()) return;
+      if (!d.alive() || blocked()) return;
     }
   }
 
@@ -547,31 +583,31 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
     const cursor = page;
     if (cursor && !items.every((it) => isAfterCursor(it, cursor))) {
       // the source ignored the cursor: only the oldest tickets can be reached, as before
-      d.actOnce(LIST_FULL);
+      d.actOnce(listFull(t));
       keepCursor(undefined);
       break;
     }
     const before = d.runs();
     if (before.unreadable > 0) {
-      d.actOnce("no new Jira runs: some run records cannot be read");
+      d.actOnce(`no new ${t.label} runs: some run records cannot be read`);
       return;
     }
     for (const listed of items) {
       if (started >= d.maxPerTick) break;
       if (listed.state !== "open" || listed.statuses.some((s) => excluded.has(s.toLowerCase()))) continue;
-      if (hasRun(before.runs, listed.id) || d.isLocked(jiraLockKey(d.repo, listed.id))) continue;
+      if (hasRun(before.runs, listed.id) || d.isLocked(trackerLockKey(t, d.repo, listed.id))) continue;
       if (tried.has(listed.id)) continue; // read already in this check
       const wait = d.readRetry.get(listed.id);
       // a ticket whose read failed waits; after enough failures in this check, so do the ones that failed in earlier checks
       if (wait && (wait.until > d.now() || failedReads >= JIRA_READ_FAILS_PER_CHECK)) continue;
       const hold = d.holdReason();
       if (hold) {
-        d.actOnce(`no new Jira runs: ${hold}`);
+        d.actOnce(`no new ${t.label} runs: ${hold}`);
         return;
       }
       if (d.now() >= readsEnd) {
         outOfTime = true;
-        d.actOnce(READS_TIMED_OUT);
+        d.actOnce(readsTimedOut(t));
         break;
       }
       tried.add(listed.id);
@@ -584,7 +620,7 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
         failedReads++;
         noteReadFailure(d.readRetry, listed.id, d.now());
         errors.push(e);
-        d.actOnce(`Jira ticket ${listed.id} could not be read: ${failure(e)}`);
+        d.actOnce(`${t.label} ${t.item} ${listed.id} could not be read: ${failure(e)}`);
         continue;
       }
       if (!d.alive()) throw new Error("this check was given up");
@@ -595,22 +631,22 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
       if (!now.some((s) => sameName(s, d.trigger)) || now.some((s) => excluded.has(s.toLowerCase()))) continue;
       const key = ticketKeyOf(ticket.item.title);
       if (!key) {
-        d.actOnce(`Jira ticket ${listed.id} has no key in its title; it is skipped`);
+        d.actOnce(`${t.label} ${t.item} ${listed.id} has no key in its title; it is skipped`);
         continue;
       }
       // Nothing awaits between this look at the runs and the start: a second check sees the queued run.
       const fresh = d.runs();
-      if (fresh.unreadable > 0 || hasRun(fresh.runs, listed.id) || d.isLocked(jiraLockKey(d.repo, listed.id))) continue;
+      if (fresh.unreadable > 0 || hasRun(fresh.runs, listed.id) || d.isLocked(trackerLockKey(t, d.repo, listed.id))) continue;
       const runId = d.start({ ticketId: listed.id, ticket: key, task: ticketText(ticket) });
       started++;
-      d.act(`Jira ${key} → run ${runId}`);
+      d.act(`${t.label} ${key} → run ${runId}`);
     }
     // Out of time or runs: the cursor stays as it is, and the next check goes on from there.
     if (outOfTime || started >= d.maxPerTick) break;
     if (cursor) {
       // one page after the cursor per check: the page's last ticket is the new place; an empty page is the end of the list (start again at the oldest)
       const next = items.length === 0 ? undefined : cursorOf(items, cursor);
-      if (next && next.ids.length > JIRA_CURSOR_IDS_MAX) d.actOnce(CURSOR_TIE);
+      if (next && next.ids.length > JIRA_CURSOR_IDS_MAX) d.actOnce(cursorTie(t));
       keepCursor(next && next.ids.length <= JIRA_CURSOR_IDS_MAX ? next : undefined);
       break;
     }
@@ -626,16 +662,16 @@ export async function checkJira(d: JiraCheckDeps): Promise<void> {
     // The deepest list is full: go on after its last ticket, or after the saved place when that is later.
     const reached = cursorOf(items);
     if (!reached) {
-      d.actOnce(LIST_FULL); // the source gives no creation times: later tickets cannot be reached
+      d.actOnce(listFull(t)); // the source gives no creation times: later tickets cannot be reached
       break;
     }
     const base = laterCursor(d.discovery.after, reached);
     if (base.ids.length > JIRA_CURSOR_IDS_MAX) {
-      d.actOnce(CURSOR_TIE);
+      d.actOnce(cursorTie(t));
       keepCursor(undefined);
       break;
     }
     page = base;
   }
-  if (errors.length > 0) throw new Error(`${errors.length} Jira ticket${errors.length === 1 ? "" : "s"} could not be read: ${failure(errors[0])}`);
+  if (errors.length > 0) throw new Error(`${errors.length} ${t.label} ${t.item}${errors.length === 1 ? "" : "s"} could not be read: ${failure(errors[0])}`);
 }

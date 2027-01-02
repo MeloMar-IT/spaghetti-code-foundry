@@ -3,7 +3,7 @@ import type { WorkComment } from "../work-sources/contract.js";
 import { LIVE_LOG_FIND_MAX, type LogLineSearch } from "../engine/state.js";
 import { errorLine } from "../errors.js";
 import type { JiraPostLog } from "./jira-post-log.js";
-import { ignoredKey, ignoredLine, ignoredSince, ignoredWatermark, noteKey, pendingNotes, withoutIgnored, type IgnoredKind } from "./jira-replies.js";
+import { JIRA_TRACKER, ignoredKey, ignoredLine, noteKey, pendingNotes, unnoted, withoutIgnored, type IgnoredKind, type Tracker } from "./jira-replies.js";
 
 /** What the notes need from a run's live log. Each call rejects when the log cannot be read or written. */
 export interface NoteLog {
@@ -31,6 +31,8 @@ export interface NoteDeps {
   alive(): boolean;
   now(): number;
   lock: NoteLock;
+  /** The tracker the notes are for (its name in messages and lines); Jira when missing. */
+  tracker?: Tracker;
 }
 
 /**
@@ -57,6 +59,7 @@ export const noteBudget = (end: number = Number.POSITIVE_INFINITY): NoteBudget =
 export type NoteResult = "done" | "later" | "failed";
 
 const failure = (e: unknown) => errorLine(e instanceof Error ? e.message : String(e));
+const label = (d: NoteDeps): string => (d.tracker ?? JIRA_TRACKER).label;
 
 /** Where a new line starts: the end of the log, or one byte further when the last line has no newline (a newline ends it first). */
 export const lineStartOf = (t: { size: number; endsWithNewline: boolean }): number => t.size + (t.endsWithNewline ? 0 : 1);
@@ -71,7 +74,7 @@ const affords = (b: NoteBudget, line: string): boolean => b.notes > 0 && Math.mi
 /** Runs one unit of note work alone: when an earlier (maybe given-up) check still holds the lock, the unit is skipped, reported once. */
 async function alone<T>(d: NoteDeps, busy: T, work: () => Promise<T>): Promise<T> {
   if (d.lock.busy) {
-    d.actOnce("Jira: notes wait: a note of an earlier check is still being written");
+    d.actOnce(`${label(d)}: notes wait: a note of an earlier check is still being written`);
     return busy;
   }
   d.lock.busy = true;
@@ -105,7 +108,7 @@ async function moveRecord(d: NoteDeps, runId: string, p: { key: string; commentI
   const moved = noteKey(p.commentId, p.kind, at);
   if (moved === p.key) return moved;
   if ((await d.posts.replaceAsync(runId, d.posts.keys(runId).map((k) => (k === p.key ? moved : k)))) !== "saved") {
-    if (d.alive()) d.actOnce(`Jira: the record of the note of comment ${p.commentId} of run ${runId} could not be moved; the note is written at a later check`);
+    if (d.alive()) d.actOnce(`${label(d)}: the record of the note of comment ${p.commentId} of run ${runId} could not be moved; the note is written at a later check`);
     return undefined;
   }
   return moved;
@@ -122,7 +125,7 @@ type Pending = { key: string; commentId: string; kind: IgnoredKind; offset: numb
 async function finishOneNow(d: NoteDeps, r: NoteLog, runId: string, p: Pending, budget: NoteBudget): Promise<"cleared" | "later" | "failed"> {
   if (spent(budget) || halted(d, budget)) return "later";
   budget.notes--;
-  const line = ignoredLine(p.kind, p.commentId);
+  const line = ignoredLine(p.kind, p.commentId, d.tracker ?? JIRA_TRACKER);
   let at: { key: string; commentId: string; kind: IgnoredKind } = p;
   try {
     const found = await search(d, r, runId, p.offset, line, budget);
@@ -151,19 +154,19 @@ async function finishOneNow(d: NoteDeps, r: NoteLog, runId: string, p: Pending, 
           if (!d.alive()) return "later";
           return moved === undefined ? "failed" : "later";
         }
-        d.actOnce(`Jira: a note for run ${runId} was written but is not in its log; it is checked at a later check`);
+        d.actOnce(`${label(d)}: a note for run ${runId} was written but is not in its log; it is checked at a later check`);
         return "failed";
       }
     }
   } catch (e) {
     if (!d.alive()) return "later"; // a check that was given up reports nothing: the record stays for the next check
-    d.actOnce(`Jira: a note for run ${runId} could not be written to its log: ${failure(e)}; it is written at a later check`);
+    d.actOnce(`${label(d)}: a note for run ${runId} could not be written to its log: ${failure(e)}; it is written at a later check`);
     return "failed";
   }
   if (halted(d, budget)) return "later";
   if ((await d.posts.replaceAsync(runId, d.posts.keys(runId).filter((k) => k !== at.key))) !== "saved") {
     if (!d.alive()) return "later";
-    d.actOnce(`Jira: the record of the note of comment ${p.commentId} of run ${runId} could not be cleared; it is checked at the next check`);
+    d.actOnce(`${label(d)}: the record of the note of comment ${p.commentId} of run ${runId} could not be cleared; it is checked at the next check`);
     return "failed";
   }
   return "cleared";
@@ -236,17 +239,18 @@ export async function drainNotes(d: NoteDeps, r: NoteLog, runIds: readonly strin
 export async function noteIgnored(d: NoteDeps, r: NoteLog, runId: string, ignored: { comment: WorkComment; kind: IgnoredKind }[], budget: NoteBudget): Promise<NoteResult> {
   // an earlier check may still hold its record in memory only (its write is not finished): the answer waits for it
   if (ignored.length > 0 && d.lock.busy) {
-    d.actOnce("Jira: notes wait: a note of an earlier check is still being written");
+    d.actOnce(`${label(d)}: notes wait: a note of an earlier check is still being written`);
     return "later";
   }
   const kindOf = new Map(ignored.map((x) => [x.comment.id, x.kind]));
-  const unrecorded = (): WorkComment[] => ignoredSince(ignored.map((x) => x.comment), ignoredWatermark(d.posts.keys(runId))).filter((c) => kindOf.has(c.id));
+  const t = d.tracker ?? JIRA_TRACKER;
+  const unrecorded = (): WorkComment[] => unnoted(t, ignored.map((x) => x.comment), d.posts.keys(runId)).filter((c) => kindOf.has(c.id));
   const delivered = await finishPending(d, r, runId, budget);
   if (delivered === "failed") return unrecorded().length > 0 ? "later" : "failed";
   for (const c of unrecorded()) {
     const kind = kindOf.get(c.id);
     if (kind === undefined) continue;
-    if (!affords(budget, ignoredLine(kind, c.id)) || halted(d, budget)) return "later"; // nothing is recorded: the comment is noted at a later check
+    if (!affords(budget, ignoredLine(kind, c.id, t)) || halted(d, budget)) return "later"; // nothing is recorded: the comment is noted at a later check
     // "failed": a record that cannot be made at all (a full or unwritable post log, an unreadable live log) never holds back an answer
     const recorded = await alone<"ok" | "later" | "failed">(d, "later", async () => {
       let offset: number;
@@ -254,19 +258,20 @@ export async function noteIgnored(d: NoteDeps, r: NoteLog, runId: string, ignore
         offset = lineStartOf(await r.logTail(runId));
       } catch (e) {
         if (!d.alive()) return "later";
-        d.actOnce(`Jira: the live log of run ${runId} cannot be read: ${failure(e)}; its ignored comments are noted at a later check, the answer waits (answer on the run page to go on now)`);
+        d.actOnce(`${label(d)}: the live log of run ${runId} cannot be read: ${failure(e)}; its ignored comments are noted at a later check, the answer waits (answer on the run page to go on now)`);
         return "later";
       }
       if (halted(d, budget)) return "later";
-      const saved = await d.posts.replaceAsync(runId, [...withoutIgnored(d.posts.keys(runId)), ignoredKey(c.id), noteKey(c.id, kind, offset)]);
+      const kept = t.risingIds ? withoutIgnored(d.posts.keys(runId)) : d.posts.keys(runId);
+      const saved = await d.posts.replaceAsync(runId, [...kept, ignoredKey(c.id), noteKey(c.id, kind, offset)]);
       if (!d.alive()) return "later";
       if (saved === "refused") {
         // the record can never fit: waiting cannot help, so the answer goes ahead
-        d.actOnce(`Jira: ${d.posts.problem ?? "the Jira post log cannot be written"}; the note of comment ${c.id} of run ${runId} may be missing from its log, an answer still goes ahead`);
+        d.actOnce(`${label(d)}: ${d.posts.problem ?? `the ${label(d)} post log cannot be written`}; the note of comment ${c.id} of run ${runId} may be missing from its log, an answer still goes ahead`);
         return "failed";
       }
       if (saved === "failed") {
-        d.actOnce(`Jira: ${d.posts.problem ?? "the Jira post log cannot be written"}; the note of comment ${c.id} of run ${runId} is not recorded yet, the answer waits (answer on the run page to go on now)`);
+        d.actOnce(`${label(d)}: ${d.posts.problem ?? `the ${label(d)} post log cannot be written`}; the note of comment ${c.id} of run ${runId} is not recorded yet, the answer waits (answer on the run page to go on now)`);
         return "later";
       }
       return "ok";

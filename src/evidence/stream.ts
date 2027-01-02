@@ -1,6 +1,7 @@
 import { noteServerWrite } from "../engine/held-run.js";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, openSync, readSync, writeSync } from "node:fs";
+import { open as openAsync, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { ZodError } from "zod";
 import { secretRedactor, type Redactor } from "../credentials/redact.js";
@@ -93,6 +94,35 @@ export function readPlainBytes(path: string, maxBytes?: number): Buffer | undefi
     return readAll(fd, st.size);
   } finally {
     closeSync(fd);
+  }
+}
+
+/**
+ * `readPlainBytes` without blocking the event loop (`node:fs/promises`): the same checks. Undefined when there is no file; throws for a
+ * link, a pipe, a folder, or a file larger than `maxBytes` (checked on the opened file before memory is taken).
+ */
+export async function readPlainBytesAsync(path: string, maxBytes?: number): Promise<Buffer | undefined> {
+  let fh: FileHandle;
+  try {
+    fh = await openAsync(path, constants.O_RDONLY | SAFE);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw e;
+  }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) throw new StreamProblem("not a plain file");
+    if (maxBytes !== undefined && st.size > maxBytes) throw new StreamProblem("too large");
+    const buf = Buffer.alloc(st.size);
+    let got = 0;
+    while (got < buf.length) {
+      const { bytesRead } = await fh.read(buf, got, buf.length - got, got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+    }
+    return got === buf.length ? buf : buf.subarray(0, got);
+  } finally {
+    await fh.close().catch(() => undefined);
   }
 }
 
