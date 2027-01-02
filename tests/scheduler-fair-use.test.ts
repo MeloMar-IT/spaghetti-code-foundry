@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetBlockProvenance, startBlockProvenance } from "../src/evidence/provenance-blocks.js";
 import { createUser, usersPath } from "../src/auth/users.js";
 import { ConfigSchema, WatcherSchema, type Config } from "../src/config.js";
 import { accountActive } from "../src/server/account-work.js";
@@ -335,6 +336,9 @@ describe("scheduler fair use", () => {
     try {
       concurrency = 3;
       mk({ capRecheckMs: 1000 });
+      // A started run begins a bounded block scan of its repository with a deadline timer (#2160). A scan of this repository that is
+      // already running (it never ends here) keeps the run from starting another, so the count below is the scheduler's own timers.
+      startBlockProvenance(tmp, { deps: { listDir: () => new Promise<string[]>(() => undefined) } });
       const before = vi.getTimerCount();
       setCap("load", { runs: 0, until: new Date(Date.now() + 60_000).toISOString(), why: "test" });
       s.submit(job(), { source: "story-1", owner: A });
@@ -359,6 +363,7 @@ describe("scheduler fair use", () => {
     } finally {
       setCap("load", undefined);
       vi.useRealTimers();
+      resetBlockProvenance();
     }
   });
 
