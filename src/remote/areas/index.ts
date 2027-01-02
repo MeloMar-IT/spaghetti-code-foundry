@@ -176,6 +176,8 @@ export const API_ONLY: Record<string, string> = {
   "POST promotions": "promotes a component with a passing report; the command line does it with `scf promote <kind> <id> --report <id>` on the data folder",
   "GET settings":"the description the Settings page builds its controls from; no command line use",
   "GET skills/library": "the skills published or imported that no run can select, for the Skills card; the command line shows the same state with `scf skills release list` on the data folder",
+  "GET skills/library-versions": "the built-in skills that have an approved copy in the owner's skill library, for the Skills card; it has no command line form",
+  "POST skills/library-versions": "chooses or undoes the library copy of one built-in skill, from the Skills card; it has no command line form",
   "GET skills/lifecycle": "the skill lifecycle states; the command line reads them with `scf skills lifecycle` on the data folder",
   "POST skills/lifecycle": "sets a skill lifecycle state; the command line does it with `scf skills lifecycle` on the data folder",
   "POST skills/lifecycle/allow-run": "lets one run go on with a quarantined skill; the command line does it with `scf skills allow-run` on the data folder",

@@ -522,6 +522,10 @@ export const api = {
   restartState: () => req("GET", "/api/restart"),
   /** The skills published or imported that no run can select, and problem lines. `signal` (optional) sets a time limit. */
   skillLibrary: (signal) => req("GET", "/api/skills/library", undefined, false, false, undefined, signal),
+  /** The built-in skills with a library copy or a choice, and which one runs use. `signal` (optional) sets a time limit. */
+  skillLibraryVersions: (signal) => req("GET", "/api/skills/library-versions", undefined, false, false, undefined, signal),
+  /** Chooses (`use: "library"`) or undoes (`use: "built-in"`) the library copy of one built-in skill. */
+  setSkillLibraryVersion: (id, use) => req("POST", "/api/skills/library-versions", { id, use }, false, false, undefined, AbortSignal.timeout(15000)),
   requestRestart: () => req("POST", "/api/restart"),
   cancelRestart: () => req("DELETE", "/api/restart"),
   saveConfig: (config, version = configVersions.get(config), reason) => req("PUT", withReason("/api/config", reason), config, false, false, version ? { "x-config-version": version } : undefined),

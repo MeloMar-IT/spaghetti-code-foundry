@@ -73,6 +73,8 @@ beforeEach(() => {
     if (found === "GET /api/admin/deploy" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ tokenSet: false }) };
     // the "Skills not used by runs" group of the Skills card loads by itself (#2148)
     if (found === "GET /api/skills/library" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ skills: [], problems: [] }) };
+    // the "Library versions of built-in skills" group loads by itself (#2179)
+    if (found === "GET /api/skills/library-versions" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ rows: [] }) };
     if (!(found in routes)) throw new Error(`unexpected call: ${key}`);
     const version = versions[found]?.shift();
     return { ok: true, status: 200, statusText: "OK", headers: { get: (n: string) => (n === "x-config-version" ? (version ?? null) : null) }, json: async () => routes[found] };

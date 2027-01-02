@@ -346,12 +346,13 @@ const JOBS: CatalogueItem[] = [
 ];
 
 const SKILLS: CatalogueItem[] = [
-  ...["skill-approvals", "skill-auto-updates", "skill-update-checks", "skill-plans", "skill-quarantine"].map((n) =>
+  ...["skill-approvals", "skill-auto-updates", "skill-update-checks", "skill-plans", "skill-quarantine", "skill-library-choices"].map((n) =>
     tree("lock", `${n}.lock`, "a lock of the skill store"),
   ),
   tree("lock", "skill-auto-update-*.lock", "lock of the automatic update of one skill source"),
   item("state", "skill-auto-updates.json", "automatic skill updates", { v: 1, field: "schema" }),
   item("state", "skill-update-checks.json", "checks for skill updates", { v: 1, field: "schema" }),
+  item("state", "skill-library-choices.json", "library versions of built-in skills the owner chose", { v: 1, field: "schema" }),
   item("state", "skill-gaps.json", "missing skills", VERSIONED),
   item("cache", "skill-source-candidates.json", "found skill sources"),
   tree("state", "skill-quarantine", "imported skills that wait for review"),

@@ -9055,6 +9055,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/service-accounts/:id/rotate` | yes | no | secret | give a service account a new token; the old one stops at once; the answer has the new token, shown once |
 | `POST /api/service-accounts/:id/revoke` | yes | no | secret | revoke the token of a service account; it stops at once; rotate gives a new one |
 | `GET /api/skills/library` | yes | no | admin | the skills published or imported that no run can select, each with its next step as text, and problem lines; ids, versions, digests and fixed sentences only |
+| `GET /api/skills/library-versions` | yes | no | admin | the built-in skill ids that have an approved copy in the owner's skill library or a choice, each with the choice, which one runs use, its version and the fallback reason; ids, versions, digests and fixed sentences only |
+| `POST /api/skills/library-versions` | yes | no | admin | choose (`use: library`) or undo (`use: built-in`) the library copy of one built-in skill id (`id`, `use`); 404 for an id that is not a built-in skill, 409 for a choices file that cannot be read (it is not changed), 503 at once when the data folder is busy |
 | `GET /api/skills/lifecycle` | yes | no | admin | the skill versions that are deprecated, quarantined, retired or revoked (a release revocation wins over a local state), and a `problem` when the lifecycle record cannot be read |
 | `POST /api/skills/lifecycle` | yes | no | admin | set the lifecycle state of one approved or built-in skill version (`key`, `state`, `reason`, optional `replacement`); the answer has the `transition` and the `lockedRuns`; a revoked version never changes again (409) |
 | `POST /api/skills/lifecycle/allow-run` | yes | no | admin | let one run go on with a quarantined skill version (`runId`, `key`, `reason`); the version is checked against the skills folder of the run's own workspace; 409 for a revoked version or a run that does not lock it; resume the run afterwards |
@@ -11575,6 +11577,18 @@ A change that touches a security-relevant area gets its own review, with the `se
 - **Where the result is kept.** `security-review.json` (the rounds), `security-review.md` and `security-open.txt` in the run folder.
 
 The review is one more reviewer, not a scanner: it reads the change and the checks in the skill, and it does not run a tool.
+
+### Library versions of built-in skills
+
+The Foundry ships some skills itself, for example `nodejs`, `typescript`, `reliability-checklist`, `java` and `integration-testing`. If an approved release of your own skill library (`skill-library`) has a skill with the same id, you can let runs use your copy instead. Nothing changes until you choose it.
+
+- **Choose it.** The Skills card in Settings has the group "Library versions of built-in skills". It lists each built-in id that has an approved library copy, and a button per id: "Use the library version" or "Use the built-in version" (to undo). The choice is kept per id in `skill-library-choices.json` in the data folder. Only an administrator can change it; for other users the group is read-only.
+- **Choosing never approves a release.** The copy must already be in an approved release, and its digest must match the stored files. Approving a release stays with you.
+- **When the copy is used.** It is used for the coder and the reviewer only when the single-skill checks pass: it is not revoked, it needs no tool that `skills.tools` refuses, it has reviewer checks if the built-in skill has them, and the whole selection still fits the skill count and the context budget. If a copy would push out another selected skill, it goes back to the built-in one.
+- **Fallback.** When a check fails, the run uses the built-in skill and its log says why, one line per id: `skill library: <id> uses the built-in skill <id>@<version>: <reason>`. The reason is one of a fixed list of sentences, for example "it is revoked", "its approved release does not match its stored files" or "it would go over the context budget". A mandatory skill (`skills.selection.include`) is never left out: the built-in skill stays in its place. If the choices file cannot be read, every run uses the built-in skills and the log says so. The file is not overwritten; fix or remove it first.
+- **Undo.** Choose "Use the built-in version" again. The next run uses the built-in skill.
+- **What you see.** The run page has a "Library versions" list with the version and digest used for each id. In the skills table the copy is marked "(library version of <id>)". The skill lock (`skill-lock.json`) names the copy with its id, version and digest, and `run.json` keeps the choice in `skillLibrary`.
+- **Resume.** The choice is recorded with the plan, as the lock is. A resumed run keeps the copy it started with, even if you have changed the choice since. A new plan makes a new record.
 
 ### Skill lock of a run
 

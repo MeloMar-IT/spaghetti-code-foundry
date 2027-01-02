@@ -423,10 +423,10 @@ describe("unknown metadata", () => {
 });
 
 describe("files and quarantine", () => {
-  it("keeps REVIEW.md out of the package", () => {
+  it("keeps REVIEW.md as the reviewer checks of the package (#2179)", () => {
     const s = good({ "SKILL.md": md("a"), "REVIEW.md": "Review it.\n", "assets/logo.txt": "x" });
-    expect(s.package.review).toBeUndefined();
-    expect(s.extraFiles.map((f) => f.path)).toEqual(["REVIEW.md"]);
+    expect(s.package.review).toBe("Review it.");
+    expect(s.extraFiles).toEqual([]);
     expect(s.package.files.assets.map((f) => f.path)).toEqual(["assets/logo.txt"]);
     expect(s.provenance.entryPoints.documents).toEqual(["REVIEW.md"]);
   });
