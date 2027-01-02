@@ -53,7 +53,7 @@ import { replayPlatformLoginAudits } from "../auth/platform-logins.js";
 import { disposePlatformAccess, platformAccessOn, platformRoutes, preparePlatformAccess, refreshStream, usePlatformAccess, type PlatformTarget } from "./platform-access.js";
 import { platformWatchTarget } from "./workspace-scope.js";
 import { metricsShareRoutes } from "./api-metrics-share.js";
-import { jiraPersonOf } from "./jira-people.js";
+import { jiraMayAnswer, jiraPersonOf, linearPersonOf } from "./jira-people.js";
 import { mailNotifyRoutes } from "./api-mail-notify.js";
 import { adminRoutes } from "./api-admin.js";
 import { connectorRoutes } from "./api-connectors.js";
@@ -672,7 +672,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   };
   opts.onStartStage?.("watchers");
   let budgetFor: ReturnType<typeof budgetService> | undefined;
-  const watchers = new WatcherManager({ jiraPerson: jiraPersonOf, scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld, containersUp,
+  const watchers = new WatcherManager({ jiraPerson: jiraPersonOf, linearPerson: linearPersonOf, linearMayAnswer: jiraMayAnswer, scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld, containersUp,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return turnIssues(ctx); } catch { return undefined; } },
     disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace, log: (m) => log(`[disk] ${m}`) }) : undefined,

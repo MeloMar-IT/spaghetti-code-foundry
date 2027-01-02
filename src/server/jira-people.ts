@@ -1,6 +1,6 @@
 import { findOwnedProject } from "../auth/repos.js";
 import { permissionsAt, roleMap } from "../auth/roles.js";
-import { getUser, userByJiraAccount, type User } from "../auth/users.js";
+import { getUser, userByJiraAccount, userByLinearUser, type User } from "../auth/users.js";
 import { loadConfig } from "../config.js";
 import type { JiraApproveTarget, JiraPerson } from "../queue/jira-replies.js";
 import { DEFAULT_WORKSPACE, suppliedWorkspaces } from "../workspaces/list.js";
@@ -16,6 +16,16 @@ import { targetOfRepo } from "./role-check.js";
  */
 export function jiraPersonOf(accountId: string): JiraPerson | undefined {
   const user = userByJiraAccount(accountId);
+  if (!user || user.status !== "active") return undefined;
+  return { userId: user.id, name: user.name, mayApprove: (t) => jiraMayApprove(user.id, t) };
+}
+
+/**
+ * The Foundry account a Linear user id is mapped to (#2100), for the replies and approvals of the Linear watcher (#1747). The same rules
+ * as for Jira: only an active person account counts, an unreadable accounts file throws, and the right to approve is the same check.
+ */
+export function linearPersonOf(userId: string): JiraPerson | undefined {
+  const user = userByLinearUser(userId);
   if (!user || user.status !== "active") return undefined;
   return { userId: user.id, name: user.name, mayApprove: (t) => jiraMayApprove(user.id, t) };
 }
@@ -42,6 +52,19 @@ function inWorkspace(user: User, workspace: string, list: readonly { id: string;
  * repository (when platform access is on) and the access decider's answer. Any error is "no".
  */
 export async function jiraMayApprove(userId: string, t: JiraApproveTarget): Promise<boolean> {
+  return mayActOnRun(userId, t, true);
+}
+
+/**
+ * Whether this Foundry account may answer the questions of the run described by `t` (#1747 review). The same right, workspace, platform
+ * and access-decider checks as the run page's answer (`approve` permission, which the run page's answer uses too), without the
+ * four-eyes rule: answering is not approving. The caller also checks that the account is the run's owner.
+ */
+export async function jiraMayAnswer(userId: string, t: JiraApproveTarget): Promise<boolean> {
+  return mayActOnRun(userId, t, false);
+}
+
+async function mayActOnRun(userId: string, t: JiraApproveTarget, fourEyes: boolean): Promise<boolean> {
   try {
     const user = getUser(userId);
     if (!user || user.status !== "active" || user.kind === "service") return false;
@@ -51,7 +74,7 @@ export async function jiraMayApprove(userId: string, t: JiraApproveTarget): Prom
     if (!inWorkspace(user, t.workspace, list)) return false;
     const rec = t.repo === undefined ? undefined : findOwnedProject(t.owner, t.repo);
     if (!permissionsAt(user, rec ? targetOfRepo(rec) : { workspace: t.workspace }, roleMap()).has("approve")) return false;
-    if (approvalRefusal(t.config, user, t.owner) !== undefined) return false;
+    if (fourEyes && approvalRefusal(t.config, user, t.owner) !== undefined) return false;
     // the cache entry of this approver for the owner's record: read on demand (the approver's own records are not the ones that matter)
     const platform = rec ? { rec } : t.repo === undefined ? undefined : { name: t.repo };
     if (!(await refreshStream(user, platform, "write"))) return false;

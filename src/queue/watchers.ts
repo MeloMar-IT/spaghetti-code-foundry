@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
-import type { JiraPerson } from "./jira-replies.js";
+import type { JiraApproveTarget, JiraPerson } from "./jira-replies.js";
 import { botPrAsks, botPrsResolved } from "../bot-prs.js";
 import { ciWatchFile, mainReds } from "../ci-watch.js";
 import type { Config, WatcherConfig } from "../config.js";
@@ -75,6 +75,10 @@ const BUDGET_STALL_MS = 5 * 60_000;
 export interface WatcherManagerOptions {
   /** The Foundry account a Jira account id is mapped to; Jira watchers take replies as answers only with it (#1948). */
   jiraPerson?: (accountId: string) => JiraPerson | undefined;
+  /** The Foundry account a Linear user id is mapped to (#1747). Without it a Linear watcher takes no replies or approvals. */
+  linearPerson?: (userId: string) => JiraPerson | undefined;
+  /** Whether a Foundry account may answer a run as its owner, with the right checks (#1747). Without it a Linear watcher takes no answers. */
+  linearMayAnswer?: (userId: string, t: JiraApproveTarget) => Promise<boolean>;
   scheduler: Scheduler;
   runsDir: string;
   repo: string;
@@ -276,6 +280,8 @@ export class WatcherManager {
       const board = this.boardKey(cfg);
       const watcher = new Watcher(cfg, {
         ...(this.o.jiraPerson ? { jiraPerson: this.o.jiraPerson } : {}),
+        ...(this.o.linearPerson ? { linearPerson: this.o.linearPerson } : {}),
+        ...(this.o.linearMayAnswer ? { linearMayAnswer: this.o.linearMayAnswer } : {}),
         scheduler: this.o.scheduler,
         runsDir: this.o.runsDir,
         repo: this.o.repo,

@@ -19,9 +19,42 @@ const TICKET_KEY_RE = /^([A-Z][A-Z0-9_]{0,29}-[1-9]\d{0,9}): /;
 export function ticketKeyOf(title: string): string | undefined {
   return TICKET_KEY_RE.exec(title)?.[1];
 }
-export const jiraMarker = (runId: string, ticketKey: string, postKey: string): string => `<!-- claude-factory run=${runId} jira=${ticketKey} post=${postKey} -->`;
+
+/**
+ * What differs between the trackers that share this code (#1747): the name in markers, lock keys, comment references and run sources,
+ * the words of the texts, and how comment ids are ordered. Jira's numeric comment ids rise with time, so one watermark key covers
+ * every id below it; Linear's ids are UUIDs without an order, so each gets its own exact key.
+ */
+export interface Tracker {
+  readonly name: "jira" | "linear";
+  readonly label: string;
+  /** The word for one item: "ticket" or "issue". */
+  readonly item: string;
+  /** What is mapped to a Foundry account. */
+  readonly account: string;
+  readonly risingIds: boolean;
+  readonly sourceRe: RegExp;
+}
+export const JIRA_TRACKER: Tracker = {
+  name: "jira", label: "Jira", item: "ticket", account: "Jira account", risingIds: true, sourceRe: /^watcher ([\w-]+) jira #(\d+)$/,
+};
+export const LINEAR_TRACKER: Tracker = {
+  name: "linear", label: "Linear", item: "issue", account: "Linear user", risingIds: false, sourceRe: /^watcher ([\w-]+) linear #(\d+)$/,
+};
+/** The tracker a watcher source kind stands for; undefined for any other source. */
+export function trackerOf(source: string): Tracker | undefined {
+  return source === "jira" ? JIRA_TRACKER : source === "linear" ? LINEAR_TRACKER : undefined;
+}
+
+export const trackerMarker = (t: Tracker, runId: string, key: string, postKey: string): string => `<!-- claude-factory run=${runId} ${t.name}=${key} post=${postKey} -->`;
+/** One run per item at a time, in any watcher of the repository. */
+export const trackerLockKey = (t: Tracker, repo: string, id: number): string => `${repo}#${t.name}:${id}`;
+/** The reference a saved answer keeps for a comment. */
+export const trackerCommentRef = (t: Tracker, id: number, commentId: string): string => `${t.name}#${id}:${commentId}`;
+
+export const jiraMarker = (runId: string, ticketKey: string, postKey: string): string => trackerMarker(JIRA_TRACKER, runId, ticketKey, postKey);
 /** One run per ticket at a time, in any watcher of the repository. */
-export const jiraLockKey = (repo: string, ticketId: number): string => `${repo}#jira:${ticketId}`;
+export const jiraLockKey = (repo: string, ticketId: number): string => trackerLockKey(JIRA_TRACKER, repo, ticketId);
 
 /** What the right to approve is checked for: the run's owner, workspace and repository, and the settings in force. */
 export interface JiraApproveTarget {
@@ -40,11 +73,15 @@ export interface JiraPerson {
 }
 
 /** The reference a saved answer keeps for a Jira comment. */
-export const jiraCommentRef = (ticketId: number, commentId: string): string => `jira#${ticketId}:${commentId}`;
+export const jiraCommentRef = (ticketId: number, commentId: string): string => trackerCommentRef(JIRA_TRACKER, ticketId, commentId);
 
 /** The most characters of the `by` text of an answer. */
 const BY_MAX = 200;
 const DIGITS = /^\d{1,40}$/;
+/** A comment id that is not a number (a UUID) may be noted: letters, digits, `_` and `-`, at most 64 characters (so keys stay short). */
+export const OPAQUE_COMMENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** Whether a comment id can be kept in a post log key for this tracker. */
+export const notableId = (t: Tracker, id: string): boolean => (t.risingIds ? DIGITS.test(id) : OPAQUE_COMMENT_ID.test(id));
 const IGNORED = "ignored:";
 const REJECTED = "rejected:";
 /** The fixed line for a comment by a mapped person who may not answer this run (only the run's owner may). */
@@ -99,8 +136,8 @@ export function savedRefs(run: RunSummary): Set<string> {
 }
 
 /** The text of the answer: each comment with the name of the Foundry account, oldest first. NUL characters are replaced. */
-export function jiraAnswerText(used: { comment: WorkComment; person: JiraPerson }[]): string {
-  const text = used.map((u) => `Comment by ${u.person.name} (Jira):\n${u.comment.body}`).join("\n\n");
+export function jiraAnswerText(used: { comment: WorkComment; person: JiraPerson }[], t: Tracker = JIRA_TRACKER): string {
+  const text = used.map((u) => `Comment by ${u.person.name} (${t.label}):\n${u.comment.body}`).join("\n\n");
   return text.replaceAll("\u0000", "\uFFFD");
 }
 
@@ -113,10 +150,10 @@ export function jiraAnswerBy(used: { person: JiraPerson }[]): string {
  * The comment reference of the last answer when it was saved for the run's current round (its `round` is the wait key of this stop)
  * and names a comment of this ticket: saved, not yet resumed (a crash between the two). Matching the round, not the clock, decides it.
  */
-export function pendingRef(run: RunSummary, ticketId: number): string | undefined {
+export function pendingRef(run: RunSummary, ticketId: number, t: Tracker = JIRA_TRACKER): string | undefined {
   const last = run.answers?.at(-1);
   if (run.status !== "stopped" || !last || last.round !== answerWaitKey(run)) return undefined;
-  const prefix = `jira#${ticketId}:`;
+  const prefix = `${t.name}#${ticketId}:`;
   return last.comments?.find((c) => c.startsWith(prefix));
 }
 
@@ -244,8 +281,9 @@ export function withRejected(keys: readonly string[], ids: readonly string[], op
 export type IgnoredKind = "unmapped" | "not-owner";
 
 /** The line of an ignored comment: it names the comment, so a restart can tell whether it was written. No text of the comment. */
-export function ignoredLine(kind: IgnoredKind, commentId: string): string {
-  return `${kind === "unmapped" ? JIRA_UNMAPPED_LINE : JIRA_NOT_OWNER_LINE} (comment ${commentId})`;
+export function ignoredLine(kind: IgnoredKind, commentId: string, t: Tracker = JIRA_TRACKER): string {
+  const line = kind === "unmapped" ? JIRA_UNMAPPED_LINE : JIRA_NOT_OWNER_LINE;
+  return `${t === JIRA_TRACKER ? line : line.replace("· Jira:", `· ${t.label}:`)} (comment ${commentId})`;
 }
 
 /**
@@ -253,7 +291,7 @@ export function ignoredLine(kind: IgnoredKind, commentId: string): string {
  * is written: a recovery checks that one place, it does not search the log.
  */
 export const noteKey = (commentId: string, kind: IgnoredKind, offset: number): string => `note:${commentId}:${kind}:${offset}`;
-const NOTE_KEY = /^note:(\d{1,40}):(unmapped|not-owner):(\d{1,15})$/;
+const NOTE_KEY = /^note:([A-Za-z0-9_-]{1,64}):(unmapped|not-owner):(\d{1,15})$/;
 
 /** The notes recorded and not yet cleared. */
 export function pendingNotes(keys: readonly string[]): { key: string; commentId: string; kind: IgnoredKind; offset: number }[] {
@@ -281,4 +319,14 @@ export function ignoredSince(ignored: WorkComment[], watermark: string | undefin
   return ignored
     .filter((c) => DIGITS.test(c.id) && (watermark === undefined || compareJiraIds(c.id, watermark) > 0))
     .sort((a, b) => compareJiraIds(a.id, b.id));
+}
+
+/**
+ * The ignored comments not yet noted. Rising ids (Jira): those above the watermark, by id. Ids without an order (Linear): those that
+ * have no `ignored:<id>` key, in the order given (time, then id). Comments whose id cannot be kept in a key are left out.
+ */
+export function unnoted(t: Tracker, ignored: WorkComment[], keys: readonly string[]): WorkComment[] {
+  if (t.risingIds) return ignoredSince(ignored, ignoredWatermark(keys));
+  const have = new Set(keys);
+  return ignored.filter((c) => notableId(t, c.id) && !have.has(ignoredKey(c.id)));
 }

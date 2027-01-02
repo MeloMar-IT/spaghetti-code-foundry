@@ -7,7 +7,8 @@ import { MAX_COMMENTS, type WorkComment } from "../work-sources/contract.js";
 import type { JiraCheckDeps, JiraPost, JiraReplyDeps } from "./jira-watch.js";
 import { noteIgnored, type NoteBudget, type NoteDeps } from "./jira-notes.js";
 import {
-  compareJiraIds, ignoredWatermark, jiraLockKey, jiraMarker, repliesAfter, ticketKeyOf, type JiraApproveTarget, type JiraPerson,
+  JIRA_TRACKER, compareJiraIds, ignoredKey, ignoredWatermark, notableId, repliesAfter, ticketKeyOf, trackerLockKey, trackerMarker,
+  type JiraApproveTarget, type JiraPerson, type Tracker,
 } from "./jira-replies.js";
 
 /**
@@ -40,14 +41,14 @@ export function waitOf(run: RunSummary): number | undefined {
 }
 
 /** The comment a run that waits for approval says to its ticket; undefined for any other run. */
-export function approvalPost(run: RunSummary, link?: string): JiraPost | undefined {
+export function approvalPost(run: RunSummary, link?: string, t: Tracker = JIRA_TRACKER): JiraPost | undefined {
   const wait = waitOf(run);
   if (wait === undefined || !run.waiting) return undefined;
   const message = redactText(run.waiting.message).trim().slice(0, JIRA_APPROVAL_NOTE_MAX);
   const where = link ? `\n\nRun: ${link}` : "";
   return {
     key: `approval-${wait}`,
-    body: `🤖 Spaghetti Code Foundry waits for approval: ${message}\n\nComment \`/approve\` (a note may follow) or \`/reject <why>\` on this ticket; the run goes on at the next check. Only people whose Jira account is mapped to a Foundry account and who may approve this run count. You can also decide on the run page.${where}`,
+    body: `🤖 Spaghetti Code Foundry waits for approval: ${message}\n\nComment \`/approve\` (a note may follow) or \`/reject <why>\` on this ${t.item}; the run goes on at the next check. Only people whose ${t.account} is mapped to a Foundry account and who may approve this run count. You can also decide on the run page.${where}`,
   };
 }
 
@@ -57,6 +58,19 @@ export function spentMark(keys: readonly string[]): string | undefined {
   const ignored = ignoredWatermark(keys);
   if (ignored !== undefined) ids.push(ignored);
   return ids.filter((id) => DIGITS.test(id)).sort(compareJiraIds).at(-1);
+}
+
+/**
+ * Whether a command id is used up. Rising ids (Jira): at or below the spent mark. Ids without an order (Linear): an exact `denied:<id>`
+ * or `ignored:<id>` key.
+ */
+export function spentOf(t: Tracker, keys: readonly string[]): (id: string) => boolean {
+  if (t.risingIds) {
+    const mark = spentMark(keys);
+    return (id) => mark !== undefined && compareJiraIds(id, mark) <= 0;
+  }
+  const have = new Set(keys);
+  return (id) => have.has(spentKey(id)) || have.has(ignoredKey(id));
 }
 
 export interface ApprovalCommand {
@@ -72,10 +86,13 @@ export interface ApprovalCommand {
  * comments, comments with a Foundry marker and `/overrule` are left out (repliesAfter), and so are ids that are not numbers and ids at
  * or below the spent mark. The note is cut and NUL is replaced.
  */
-export function approvalCommands(comments: WorkComment[], marker: string, spent: string | undefined, deniedMarker: (id: string) => string): ApprovalCommand[] {
+export function approvalCommands(
+  comments: WorkComment[], marker: string, spent: string | undefined | ((id: string) => boolean), deniedMarker: (id: string) => string, t: Tracker = JIRA_TRACKER,
+): ApprovalCommand[] {
   const out: ApprovalCommand[] = [];
+  const isSpent = (id: string): boolean => (typeof spent === "function" ? spent(id) : spent !== undefined && compareJiraIds(id, spent) <= 0);
   for (const c of repliesAfter(comments, marker)) {
-    if (!DIGITS.test(c.id) || (spent !== undefined && compareJiraIds(c.id, spent) <= 0)) continue;
+    if (!notableId(t, c.id) || isSpent(c.id)) continue;
     const decision = parseDecision(c.body);
     if (!decision) continue;
     const note = decision.note?.slice(0, JIRA_APPROVAL_NOTE_MAX).replaceAll("\u0000", "\uFFFD");
@@ -85,7 +102,8 @@ export function approvalCommands(comments: WorkComment[], marker: string, spent:
       deniedOnTicket: comments.some((x) => x.mine && x.body.includes(denied)),
     });
   }
-  return out.sort((a, b) => compareJiraIds(a.comment.id, b.comment.id));
+  // ids without an order keep the order of repliesAfter (time, then id)
+  return t.risingIds ? out.sort((a, b) => compareJiraIds(a.comment.id, b.comment.id)) : out;
 }
 
 /** What the approval phase needs from the watcher: the run's place, and how a decision is queued. */
@@ -121,15 +139,25 @@ interface Place {
  * "stop": the check was given up or its time is over. "failed": reported; the decision of this run waits for the next check.
  */
 async function settleDenials(d: JiraCheckDeps, p: Place, denials: Denial[], end: number): Promise<"done" | "stop" | "failed"> {
+  const t = d.tracker ?? JIRA_TRACKER;
   const halted = (): boolean => !d.alive() || d.now() >= end;
-  const lost = (what: string): string => `Jira ${p.key}: ${d.posts.problem ?? "the Jira post log cannot be written"}; ${what} of run ${p.runId} waits`;
+  const lost = (what: string): string => `${t.label} ${p.key}: ${d.posts.problem ?? `the ${t.label} post log cannot be written`}; ${what} of run ${p.runId} waits`;
   if (denials.length > 0) {
     const before = d.posts.keys(p.runId);
-    const oldest = before.filter((k) => k.startsWith(SPENT)).map((k) => k.slice(SPENT.length));
-    const top = [...oldest, ...denials.map((x) => x.id)].filter((id) => DIGITS.test(id)).sort(compareJiraIds).at(-1);
-    const keep = before.filter((k) => !k.startsWith(SPENT));
-    const due = denials.filter((x) => x.post).map((x) => dueKey(x.id)).filter((k) => !keep.includes(k));
-    const saved = await d.posts.replaceAsync(p.runId, [...keep, ...due, ...(top === undefined ? [] : [spentKey(top)])]);
+    let keep: string[];
+    let spentKeys: string[];
+    if (t.risingIds) {
+      const oldest = before.filter((k) => k.startsWith(SPENT)).map((k) => k.slice(SPENT.length));
+      const top = [...oldest, ...denials.map((x) => x.id)].filter((id) => DIGITS.test(id)).sort(compareJiraIds).at(-1);
+      keep = before.filter((k) => !k.startsWith(SPENT));
+      spentKeys = top === undefined ? [] : [spentKey(top)];
+    } else {
+      // ids without an order: every denial keeps its own key
+      keep = [...before];
+      spentKeys = denials.filter((x) => notableId(t, x.id)).map((x) => spentKey(x.id)).filter((k) => !before.includes(k));
+    }
+    const due = denials.filter((x) => x.post && notableId(t, x.id)).map((x) => dueKey(x.id)).filter((k) => !keep.includes(k));
+    const saved = await d.posts.replaceAsync(p.runId, [...keep, ...due, ...spentKeys]);
     if (halted()) return "stop";
     if (saved !== "saved") {
       d.actOnce(lost("the decision"));
@@ -137,19 +165,20 @@ async function settleDenials(d: JiraCheckDeps, p: Place, denials: Denial[], end:
     }
   }
   let count = p.comments.length;
-  const waiting = d.posts.keys(p.runId).filter((k) => k.startsWith(DUE)).map((k) => k.slice(DUE.length)).filter((id) => DIGITS.test(id)).sort(compareJiraIds);
+  const waiting = d.posts.keys(p.runId).filter((k) => k.startsWith(DUE)).map((k) => k.slice(DUE.length)).filter((id) => notableId(t, id));
+  if (t.risingIds) waiting.sort(compareJiraIds);
   for (const id of waiting) {
-    const marker = jiraMarker(p.runId, p.key, `denied-${id}`);
+    const marker = trackerMarker(t, p.runId, p.key, `denied-${id}`);
     if (!p.comments.some((c) => c.mine && c.body.includes(marker))) {
       // the plugin hands over the oldest comments only: past them a marker cannot be seen
       if (count + 1 >= MAX_COMMENTS) {
-        d.actOnce(`Jira ${p.key}: the ticket has too many comments to post the "not allowed" comment for run ${p.runId} safely`);
+        d.actOnce(`${t.label} ${p.key}: the ${t.item} has too many comments to post the "not allowed" comment for run ${p.runId} safely`);
         return "failed";
       }
       if (halted()) return "stop";
       await d.source.postComment(p.ticketId, `${JIRA_DENIED_TEXT}\n\n${marker}`);
       count++;
-      d.act(`Jira ${p.key}: a /approve or /reject for run ${p.runId} was not used (comment ${id})`);
+      d.act(`${t.label} ${p.key}: a /approve or /reject for run ${p.runId} was not used (comment ${id})`);
       if (halted()) return "stop";
     }
     const saved = await d.posts.replaceAsync(p.runId, d.posts.keys(p.runId).filter((k) => k !== dueKey(id)));
@@ -169,11 +198,12 @@ async function settleDenials(d: JiraCheckDeps, p: Place, denials: Denial[], end:
  * A failure of one run never stops the next.
  */
 export async function approvalPhase(d: JiraCheckDeps, r: JiraReplyDeps, a: JiraApprovalDeps, nd: NoteDeps, budget: NoteBudget): Promise<void> {
+  const t = d.tracker ?? JIRA_TRACKER;
   const own = d.runs();
   const waiting = own.runs.filter((x) => x.watcherId === d.watcherId && x.status === "waiting" && !x.archived).sort(byRunId);
   if (waiting.length === 0) return;
   if (own.unreadable > 0) {
-    d.actOnce("no Jira approvals taken: some run records cannot be read");
+    d.actOnce(`no ${t.label} approvals taken: some run records cannot be read`);
     return;
   }
   const end = Math.min(d.now() + JIRA_APPROVAL_PHASE_MS, d.deadline ?? Number.POSITIVE_INFINITY);
@@ -191,7 +221,7 @@ export async function approvalPhase(d: JiraCheckDeps, r: JiraReplyDeps, a: JiraA
     if (!run || wait === undefined || waitKey === undefined) continue;
     const hold = d.holdReason();
     if (hold) {
-      d.actOnce(`no Jira approvals taken: ${hold}`);
+      d.actOnce(`no ${t.label} approvals taken: ${hold}`);
       return;
     }
     reads++;
@@ -206,8 +236,9 @@ export async function approvalPhase(d: JiraCheckDeps, r: JiraReplyDeps, a: JiraA
       if (!key) throw new Error("the ticket has no key in its title");
       if (got.comments.length >= MAX_COMMENTS) throw new Error("the ticket has too many comments to read the approvals safely");
       const place: Place = { runId: ref.runId, ticketId: ref.ticketId, key, comments: got.comments };
-      const marker = jiraMarker(ref.runId, key, `approval-${wait}`);
-      const commands = approvalCommands(got.comments, marker, spentMark(d.posts.keys(ref.runId)), (id) => jiraMarker(ref.runId, key, `denied-${id}`))
+      const marker = trackerMarker(t, ref.runId, key, `approval-${wait}`);
+      const spent = t.risingIds ? spentMark(d.posts.keys(ref.runId)) : spentOf(t, d.posts.keys(ref.runId));
+      const commands = approvalCommands(got.comments, marker, spent, (id) => trackerMarker(t, ref.runId, key, `denied-${id}`), t)
         .slice(0, JIRA_APPROVAL_CHECKS_PER_RUN);
       let chosen: { command: ApprovalCommand; person: JiraPerson } | undefined;
       let target: JiraApproveTarget | undefined;
@@ -259,12 +290,12 @@ export async function approvalPhase(d: JiraCheckDeps, r: JiraReplyDeps, a: JiraA
       if (finished === "stop") return;
       if (finished === "failed") continue;
       if (!chosen) continue;
-      if (d.isLocked(jiraLockKey(d.repo, ref.ticketId))) continue;
+      if (d.isLocked(trackerLockKey(t, d.repo, ref.ticketId))) continue;
       if (decided >= d.maxPerTick) continue;
       if (!d.alive() || d.now() >= end) return;
       const current = d.getRun(ref.runId);
       if (!current || approvalWaitKey(current) !== waitKey) {
-        d.actOnce(`Jira ${key}: run ${ref.runId} moved on before its approval was used`);
+        d.actOnce(`${t.label} ${key}: run ${ref.runId} moved on before its approval was used`);
         continue;
       }
       const { command, person } = chosen;
@@ -274,13 +305,13 @@ export async function approvalPhase(d: JiraCheckDeps, r: JiraReplyDeps, a: JiraA
       });
       if (result === "queued") {
         decided++;
-        d.act(`Jira ${key}: ${command.approved ? "approved" : "rejected"} by ${person.userId} → run ${ref.runId} resumes`);
+        d.act(`${t.label} ${key}: ${command.approved ? "approved" : "rejected"} by ${person.userId} → run ${ref.runId} resumes`);
       } else {
-        d.actOnce(`Jira ${key}: run ${ref.runId} was not resumed: ${result}`);
+        d.actOnce(`${t.label} ${key}: run ${ref.runId} was not resumed: ${result}`);
       }
     } catch (e) {
       if (!d.alive()) return;
-      d.actOnce(`Jira: the approvals of run ${ref.runId} could not be taken: ${failure(e)}`);
+      d.actOnce(`${t.label}: the approvals of run ${ref.runId} could not be taken: ${failure(e)}`);
     }
   }
 }

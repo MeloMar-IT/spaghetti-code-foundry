@@ -70,9 +70,9 @@ import { checkReviewFeedback, recoverPostedKinds, type FeedbackMark } from "./pr
 import type { FeedbackProgress } from "./pr-feedback-progress.js";
 import { foldAcceptanceRun, foldObservedOutcomes } from "../repos/review-acceptance.js";
 import { FixBacklogFile, prFixBacklogFile, type FixBacklog } from "./pr-fix-backlog.js";
-import type { JiraPerson } from "./jira-replies.js";
+import { JIRA_TRACKER, LINEAR_TRACKER, trackerLockKey, type JiraApproveTarget, type JiraPerson, type Tracker } from "./jira-replies.js";
 import { noteLock } from "./jira-notes.js";
-import { JIRA_SOURCE_NAME, JiraPostLog, type JiraDiscovery, checkJira, jiraLockKey, jiraPostsFile, jiraRunSource, jiraRuns, jiraTrigger } from "./jira-watch.js";
+import { JiraPostLog, type JiraDiscovery, checkJira, openTrackerPostLog, trackerRunSource, trackerRuns, trackerTrigger } from "./jira-watch.js";
 import { suppliedWorkSource } from "../work-sources/contract.js";
 import { type WorkFailure, type WorkListPosition, checkWorkSource, openWorkPostLog, workLockKey, workPostsFile, workRunSource, workRuns } from "./work-source-watch.js";
 import { fixSource } from "../review/pr-fix.js";
@@ -126,6 +126,7 @@ export const DEFAULT_FLOWS: Partial<Record<WatcherConfig["source"], string>> = {
   schedule: "release-daily",
   "pr-review": "pr-review",
   jira: "jira-story",
+  linear: "jira-story", // its steps take the task from $FACTORY_TASK, so the Jira story flow fits (#1747)
   "work-source": "jira-story", // its steps take the task from $FACTORY_TASK, so they fit any work source (#1967)
   // pr-feedback and ci-failures have no shipped flow any more: such a watcher names its own.
 };
@@ -162,6 +163,10 @@ type LatestRuns = Pick<Map<string, RunSummary>, "get" | "has">;
 export interface WatcherDeps {
   /** The Foundry account a Jira account id is mapped to (#1948). Without it a Jira watcher takes no replies as answers. */
   jiraPerson?: (accountId: string) => JiraPerson | undefined;
+  /** The Foundry account a Linear user id is mapped to (#1747). Without it a Linear watcher takes no replies as answers. */
+  linearPerson?: (userId: string) => JiraPerson | undefined;
+  /** Whether a Foundry account may answer a run as its owner, with the right checks (#1747). Without it a Linear watcher takes no answers. */
+  linearMayAnswer?: (userId: string, t: JiraApproveTarget) => Promise<boolean>;
   /** The config, read at use (a policy refusal is checked against it). Default: the config file. */
   config?: () => Config;
   /** Is the hotfix path switched on (hotfix_to_main)? Stories with a hotfix label are then not held by a red base branch. */
@@ -689,7 +694,8 @@ export class Watcher {
     else if (this.cfg.source === "pr-feedback") await this.tickPrs();
     else if (this.cfg.source === "ci-failures") await this.tickCi();
     else if (this.cfg.source === "pr-review") await this.tickPrReviews(token);
-    else if (this.cfg.source === "jira") await this.tickJira(token, checkStartedAt);
+    else if (this.cfg.source === "jira") await this.tickTracker(JIRA_TRACKER, token, checkStartedAt);
+    else if (this.cfg.source === "linear") await this.tickTracker(LINEAR_TRACKER, token, checkStartedAt);
     else if (this.cfg.source === "work-source") await this.tickWorkSource(token);
     else await this.tickSchedule(token);
   }
@@ -4201,7 +4207,7 @@ export class Watcher {
   /** What the posts of this watcher's Jira runs already delivered (read at the first check; see jira-watch.ts). */
   private jiraSeen = new Map<string, string>();
   private jiraRetry = new Map<string, { n: number; until: number }>();
-  private jiraPosts?: JiraPostLog;
+  private trackerPosts?: JiraPostLog;
   /** Tickets whose read failed (a wait that lasts across checks) and the place where discovery goes on; both are lost at a restart. */
   private jiraReadRetry = new Map<number, { n: number; until: number }>();
   private jiraDiscovery: JiraDiscovery = {};
@@ -4212,20 +4218,30 @@ export class Watcher {
   private jiraNoteCursor: { after?: string } = {};
   private jiraNoteLock = noteLock();
 
-  /** One check of a Jira watcher (#1745): the posts that are due, then new `jira-story` runs for the tickets with the label or assignee. */
-  private async tickJira(token: number, checkStartedAt: number) {
-    const source = suppliedWorkSource(JIRA_SOURCE_NAME);
-    if (!source) throw new Error(`no plugin supplies the work source "${JIRA_SOURCE_NAME}": load the Jira plugin (see the user guide, "Jira watcher")`);
-    const posts = (this.jiraPosts ??= new JiraPostLog(jiraPostsFile(this.cfg.id)));
+  /**
+   * One check of a Jira or Linear watcher (#1745, #1747): the posts that are due, then new `jira-story` runs for the items with the
+   * label or assignee. One watcher has one source, so its state (seen, retry, cursors) is the state of its tracker.
+   */
+  private async tickTracker(t: Tracker, token: number, checkStartedAt: number) {
+    const source = suppliedWorkSource(t.name);
+    if (!source) throw new Error(`no plugin supplies the work source "${t.name}": load the ${t.label} plugin (see the user guide, "${t.label} watcher")`);
+    // A blocked log (an unreadable file) changed nothing: it is read again at each check, so a repaired or removed file recovers
+    // without a restart. The log of a healthy file is kept.
+    const posts = (this.trackerPosts = this.trackerPosts && !this.trackerPosts.blocked ? this.trackerPosts : openTrackerPostLog(t, this.cfg.id));
     const sch = this.d.scheduler;
-    const person = this.d.jiraPerson;
+    const person = t.name === "linear" ? this.d.linearPerson : this.d.jiraPerson;
+    const transitions = t.name === "linear" ? this.cfg.linear_transitions : this.cfg.jira_transitions;
+    const issueVar = `${t.name}_issue`;
+    const lockKey = (id: number) => trackerLockKey(t, this.repo, id);
+    const runSource = (id: number) => trackerRunSource(t, this.cfg.id, id);
     const once = (msg: string) => {
       if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
     };
     await checkJira({
-      source, watcherId: this.cfg.id, repo: this.repo, trigger: jiraTrigger(this.cfg), excludeLabels: this.cfg.exclude_labels, maxPerTick: this.cfg.max_per_tick,
-      ...(this.cfg.jira_transitions ? { transitions: this.cfg.jira_transitions } : {}),
-      runs: () => jiraRuns(sch),
+      tracker: t,
+      source, watcherId: this.cfg.id, repo: this.repo, trigger: trackerTrigger(t, this.cfg), excludeLabels: this.cfg.exclude_labels, maxPerTick: this.cfg.max_per_tick,
+      ...(transitions ? { transitions } : {}),
+      runs: () => trackerRuns(t, sch),
       getRun: (id) => sch.get(id),
       isLocked: (key) => sch.isLocked(key),
       holdReason: () => {
@@ -4237,8 +4253,8 @@ export class Watcher {
         const { flow } = loadFlow(this.flowName(), this.d.repo);
         return this.queue({
           kind: "run", flow, repo: this.d.repo, task,
-          vars: { ...this.cfg.vars, github_repo: this.repo, jira_issue: String(ticketId), ticket },
-        }, { lockKey: jiraLockKey(this.repo, ticketId), source: jiraRunSource(this.cfg.id, ticketId) });
+          vars: { ...this.cfg.vars, github_repo: this.repo, [issueVar]: String(ticketId), ticket },
+        }, { lockKey: lockKey(ticketId), source: runSource(ticketId) });
       },
       posts, seen: this.jiraSeen, retry: this.jiraRetry,
       readRetry: this.jiraReadRetry, discovery: this.jiraDiscovery, deadline: checkStartedAt + this.checkTimeoutMs,
@@ -4251,11 +4267,21 @@ export class Watcher {
           person,
           cursor: this.jiraReplyCursor,
           // the same rule as the run page: a person answers the runs they started (scheduler.ownerOf, permissions.ts "own")
-          mayAnswer: (runId, userId) => sch.ownerOf(runId) === userId,
+          // Jira: the owner only (#1948). Linear: the owner, and the right checks of the run page's answer (#1747 review): a revoked or
+          // unpermitted owner cannot answer. Without the check a Linear answer is refused.
+          mayAnswer: async (runId, userId) => {
+            if (sch.ownerOf(runId) !== userId) return false;
+            if (t.name !== "linear") return true;
+            if (!this.d.linearMayAnswer) return false;
+            const repo = sch.repoOf(runId);
+            return this.d.linearMayAnswer(userId, {
+              owner: userId, workspace: sch.workspaceOf(runId), ...(repo !== undefined ? { repo } : {}), config: this.d.config?.() ?? loadConfig(),
+            });
+          },
           answer: ({ runId, ticketId, text, by, comments, waitKey }) => {
             if (this.retired) throw new Error("this watcher was stopped");
             try {
-              sch.answer(runId, text, by, { lockKey: jiraLockKey(this.repo, ticketId), source: jiraRunSource(this.cfg.id, ticketId) }, comments, waitKey);
+              sch.answer(runId, text, by, { lockKey: lockKey(ticketId), source: runSource(ticketId) }, comments, waitKey);
             } catch (e) {
               if (e instanceof AnswerRefused) return e.kind === "size" ? "too long" : { refused: e.message };
               throw e;
@@ -4264,7 +4290,7 @@ export class Watcher {
           },
           replay: ({ runId, ticketId, waitKey, ref }) => {
             if (this.retired) throw new Error("this watcher was stopped");
-            return sch.resumeAnswered(runId, waitKey, ref, { lockKey: jiraLockKey(this.repo, ticketId), source: jiraRunSource(this.cfg.id, ticketId) });
+            return sch.resumeAnswered(runId, waitKey, ref, { lockKey: lockKey(ticketId), source: runSource(ticketId) });
           },
           liveLog: async (runId, line) => {
             const run = sch.get(runId);
@@ -4294,7 +4320,7 @@ export class Watcher {
           decide: ({ runId, ticketId, decision }) => {
             if (this.retired) throw new Error("this watcher was stopped");
             if (sch.isActive(runId) || sch.isQueued(runId)) return "the run is already queued or running";
-            this.queue({ kind: "resume", runId, decision }, { lockKey: jiraLockKey(this.repo, ticketId), source: jiraRunSource(this.cfg.id, ticketId) });
+            this.queue({ kind: "resume", runId, decision }, { lockKey: lockKey(ticketId), source: runSource(ticketId) });
             return "queued";
           },
           cursor: this.jiraApprovalCursor,

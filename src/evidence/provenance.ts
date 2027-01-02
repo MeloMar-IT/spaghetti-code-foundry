@@ -1,28 +1,30 @@
 import { execFile } from "node:child_process";
-import { readdirSync, readFileSync, realpathSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cleanEnv } from "../engine/diff.js";
 import type { RunPolicy } from "../engine/policy-hooks.js";
 import type { RunSummary } from "../engine/state.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 import { dataHome } from "../auth/store.js";
-import { blockDir, parseBlock } from "../flow/blocks.js";
 import { SKILL_LOCK_FILE } from "../skills/lock.js";
 import { claudePathVersionText, resolveClaudeBinAsync } from "../steps/claude.js";
 import { resolveCodexBin } from "../steps/codex.js";
 import { inheritedEnv } from "../steps/process.js";
-import { canonicalJson } from "./canonical.js";
 import { storedFlowHash } from "./finalize.js";
 import { CommitSchema, sha256Hex } from "./identity.js";
-import { BLOCK_ID_RE, PROVENANCE_SKILL_LOCK_FILES, ProvenanceFieldsSchema, type ProvenanceFields } from "./schema.js";
+import { blockProvenanceOf, blockProvenanceSettled, resetBlockProvenance } from "./provenance-blocks.js";
+import { PROVENANCE_SKILL_LOCK_FILES, ProvenanceFieldsSchema, type ProvenanceFields } from "./schema.js";
 import { readPlainBytes } from "./stream.js";
+
+export { startBlockProvenance } from "./provenance-blocks.js";
 
 /**
  * What a run records about its own setup (`run.provenance`, #2108). Gathering is made so that it can never hurt a run:
  * - it never throws, and it never waits for a process: the programs are asked in the background, once per program, and a value
  *   that is not ready when the event is written is "unknown";
  * - every program has a timeout (SIGKILL when it passes) and a small output cap;
+ * - the block folders are read by a bounded background job (`provenance-blocks.ts`); `blocks` is "unknown" until it has finished;
  * - every fact is read on its own, so one that cannot be read is "unknown" and the others stay;
  * - the result is checked against the schema before it is handed over. Only version numbers, commit ids, hashes and ids go in.
  */
@@ -32,8 +34,6 @@ export const VERSION_PROBE_TIMEOUT_MS = 5_000;
 const OUTPUT_CAP = 64 * 1024;
 /** The most a block file or a lock file may be to be hashed here; a bigger one is "unknown" or left out. */
 const FILE_MAX_BYTES = 256 * 1024;
-/** The most entries of one block folder that are looked at. */
-const BLOCK_ENTRIES_MAX = 200;
 
 let packageVersion: string | undefined;
 
@@ -189,11 +189,12 @@ export function startProvenanceProbes(deps?: Partial<ProvenanceProbeDeps>): void
 /** Tests: forget what the probes found, so the next start asks again. */
 export function resetProvenanceProbes(): void {
   probes = undefined;
+  resetBlockProvenance();
 }
 
-/** Tests only: resolves when every probe that was started has ended. */
+/** Tests only: resolves when every probe and every block scan that was started has ended (or passed its deadline). */
 export async function provenanceProbesSettled(): Promise<void> {
-  await Promise.all(probes?.pending ?? []);
+  await Promise.all([...(probes?.pending ?? []), blockProvenanceSettled()]);
 }
 
 const safely = <T>(f: () => T, fallback: T): T => {
@@ -206,43 +207,6 @@ const safely = <T>(f: () => T, fallback: T): T => {
 
 /** What of a run the setup is read from. */
 export type ProvenanceRun = Pick<RunSummary, "flow" | "flowDef" | "runDir" | "repo" | "roles" | "rolePins">;
-
-type Hashed<K extends string> = { [P in K]: string } & { sha256: string };
-
-/** The blocks of this run: those whose steps are all steps of the flow it runs, with the hash of the file. A repository block hides a built-in one of the same id. */
-function blockHashes(run: ProvenanceRun):Hashed<"id">[] | typeof PROVENANCE_UNKNOWN {
-  const steps = run.flowDef?.steps;
-  if (!Array.isArray(steps)) return [];
-  const inFlow = new Set(steps.map((s) => canonicalJson(s)));
-  const seen = new Set<string>();
-  const out: Hashed<"id">[] = [];
-  for (const scope of ["repo", "global", "builtin"] as const) {
-    if (scope === "repo" && !run.repo) continue;
-    let names: string[];
-    try {
-      names = readdirSync(blockDir(scope, run.repo)).sort(compareCodeUnits).slice(0, BLOCK_ENTRIES_MAX);
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") continue;
-      return PROVENANCE_UNKNOWN;
-    }
-    for (const file of names) {
-      if (extname(file) !== ".yaml" && extname(file) !== ".yml") continue;
-      const id = basename(file, extname(file));
-      if (seen.has(id)) continue;
-      seen.add(id);
-      try {
-        const bytes = readPlainBytes(join(blockDir(scope, run.repo), file), FILE_MAX_BYTES);
-        if (!bytes || !BLOCK_ID_RE.test(id)) continue;
-        const block = parseBlock(bytes.toString("utf8"), id);
-        if (block.steps.every((s) => inFlow.has(canonicalJson(s)))) out.push({ id, sha256: sha256Hex(bytes) });
-      } catch {
-        // a block that cannot be read or parsed is not one this run can use
-      }
-    }
-  }
-  return out.sort((a, b) => compareCodeUnits(a.id, b.id)).slice(0, BLOCK_ENTRIES_MAX);
-}
 
 /** The skill locks of the run: its own `skill-lock.json` (once it exists) and the install's `skills.lock.json`. None when the flow has skills off. */
 function skillLockHashes(run: ProvenanceRun): { file: (typeof PROVENANCE_SKILL_LOCK_FILES)[number]; sha256: string }[] {
@@ -281,7 +245,7 @@ export function gatherProvenance(run: ProvenanceRun, o: { inContainer: boolean; 
     node: versionNumberOf(process.versions.node),
     agents: { claude: agentVersion("claude", o.claudeBin), codex: agentVersion("codex", o.codexBin) },
     flow: { name: run.flow, sha256: safely(() => storedFlowHash(run), unknown) },
-    blocks: safely(() => blockHashes(run), unknown),
+    blocks: safely<ProvenanceFields["blocks"]>(() => blockProvenanceOf(run), unknown),
     skillLocks: safely<ProvenanceFields["skillLocks"]>(() => skillLockHashes(run), unknown),
     policyPacks: safely<ProvenanceFields["policyPacks"]>(() => (o.policy ? o.policy.packHashes().sort((a, b) => compareCodeUnits(a.id, b.id)).slice(0, 100) : []), unknown),
   };
